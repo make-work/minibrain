@@ -2,6 +2,7 @@
 
 - kind: decision
 - state: awaiting-user Ruth
+- now: Print estimate ready
 - serves: accounts
 - lane: Invoice checker
 - owner: Ruth

@@ -51,7 +51,7 @@ LOGIN_ITEM_LABEL = "io.github.crstdr.minibrain"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = 47613  # fixed, so the page keeps one origin (browser settings stick to it)
-SERVER_VERSION = "3"
+SERVER_VERSION = "4"
 GRID = [60, 31]  # cell size in page pixels; an arrangement stores positions in cells
 HISTORY_LIMIT = 50
 MAX_BODY = 1 << 20
@@ -1024,7 +1024,7 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
         counts = {}
         for it in items:
             sid = it.get("agent")
-            key = sid if sid else ("__top__" if (is_ack or it.get("attention")) else "__unattached__")
+            key = sid if sid else ("__top__" if is_ack or it.get("tier") in ("now", "later", "coming") else "__unattached__")
             counts[key] = counts.get(key, 0) + 1
         ordered = sorted(
             counts.items(),
@@ -1170,10 +1170,14 @@ def filter_acks(data, acks):
         lanes = {}
         for it in items:
             if it["agent"]:
-                slot = lanes.setdefault(it["agent"], {"lane": it["lane"], "open": 0, "attention": 0})
+                slot = lanes.setdefault(it["agent"], {"lane": it["lane"], "open": 0, "attention": 0,
+                                                       "now": 0, "later": 0, "coming": 0})
                 slot["open"] += 1
                 slot["attention"] += bool(it["attention"])
-        block.update(items=items, open=len(items), attention=sum(bool(it["attention"]) for it in items), lanes=lanes)
+                if it.get("tier") in ("now", "later", "coming"):
+                    slot[it["tier"]] += 1
+        counts = {tier: sum(it.get("tier") == tier for it in items) for tier in ("now", "later", "coming")}
+        block.update(items=items, open=len(items), attention=sum(bool(it["attention"]) for it in items), lanes=lanes, **counts)
 
 
 class MapServer(ThreadingHTTPServer):

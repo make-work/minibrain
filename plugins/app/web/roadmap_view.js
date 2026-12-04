@@ -44,8 +44,8 @@ function saveStore(key, value) {
 }
 
 // Matches web/attention.js key rules so Seen and Snooze stay in sync across Agents Map and Roadmap.
-function itemSig(due, title, stateRaw) {
-  return JSON.stringify([due || '', title || '', stateRaw || '']);
+function itemSig(n) {
+  return JSON.stringify([n.due, n.title, n.state_raw, n.now_reason, n.lead]);
 }
 
 function seenKey(source, id, due, title, stateRaw) {
@@ -66,8 +66,14 @@ function calmState(source, n) {
   const seen = s[sk] === true;
   const nk = snoozeKey(src, rid);
   const saved = sn[nk];
-  const sig = itemSig(n.due, n.title, n.state_raw);
-  const until = saved && saved.sig === sig && Number.isFinite(saved.until) && saved.until > Date.now() ? saved.until : null;
+  const sig = itemSig(n);
+  const active = Number.isFinite(saved?.until) && saved.until > Date.now();
+  if (active && saved.sig !== sig && !n.now_reason && (n.lead == null || n.lead === 14) &&
+      saved.sig === JSON.stringify([n.due || '', n.title || '', n.state_raw || ''])) {
+    saved.sig = sig;
+    saveStore(SNOOZE_KEY, sn);
+  }
+  const until = active && saved.sig === sig ? saved.until : null;
   return { seen, until };
 }
 
@@ -92,7 +98,7 @@ function setItemSnooze(source, n, duration) {
     const until = duration === 'hour'
       ? now.getTime() + 3600000
       : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9).getTime();
-    sn[k] = { until, sig: itemSig(n.due, n.title, n.state_raw) };
+    sn[k] = { until, sig: itemSig(n) };
   }
   saveStore(SNOOZE_KEY, sn);
 }
@@ -620,9 +626,9 @@ export function mountRoadmap(container, opts = {}) {
       el.classList.remove('glow');
       el.querySelector('.rm-ring')?.remove();
       el.querySelector('.rm-badge')?.remove();
-      if (!n || !n.attention) return;
+      if (!n || !(n.attention || n.overdue)) return;
       const calm = calmState(st.doc.id, n);
-      const active = !calm.seen && !calm.until;
+      const active = n.attention && !calm.seen && !calm.until;
       if (active) {
         el.classList.add('glow');
         const ring = svgEl('svg', { class: 'rm-ring', 'aria-hidden': 'true' });

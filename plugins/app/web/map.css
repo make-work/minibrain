@@ -15,7 +15,7 @@
   --good: #0ca30c; --warning: #fab219; --critical: #d03b3b;
   --edge: #898781; --edge-hl: #525252; --edge-opacity: 0.38; --frame: rgba(11,11,11,0.035); --dot: rgba(11,11,11,0.16); --stage-dot: rgba(11,11,11,0.045);
   --win-bg: rgba(252,252,251,0.88); --alert-bg: #fab219; --alert-ink: #1a1a19;
-  --ack-soft-bg: #fde8e8; --ack-soft-fg: #a62626; --ack-soft-border: rgba(208,59,59,0.55); --ack-glow: rgba(208,59,59,0.55);
+  --ack-soft-bg: #e6f1fd; --ack-soft-fg: #18569c; --ack-soft-border: rgba(42,120,214,0.52); --ack-glow: rgba(42,120,214,0.50);
   --play-bg: #0ca30c; --play-fg: #ffffff; --play-border: #088208;
   --err-bg: #d03b3b; --err-fg: #ffffff; --err-border: #a82828; --err-glow: rgba(208,59,59,0.62);
   --open-bg: rgba(252,252,251,0.72); --open-hover: rgba(240,239,234,0.86);
@@ -32,7 +32,7 @@
     --critical: #ff7777;
     --edge: #898781; --edge-hl: #acaba9; --edge-opacity: 0.4; --frame: rgba(255,255,255,0.03); --dot: rgba(255,255,255,0.16); --stage-dot: rgba(255,255,255,0.045);
     --win-bg: rgba(26,26,28,0.82); --alert-bg: #3b2d10; --alert-ink: #ffd479;
-    --ack-soft-bg: #3b1c1c; --ack-soft-fg: #ff9c9c; --ack-soft-border: rgba(255,119,119,0.55); --ack-glow: rgba(255,102,102,0.60);
+    --ack-soft-bg: #1a2c44; --ack-soft-fg: #8ec5ff; --ack-soft-border: rgba(90,169,255,0.55); --ack-glow: rgba(90,169,255,0.58);
     --play-bg: #12b512; --play-fg: #ffffff; --play-border: #32d632;
     --err-bg: #d94646; --err-fg: #ffffff; --err-border: #ff7777; --err-glow: rgba(255,102,102,0.65);
     --open-bg: rgba(32,32,36,0.68); --open-hover: rgba(46,46,52,0.82);
@@ -49,7 +49,7 @@
   --critical: #ff7777;
   --edge: #898781; --edge-hl: #acaba9; --edge-opacity: 0.4; --frame: rgba(255,255,255,0.03); --dot: rgba(255,255,255,0.16); --stage-dot: rgba(255,255,255,0.045);
   --win-bg: rgba(26,26,28,0.82); --alert-bg: #3b2d10; --alert-ink: #ffd479;
-  --ack-soft-bg: #3b1c1c; --ack-soft-fg: #ff9c9c; --ack-soft-border: rgba(255,119,119,0.55); --ack-glow: rgba(255,102,102,0.60);
+  --ack-soft-bg: #1a2c44; --ack-soft-fg: #8ec5ff; --ack-soft-border: rgba(90,169,255,0.55); --ack-glow: rgba(90,169,255,0.58);
   --play-bg: #12b512; --play-fg: #ffffff; --play-border: #32d632;
   --err-bg: #d94646; --err-fg: #ffffff; --err-border: #ff7777; --err-glow: rgba(255,102,102,0.65);
   --open-bg: rgba(32,32,36,0.68); --open-hover: rgba(46,46,52,0.82);
@@ -268,7 +268,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   cursor: pointer;
   transform: scale(min(var(--att-scale, 1), 1.15)); transform-origin: 0% 100%;
 }
-.ack-pill:hover { border-color: var(--critical); }
+.ack-pill:hover { border-color: var(--cli-codex); }
 @media (prefers-reduced-motion: no-preference) {
   .ack-pill.unseen { animation: ack-glow 1.8s ease-in-out infinite; }
   @keyframes ack-glow {
@@ -392,7 +392,7 @@ body.dragging .agent { pointer-events: none; }
 }
 #tip .t-open:hover { border-color: var(--muted); }
 #tip .t-sub { color: var(--ink-2); margin-bottom: 6px; }
-#tip .t-sec-head, #popover .ack-heading {
+#tip .t-sec-head, #popover .t-sec-head {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   font-size: 10.5px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); margin: 6px 0 4px;
 }
@@ -405,7 +405,6 @@ body.dragging .agent { pointer-events: none; }
 #tip .t-sec-head button:hover, #popover .ack-heading button:hover,
 #tip .ack-head .item-controls button:hover, #popover .ack-head .item-controls button:hover { color: var(--ink); border-color: var(--muted); }
 .ack-heading .item-controls { margin-top: 0; }
-#popover .ack-heading { padding-inline: 8px; }
 #tip dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; }
 #tip dt { color: var(--muted); }
 #tip dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; }
@@ -591,14 +590,57 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 #index button.i-item.i-hidden { color: var(--muted); }
 #index .i-need { color: var(--warning); font-size: 10px; }
 
-/* Top-right open count pill and Roadmap graph chip on agent boxes. */
-.rm-chip, .open-chip {
+/* User tiers */
+.ack-heading button, .tier-bulk button {
+  flex: none; border: 1px solid var(--border); border-radius: 8px; padding: 2px 7px;
+  color: var(--ink); background: var(--chip); font: inherit; cursor: pointer; white-space: nowrap;
+}
+.tier-bulk button:hover { border-color: var(--ink-2); }
+.reason-chip.over {
+  background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border);
+}
+.reason-chip.soon { background: var(--alert-bg); color: var(--alert-ink); border-color: var(--warning); }
+.reason-chip.flag { background: var(--rm-chip-bg); color: var(--rm-chip-ink); border-color: var(--rm-chip-border); }
+.reason-chip.stale { color: light-dark(#60288a, #dab0ff); background: light-dark(#f2e9fb, #38244d); }
+#popover[data-kind="attention"] {
+  width: min(420px, calc(100vw - 16px)); max-height: 70vh; box-sizing: border-box;
+  overscroll-behavior: contain; scrollbar-gutter: stable;
+}
+#popover .t-sec-head, #tip h2.t-sec-head { font-size: 12px; margin: 10px 0 5px; }
+#popover .ack-heading, #tip .ack-heading { display: flex; align-items: center; justify-content: space-between; }
+#popover .t-items { list-style: none; display: grid; gap: 4px; padding: 0; margin: 0 0 8px; }
+#popover .t-item { display: flex; gap: 6px; }
+#popover .t-body { flex: 1; min-width: 0; }
+#popover .p-sub { color: var(--muted); font-size: 11px; }
+#popover .t-kind { flex: none; color: var(--ack-soft-fg); }
+#popover .t-kind svg { width: 10px; height: 10px; }
+#popover .t-item, .tier-item { border: 1px solid var(--border); padding: 5px 7px; border-radius: 7px; }
+.tier-item-row { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 4px 8px; }
+.tier-item-main { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.tier-detail { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--ink-2); font-size: 11px; }
+.tier-meta { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 0; }
+.reason-chip { border: 1px solid var(--border); border-radius: 6px; padding: 1px 4px; background: var(--chip); font-size: 10px; }
+.reason-chip.lane-badge { font-weight: 650; }
+.tier-item .item-controls { justify-content: flex-end; }
+#popover .nest, #tip .nest { padding-inline-start: 9px; border-inline-start: 2px solid var(--border); margin: 5px 0 0; }
+.tier-bulk { display: flex; justify-content: end; margin-bottom: 5px; }
+#popover details > summary, #tip details > summary { display: list-item; cursor: pointer; }
+
+/* Top-right tier counts and Roadmap graph chip on agent boxes. */
+.tier-slot {
   position: absolute; top: -9px; right: 5px; z-index: 4;
-  height: 17px; padding: 0 6px; border-radius: 9px; box-sizing: border-box;
-  display: inline-flex; align-items: center; gap: 3px;
-  font-size: 10px; font-weight: 600; letter-spacing: 0.01em; line-height: 1; white-space: nowrap;
+  display: flex; align-items: center; gap: 2px; max-width: 124px;
   transform: scale(min(var(--att-scale, 1), 1.15)); transform-origin: 100% 100%;
 }
+.rm-chip, .open-chip {
+  height: 17px; padding: 0 6px; border-radius: 9px; box-sizing: border-box;
+  display: inline-flex; flex: none; align-items: center; gap: 3px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.01em; line-height: 1; white-space: nowrap;
+}
+.tier-slot:has(:nth-child(2)) > button { padding: 0 5px; font-size: 9.5px; }
+.tier-slot:has(:nth-child(3)) > button { padding: 0 4px; font-size: 9px; }
+/* Keep the full three-pill cluster clear of the host badge at overview zoom. */
+.host-pill + .tier-slot:has(:nth-child(3)) { transform: scale(0.95); }
 .open-chip {
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink-2);
   cursor: pointer;
@@ -617,13 +659,10 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
   border-color: var(--rm-chip-hover-border, #0f766e);
   color: var(--rm-chip-hover-ink, #093d38);
 }
-.open-chip.alert, .rm-chip.alert {
-  border-color: var(--warning); background: var(--alert-bg); color: var(--alert-ink);
+.open-chip.alert, .open-chip.alert:hover {
+  background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border);
 }
-.open-chip.alert:hover, .rm-chip.alert:hover {
-  border-color: var(--warning); background: var(--alert-bg); color: var(--alert-ink);
-  filter: brightness(0.96);
-}
+.open-chip.alert:hover { filter: brightness(0.96); }
 .rm-chip svg { width: 10px; height: 10px; flex: none; }
 #tip .t-roadmaps { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
 #tip .t-rm-btn {

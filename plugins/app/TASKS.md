@@ -14,16 +14,22 @@ A task is a record in a `collection.<name>/` folder in your own brain. Write onl
   - Anything else, or none: neutral.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Unresolved references show as unresolved, not errors.
 - `due`: `YYYY-MM-DD`.
+- `now`: optional one-line reason the task belongs in Now.
+- `lead`: optional positive integer days (1 to 3650, default 14).
+- Record date: first valid `YYYY-MM-DD` in `updated`, `evidenced`, `fact-date`, or `date`; otherwise one unambiguous date after ` @ ` in `source`.
 - `lane`, `lane-link`: the owning agent's name and deep link (`repoprompt-ce://...`); default to the collection's.
 - Other headers are shown as written.
 
 ## Derived
 
-- Attention: open, and `awaiting-user` or past `due`.
-- Blocked: `blocked`, or a `needs` target not `done`.
+One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both.
 
-Agents Map lists tasks needing Attention (alerts) first, then other open tasks. Roadmap graphs collections whose tasks use `needs` or `serves`.
-`collection.awaiting-acknowledgment/` appears as notifications (acknowledgments), apart from tasks; `done` closes one. An expanded row shows `summary` if present, or `source` and `next` otherwise. A valid `https://` link at the start of `source` is clickable unless Obfuscate is on.
+- Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
+- FYI: an open notification. Records dated more than 14 days ago appear under Older unread.
+- Backlog: other open `awaiting-user` tasks with no unmet needs. Undated tasks with a known record age of at least 21 days are stale.
+- Coming once others deliver: an open `awaiting-user` task with unmet or unresolved needs.
+
+Other open work, including `blocked` tasks with `needs`, appears under Team open and does not count toward Now, FYI, or Backlog. Roadmap graphs collections whose tasks use `needs` or `serves`.
 
 ## Register a collection
 

@@ -85,6 +85,10 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', fun
 $('btn-fit').addEventListener('click', ready(function () { fit(true); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
+$('btn-attention').addEventListener('click', ready(() => {
+  if ($('popover').dataset.kind === 'attention') closePopover();
+  else openAttention($('btn-attention'));
+}));
 $('btn-layouts').addEventListener('click', ready(() => {
   if ($('popover').dataset.kind === 'layouts') closePopover(true);
   else openLayouts();
@@ -92,7 +96,6 @@ $('btn-layouts').addEventListener('click', ready(() => {
 $('btn-refresh').addEventListener('click', refreshFromServer);
 $('btn-undo').addEventListener('click', function () { history('undo'); });
 $('btn-redo').addEventListener('click', function () { history('redo'); });
-$('btn-attention').addEventListener('click', ready(function () { if ($('popover').dataset.kind === 'attention') closePopover(); else openAttention($('btn-attention')); }));
 $('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden) openSaveForm(); else closePopover(); }));
 $('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden) openSaves(); else closePopover(); }));
 $('index-toggle').addEventListener('click', ready(function () {

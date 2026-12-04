@@ -1,11 +1,7 @@
-// Derived Attention, open collection items, Seen and Snooze state in the browser.
-//
-// An agent needs Attention when it waits in RepoPrompt CE (a.run === 'waiting') or has an
-// unsnoozed collection item with derived `attention: true` (open and awaiting-user or past due).
-// Seen and Snooze are browser-local calm controls that never edit collection files; both are
-// keyed per collection source and reset automatically if an item's due date, title or state changes.
+// Tier routing, sorting and browser-local Seen and Snooze state.
 
 import { svg, store } from './util.js';
+import { groupOf } from './state.js';
 
 const KEY = 'agents-map.seen.v1';
 const ITEM = 'item:';
@@ -54,8 +50,8 @@ function marked(s, mark) {
   return Object.prototype.hasOwnProperty.call(s, mark[0]) && s[mark[0]] === mark[1];
 }
 
-function itemSig(due, title, stateRaw) {
-  return JSON.stringify([due || '', title || '', stateRaw || '']);
+function itemSig(raw) {
+  return JSON.stringify([raw.due, raw.title, raw.state_raw, raw.now_reason, raw.lead]);
 }
 
 function itemSeenKey(source, id, due, title, stateRaw) {
@@ -75,134 +71,145 @@ function keySource(k) {
   return '';
 }
 
-function compareItems(a, b) {
-  const ra = a.attention ? 0 : 1, rb = b.attention ? 0 : 1;
-  if (ra !== rb) return ra - rb;
-  if (a.attention) {
-    const oa = a.overdue ? 0 : 1, ob = b.overdue ? 0 : 1;
-    if (oa !== ob) return oa - ob;
-  } else {
-    const sa = a.state === 'in-progress' ? 0 : a.blocked ? 1 : 2;
-    const sb = b.state === 'in-progress' ? 0 : b.blocked ? 1 : 2;
-    if (sa !== sb) return sa - sb;
+const compareNow = (a, b) => Number(!!a.snoozedUntil) - Number(!!b.snoozedUntil) ||
+  a.now_bucket - b.now_bucket || (a.due || '9999').localeCompare(b.due || '9999') || a.id.localeCompare(b.id);
+const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) || a.id.localeCompare(b.id);
+const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
+const compareLater = (a, b) => laterRank(a) - laterRank(b) || (a.due
+  ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
+  : byRecordDate(a, b));
+const compareAck = (a, b) => Number(a.ackOld) - Number(b.ackOld) || byRecordDate(a, b);
+
+export function nestServedItems(items) {
+  const keyOf = it => it.source + '/' + it.id;
+  const nodes = new Map(items.map(it => {
+    const node = { ...it, nestedChildren: [] };
+    if (snoozeKeys.has(it)) snoozeKeys.set(node, snoozeKeys.get(it));
+    return [keyOf(it), node];
+  }));
+  const parents = new Map();
+  for (const key of [...nodes.keys()].sort()) {
+    const child = nodes.get(key);
+    for (const ref of child.serves) {
+      const parent = nodes.get(ref);
+      if (!parent || (child.tier === 'now' && parent.tier !== 'now')) continue;
+      let ancestor = ref;
+      while (ancestor && ancestor !== key) ancestor = parents.get(ancestor);
+      if (ancestor === key) continue;
+      parents.set(key, ref);
+      break;
+    }
   }
-  const da = a.due || '9999', db = b.due || '9999';
-  return da.localeCompare(db) || a.id.localeCompare(b.id);
+  for (const [key, node] of nodes) {
+    if (parents.has(key)) nodes.get(parents.get(key)).nestedChildren.push(node);
+  }
+  return [...nodes].filter(([key]) => !parents.has(key)).map(([, node]) => node);
 }
 
-// Attaches open items from all registered collections to agents, derives a.needs / a.seen,
-// and returns unattached attention items ({ general, activeGeneral }) for the top bar.
-export function applyCollections(collections, agents, allById, drawnById, obscure) {
+export function topUserItems(nowItems, laterItems) {
+  const roots = nestServedItems([...nowItems, ...laterItems]);
+  return {topNow: roots.filter(it => it.tier === 'now'), topLater: roots.filter(it => it.tier === 'later')};
+}
+
+const tiers = ['now', 'ack', 'later', 'coming', 'team'];
+const comparators = { now: compareNow, ack: compareAck, later: compareLater };
+const itemField = tier => tier + 'Items';
+
+export function applyCollections(collections, agents, allById, obscure) {
   const s = load(), live = new Set(), snoozes = load(SNOOZE), activeSnoozes = new Set(), now = Date.now();
-  const ackSeenMap = load(ACK_SEEN_KEY), liveAck = new Set();
-  const authoritative = new Set();
-  const general = [], activeGeneral = [];
+  const ackSeenMap = load(ACK_SEEN_KEY), liveAck = new Set(), authoritative = new Set();
+  let migratedSnooze = false;
+  const buckets = Object.fromEntries(tiers.map(tier => [tier, []]));
 
-  agents.forEach(function (a) {
-    a.attItems = [];
-    a.otherItems = [];
-    a.items = [];
-    a.ackItems = [];
-    a.unseenAcks = false;
-    a.needMarks = (a.run === 'waiting' || a.run === 'failed') ? [[a.id, a.state_at == null ? null : a.state_at]] : [];
-  });
-
-  (Array.isArray(collections) ? collections : []).forEach(function (col) {
-    if (!col || !Array.isArray(col.items) || !col.id) return;
-    if (!col.incomplete) authoritative.add(col.id);
-    if (col.role === 'acknowledgment') {
-      col.items.forEach(function (raw) {
-        const ak = ackKey(col.id, raw.id, raw.title, raw.state_raw);
-        liveAck.add(ak);
-        const { summary, next, record_source, source_url, ...item } = raw;
-        const it = {
-          ...item,
-          source: col.id,
-          sourceTitle: obscure ? 'Collection' : (raw.source_title || col.title || col.id),
-          title: obscure ? '•••' : raw.title,
-          stateDetail: obscure && raw.state_detail ? '•••' : (raw.state_detail || ''),
-          lane: obscure && raw.lane ? 'Agent' : (raw.lane || ''),
-          kind: obscure && raw.kind ? '•••' : (raw.kind || ''),
-          role: 'acknowledgment',
-          summary: obscure ? '' : (summary || ''),
-          next: obscure ? '' : (next || ''),
-          recordSource: obscure ? '' : (record_source || ''),
-          sourceUrl: obscure ? '' : validHttpsUrl(source_url),
-          ackSeen: ackSeenMap[ak] === true,
-        };
-        ackKeys.set(it, ak);
-        const target = raw.agent ? allById.get(raw.agent) : null;
-        if (target) {
-          target.ackItems.push(it);
-          if (!it.ackSeen) target.needMarks.push([ak, true]);
-        } else {
-          general.push(it);
-          activeGeneral.push(it);
-        }
-      });
-      return;
-    }
-    col.items.forEach(function (raw) {
-      const snKey = ITEM + JSON.stringify([col.id, raw.id]);
-      const sig = itemSig(raw.due, raw.title, raw.state_raw);
-      let snoozedUntil = null;
-      if (raw.attention) {
-        const saved = snoozes[snKey];
-        if (saved?.sig === sig && Number.isFinite(saved.until) && saved.until > now) {
-          snoozedUntil = saved.until;
-          activeSnoozes.add(snKey);
-        }
-      }
-      const it = {
-        ...raw,
-        source: col.id,
-        sourceTitle: obscure ? 'Collection' : (raw.source_title || col.title || col.id),
-        title: obscure ? '•••' : raw.title,
-        stateDetail: obscure && raw.state_detail ? '•••' : (raw.state_detail || ''),
-        lane: obscure && raw.lane ? 'Agent' : (raw.lane || ''),
-        kind: obscure && raw.kind ? '•••' : (raw.kind || ''),
-        snoozedUntil,
-      };
-      if (raw.attention) snoozeKeys.set(it, [snKey, sig]);
-
-      const target = raw.agent ? allById.get(raw.agent) : null;
-      if (target) {
-        if (it.attention) target.attItems.push(it);
-        else target.otherItems.push(it);
-      } else if (it.attention) {
-        general.push(it);
-        if (!snoozedUntil) activeGeneral.push(it);
-      }
-
-      if (it.attention) {
-        const mark = itemSeenKey(col.id, raw.id, raw.due, raw.title, raw.state_raw);
-        live.add(mark);
-        if (target && !snoozedUntil) target.needMarks.push([mark, true]);
-      }
-    });
-  });
-
-  if (general.length > 1) {
-    general.sort(compareItems);
-    activeGeneral.sort(compareItems);
+  for (const a of agents) {
+    for (const tier of tiers) a[itemField(tier)] = [];
+    a.needMarks = (a.run === 'waiting' || a.run === 'failed') ? [[a.id, a.state_at ?? null]] : [];
   }
 
-  agents.forEach(function (a) {
-    if (a.attItems.length > 1) a.attItems.sort(compareItems);
-    if (a.otherItems.length > 1) a.otherItems.sort(compareItems);
-    a.items = a.attItems.concat(a.otherItems);
-    a.unseenAcks = a.ackItems.some(function (it) { return !it.ackSeen; });
-    a.needs = a.needMarks.length > 0;
-    a.seen = a.needs && a.needMarks.every(function (m) { return marked(s, m); });
-    a.needMarks.forEach(function (m) { live.add(m[0]); });
-    const searchable = a.items.concat(a.ackItems);
-    if (searchable.length) {
-      a.hay += ' ' + searchable.map(function (it) {
-        return [it.title, it.state, it.stateDetail, it.blocked ? 'blocked' : '', it.overdue ? 'overdue' : '', it.kind].filter(Boolean).join(' ');
-      }).join(' ').toLowerCase();
+  for (const col of Array.isArray(collections) ? collections : []) {
+    if (!col?.id || !Array.isArray(col.items)) continue;
+    if (!col.incomplete) authoritative.add(col.id);
+    for (const raw of col.items) {
+      const tier = raw.tier;
+      if (!tiers.includes(tier)) continue;
+      const target = allById.get(raw.agent);
+      const {
+        title, state_detail, state_raw, lane, kind, now_reason, summary, next,
+        record_source, source_url, waiting_on, source_title, ...item
+      } = raw;
+      const it = {
+        ...item, source: col.id, tier, attention: tier === 'now',
+        role: tier === 'ack' ? 'acknowledgment' : '',
+        sourceTitle: obscure ? 'Collection' : (source_title || col.title || col.id),
+        title: obscure ? '•••' : title,
+        stateDetail: obscure && state_detail ? '•••' : (state_detail || ''),
+        lane: obscure && lane ? 'Agent' : (lane || ''),
+        kind: obscure && kind ? '•••' : (kind || ''),
+        nowReason: obscure && now_reason ? '•••' : (now_reason || ''),
+        summary: obscure ? '' : (summary || ''),
+        next: obscure ? '' : (next || ''),
+        recordSource: obscure ? '' : (record_source || ''),
+        sourceUrl: obscure ? '' : validHttpsUrl(source_url),
+        waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
+        recordDate: raw.record_date || '',
+        entersNow: raw.enters_now || '',
+        ackOld: !!raw.ack_old,
+        serves: raw.serves || [],
+        agentId: target?.id ?? null,
+        agentName: target?.name ?? '',
+        groupId: target?.win ? groupOf(target.win.id)?.id ?? null : null,
+        snoozedUntil: null,
+      };
+      if (tier === 'ack') {
+        const key = ackKey(col.id, raw.id, title, state_raw);
+        liveAck.add(key);
+        ackKeys.set(it, key);
+        it.ackSeen = ackSeenMap[key] === true;
+        if (!it.ackSeen) target?.needMarks.push([key, true]);
+      } else if (tier === 'now') {
+        const key = ITEM + JSON.stringify([col.id, raw.id]), sig = itemSig(raw);
+        const saved = snoozes[key];
+        if (Number.isFinite(saved?.until) && saved.until > now) {
+          const legacy = !now_reason && (raw.lead == null || raw.lead === 14) &&
+            saved.sig === JSON.stringify([raw.due || '', title || '', state_raw || '']);
+          if (legacy && saved.sig !== sig) {
+            saved.sig = sig;
+            migratedSnooze = true;
+          }
+          if (saved.sig === sig) {
+            it.snoozedUntil = saved.until;
+            activeSnoozes.add(key);
+          }
+        }
+        snoozeKeys.set(it, [key, sig]);
+        const mark = itemSeenKey(col.id, raw.id, raw.due, title, state_raw);
+        live.add(mark);
+        if (!it.snoozedUntil) target?.needMarks.push([mark, true]);
+      }
+      buckets[tier].push(it);
     }
-    if (a.needs && a.hay.indexOf('attention') < 0) a.hay += ' attention';
-  });
+  }
+
+  for (const tier of tiers) {
+    if (comparators[tier]) buckets[tier].sort(comparators[tier]);
+    for (const it of buckets[tier]) allById.get(it.agentId)?.[itemField(tier)].push(it);
+  }
+  const general = [...buckets.now, ...buckets.ack, ...buckets.later, ...buckets.coming].filter(it => !it.agentId);
+  const activeGeneral = general.filter(it => it.tier === 'now' ? !it.snoozedUntil : it.tier === 'ack' && !it.ackSeen);
+
+  for (const a of agents) {
+    a.attItems = a.nowItems;
+    a.otherItems = a.laterItems.concat(a.comingItems, a.teamItems);
+    a.items = a.attItems.concat(a.otherItems);
+    a.unseenAcks = a.ackItems.some(it => !it.ackSeen);
+    a.needs = a.needMarks.length > 0;
+    a.seen = a.needs && a.needMarks.every(m => marked(s, m));
+    a.needMarks.forEach(m => live.add(m[0]));
+    a.hay += ' ' + a.items.concat(a.ackItems).map(it =>
+      [it.title, it.state, it.stateDetail, it.blocked ? 'blocked' : '', it.overdue ? 'overdue' : '', it.kind]
+        .filter(Boolean).join(' ')).join(' ').toLowerCase();
+    if (a.needs && !a.hay.includes('attention')) a.hay += ' attention';
+  }
 
   // Prune per source: keep marks/snoozes for sources that were not authoritatively loaded.
   let pruned = false;
@@ -226,7 +233,7 @@ export function applyCollections(collections, agents, allById, drawnById, obscur
     delete snoozes[k];
     pruned = true;
   });
-  if (pruned) store('local', SNOOZE, Object.keys(snoozes).length ? snoozes : null);
+  if (pruned || migratedSnooze) store('local', SNOOZE, Object.keys(snoozes).length ? snoozes : null);
 
   let ackPruned = false;
   Object.keys(ackSeenMap).forEach(function (k) {
@@ -238,7 +245,8 @@ export function applyCollections(collections, agents, allById, drawnById, obscur
   });
   if (ackPruned) store('local', ACK_SEEN_KEY, Object.keys(ackSeenMap).length ? ackSeenMap : null);
 
-  return { general, activeGeneral };
+  return { general, activeGeneral, allNow: buckets.now, allAck: buckets.ack,
+    allLater: buckets.later, allComing: buckets.coming, allTeam: buckets.team };
 }
 
 export function markSeen(a) {
@@ -250,14 +258,19 @@ export function markSeen(a) {
 
 export function markAckSeen(a) {
   if (!a || !a.ackItems || !a.ackItems.length) return;
-  const saved = load(ACK_SEEN_KEY);
+  const saved = load(ACK_SEEN_KEY), keys = new Set();
   a.ackItems.forEach(function (it) {
     const ak = ackKeys.get(it);
-    if (ak) saved[ak] = true;
+    if (ak) { saved[ak] = true; keys.add(ak); }
     it.ackSeen = true;
   });
   store('local', ACK_SEEN_KEY, saved);
   a.unseenAcks = false;
+  a.needMarks = a.needMarks.filter(([key]) => !keys.has(key));
+  a.needs = !!a.needMarks.length;
+  const seen = load();
+  a.seen = a.needs && a.needMarks.every(mark => marked(seen, mark));
+  a.el?.classList.toggle('glow', a.needs && !a.seen);
 }
 
 // Crisp diamond mark for Attention badges and items.

@@ -38,7 +38,11 @@ MAX_COLLECTIONS = 50
 ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
-SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link"})
+SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link", "now", "lead"})
+DEFAULT_LEAD_DAYS = 14
+SOON_WINDOW_DAYS = 7
+OLD_ACK_DAYS = 14
+STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
 ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
 
@@ -201,6 +205,24 @@ def _day(value):
         return None
 
 
+def _record_date(fields, source):
+    for key in ("updated", "evidenced", "fact-date", "date"):
+        day = _day(fields.get(key))
+        if day is not None:
+            return day
+    _, sep, observation = source.rpartition(" @ ")
+    dates = re.findall(r"(?<![\w-])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\w-])", observation) if sep else []
+    return _day(dates[0]) if len(dates) == 1 else None
+
+
+def _lead_days(value):
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0")
+        if 0 < len(digits) <= 4 and int(digits) <= 3650:
+            return int(digits)
+    return None
+
+
 def _due_epoch(day_obj):
     if not day_obj:
         return None
@@ -352,6 +374,9 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "state": state,
         "state_detail": state_detail,
         "due": fields.get("due", "").strip(),
+        "_record_day": _record_date(fields, fields.get("source", "")),
+        "_lead_days": _lead_days(fields.get("lead")),
+        "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 240),
         "lane": fields.get("lane", "").strip(),
         "lane_link": fields.get("lane-link", "").strip(),
         "kind": fields.get("kind", "").strip(),
@@ -536,6 +561,8 @@ def _load_all(collection_dir, warn_external=True):
         near = near_miss_state(item["state_raw"])
         if near:
             warnings.append("%s: state '%s' looks like reserved '%s'" % (label, item["state_raw"], near))
+        if "lead" in seen_keys and item["_lead_days"] is None:
+            warnings.append("%s: lead must be an integer from 1 to 3650 days" % label)
         if item["due"] and _day(item["due"]) is None:
             problems.append("%s: due must be YYYY-MM-DD" % label)
         if item["tags"]:
@@ -601,30 +628,63 @@ def _local_today(now=None):
     return now
 
 
-def derive(items, archived=None, now=None, external_items=None):
-    """Compute open, overdue, attention and blocked on every active item in place."""
+def derive(items, archived=None, now=None, external_items=None, *, is_ack=False):
+    """Compute task tiers and Roadmap flags on every active record in place."""
     today = _local_today(now)
-    ext = external_items or {}
+    ext, archive = external_items or {}, archived or {}
     for item in items.values():
         opened = is_open(item)
-        due_day = _day(item["due"]) if item["due"] else None
-        overdue = bool(opened and due_day is not None and due_day < today)
-        att = bool(opened and (item["state"] == "awaiting-user" or overdue))
-        unmet = False
-        if opened:
+        state = item["state"]
+        due = _day(item["due"])
+        days = (due - today).days if due is not None else None
+        record_day = item.get("_record_day")
+        age = (today - record_day).days if record_day is not None else None
+        lead = item.get("_lead_days") or DEFAULT_LEAD_DAYS
+        overdue = opened and days is not None and days < 0
+        blockers, all_needs = [], []
+        if opened and not is_ack:
             for ref in item["needs"]:
-                target = items.get(ref) if ref in items else ext.get(ref)
-                if target is not None and target["state"] != "done":
-                    unmet = True
-                    break
-            if not unmet and any(not entry["done"] for entry in item["archived_needs"]):
-                unmet = True
-        blocked = bool(opened and (item["state"] == "blocked" or unmet))
-        item["open"] = opened
-        item["overdue"] = overdue
-        item["attention"] = att
-        item["blocked"] = blocked
-        item["due_epoch"] = _due_epoch(due_day)
+                target = items.get(ref, ext.get(ref)) or {}
+                label = target.get("title") or ref
+                all_needs.append(label)
+                if target.get("state") != "done":
+                    blockers.append(label)
+            for ref in item["archived_needs"]:
+                label = archive.get(ref["id"], {}).get("title") or ref["id"]
+                all_needs.append(label)
+                if not ref["done"]:
+                    blockers.append(label)
+            blockers.extend(item["unresolved_needs"])
+            all_needs.extend(item["unresolved_needs"])
+        blocked = bool(opened and not is_ack and (state == "blocked" or blockers))
+        tier, bucket, kind, enters, stale, waiting = "", None, "", "", False, []
+        flagged = bool(item.get("now_reason"))
+        if opened and is_ack:
+            tier = "ack"
+        elif opened:
+            if (state == "blocked" and all_needs) or (state == "awaiting-user" and blockers):
+                waiting = [_clean_text(_redact_host_paths(name), 240)
+                           for name in (blockers or all_needs)]
+                waiting = list(dict.fromkeys(filter(None, waiting)))
+            if state != "awaiting-user":
+                tier = "team"
+            elif blockers:
+                tier = "coming"
+            elif overdue or (days is not None and 0 <= days <= lead) or flagged:
+                tier = "now"
+                bucket, kind = ((0, "overdue") if overdue else
+                                (1, "soon") if days is not None and 0 <= days <= SOON_WINDOW_DAYS else
+                                (2, "flag") if flagged else (3, "due"))
+            else:
+                tier = "later"
+                if due is not None and lead < due.toordinal():
+                    enters = (due - datetime.timedelta(days=lead)).isoformat()
+                stale = due is None and age is not None and age >= STALE_LATER_DAYS
+        item.update(open=opened, overdue=overdue, attention=tier == "now", blocked=blocked,
+                    due_epoch=_due_epoch(due), days_until_due=days, tier=tier, now_bucket=bucket,
+                    now_kind=kind, lead=lead, enters_now=enters, stale=stale, waiting_on=waiting,
+                    record_date=record_day.isoformat() if record_day else "", record_age_days=age,
+                    ack_old=tier == "ack" and age is not None and age > OLD_ACK_DAYS)
 
 
 def has_graph_links(items, has_incoming=False):
@@ -743,13 +803,19 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
 
 
 def _item_sort_key(item):
-    """Attention first (overdue, awaiting-user), then in-progress, blocked, neutral; earliest due first."""
-    rank = 0 if item["attention"] else 1
-    sub = (
-        (0 if item["overdue"] else 1) if item["attention"]
-        else (0 if item["state"] == "in-progress" else 1 if item["blocked"] else 2)
-    )
-    return (rank, sub, item["due"] or "9999", item["id"])
+    tier, rid = item["tier"], item["id"]
+    date_rank = -int(item["record_date"].replace("-", "") or 0)
+    if tier == "now":
+        days = item["days_until_due"]
+        return (0, item["now_bucket"], days if days is not None else float("inf"), rid)
+    if tier == "ack":
+        return (1, item["ack_old"], date_rank, rid)
+    if tier == "later":
+        if item["due"]:
+            return (2, 0, item["enters_now"], rid)
+        return (2, 2 if item["stale"] else 1, date_rank, rid)
+    return (3, 0 if item["state"] == "in-progress" else 1 if item["blocked"] else 2,
+            item["due"] or "9999", rid)
 
 
 def _is_ack_entry(entry):
@@ -762,8 +828,8 @@ def _is_ack_entry(entry):
 
 def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, external_items=None, has_incoming=False):
     """Build one unified Agents Map collection block from already-loaded items."""
-    derive(items, archived=archived, now=now, external_items=external_items)
     is_ack = _is_ack_entry(entry)
+    derive(items, archived=archived, now=now, external_items=external_items, is_ack=is_ack)
     is_graph = False if is_ack else has_graph_links(items, has_incoming=has_incoming)
     lanes_needed = {it["lane"] for it in items.values() if it["open"] and it["lane"]}
     if entry["lane"]:
@@ -799,41 +865,49 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             )
         eff_lane = it["lane"] or entry["lane"]
         if agent_id:
-            slot = lane_counts.setdefault(agent_id, {"lane": eff_lane, "open": 0, "attention": 0})
+            slot = lane_counts.setdefault(agent_id, {"lane": _redact_host_paths(eff_lane), "open": 0, "attention": 0,
+                                                     "now": 0, "later": 0, "coming": 0})
             slot["open"] += 1
             if it["attention"]:
                 slot["attention"] += 1
+            if it["tier"] in ("now", "later", "coming"):
+                slot[it["tier"]] += 1
         out.append({
+            **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead",
+                                        "days_until_due", "enters_now", "record_date", "stale", "ack_old", "waiting_on")},
+            "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
+                       if all(SLUG.fullmatch(part) for part in ref.split("/"))],
+            "summary": _clean_text(_redact_host_paths(it["summary"]), 2000),
+            "next": _clean_text(_redact_host_paths(it["next"]), 1000),
             "id": it["id"],
             "source": entry["id"],
-            "source_title": entry["title"],
+            "source_title": _redact_host_paths(entry["title"]),
             "has_graph": is_graph,
-            "title": it["title"] or it["id"],
-            "state": it["state"],
-            "state_detail": it["state_detail"],
-            "state_raw": it["state_raw"],
-            "due": it["due"],
+            "title": _redact_host_paths(it["title"] or it["id"]),
+            "state": _redact_host_paths(it["state"]),
+            "state_detail": _redact_host_paths(it["state_detail"]),
+            "state_raw": _redact_host_paths(it["state_raw"]),
+            "due": it["due"] if it["due_epoch"] is not None else "",
             "due_epoch": it["due_epoch"],
             "attention": it["attention"],
             "blocked": it["blocked"],
             "overdue": it["overdue"],
-            "lane": eff_lane,
-            "kind": it["kind"],
+            "lane": _redact_host_paths(eff_lane),
+            "kind": _redact_host_paths(it["kind"]),
             "agent": agent_id,
         })
         if is_ack:
             out[-1].update({
                 "content_hash": it["content_hash"],
-                "summary": _clean_text(_redact_host_paths(it["summary"]), 2000),
-                "next": _clean_text(_redact_host_paths(it["next"]), 1000),
                 "record_source": _clean_text(_redact_host_paths(it["source"]), 500),
                 "source_url": _https_url(it["source"]),
             })
     block = {
         "id": entry["id"],
-        "title": entry["title"],
-        "lane": entry["lane"],
+        "title": _redact_host_paths(entry["title"]),
+        "lane": _redact_host_paths(entry["lane"]),
         "owner_id": owner_id,
+        **{tier: sum(it["tier"] == tier for it in out) for tier in ("now", "later", "coming")},
         "has_graph": is_graph,
         "open": len(out),
         "attention": sum(1 for it in out if it["attention"]),
@@ -845,7 +919,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
     warnings = []
     if incomplete:
         block["incomplete"] = True
-        warnings.append("Collection '%s' is partly unreadable." % entry["title"])
+        warnings.append("Collection '%s' is partly unreadable." % block["title"])
     return block, warnings
 
 
@@ -866,7 +940,7 @@ def collection_summary(
     label = title or _collection_name(collection_dir).replace("-", " ").title()
     items, archived, _, _, incomplete = _load_all(collection_dir)
     if not items and incomplete:
-        return None, ["Collection '%s' is unreadable." % label]
+        return None, ["Collection '%s' is unreadable." % _redact_host_paths(label)]
     entry = {"id": source_id, "collection": str(collection_dir), "title": label, "lane": lane, "lane_link": lane_link}
     return _summarize_loaded(entry, items, archived, incomplete, agents, now=now, allowed_schemes=allowed_schemes)
 
@@ -895,45 +969,47 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
         it = items[key]
         nodes.append({
             "id": it["id"],
-            "title": it["title"] or it["id"],
+            "title": _redact_host_paths(it["title"] or it["id"]),
             "external": bool(it.get("external")),
-            "source": it.get("source") or cid,
+            "source": (it.get("source") or cid) if it.get("source_id") else cid,
             "source_id": it.get("source_id") or it["id"],
-            "source_title": it.get("source_title") or doc_title,
-            "state": it["state"],
-            "state_detail": it["state_detail"],
-            "state_raw": it["state_raw"],
-            "due": it["due"],
+            "source_title": _redact_host_paths(it.get("source_title") or doc_title),
+            "state": _redact_host_paths(it["state"]),
+            "state_detail": _redact_host_paths(it["state_detail"]),
+            "state_raw": _redact_host_paths(it["state_raw"]),
+            "due": it["due"] if it["due_epoch"] is not None else "",
             "due_epoch": it["due_epoch"],
-            "lane": it["lane"],
+            "lane": _redact_host_paths(it["lane"]),
             "open": it["open"],
             "attention": it["attention"],
             "blocked": it["blocked"],
             "overdue": it["overdue"],
-            "needs": it["needs"],
-            "serves": it["serves"],
-            "graph_deps": active_deps[key],
-            "archived_needs": it["archived_needs"],
-            "unresolved_needs": it["unresolved_needs"],
-            "unresolved_serves": it["unresolved_serves"],
+            "needs": [_redact_host_paths(ref) for ref in it["needs"]],
+            "serves": [_redact_host_paths(ref) for ref in it["serves"]],
+            "graph_deps": [_redact_host_paths(ref) for ref in active_deps[key]],
+            "archived_needs": [{**ref, "id": _redact_host_paths(ref["id"])} for ref in it["archived_needs"]],
+            "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
+            "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
+            **{field: it[field] for field in ("tier", "record_date", "days_until_due", "now_bucket", "enters_now",
+                                              "ack_old", "stale", "now_reason", "lead")},
             "behind": waiting[key],
-            "headers": it["headers"],
-            "body": it["body"],
+            "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],
+            "body": _redact_host_paths(it["body"]),
         })
     stamp = (now or datetime.datetime.now()).astimezone()
     return {
         "schema": 2,
         "id": cid,
-        "title": doc_title,
+        "title": _redact_host_paths(doc_title),
         "collection": "collection." + cname,
         "generated": stamp.isoformat(timespec="seconds"),
-        "lane": lane or "",
+        "lane": _redact_host_paths(lane or ""),
         "has_graph": is_graph,
         "nodes": nodes,
         "roots": roots,
         "loose": loose,
-        "problems": problems[:20],
-        "warnings": warnings[:20],
+        "problems": [_redact_host_paths(problem) for problem in problems[:20]],
+        "warnings": [_redact_host_paths(warning) for warning in warnings[:20]],
     }
 
 
@@ -1058,7 +1134,7 @@ def _load_registry_graph(entries, now=None):
     """
     records, by_id = [], {}
     for entry in entries:
-        label = entry["title"]
+        label = _redact_host_paths(entry["title"])
         try:
             items, archived, problems, warnings, incomplete = _load_all(entry["collection"], warn_external=False)
         except Exception as error:

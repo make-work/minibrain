@@ -7,7 +7,7 @@ import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, stateText, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitGroup, fitWindow, frames, workspaceLink } from './render.js';
-import { ackPayload, attentionIcon, bellIcon, itemMeta, markAckSeen, setSnooze } from './attention.js';
+import { ackPayload, bellIcon, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
@@ -15,12 +15,12 @@ const STALE_MINUTES = 15;
 
 /* ---------- tooltip ---------- */
 const tip = $('tip');
-const tipExpandedAcks = new Set(), popoverExpandedAcks = new Set();
+const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
 
 function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   tipExpandedAcks.clear();
-  popoverExpandedAcks.clear();
+  popExpandedAcks.clear();
 }
 
 function ackRows(panel) {
@@ -48,8 +48,9 @@ function restoreAckFocus(panel, focus) {
     .find(control => control.getClientRects().length && getComputedStyle(control).visibility === 'visible');
   const outside = panel === tip
     ? (tipTarget?.kind === 'agent' ? app.model?.byId.get(tipTarget.id)?.el : null)
-    : ($('btn-attention').hidden ? $('search') : $('btn-attention'));
-  (match || rowControl || panelControl || outside)?.focus({ preventScroll: true });
+    : panel === popover ? $('btn-attention') : null;
+  const emptyFyi = panel === tip && tipTarget?.mode === 'fyi' && !rows.length;
+  (match || rowControl || (emptyFyi ? outside : panelControl || outside))?.focus({ preventScroll: true });
 }
 
 function tagAckControl(control, key, ctrl) {
@@ -67,26 +68,14 @@ function names(list, pick, hiddenCount) {
   return list.length ? list.length + ': ' + shown + more + hid : (hiddenCount ? 'none drawn' + hid : 'none');
 }
 
-function appendAckControl(parent, items, bulk = false) {
+function appendAckControl(parent, items, bulkLabel = '') {
   const payload = ackPayload(items);
-  if (payload.length < (bulk ? 2 : 1) || !canEdit()) return;
-  const button = el('button', bulk ? 'ack-all' : 'ack-one', bulk ? 'Ack all' : 'Ack');
+  if (payload.length < (bulkLabel ? 2 : 1) || !canEdit()) return;
+  const button = el('button', bulkLabel ? 'ack-all' : 'ack-one', bulkLabel || 'Ack');
   button.type = 'button';
-  tagAckControl(button, bulk ? '' : ackItemKey(items[0]), bulk ? 'ack-all' : 'ack');
+  tagAckControl(button, bulkLabel ? '' : ackItemKey(items[0]), bulkLabel || 'ack');
   button.addEventListener('click', () => changeAcks(payload));
   parent.appendChild(button);
-}
-
-function ackHeading() {
-  const head = el('div', 't-sec-head ack-heading');
-  head.appendChild(el('span', '', 'Awaiting acknowledgment'));
-  return head;
-}
-
-function addAckAll(head, items) {
-  const controls = el('span', 'item-controls');
-  appendAckControl(controls, items, true);
-  if (controls.hasChildNodes()) head.appendChild(controls);
 }
 
 function itemControls(it) {
@@ -94,6 +83,7 @@ function itemControls(it) {
   function button(label, duration) {
     const b = el('button', '', label);
     b.type = 'button';
+    b.dataset.tierControl = 'snooze:' + ackItemKey(it) + ':' + (duration === 'tomorrow' ? 'tomorrow' : 'hour');
     b.addEventListener('click', function () {
       if (!canEdit()) return;
       setSnooze(it, duration);
@@ -105,7 +95,15 @@ function itemControls(it) {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
-  if (it.attention) {
+  const agent = app.model.allById.get(it.agentId);
+  const href = agent && workspaceLink(agent.ws, agent.tab, agent.id);
+  if (href) {
+    const link = el('a', '', 'Open in ' + agent.name);
+    link.href = href;
+    link.dataset.tierControl = 'lane:' + ackItemKey(it);
+    controls.appendChild(link);
+  }
+  if (it.attention && canEdit()) {
     if (it.snoozedUntil) {
       const until = new Date(it.snoozedUntil);
       const hhmm = [until.getHours(), until.getMinutes()].map(n => String(n).padStart(2, '0')).join(':');
@@ -118,18 +116,14 @@ function itemControls(it) {
   if (it.has_graph && it.source) {
     const rmBtn = el('button', '', 'Roadmap');
     rmBtn.type = 'button';
+    rmBtn.dataset.tierControl = 'roadmap:' + ackItemKey(it);
     rmBtn.addEventListener('click', function () {
+      closePopover();
       openRoadmapDrawer(it.source, null, it.id);
     });
     controls.appendChild(rmBtn);
   }
   return controls.childNodes.length ? controls : null;
-}
-
-function itemDotClass(it) {
-  if (it.blocked) return 'st-dot st-blocked';
-  if (it.state === 'in-progress') return 'st-dot st-wip';
-  return 'st-dot st-neutral';
 }
 
 function ackSourceLink(url) {
@@ -163,9 +157,9 @@ function ackDetail(it) {
 
 function renderAckRow(body, it, inTip) {
   const titleClass = inTip ? 't-reason' : 'p-name';
-  const meta = inTip ? itemMeta(it) : [it.sourceTitle, itemMeta(it)].filter(Boolean).join(' · ');
+  const meta = [inTip ? '' : (it.agentName || it.lane || it.sourceTitle), it.recordDate, itemMeta(it)].filter(Boolean).join(' · ');
   const key = ackItemKey(it);
-  const expandedAcks = inTip ? tipExpandedAcks : popoverExpandedAcks;
+  const expandedAcks = inTip ? tipExpandedAcks : popExpandedAcks;
   const hasDetails = it.summary || it.recordSource || it.sourceUrl || it.next;
   const head = el('div', 'ack-head');
   const controls = itemControls(it);
@@ -201,48 +195,117 @@ function renderAckRow(body, it, inTip) {
   if (toggle) updateDetail();
 }
 
-function renderAckSection(ackItems) {
-  if (!ackItems || !ackItems.length) return;
-  const head = ackHeading();
-  addAckAll(head, ackItems);
-  tip.appendChild(head);
-  const list = el('ul', 't-items');
-  ackItems.forEach(function (it) {
-    const li = el('li', 't-item ack');
-    const mark = el('span', 't-kind');
-    mark.appendChild(bellIcon());
-    li.appendChild(mark);
-    const body = el('div', 't-body');
-    renderAckRow(body, it, true);
-    li.appendChild(body);
-    list.appendChild(li);
-  });
-  tip.appendChild(list);
+function tierHeading(label, count, id) {
+  const head = el('h2', 't-sec-head', label + ' (' + count + ')');
+  if (id) { head.id = id; head.tabIndex = -1; }
+  return head;
 }
 
-function renderItemSection(headingText, items, isAttention) {
-  if (!items || !items.length) return;
-  tip.appendChild(el('div', 't-sec-head', headingText));
-  const list = el('ul', 't-items');
-  items.forEach(function (it) {
-    const cls = isAttention ? (it.snoozedUntil ? ' snoozed' : ' alert') : '';
-    const li = el('li', 't-item' + cls);
-    const mark = el('span', 't-kind');
-    if (isAttention) mark.appendChild(attentionIcon());
-    else mark.appendChild(el('span', itemDotClass(it)));
-    li.appendChild(mark);
-    const body = el('span', 't-body'), meta = itemMeta(it);
-    body.appendChild(el('span', 't-reason', it.title));
-    if (meta) body.appendChild(el('span', 't-meta', meta));
+function tierDetails(cls, label, count) {
+  const details = el('details', cls);
+  const summary = el('summary', 't-sec-head', label + ' (' + count + ')');
+  summary.dataset.tierControl = 'summary:' + cls;
+  details.appendChild(summary);
+  return details;
+}
+
+function renderAckSection(parent, items, inTip, hideEmpty) {
+  if (hideEmpty && !items.length) return;
+  const head = tierHeading('FYI', items.length, inTip ? '' : 'tier-ack');
+  head.classList.add('ack-heading');
+  appendAckControl(head, items, 'Ack all');
+  parent.appendChild(head);
+  function rows(target, acks) {
+    if (!acks.length) return;
+    const list = el('ul', 't-items');
+    for (const it of acks) {
+      const li = el('li', 't-item ack');
+      const mark = el('span', 't-kind');
+      mark.appendChild(bellIcon());
+      const body = el('div', 't-body');
+      renderAckRow(body, it, inTip);
+      li.append(mark, body);
+      list.appendChild(li);
+    }
+    target.appendChild(list);
+  }
+  rows(parent, items.filter(it => !it.ackOld));
+  const older = items.filter(it => it.ackOld);
+  if (older.length) {
+    const details = tierDetails('ack-older', 'Older unread', older.length);
+    const controls = el('div', 'tier-bulk');
+    appendAckControl(controls, older, 'Ack all older');
+    details.appendChild(controls);
+    rows(details, older);
+    parent.appendChild(details);
+  }
+}
+
+function taskChips(it) {
+  const chips = el('div', 'tier-meta');
+  const chip = (cls, text) => chips.appendChild(el('span', 'reason-chip ' + cls, text));
+  const lane = it.agentName || it.lane || it.sourceTitle;
+  if (lane) chip('lane-badge', lane);
+  if (it.tier === 'coming' || it.waitingOn.length) {
+    chip('blocked', 'blocked' + (it.waitingOn.length ? ' · needs ' + it.waitingOn.join(', ') : ''));
+  } else if (it.tier === 'now') {
+    if (it.overdue) chip('over', 'overdue since ' + it.due);
+    else if (it.due) chip('soon', 'due ' + it.due + ' · ' +
+      (it.days_until_due === 0 ? 'today' : it.days_until_due + ' d'));
+    if (it.nowReason) chip('flag', (lane ? 'flagged by ' + lane : 'flagged') + ': ' + it.nowReason);
+  } else if (it.tier === 'later') {
+    if (it.due) chip('', 'due ' + it.due);
+    if (it.entersNow) chip('', 'moves to Now ' + it.entersNow);
+    if (it.stale) chip('stale', it.recordDate + ' · stale');
+  } else {
+    const meta = itemMeta(it);
+    if (meta) chip('', meta);
+  }
+  return chips;
+}
+
+function renderTaskList(parent, items, nested = false) {
+  if (!items.length) return;
+  const list = el('ul', 't-items' + (nested ? ' nest' : ''));
+  for (const it of items) {
+    const li = el('li', 'tier-item' + (it.snoozedUntil ? ' snoozed' : ''));
+    li.dataset.itemKey = ackItemKey(it);
+    li.tabIndex = -1;
+    const row = el('div', 'tier-item-row');
+    const main = el('div', 'tier-item-main');
+    main.appendChild(el('div', 't-reason', it.title));
+    if (it.next || it.summary) main.appendChild(el('div', 'tier-detail', it.next || it.summary));
+    main.appendChild(taskChips(it));
+    row.appendChild(main);
     const controls = itemControls(it);
-    if (controls) body.appendChild(controls);
-    li.appendChild(body);
+    if (controls) row.appendChild(controls);
+    li.appendChild(row);
+    if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, true);
     list.appendChild(li);
-  });
-  tip.appendChild(list);
+  }
+  parent.appendChild(list);
 }
 
-function tipRows(title, sub, rows, cls, attItems, otherItems, roadmaps = null, laneHref = null, ackItems = null, agentObj = null) {
+function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamItems}, inTip,
+                     {topNow, topLater} = topUserItems(nowItems, laterItems), mode = 'all', hideEmpty = inTip) {
+  for (const [tier, label, items] of [['now', 'Now', topNow], ['ack', 'FYI', ackItems], ['later', 'Backlog', topLater]]) {
+    if (mode !== 'all' && mode !== tier && !(mode === 'tasks' && tier !== 'ack')) continue;
+    if (tier === 'ack') renderAckSection(parent, items, inTip, hideEmpty && mode !== 'ack');
+    else if (!hideEmpty || items.length) {
+      parent.appendChild(tierHeading(label, items.length, inTip ? '' : 'tier-' + tier));
+      renderTaskList(parent, items);
+    }
+  }
+  if (mode !== 'all' && mode !== 'tasks' && mode !== 'later') return;
+  for (const [items, cls, label] of [[comingItems, 'coming-sec', 'Coming once others deliver'], [teamItems, 'team-sec', 'Team open']]) {
+    if (!items?.length) continue;
+    const section = tierDetails(cls, label, items.length);
+    renderTaskList(section, items);
+    parent.appendChild(section);
+  }
+}
+
+function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'all') {
   tip.textContent = '';
   const head = el('div', 't-head');
   const heading = el('div', 't-name', title);
@@ -273,10 +336,8 @@ function tipRows(title, sub, rows, cls, attItems, otherItems, roadmaps = null, l
     });
     tip.appendChild(box);
   }
-  // Acknowledgments first, then Attention items, then other open items.
-  renderAckSection(ackItems, agentObj);
-  renderItemSection('Attention', attItems, true);
-  renderItemSection('Open', otherItems, false);
+  if (agentObj) renderTiers(tip, agentObj, true, undefined, mode);
+  if (!rows) return;
   const dl = el('dl', cls || '');
   rows.forEach(function (r) { dl.appendChild(el('dt', '', r[0])); dl.appendChild(el('dd', '', r[1])); });
   tip.appendChild(dl);
@@ -286,6 +347,10 @@ export function fillTip(target) {
   const m = app.model;
   if (target.kind === 'agent') {
     const a = m.byId.get(target.id);
+    if (target.mode === 'fyi' || target.mode === 'tasks') {
+      tipRows(a.name, '', null, '', null, workspaceLink(a.ws, a.tab, a.id), a, target.mode === 'fyi' ? 'ack' : 'tasks');
+      return;
+    }
     const rows = [
       ['Context', a.pct != null ? Math.round(a.pct) + '% · ' + fmtTokens(a.used) + ' of ' + fmtTokens(a.window)
         : (a.used ? fmtTokens(a.used) + ' used, window size unknown' : 'not recorded yet')],
@@ -307,7 +372,7 @@ export function fillTip(target) {
       rows.push(['Idle wake', w.idle ? 'after ' + duration(w.idle) + ' idle' : 'off']);
     }
     const href = workspaceLink(a.ws, a.tab, a.id);
-    tipRows(a.name, a.cliName + ' · ' + a.model + (a.effort ? ' · ' + a.effort : ''), rows, 't-stats', a.attItems, a.otherItems, a.roadmaps, href, a.ackItems, a);
+    tipRows(a.name, a.cliName + ' · ' + a.model + (a.effort ? ' · ' + a.effort : ''), rows, 't-stats', a.roadmaps, href, a);
     return;
   }
   const g = app.arr.groups.filter(function (x) { return x.id === target.id; })[0];
@@ -434,28 +499,29 @@ function placeTip(target) {
 let tipTarget = null, keptId = null;
 
 export function showTip(target) {
-  const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id;
+  const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
   const scrollTop = sameTarget ? tip.scrollTop : 0;
-  const focus = sameTarget ? captureAckFocus(tip) : null;
+  const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) tipExpandedAcks.clear();
   clearObfuscatedAcks();
   tipTarget = target;
-  if (target.kind === 'agent') {
+  if (!sameTarget && target.kind === 'agent' && target.mode !== 'tasks') {
     const a = app.model?.byId.get(target.id);
     if (a && a.unseenAcks) {
       markAckSeen(a);
       a.el?.querySelector('.ack-pill')?.classList.remove('unseen');
+      renderActiveCount(app.model);
     }
   }
   fillTip(target); tip.hidden = false; placeTip(target);
   tip.scrollTop = scrollTop;
-  restoreAckFocus(tip, focus);
+  restoreTierView(tip, snapshot);
 }
 
-export function toggleTip(id) {
-  if (keptId === id) { hideTip(); return; }
+export function toggleTip(id, mode = 'all') {
+  if (keptId === id && tipTarget?.mode === mode) { hideTip(); return; }
   keptId = id;
-  showTip({ kind: 'agent', id });
+  showTip({ kind: 'agent', id, mode });
 }
 
 export function dismissTipOutside(chip) {
@@ -470,6 +536,33 @@ export function refreshTip() {
 export function hideTip() {
   tipExpandedAcks.clear();
   tip.hidden = true; tipTarget = null; keptId = null;
+}
+
+/* ---------- tier view state ---------- */
+function captureTierView(parent) {
+  const active = document.activeElement;
+  return {
+    ack: captureAckFocus(parent),
+    key: parent.contains(active) && active.dataset.tierControl,
+    heading: parent.contains(active) && active.id,
+    rowKey: parent.contains(active) && active.closest('.tier-item')?.dataset.itemKey,
+    open: [...parent.querySelectorAll('details[open]')].map(node => node.className),
+  };
+}
+
+function restoreTierView(parent, view) {
+  if (!view) return;
+  for (const node of parent.querySelectorAll('details')) node.open = view.open.includes(node.className);
+  if (view.ack) restoreAckFocus(parent, view.ack);
+  else if (view.key || view.heading || view.rowKey) {
+    const candidate = view.key
+      ? [...parent.querySelectorAll('[data-tier-control]')].find(node => node.dataset.tierControl === view.key)
+      : view.heading ? $(view.heading) : null;
+    const row = view.rowKey && [...parent.querySelectorAll('[data-item-key]')]
+      .find(node => node.dataset.itemKey === view.rowKey);
+    const fallback = parent === popover ? $('btn-attention') : app.model.byId.get(tipTarget?.id)?.el;
+    (candidate || row || fallback)?.focus({ preventScroll: true });
+  }
 }
 
 /* ---------- filter ---------- */
@@ -669,25 +762,27 @@ export function renderView() {
     ? document.documentElement.dataset.theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-export function renderPanels() {
-  clearObfuscatedAcks();
-  $('sample-data').hidden = !app.graph?.demo;
-  const m = app.model;
-  if (!m) { renderAge(); return; }
-
+function renderActiveCount(m) {
   const running = m.allAgents.filter(a => a.run === 'running').length;
   const needing = m.allAgents.filter(a => a.needs).length;
   const active = $('btn-active');
   active.hidden = !running && !needing;
   active.textContent = [needing ? needing + ' attention' : '', running ? running + ' running' : ''].filter(Boolean).join(' · ');
   active.classList.toggle('waiting', needing > 0);
-  // Unmatched attention items (whose lane did not resolve to an open agent) appear in the bar.
-  const barAll = m.attention?.general || [];
-  const barActive = m.attention?.activeGeneral || [];
-  const items = $('btn-attention');
-  items.hidden = !barAll.length;
-  items.textContent = barActive.length ? barActive.length + ' attention' : 'Attention';
-  items.classList.toggle('waiting', barActive.length > 0);
+}
+
+export function renderPanels() {
+  clearObfuscatedAcks();
+  $('sample-data').hidden = !app.graph?.demo;
+  const m = app.model;
+  if (!m) { renderAge(); return; }
+
+  renderActiveCount(m);
+  const barAll = m.attention?.general || [], barActive = m.attention?.activeGeneral || [];
+  const attention = $('btn-attention');
+  attention.hidden = !barAll.length;
+  attention.textContent = barActive.length ? barActive.length + ' attention' : 'Attention';
+  attention.classList.toggle('waiting', barActive.length > 0);
   if (popover.dataset.kind === 'attention') fillAttention();
 
   renderCliLegend(m.agents);
@@ -787,13 +882,13 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: Save and Saves ---------- */
+/* ---------- popover: Attention, Save, Saves and Layouts ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
 
 export function closePopover(restoreFocus = false) {
-  popoverExpandedAcks.clear();
-  const layouts = popover.dataset.kind === 'layouts';
+  const kind = popover.dataset.kind;
+  popExpandedAcks.clear();
   popoverTurn++;
   popover.hidden = true;
   popover.textContent = '';
@@ -801,7 +896,12 @@ export function closePopover(restoreFocus = false) {
   popover.removeAttribute('role');
   popover.removeAttribute('aria-labelledby');
   $('btn-layouts').setAttribute('aria-expanded', 'false');
-  if (layouts && restoreFocus) $('btn-layouts').focus();
+  $('btn-attention').setAttribute('aria-expanded', 'false');
+  if (restoreFocus && kind === 'layouts') $('btn-layouts').focus();
+  if (restoreFocus && kind === 'attention') {
+    const anchor = $('btn-attention');
+    (anchor.hidden ? search : anchor).focus({ preventScroll: true });
+  }
 }
 
 function openPopover(anchor) {
@@ -810,6 +910,36 @@ function openPopover(anchor) {
   const r = anchor.getBoundingClientRect();
   popover.style.left = clamp(r.left, 8, window.innerWidth - 310) + 'px';
   popover.style.top = (r.bottom + 6) + 'px';
+}
+
+function fillAttention() {
+  const general = app.model?.attention?.general || [];
+  if (!general.length) {
+    closePopover(popover.contains(document.activeElement));
+    return;
+  }
+  const saved = captureTierView(popover), scrollTop = popover.scrollTop;
+  const [nowItems, ackItems, laterItems, comingItems] = ['now', 'ack', 'later', 'coming']
+    .map(tier => general.filter(it => it.tier === tier));
+  const title = el('div', 'p-title', 'Attention');
+  title.id = 'attention-title';
+  title.tabIndex = -1;
+  popover.replaceChildren(title);
+  renderTiers(popover, {nowItems, ackItems, laterItems, comingItems, teamItems: []}, false, undefined, 'all', true);
+  restoreTierView(popover, saved);
+  popover.scrollTop = scrollTop;
+}
+
+export function openAttention(anchor) {
+  hideTip();
+  openPopover(anchor);
+  popover.dataset.kind = 'attention';
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-labelledby', 'attention-title');
+  anchor.setAttribute('aria-expanded', 'true');
+  popover.style.left = clamp(anchor.getBoundingClientRect().left, 8, window.innerWidth - popover.offsetWidth - 8) + 'px';
+  fillAttention();
+  $('attention-title')?.focus({ preventScroll: true });
 }
 
 export function openLayouts() {
@@ -890,54 +1020,6 @@ export function openLayouts() {
 
 function stamp(seconds) {
   return new Date(seconds * 1000).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-}
-
-// Unmatched attention items opened from the top bar's Attention button.
-function fillAttention() {
-  const list = (app.model && app.model.attention && app.model.attention.general) || [];
-  const refreshing = popover.dataset.kind === 'attention';
-  const scrollTop = refreshing ? popover.scrollTop : 0;
-  const focus = refreshing ? captureAckFocus(popover) : null;
-  clearObfuscatedAcks();
-  popover.textContent = '';
-  popover.dataset.kind = 'attention';
-  if (!list.length) {
-    closePopover();
-    restoreAckFocus(popover, focus);
-    return;
-  }
-  const acks = list.filter(it => it.role === 'acknowledgment');
-  const attention = list.filter(it => it.role !== 'acknowledgment');
-  function rowFor(it) {
-    const row = el('div', 'p-item' + (it.snoozedUntil ? ' snoozed' : ' alert'));
-    row.appendChild(el('div', 'p-name', it.title));
-    const meta = [it.sourceTitle, itemMeta(it)].filter(Boolean).join(' · ');
-    if (meta) row.appendChild(el('div', 'p-sub', meta));
-    const controls = itemControls(it);
-    if (controls) row.appendChild(controls);
-    popover.appendChild(row);
-  }
-  if (acks.length) {
-    const head = ackHeading();
-    addAckAll(head, acks);
-    popover.appendChild(head);
-    acks.forEach(it => {
-      const row = el('div', 'p-item ack');
-      renderAckRow(row, it, false);
-      popover.appendChild(row);
-    });
-  }
-  if (attention.length) {
-    popover.appendChild(el('div', 'p-title', 'Attention'));
-    attention.forEach(rowFor);
-  }
-  popover.scrollTop = scrollTop;
-  restoreAckFocus(popover, focus);
-}
-
-export function openAttention(anchor) {
-  openPopover(anchor);
-  fillAttention();
 }
 
 export function openSaveForm() {

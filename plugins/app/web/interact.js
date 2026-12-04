@@ -189,13 +189,13 @@ stage.addEventListener('click', function (e) {
   const openChip = e.target.closest('.open-chip');
   if (openChip && chip) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id);
+    toggleTip(chip.dataset.id, 'tasks');
     return;
   }
   const ackPill = e.target.closest('.ack-pill');
   if (ackPill && chip) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id);
+    toggleTip(chip.dataset.id, 'fyi');
     return;
   }
   if (e.target.closest('.agent-open')) return;

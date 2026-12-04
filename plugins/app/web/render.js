@@ -5,7 +5,7 @@ import { canEdit, persistViewport } from './actions.js';
 import { groupName } from './model.js';
 import { app, currentLayout, groupOf } from './state.js';
 import { stateText } from './model.js';
-import { attentionIcon, bellIcon, phaseDelay } from './attention.js';
+import { bellIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store } from './util.js';
 import { CHIP_W, CHIP_H, CW, CH, conflicts, framePixels } from './grid.js';
 import { boxOf, openMembers, scene } from './layout.js';
@@ -72,9 +72,10 @@ function buildChip(a) {
   if (a.ackItems && a.ackItems.length) {
     const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
     ack.type = 'button';
+    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
     ack.appendChild(bellIcon());
     ack.appendChild(el('span', 'ack-n', String(a.ackItems.length)));
-    ack.appendChild(el('span', 'ack-word', ' ack'));
+    ack.appendChild(el('span', 'ack-word', ' fyi'));
     node.appendChild(ack);
   }
   if (a.run === 'running' || a.run === 'waiting' || a.run === 'failed') {
@@ -84,13 +85,22 @@ function buildChip(a) {
     hp.appendChild(hostIcon(kind));
     node.appendChild(hp);
   }
-  const activeAttCount = (a.attItems || []).filter(it => !it.snoozedUntil).length;
-  if (a.roadmaps && a.roadmaps.length) {
-    const owned = a.roadmaps.filter(r => r.mode === 'owner');
-    const first = owned[0] || a.roadmaps[0];
-    const openCount = a.items.length || first.open;
-    const chip = el('button', 'rm-chip' + (activeAttCount > 0 ? ' alert' : ''));
+  const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
+  const right = el('div', 'tier-slot'), counts = [];
+  for (const [label, items] of [['now', topNow], ['backlog', topLater]]) {
+    if (!items.length) continue;
+    const active = label === 'now' && items.some(it => !it.snoozedUntil);
+    const text = items.length + ' ' + label;
+    counts.push(text);
+    const chip = el('button', 'open-chip ' + label + '-chip' + (active ? ' alert' : ''), text);
     chip.type = 'button';
+    right.appendChild(chip);
+  }
+  if (a.roadmaps?.length) {
+    const first = a.roadmaps.find(r => r.mode === 'owner') || a.roadmaps[0];
+    const chip = el('button', 'rm-chip');
+    chip.type = 'button';
+    chip.setAttribute('aria-label', 'Roadmap');
     chip.dataset.roadmap = first.id;
     if (first.lane) chip.dataset.lane = first.lane;
     const ic = svg('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' });
@@ -99,48 +109,17 @@ function buildChip(a) {
     ic.appendChild(svg('circle', { cx: 9.8, cy: 9, r: 1.6, fill: 'currentColor' }));
     ic.appendChild(svg('path', { d: 'M3.8 6 C6 6 6.5 3 8.2 3 M3.8 6 C6 6 6.5 9 8.2 9', stroke: 'currentColor', 'stroke-width': 1.3, fill: 'none' }));
     chip.appendChild(ic);
-    if (activeAttCount > 0) {
-      chip.appendChild(el('span', 'u-num', String(activeAttCount)));
-      if (openCount > activeAttCount) {
-        chip.appendChild(el('span', 'u-rest', ' · ' + openCount));
-        chip.appendChild(el('span', 'u-word', openCount === 1 ? ' task' : ' tasks'));
-      } else {
-        chip.appendChild(el('span', 'u-word', activeAttCount === 1 ? ' task' : ' tasks'));
-      }
-    } else if (openCount) {
-      chip.appendChild(el('span', 'u-num', String(openCount)));
-      chip.appendChild(el('span', 'u-word', openCount === 1 ? ' task' : ' tasks'));
-    } else {
-      chip.appendChild(el('span', 'u-word', 'roadmap'));
-    }
-    node.appendChild(chip);
-  } else if (a.items && a.items.length) {
-    const openCount = a.items.length;
-    const chip = el('button', 'open-chip' + (activeAttCount > 0 ? ' alert' : ''));
-    chip.type = 'button';
-    if (activeAttCount > 0) {
-      chip.appendChild(attentionIcon());
-      chip.appendChild(el('span', 'u-num', String(activeAttCount)));
-      if (openCount > activeAttCount) {
-        chip.appendChild(el('span', 'u-rest', ' · ' + openCount));
-        chip.appendChild(el('span', 'u-word', openCount === 1 ? ' task' : ' tasks'));
-      } else {
-        chip.appendChild(el('span', 'u-word', activeAttCount === 1 ? ' task' : ' tasks'));
-      }
-    } else {
-      chip.appendChild(el('span', 'u-num', String(openCount)));
-      chip.appendChild(el('span', 'u-word', openCount === 1 ? ' task' : ' tasks'));
-    }
-    node.appendChild(chip);
+    if (!right.childElementCount) chip.appendChild(el('span', 'u-word', 'roadmap'));
+    right.appendChild(chip);
   }
+  if (right.childElementCount) node.appendChild(right);
 
   node.setAttribute('aria-label', a.name + ', ' + a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
     ', context ' + (a.pct != null ? Math.round(a.pct) + ' percent' : 'unknown') + (a.pinned ? ', pinned' : '') +
     (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
     ', window ' + a.win.name + ', ' + stateText(a, true) +
     (a.ackItems.length ? ', ' + plural(a.ackItems.length, 'acknowledgment', 'acknowledgments') : '') +
-    (a.attItems.length ? ', ' + a.attItems.length + ' attention' : '') +
-    (a.items.length ? ', ' + plural(a.items.length, 'task', 'tasks') : ''));
+    (counts.length ? ', ' + counts.join(', ') : ''));
   a.el = node;
   return node;
 }
@@ -220,7 +199,8 @@ export function renderAll() {
     const next = focused === focusedChip ? nextChip : nextChip.querySelector(
       focused.matches('.agent-open') ? '.agent-open'
         : focused.matches('.ack-pill') ? '.ack-pill'
-        : focused.matches('.open-chip') ? '.open-chip'
+        : focused.matches('.now-chip') ? '.now-chip'
+        : focused.matches('.backlog-chip') ? '.backlog-chip'
         : '.rm-chip'
     );
     (next || nextChip).focus({ preventScroll: true });

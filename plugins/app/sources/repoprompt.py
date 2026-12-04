@@ -150,12 +150,44 @@ def workspace_files(base):
             url = entry.get("fileURL")
             wid = upper(entry.get("workspaceID"))
             if wid and isinstance(url, str) and url.startswith("file://"):
-                found[wid] = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+                path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+                if wid not in found or os.path.isfile(path) or not os.path.isfile(found[wid]):
+                    found[wid] = path
                 names[wid] = entry.get("workspaceName") or entry.get("name")
+    catalog_files = {wid for wid, path in found.items() if os.path.isfile(path)}
+    fallback_mtimes = {}
     for path in glob.glob(os.path.join(base, "Workspaces", "*", "workspace.json")):
         wid = os.path.basename(os.path.dirname(path))[-36:].upper()
-        found.setdefault(wid, path)
+        if wid in catalog_files:
+            continue
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if wid not in fallback_mtimes or mtime > fallback_mtimes[wid]:
+            found[wid] = path
+            fallback_mtimes[wid] = mtime
     return found, names
+
+
+def session_dirs(base, ws_files, wids):
+    """Session indexes can live beside, rather than inside, their catalog workspace directory."""
+    pairs = dict.fromkeys((wid, os.path.normpath(os.path.dirname(path))) for wid, path in ws_files.items())
+    try:
+        with os.scandir(os.path.join(base, "Workspaces")) as siblings:
+            for sibling in siblings:
+                wid = sibling.name[-36:].upper()
+                if wid in wids and sibling.is_dir():
+                    pairs[wid, os.path.normpath(sibling.path)] = None
+    except OSError:
+        pass  # catalog paths are still usable
+    return pairs.keys()
+
+
+def entry_freshness(entry, index_mtime):
+    timestamps = (entry.get(key) for key in ("savedAt", "observedFileModificationDate", "lastActivityAt", "lastIndexedAt"))
+    return max((at for at in timestamps if isinstance(at, (int, float)) and not isinstance(at, bool)),
+               default=0.0), index_mtime
 
 
 def split_model(kind, model, effort):
@@ -220,7 +252,7 @@ def app_started():
     return None
 
 
-_session_cache = {}  # session file path -> (mtime, size, (used, window, state, sent)); a file is parsed again only when it changed
+_session_cache = {}  # session file path -> (mtime, size, facts); only changed files are parsed again
 
 
 def sent_times(session):
@@ -238,7 +270,7 @@ def sent_times(session):
 
 
 def session_facts(path):
-    """(used tokens, window tokens, saved run state, messages received by sender, when it was saved) of one session file."""
+    """Usage, run state, message times, display metadata and save time from one session file."""
     info = os.stat(path)
     hit = _session_cache.get(path)
     if not hit or hit[:2] != (info.st_mtime, info.st_size):
@@ -246,7 +278,10 @@ def session_facts(path):
         if not isinstance(session, dict):
             raise ValueError("not an object")
         state = session.get("lastRunState")
-        hit = (info.st_mtime, info.st_size, context_usage(session) + (state if isinstance(state, str) else None, sent_times(session)))
+        metadata = tuple((value.strip() or None) if isinstance(value, str) else None
+                         for value in (session.get(key) for key in ("name", "agentKind", "agentModel", "agentReasoningEffort")))
+        facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session)) + metadata
+        hit = (info.st_mtime, info.st_size, facts)
         _session_cache[path] = hit
     return hit[2] + (info.st_mtime,)
 
@@ -314,28 +349,32 @@ def collect(base, recent=False, known=()):
 
     received = {}  # session id -> {sender id: unix seconds of its last message to it}
     records = {}  # session id -> (workspace id, index entry, workspace dir)
-    for wid, ws_path in ws_files.items():
-        ws_dir = os.path.dirname(ws_path)
+    record_freshness = {}
+    warned_indexes = set()
+    for wid, ws_dir in session_dirs(base, ws_files, seen.keys() | ws_files.keys()):
         index_path = os.path.join(ws_dir, "AgentSessions", "AgentSessionIndex.json")
-        if not os.path.exists(index_path):
-            continue
         try:
+            index_mtime = os.path.getmtime(index_path)
             entries = entries_of(index_path)
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError):
-            if wid in seen:
+            if wid in seen and wid not in warned_indexes:
                 warnings.append("Session index unreadable for window '%s'." % seen[wid]["name"])
+                warned_indexes.add(wid)
             continue
         for entry in entries:
             sid = upper(entry.get("id"))
             if not sid:
                 continue
             owner = upper(entry.get("workspaceID")) or wid
-            if sid in linked or (sid in pinned and owner in seen):
-                records[sid] = (owner, entry, ws_dir)
-            elif recent and owner in seen:
-                last = entry.get("lastActivityAt")
-                if isinstance(last, (int, float)) and last >= recent_after:
+            last = entry.get("lastActivityAt")
+            is_recent = recent and isinstance(last, (int, float)) and last >= recent_after
+            if sid in linked or (owner in seen and (sid in pinned or is_recent)):
+                freshness = entry_freshness(entry, index_mtime)
+                if sid not in records or freshness > record_freshness[sid]:
                     records[sid] = (owner, entry, ws_dir)
+                    record_freshness[sid] = freshness
 
     hidden = {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0}
     agents = {}
@@ -354,21 +393,32 @@ def collect(base, recent=False, known=()):
                 hidden["archived" if sid in stashed else "no_tab"] += 1
             continue
         kind = str(entry.get("agentKindRaw") or "unknown")
-        model, effort = split_model(kind, entry.get("agentModelRaw"), entry.get("agentReasoningEffortRaw"))
+        model_raw = entry.get("agentModelRaw")
+        effort_raw = entry.get("agentReasoningEffortRaw")
+        name = entry.get("name")
         used = window = saved = None
         sent = {}
         state = entry.get("lastRunStateRaw")
         filename = os.path.basename(str(entry.get("filename") or ("AgentSession-%s.json" % sid)))
         try:
-            used, window, file_state, sent, saved = session_facts(os.path.join(ws_dir, "AgentSessions", filename))
+            (used, window, file_state, sent, file_name, file_kind, file_model, file_effort, saved) = session_facts(
+                os.path.join(ws_dir, "AgentSessions", filename))
             state = file_state or state
+            name = file_name or name
+            if file_kind or file_model:
+                kind = file_kind or kind
+                model_raw = file_model or model_raw
+                effort_raw = file_effort  # do not carry over effort from a previous model
+            else:
+                effort_raw = file_effort or effort_raw
         except (OSError, ValueError):
             warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+        model, effort = split_model(kind, model_raw, effort_raw)
         agents[sid] = {
             "id": sid,
             "ws": wid,
             "tab": open_tab[sid],
-            "name": str(entry.get("name") or "").strip() or "Untitled",
+            "name": str(name or "").strip() or "Untitled",
             "cli": kind,
             "model": model,
             "effort": effort,

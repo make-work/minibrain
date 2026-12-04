@@ -163,7 +163,7 @@ export function buildModel(graph, arr, layout, shared) {
   const agents = allAgents.filter(a => winById.has(a.win.id));
   const byId = new Map(agents.map(a => [a.id, a]));
   const collections = Array.isArray(graph.collections) ? graph.collections : [];
-  const attention = applyCollections(collections, allAgents, allById, byId, obscure);
+  const attention = applyCollections(collections, allAgents, allById, obscure);
   const roadmaps = collections.filter(c => c && c.has_graph).map((r, i) => ({
     ...r,
     title: obscure ? 'Roadmap ' + (i + 1) : r.title,

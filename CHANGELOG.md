@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.4](https://github.com/crstdr/minibrain/compare/v0.10.3...v0.10.4) | `.agents/skills/reflect/SKILL.md`: Destinations. |
 | [0.10.3](https://github.com/crstdr/minibrain/compare/v0.10.2...v0.10.3) | Nothing. |
 | [0.10.2](https://github.com/crstdr/minibrain/compare/v0.10.1...v0.10.2) | `AGENTS.md`: Resume and Checkpoint. `tools/minibrain.py`: take the helper whole. If you use RepoPrompt CE, update the NAME line in [host guidance](hosts/repoprompt.md). |
@@ -40,6 +41,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.5
+
+- Agents Map separates tasks that need you now from FYI notifications and backlog. Work waiting on a dependency stays separate, and older unread notifications are grouped under Older unread.
+- Agents can flag an item for Now or set how many days before its due date it enters Now. Backlog shows when dated tasks will move to Now.
+- Switching layouts fits the map to the window. The map can find RepoPrompt workspaces after their files move and use more recent session details when available.
 
 ## 0.10.4
 

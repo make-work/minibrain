@@ -118,9 +118,7 @@ export function rebuild() {
 export function expireSnoozes() {
   if (!canEdit() || dragging) return false;
   const now = Date.now();
-  const expiredGeneral = !!app.model.attention?.general.some(it => it.snoozedUntil && it.snoozedUntil <= now);
-  const expiredAgent = app.model.allAgents.some(a => a.attItems.some(it => it.snoozedUntil && it.snoozedUntil <= now));
-  if (!expiredGeneral && !expiredAgent) return false;
+  if (!app.model.attention.allNow.some(it => it.snoozedUntil && it.snoozedUntil <= now)) return false;
   rebuild();
   return true;
 }
@@ -249,12 +247,14 @@ export async function changeLayout(op, fields = {}) {
   flushViewport();
   layoutTurn++;
   const result = await catalogue({op, ...fields});
-  if (result === 'ok' || result === 'conflict') {
+  const loaded = result === 'ok' || result === 'conflict';
+  if (loaded) {
     rebuild();
-    restoreView();
+    if (op !== 'select') restoreView();
   }
   recovering = result === 'failed';
   transition = false;
+  if (loaded && op === 'select') fit(false);
   renderPanels();
   if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh();
   return result;
