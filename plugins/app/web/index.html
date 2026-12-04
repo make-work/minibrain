@@ -15,7 +15,6 @@
 <header id="bar" class="collapsed">
   <div id="bar-items">
     <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>Layout ▾</button>
-    <button id="btn-attention" type="button" hidden></button>
     <button id="btn-active" type="button" aria-pressed="false" hidden></button>
     <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents">
     <span id="match" aria-live="polite"></span>
@@ -35,6 +34,10 @@
     <span id="sample-data" hidden>Sample data</span>
     <span id="status" hidden></span>
   </div>
+  <span id="bar-tiers" class="bar-tiers" hidden>
+    <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+    <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+  </span>
   <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
 </header>
 <div id="workspace">
@@ -60,6 +63,7 @@
     <div id="index-head"><b>Map</b><button id="btn-group-prefix" class="tool" type="button" hidden>Group by name</button><button id="index-toggle" type="button" aria-expanded="true" title="Collapse or expand this list">&#9666;</button></div>
     <div id="index-body"></div>
   </nav>
+  <button id="focus-title" type="button" class="card" hidden></button>
   <div id="view">
     <div id="view-panel" class="card" role="group" aria-label="View" hidden>
       <label><input type="checkbox" id="opt-links"> All links <kbd>L</kbd></label>

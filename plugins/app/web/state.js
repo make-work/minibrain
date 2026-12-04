@@ -36,6 +36,10 @@ export function groupOf(wid) {
   return null;
 }
 
+export function subgroupOf(wid, g = groupOf(wid)) {
+  return g?.subgroups?.find(sg => sg.members.includes(wid)) || null;
+}
+
 // Link colours a user can assign: the three validated categorical slots (see map.css).
 export const LINK_COLORS = [['c1', 'Blue'], ['c2', 'Orange'], ['c3', 'Aqua']];
 
@@ -58,6 +62,14 @@ function pick(source, keys) {
   return Object.fromEntries(keys.filter(k => source[k] !== undefined).map(k => [k, source[k]]));
 }
 
+function subgroupFields(g) {
+  const members = new Set(g.members);
+  const subgroups = (g.subgroups || []).map(sg => ({
+    id: sg.id, name: sg.name, members: sg.members.filter(id => members.has(id)), ...(sg.hue ? {hue: sg.hue} : {})
+  })).filter(sg => sg.members.length);
+  return subgroups.length ? {subgroups} : {};
+}
+
 const windowKeys = ['cols', 'fixed', 'color', 'fill'];
 export function compose(shared, layout) {
   const arr = emptyArrangement(), members = membership(shared.groups);
@@ -73,7 +85,7 @@ export function compose(shared, layout) {
     if (links) (arr.agents[id] ||= {}).links = links;
   }
   arr.groups = shared.groups.map(g => {
-    const item = structuredClone(g);
+    const item = { ...pick(g, ['id', 'name', 'hue', 'fill']), members: g.members.slice(), ...subgroupFields(g) };
     if (layout.links.groups[g.id]) item.links = layout.links.groups[g.id];
     return item;
   });
@@ -83,7 +95,7 @@ export function compose(shared, layout) {
 export function decompose(arr, previousShared, layout) {
   const save = emptyArrangement(), members = membership(arr.groups);
   const previous = membership(previousShared.groups);
-  save.groups = arr.groups.map(g => ({ ...pick(g, ['id', 'name', 'hue', 'fill']), members: g.members.slice() }));
+  save.groups = arr.groups.map(g => ({ ...pick(g, ['id', 'name', 'hue', 'fill']), members: g.members.slice(), ...subgroupFields(g) }));
   for (const id of new Set([...Object.keys(previousShared.windows), ...Object.keys(arr.windows)])) {
     const w = arr.windows[id], gid = members.get(id), anchor = layout.groups[gid];
     const old = previousShared.windows[id] || {};

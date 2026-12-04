@@ -2,20 +2,21 @@ import { canEdit, persistViewport } from './actions.js';
 // Everything drawn on the map: boxes, chips, group frames, links, the view transform
 // and the highlight. The only module that creates map DOM.
 
-import { groupName } from './model.js';
-import { app, currentLayout, groupOf } from './state.js';
+import { groupName, minibrainVersions, subgroupName } from './model.js';
+import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
 import { bellIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store } from './util.js';
 import { CHIP_W, CHIP_H, CW, CH, conflicts, framePixels } from './grid.js';
-import { boxOf, openMembers, scene } from './layout.js';
-import { applyFill, fillId, groupHue, heatFill, theme } from './colors.js';
+import { boxOf, openMembers, scene, subgroupBoxes } from './layout.js';
+import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
 
 export const WARN = 60, CRIT = 80;   // context-ring thresholds, percent
 const VIEW_KEY = 'agents-map.view.v2';
 const stage = $('stage'), world = $('world');
 const layerFrames = $('layer-frames'), layerBg = $('layer-bg'), layerFg = $('layer-fg'), edgeG = $('edge-g');
 
+export let subframes = [];
 export let frames = [];   // drawn group frames: {g, el, x, y, w, h, members}
 
 function buildChip(a) {
@@ -156,6 +157,20 @@ export function pinMark() {
   return s;
 }
 
+function minibrainBadge(win) {
+  const versions = minibrainVersions(win);
+  const label = 'minibrain ' + (versions === 'version unmarked' ? '(' + versions + ')' : versions);
+  const badge = el('span', 'mb-badge' + (win.minibrain.some(brain => brain.status === 'outdated') ? ' outdated' : ''));
+  badge.title = label;
+  badge.setAttribute('role', 'img');
+  badge.setAttribute('aria-label', label);
+  const icon = svg('svg', { width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true', 'shape-rendering': 'crispEdges' });
+  icon.appendChild(svg('path', { fill: 'currentColor', d: 'M3 2h6v1h1v1h1v5h-1v1H8V9H4V8H3V7H1V4h1V3h1z' }));
+  icon.appendChild(svg('path', { fill: 'currentColor', opacity: '.4', d: 'M6 2h3v1h1v1h1v3H8V6H6z' }));
+  badge.appendChild(icon);
+  return badge;
+}
+
 // Rebuilds the map's DOM from app.model. Used at start and by every Refresh, so there
 // is one drawing path.
 export function renderAll() {
@@ -180,7 +195,10 @@ export function renderAll() {
     }
     title.appendChild(el('span', '', w.title));
     if (w.agents.length) title.appendChild(el('span', 'n', String(w.agents.length)));
-    w.fg.appendChild(title);
+    const header = el('div', 'win-header');
+    header.appendChild(title);
+    if (w.minibrain?.length) header.appendChild(minibrainBadge(w));
+    w.fg.appendChild(header);
     if (!w.agents.length) w.fg.appendChild(el('div', 'none', 'no agents shown'));
     w.agents.forEach(function (a) { w.fg.appendChild(buildChip(a)); });
     [w.bg, w.fg].forEach(function (e) { e.style.width = w.w + 'px'; e.style.height = w.h + 'px'; });
@@ -246,35 +264,42 @@ export function sync() {
   m.wins.slice().sort(function (a, b) { return a.px - b.px || a.py - b.py; })
     .forEach(function (w) { layerFg.appendChild(w.fg); });
   layerFrames.textContent = '';
-  frames = [];
-  app.arr.groups.forEach(function (g) {
-    const members = openMembers(g).filter(function (w) { return app.arr.windows[w.id]; });
+  frames = []; subframes = [];
+  function drawFrame(g, sg, members) {
     if (!members.length) return;
     const r = framePixels(members.map(boxOf));
-    const node = el('div', 'frame'), title = el('div', 'frame-title');
+    const node = el('div', sg ? 'frame subframe' : 'frame'), title = el('div', 'frame-title');
     node.dataset.gid = g.id; title.dataset.gid = g.id;
-    title.appendChild(el('span', '', groupName(g)));
+    if (sg) node.dataset.sgid = title.dataset.sgid = sg.id;
+    title.appendChild(el('span', '', sg ? subgroupName(sg) : groupName(g)));
     title.appendChild(el('span', 'n', String(members.length)));
     node.appendChild(title);
     node.style.width = r.w + 'px'; node.style.height = r.h + 'px';
     layerFrames.appendChild(node);
-    frames.push({ g: g, el: node, title: title, x: r.x, y: r.y, w: r.w, h: r.h, members: members });
-    const hue = groupHue(g);
+    (sg ? subframes : frames).push({ g, sg, el: node, title, ...r, members });
+    const hue = subgroupHue(g, sg);
     applyFill(node, hue && fillId(hue, 1), mode, true);
-  });
-  const c = conflicts(scene());
+  }
+  const boxes = scene(), c = conflicts(boxes), subgroupConflicts = new Set();
+  for (const g of app.arr.groups) {
+    const members = openMembers(g).filter(w => app.arr.windows[w.id]);
+    drawFrame(g, null, members);
+    if (!g.subgroups?.length) continue;
+    const local = conflicts(subgroupBoxes(g, boxes));
+    for (const id of local.boxes) c.boxes.add(id);
+    for (const id of local.groups) subgroupConflicts.add(id);
+    for (const sg of g.subgroups) drawFrame(g, sg, openMembers(sg).filter(w => app.arr.windows[w.id]));
+  }
   m.wins.forEach(function (w) {
     w.bg.classList.toggle('overlap', c.boxes.has(w.id));
   });
   // An agent's colour: its group's hue at its activity's intensity. Fills set earlier on a
   // window or an agent stay in the arrangement but are not used.
-  m.agents.forEach(function (a) {
-    applyFill(a.el, heatFill(groupHue(groupOf(a.win.id)), a.heat), mode);
-    a.el.dataset.heat = a.heat;
-  });
+  for (const a of m.agents) a.el.dataset.heat = a.heat;
+  for (const f of subframes) f.el.classList.toggle('overlap', subgroupConflicts.has(f.sg.id));
   frames.forEach(function (f) { f.el.classList.toggle('overlap', c.groups.has(f.g.id)); });
   app.externalConflicts = c.external.size;
-  app.tooClose = c.boxes.size + c.groups.size;
+  app.tooClose = c.boxes.size + c.groups.size + subgroupConflicts.size;
   m.links.forEach(function (l) {
     const s = linkStyle(l);
     l.path.classList.toggle('off', s.off);
@@ -287,6 +312,7 @@ export function sync() {
   $('index').classList.toggle('nocounts', !app.ui.counts);
   place();
   refreshHighlight();
+  updateViewportScope(true);
 }
 
 /* ---------- geometry ---------- */
@@ -325,7 +351,7 @@ export function placeFrame(f, dx, dy) {
 
 export function place() {
   app.model.wins.forEach(placeWin);
-  frames.forEach(function (f) { placeFrame(f); });
+  for (const f of [...frames, ...subframes]) placeFrame(f);
   placeLinks(app.model.links);
 }
 
@@ -336,6 +362,63 @@ export function linksOf(wins) {
 }
 
 /* ---------- view: pan, zoom, fit ---------- */
+let scope = { winIds: new Set(), focusedGroupId: null };
+let scopeListener;
+
+export function viewportScope() { return scope; }
+export function onViewportScopeChange(listener) { scopeListener = listener; }
+
+function applyFocusState() {
+  const id = scope.focusedGroupId, mode = theme(), title = $('focus-title');
+  const focused = frames.find(f => f.g.id === id);
+  for (const f of frames) f.el.classList.toggle('dissolved', f === focused);
+  for (const f of subframes) f.el.classList.toggle('visible', f.g.id === id);
+  title.hidden = !focused;
+  title.replaceChildren();
+  if (focused) {
+    title.dataset.gid = id;
+    const dot = el('span', 'focus-dot'), hue = groupHue(focused.g);
+    const tint = hue && scheme(fillId(hue, 1), mode);
+    if (tint) { dot.style.background = tint.frameBg; dot.style.borderColor = tint.frameBorder; }
+    title.append(dot, el('span', '', groupName(focused.g)));
+    if (app.ui.counts) title.append(el('span', 'n', String(focused.members.length)));
+  } else delete title.dataset.gid;
+  for (const w of app.model.wins) {
+    const g = groupOf(w.id), sg = g?.id === id ? subgroupOf(w.id, g) : null;
+    for (const a of w.agents) applyFill(a.el, heatFill(subgroupHue(g, sg), a.heat), mode);
+  }
+}
+
+function updateViewportScope(force = false) {
+  if (!app.model) return;
+  const {tx, ty, k} = app.ui.view;
+  const width = stage.clientWidth, height = stage.clientHeight;
+  const empty = width <= 0 || height <= 0;
+  const wx0 = -tx / k, wy0 = -ty / k, wx1 = (width - tx) / k, wy1 = (height - ty) / k;
+  const intersects = (x, y, w, h, margin = 0) => x <= wx1 + margin && x + w >= wx0 - margin
+    && y <= wy1 + margin && y + h >= wy0 - margin;
+  const winIds = new Set();
+  const loose = app.model.wins.filter(w => !groupOf(w.id));
+  for (const w of app.model.wins) {
+    if (empty || intersects(w.px, w.py, w.w, w.h)) winIds.add(w.id);
+  }
+  const hits = (f, margin = 0) => intersects(f.x, f.y - CH, f.w, f.h + CH, margin);
+  const hasLoose = margin => loose.some(w => intersects(w.px, w.py, w.w, w.h, margin));
+  const prev = frames.find(f => f.g.id === scope.focusedGroupId);
+  let focusedGroupId = null;
+  if (!empty && prev && hits(prev, 24 / k) && !hasLoose(-24 / k)
+      && !frames.some(f => f !== prev && hits(f, -24 / k))) {
+    focusedGroupId = prev.g.id;
+  } else if (!empty && !hasLoose(0)) {
+    const visible = frames.filter(f => hits(f));
+    if (visible.length === 1) focusedGroupId = visible[0].g.id;
+  }
+  const focusChanged = focusedGroupId !== scope.focusedGroupId;
+  const idsChanged = winIds.size !== scope.winIds.size || [...winIds].some(id => !scope.winIds.has(id));
+  if (focusChanged || idsChanged) scope = {winIds, focusedGroupId};
+  if (focusChanged || force) applyFocusState();
+  if (focusChanged || idsChanged) scopeListener?.();
+}
 export function applyView(animate) {
   const view = app.ui.view;
   if (animate) { world.classList.add('anim'); setTimeout(function () { world.classList.remove('anim'); }, 300); }
@@ -355,6 +438,7 @@ export function applyView(animate) {
     stage.style.backgroundSize = gw.toFixed(2) + 'px ' + gh.toFixed(2) + 'px';
     stage.style.backgroundPosition = view.tx.toFixed(2) + 'px ' + view.ty.toFixed(2) + 'px';
   }
+  updateViewportScope();
 }
 
 export function restoreView() {
@@ -385,21 +469,25 @@ function mapBounds() {
   return isFinite(x0) ? { x0: x0, y0: y0, x1: x1, y1: y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
 }
 
-export function fitRect(b, animate, persist = true) {
+export function fitRect(b, animate, persist = true, top = 0) {
   if (persist && !canEdit()) return;
   const view = app.ui.view, area = visibleArea(), m = 56;
   const bw = b.x1 - b.x0 + 2 * m, bh = b.y1 - b.y0 + 2 * m + 40;   // 40: titles above the top row
-  view.k = clamp(Math.min(area.w / bw, area.h / bh), 0.12, 1.25);
+  const h = Math.max(200, area.h - top);
+  view.k = clamp(Math.min(area.w / bw, h / bh), 0.12, 1.25);
   view.tx = area.left + (area.w - (b.x0 + b.x1) * view.k) / 2;
-  view.ty = (area.h - (b.y0 + b.y1 - 40) * view.k) / 2;
+  view.ty = top + (h - (b.y0 + b.y1 - 40) * view.k) / 2;
   view.auto = false;
   applyView(animate);
   if (persist) persistViewport();
 }
 
+const FOCUS_TITLE_TOP = 42;
+
 export function fit(animate, persist = true) {
   if (persist && !canEdit()) return;
-  fitRect(mapBounds(), animate, false);
+  const solo = frames.length === 1 && app.model.wins.every(w => groupOf(w.id));
+  fitRect(mapBounds(), animate, false, solo ? FOCUS_TITLE_TOP : 0);
   app.ui.view.auto = true;   // keep fitting when the browser window is resized
   applyView(false);
   if (persist) persistViewport();
@@ -409,7 +497,12 @@ export function fitWindow(w, animate, persist = true) { fitRect({ x0: w.px, y0: 
 
 export function fitGroup(g, animate, persist = true) {
   const f = frames.filter(function (x) { return x.g.id === g.id; })[0];
-  if (f) fitRect({ x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h }, animate, persist);
+  if (f) fitRect({ x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h }, animate, persist, FOCUS_TITLE_TOP);
+}
+
+export function fitSubgroup(g, sg, animate, persist = true) {
+  const f = subframes.find(f => f.g.id === g.id && f.sg.id === sg.id);
+  if (f) fitRect({x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h}, animate, persist);
 }
 
 export function zoomAt(px, py, factor) {
@@ -440,8 +533,9 @@ export function targetAgents(t) {
   if (!t) return [];
   if (t.kind === 'agent') { const a = m.byId.get(t.id); return a ? [a] : []; }
   if (t.kind === 'window') { const w = m.winById.get(t.id); return w ? w.agents : []; }
-  const g = app.arr.groups.filter(function (x) { return x.id === t.id; })[0];
-  return g ? [].concat.apply([], openMembers(g).map(function (w) { return w.agents; })) : [];
+  const g = app.arr.groups.find(g => g.id === (t.kind === 'subgroup' ? t.gid : t.id));
+  const target = t.kind === 'subgroup' ? g?.subgroups?.find(sg => sg.id === t.id) : g;
+  return target ? openMembers(target).flatMap(w => w.agents) : [];
 }
 
 export function refreshHighlight() {
@@ -460,6 +554,10 @@ export function refreshHighlight() {
   function light(node, a, b) { node.classList.add(a); if (b) node.classList.add(b); lit.push(node); }
   if (t && t.kind === 'window' && m.winById.get(t.id)) light(m.winById.get(t.id).bg, 'hl');
   if (t && t.kind === 'group') frames.forEach(function (f) { if (f.g.id === t.id) light(f.el, 'hl'); });
+  if (t?.kind === 'subgroup') {
+    const f = subframes.find(f => f.g.id === t.gid && f.sg.id === t.id);
+    if (f) light(f.el, 'hl');
+  }
   list.forEach(function (a) { light(a.el, 'hl', t.kind === 'agent' ? 'hl-self' : null); });
   // Lit links go last so they paint over dimmed ones. A state-preserving move keeps
   // an active path's CSS animation running.

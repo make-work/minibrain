@@ -2,10 +2,10 @@
 
 import { app } from './state.js';
 import { $, el, store } from './util.js';
-import { fit, fitWindow } from './render.js';
+import { applyView, fit, fitGroup, fitWindow, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openAttention, openLayouts, openSaveForm, openSaves, queryKey, renderIndex, renderView, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, renderIndex, renderView, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -82,13 +82,18 @@ $('btn-active').addEventListener('click', ready(function () {
 }));
 $('opt-dark').addEventListener('change', function () { setDark($('opt-dark').checked); });
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { syncThemeColor(); if (app.model) redraw(); });
+$('focus-title').addEventListener('click', ready(function () {
+  const g = app.arr.groups.find(g => g.id === $('focus-title').dataset.gid);
+  if (g) fitGroup(g, true);
+}));
 $('btn-fit').addEventListener('click', ready(function () { fit(true); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
-$('btn-attention').addEventListener('click', ready(() => {
-  if ($('popover').dataset.kind === 'attention') closePopover();
-  else openAttention($('btn-attention'));
-}));
+onViewportScopeChange(renderBarTiers);
+for (const kind of ['fyi', 'now']) {
+  const anchor = $('bar-' + kind);
+  anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
+}
 $('btn-layouts').addEventListener('click', ready(() => {
   if ($('popover').dataset.kind === 'layouts') closePopover(true);
   else openLayouts();
@@ -162,7 +167,11 @@ document.addEventListener('keydown', function (e) {
   else if (e.key === 'w' || e.key === 'W') setWake(!app.ui.wake);
 });
 
-window.addEventListener('resize', function () { if (app.model && app.ui.view.auto) fit(false, false); });
+window.addEventListener('resize', function () {
+  if (!app.model) return;
+  if (app.ui.view.auto) fit(false, false);
+  else applyView(false);
+});
 
 async function syncOnFocus() {
   if (!app.model) return;

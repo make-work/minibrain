@@ -43,7 +43,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import tasks
-from sources import demo, repoprompt
+from sources import demo, parse_version, read_version_file, repoprompt
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
 LAUNCH_AGENTS_DIR = os.path.expanduser("~/Library/LaunchAgents")
@@ -51,7 +51,7 @@ LOGIN_ITEM_LABEL = "io.github.crstdr.minibrain"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = 47613  # fixed, so the page keeps one origin (browser settings stick to it)
-SERVER_VERSION = "4"
+SERVER_VERSION = "5"
 GRID = [60, 31]  # cell size in page pixels; an arrangement stores positions in cells
 HISTORY_LIMIT = 50
 MAX_BODY = 1 << 20
@@ -66,6 +66,7 @@ def load_json(path):
 
 ID_RE = re.compile(r"^[0-9A-Z][0-9A-Z-]{0,79}$")  # the collector upper-cases every id
 GROUP_ID_RE = re.compile(r"^g[0-9a-z]{4,12}$")
+SUBGROUP_ID_RE = re.compile(r"s[0-9a-f]{12}")
 SAVE_ID_RE = re.compile(r"^s[0-9a-f]{8,20}$")
 SLOT_RE = re.compile(r"^[a-z][a-z0-9]{0,7}$")
 FILL_RE = re.compile(r"^[a-z]{3,8}-[1-9]$")  # background colour: hue-intensity, e.g. "blue-3"
@@ -161,7 +162,7 @@ def clean_arrangement(raw):
         _link_settings(value, item, "agents")
         if item:
             out["agents"][sid] = item
-    taken, group_ids = set(), set()
+    taken, group_ids, subgroup_ids = set(), set(), set()
     for value in groups:
         if not isinstance(value, dict):
             raise Invalid("groups")
@@ -182,6 +183,7 @@ def clean_arrangement(raw):
             if value["hue"] not in HUE_IDS:
                 raise Invalid("groups.hue")
             group["hue"] = value["hue"]
+        _attach_subgroups(value, group, subgroup_ids)
         out["groups"].append(group)
     view = raw.get("view")
     if view is not None:   # the View panel's settings; absent ones take the page's defaults
@@ -249,6 +251,35 @@ def _options(raw, patterns, field):
             for key, pattern in patterns.items() if key in raw}
 
 
+def _attach_subgroups(raw, parent, ids):
+    field = "groups.subgroups"
+    subgroups = raw.get("subgroups", [])
+    if not isinstance(subgroups, list) or len(subgroups) > 100:
+        raise Invalid(field)
+    remaining, cleaned = set(parent["members"]), []
+    for sg in subgroups:
+        required = ("id", "name", "members")
+        _fields(sg, (*required, "hue"), field, required)
+        sid = _id(sg["id"], SUBGROUP_ID_RE, field + ".id")
+        if sid in ids:
+            raise Invalid(field + ".id")
+        ids.add(sid)
+        members = sg["members"]
+        if not isinstance(members, list) or not members or len(members) > len(remaining):
+            raise Invalid(field + ".members")
+        for wid in members:
+            _id(wid, ID_RE, field + ".members")
+            if wid not in remaining:
+                raise Invalid(field + ".members")
+            remaining.remove(wid)
+        item = {"id": sid, "name": _text(sg["name"], 80, field + ".name"), "members": list(members)}
+        if "hue" in sg:
+            item["hue"] = _choice(sg["hue"], HUE_IDS, field + ".hue")
+        cleaned.append(item)
+    if cleaned:
+        parent["subgroups"] = cleaned
+
+
 def clean_save(raw):
     """Shared structure only; layout-owned fields are errors."""
     _fields(raw, ("grid", "windows", "agents", "groups"), "save", ("grid",))
@@ -259,9 +290,9 @@ def clean_save(raw):
         raise Invalid("windows/agents")
     if not isinstance(groups, list) or len(groups) > 200:
         raise Invalid("groups")
-    taken, group_ids, clean_groups = set(), set(), []
+    taken, group_ids, subgroup_ids, clean_groups = set(), set(), set(), []
     for group in groups:
-        _fields(group, ("id", "name", "members", "hue", "fill"), "groups", ("id", "name", "members"))
+        _fields(group, ("id", "name", "members", "hue", "fill", "subgroups"), "groups", ("id", "name", "members"))
         gid = _id(group["id"], GROUP_ID_RE, "groups.id")
         members = group["members"]
         if gid in group_ids or not isinstance(members, list) or len(members) > 1000:
@@ -276,6 +307,7 @@ def clean_save(raw):
                     id=gid, name=_text(group["name"], 80, "groups.name"), members=list(members))
         if "hue" in group:
             item["hue"] = _choice(group["hue"], HUE_IDS, "groups.hue")
+        _attach_subgroups(group, item, subgroup_ids)
         clean_groups.append(item)
 
     options = {"color": SLOT_RE, "fill": FILL_RE}
@@ -716,6 +748,13 @@ class Store:
                 for group in save["groups"]:
                     if wid in group["members"]:
                         group["members"].remove(wid)
+                        if "subgroups" in group:
+                            subgroups = group.pop("subgroups")
+                            for sg in subgroups:
+                                if wid in sg["members"]:
+                                    sg["members"].remove(wid)
+                            if any(sg["members"] for sg in subgroups):
+                                group["subgroups"] = [sg for sg in subgroups if sg["members"]]
                 for item in layouts:
                     item["windows"].pop(wid, None)
                     item["hidden"].pop(wid, None)
@@ -956,6 +995,19 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None):
     """The source's graph document plus registered collections and warnings."""
     data = collect(recent=recent, known=known)
+    app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
+    if app_version:
+        data["appVersion"] = app_version
+    target = parse_version(app_version) if app_version else None
+    for window in data["windows"]:
+        for brain in window.get("minibrain", []):
+            version = brain["version"]
+            if version is None:
+                brain["status"] = "unknown"
+            elif target is None:
+                brain["status"] = "known"
+            else:
+                brain["status"] = "outdated" if parse_version(version) < target else "current"
     col_notes = []
     if registry is not None or collections_file:
         try:
@@ -1045,17 +1097,24 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
         kind = "acknowledgment" if is_ack else ("roadmap" if col.get("has_graph") else "tasks")
         unit = "pending" if is_ack else "open"
         items = col.get("items") or []
+        header = "%s (%s, %d %s" % (col["id"], kind, len(items), unit)
+        if items and not is_ack:
+            labels = {"now": "Now", "later": "Backlog", "coming": "Coming"}
+            counts = dict.fromkeys([*labels.values(), "Team"], 0)
+            for item in items:
+                counts[labels.get(item.get("tier"), "Team")] += 1
+            header += ": " + ", ".join("%d %s" % (count, label) for label, count in counts.items() if count)
+        header += "): "
         cur_sig, cur_text = summarize(col, by_id)
         alt_col = alt_cols.get(col.get("id")) if alt_data is not None else None
         if alt_col is not None:
             alt_sig, alt_text = summarize(alt_col, alt_by_id)
             if cur_sig != alt_sig:
                 lines.append(
-                    "%s (%s, %d %s): [%s] %s | [%s] %s"
-                    % (col["id"], kind, len(items), unit, cur_tag, cur_text, alt_tag, alt_text)
+                    header + "[%s] %s | [%s] %s" % (cur_tag, cur_text, alt_tag, alt_text)
                 )
                 continue
-        lines.append("%s (%s, %d %s): %s" % (col["id"], kind, len(items), unit, cur_text))
+        lines.append(header + cur_text)
     if cols:
         lines.append("Note: routes show target assignment (cards can still be hidden by a layout or filter).")
     for w in warnings:

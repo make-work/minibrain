@@ -1,21 +1,21 @@
 // Pointer input on the map: pan, zoom, dragging boxes and groups, hover, pinning and
 // the right-click menu.
 
-import { groupName } from './model.js';
-import { app, groupOf, LINK_COLORS } from './state.js';
+import { groupName, subgroupName } from './model.js';
+import { app, groupOf, subgroupOf, LINK_COLORS } from './state.js';
 import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels } from './grid.js';
-import { addToGroup, applyPositions, createGroup, landing, openMembers, removeFromGroup, setCols, setStandalone, translateGroup, ungroup } from './layout.js';
-import { applyView, fitGroup, frames, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
+import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
+import { applyView, fitGroup, fitSubgroup, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
 import { canEdit, changed, doPack, flash, layoutChanged, persistViewport, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin } from './actions.js';
 import { closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
-const CHROME = '#table-panel, #index, #view';
+const CHROME = '#table-panel, #index, #view, #focus-title';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -47,7 +47,8 @@ function target(d) {
     const dcx = Math.round((d.wins[0].px - d.start[0][0]) / CW), dcy = Math.round((d.wins[0].py - d.start[0][1]) / CH);
     d.wins.forEach(function (w) { const e = app.arr.windows[w.id]; wanted.set(w.id, { x: e.x + dcx, y: e.y + dcy }); });
   }
-  return landing(d.wins, wanted);
+  if (d.kind === 'subgroup') return subgroupLanding(d.group, d.subgroup, d.wins, wanted);
+  return d.kind === 'group' ? groupLanding(d.wins, wanted) : landing(d.wins, wanted);
 }
 
 function showLanding(d) {
@@ -78,7 +79,10 @@ function endDrag(d, apply) {
   const first = d.wins[0], from = app.arr.windows[first.id], dx = cells ? cells.get(first.id).x - from.x : 0, dy = cells ? cells.get(first.id).y - from.y : 0;
   if (cells && (dx || dy)) {
     if (d.kind === 'group') layoutChanged(translateGroup(d.group, dx, dy));
-    else if (groupOf(first.id)) {
+    else if (d.kind === 'subgroup') {
+      applyPositions(cells);
+      changed('Moved subgroup ' + subgroupName(d.subgroup));
+    } else if (groupOf(first.id)) {
       applyPositions(cells);
       changed('Moved ' + first.sourceName);
     } else layoutChanged(setStandalone(first.id, from.x + dx, from.y + dy));
@@ -95,8 +99,10 @@ stage.addEventListener('pointerdown', function (e) {
   const view = app.ui.view;
   if (title && groupById(title.dataset.gid)) {
     const g = groupById(title.dataset.gid);
-    const wins = openMembers(g).filter(function (w) { return app.arr.windows[w.id]; });
-    drag = { kind: 'group', group: g, wins: wins, frame: frames.filter(function (f) { return f.g.id === g.id; })[0] };
+    const f = title.dataset.sgid
+      ? subframes.find(f => f.title === title && f.el.classList.contains('visible')) : frames.find(f => f.title === title);
+    if (!f) return;
+    drag = {kind: f.sg ? 'subgroup' : 'group', group: g, subgroup: f.sg, wins: f.members, frame: f};
   } else if (winEl && app.model.winById.get(winEl.dataset.id)) {
     drag = { kind: 'win', wins: [app.model.winById.get(winEl.dataset.id)] };
   } else drag = { kind: 'pan', wins: [], view: {...view} };
@@ -120,6 +126,9 @@ window.addEventListener('pointermove', function (e) {
   if (d.kind === 'pan') { view.tx = d.view.tx + dx; view.ty = d.view.ty + dy; view.auto = false; applyView(false); return; }
   d.wins.forEach(function (w, i) { w.px = d.start[i][0] + dx / view.k; w.py = d.start[i][1] + dy / view.k; placeWin(w); });
   if (d.frame) placeFrame(d.frame, dx / view.k, dy / view.k);
+  if (d.kind === 'group') for (const f of subframes) {
+    if (f.g === d.group) placeFrame(f, dx / view.k, dy / view.k);
+  }
   placeLinks(d.links);
   if (!frame) frame = requestAnimationFrame(function () { frame = 0; if (drag === d) showLanding(d); });
 });
@@ -211,7 +220,8 @@ stage.addEventListener('click', function (e) {
   else if (winEl && e.shiftKey) { e.preventDefault(); togglePin({ kind: 'window', id: winEl.dataset.id }); }
   else if (e.target.closest('a.win-title')) return;   // a plain click on a title opens that window
   else if (e.target.closest('.frame-title') && groupById(e.target.closest('.frame-title').dataset.gid)) {
-    togglePin({ kind: 'group', id: e.target.closest('.frame-title').dataset.gid });
+    const t = hoverTarget(e.target);
+    if (t) togglePin(t);
     if (!app.ui.pin) setHover(null);   // let go at once, though the pointer still rests on the name
   }
   else setPin(null);
@@ -224,8 +234,12 @@ function hoverTarget(node) {
   if (chip) return { kind: 'agent', id: chip.dataset.id };
   const winEl = node.closest('.win');
   if (winEl) return { kind: 'window', id: winEl.dataset.id };
-  const title = node.closest('.frame-title');
-  if (title && groupById(title.dataset.gid)) return { kind: 'group', id: title.dataset.gid };
+  const title = node.closest('.frame-title, #focus-title');
+  if (title && groupById(title.dataset.gid)) {
+    const {gid, sgid} = title.dataset;
+    if (sgid) return title.closest('.subframe.visible') ? {kind: 'subgroup', gid, id: sgid} : null;
+    return {kind: 'group', id: gid};
+  }
   return null;
 }
 
@@ -287,6 +301,7 @@ function resolveMenuTarget(st) {
   if (st.kind === 'agent') return app.model.byId.get(st.id) || null;
   if (st.kind === 'window') return app.model.winById.get(st.id) || null;
   if (st.kind === 'group') return groupById(st.id) || null;
+  if (st.kind === 'subgroup') return groupById(st.gid)?.subgroups?.find(sg => sg.id === st.id) || null;
   return null;
 }
 
@@ -294,16 +309,18 @@ function menuSig(st, t) {
   if (st.kind === 'agent') return JSON.stringify([t.name, !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
   if (st.kind === 'window') {
     const w = app.arr.windows[t.id] || {};
-    return JSON.stringify([t.title, t.agents.length > 0, !!t.closed, groupOf(t.id)?.id || null,
+    return JSON.stringify([t.title, t.agents.length > 0, !!t.closed, groupOf(t.id) || null,
       app.arr.groups.map(g => g.id + ':' + g.name), setting('windows', t.id), w.cols || null, !!w.fixed, app.ui.pin, app.ui.obfuscate]);
   }
-  return JSON.stringify([t.name, linksSetting(t), groupHue(t), app.ui.obfuscate]);
+  if (st.kind === 'subgroup') return JSON.stringify([t, subgroupName(t), app.ui.obfuscate]);
+  return JSON.stringify([t, canSubgroupByFolder(t), app.ui.obfuscate]);
 }
 
 function populateMenu(st, target, focusIndex) {
   menu.textContent = '';
   if (st.kind === 'agent') agentMenu(target);
   else if (st.kind === 'window') windowMenu(target);
+  else if (st.kind === 'subgroup') subgroupMenu(groupById(st.gid), target);
   else groupMenu(target);
   st.sig = menuSig(st, target);
   menu.hidden = false;
@@ -316,9 +333,9 @@ function populateMenu(st, target, focusIndex) {
   }
 }
 
-function openMenu(kind, id, x, y) {
+function openMenu(kind, id, x, y, gid) {
   closePopover(); setHover(null);
-  menuState = { kind, id, x, y, sig: '' };
+  menuState = { kind, id, gid, x, y, sig: '' };
   const target = resolveMenuTarget(menuState);
   if (!target) { closeMenu(); return; }
   populateMenu(menuState, target, 0);
@@ -501,6 +518,30 @@ function windowMenu(w) {
     changed('Grouped ' + cur.sourceName + ' as ' + name, true, seeds);
   });
   mSep();
+  if (g) {
+    const sg = subgroupOf(id, g);
+    if (sg) mItem('Remove from ' + (app.ui.obfuscate ? '' : 'subgroup ') + subgroupName(sg), () => {
+      const parent = groupOf(id), cur = parent && subgroupOf(id, parent);
+      if (!cur) return;
+      const name = subgroupName(cur);
+      removeFromSubgroup(parent, w);
+      changed('Removed window from ' + name);
+    });
+    for (const other of g.subgroups || []) {
+      if (other === sg) continue;
+      mItem((sg ? 'Move to ' : 'Add to ') + subgroupName(other), () => {
+        const parent = groupOf(id), dest = parent?.subgroups?.find(s => s.id === other.id);
+        if (dest && addToSubgroup(parent, dest, w)) changed('Added window to ' + subgroupName(dest));
+      });
+    }
+    if ((g.subgroups?.length ?? 0) < 100 || sg?.members.length === 1) {
+      mForm('Subgroup name', '', 'New subgroup', name => {
+        const parent = groupOf(id), next = parent && createSubgroup(parent, name, w);
+        if (next) changed('Created subgroup ' + subgroupName(next));
+      });
+    }
+    mSep();
+  }
   if (!g) mItem('Hide window', () => setBoxHidden('window', id, true));
   if (w.closed) mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
   pinItem({ kind: 'window', id: id });
@@ -527,6 +568,18 @@ function groupMenu(g) {
     delete cur.fill;   // the older colour is superseded: its hue was taken, or None was chosen
     changed((value ? 'Coloured group ' : 'Removed the colour of group ') + cur.name);
   });
+  if (canSubgroupByFolder(g)) mItem('Subgroup by folder', () => {
+    const cur = groupById(id), result = cur && subgroupByFolder(cur);
+    if (!result) return;
+    changed('Subgrouped ' + cur.name + ' by folder', true);
+    flash(result.length + (result.length === 1 ? ' subgroup created' : ' subgroups created'));
+  });
+  if (g.subgroups?.length) mItem('Clear subgroups', () => {
+    const cur = groupById(id);
+    if (!cur) return;
+    clearSubgroups(cur);
+    changed('Cleared subgroups of ' + groupName(cur));
+  });
   mItem('Hide group', () => setBoxHidden('group', id, true));
   mItem('Zoom to group', function () { const cur = groupById(id); if (cur) fitGroup(cur, true); });
   mItem('Ungroup', function () {
@@ -537,18 +590,43 @@ function groupMenu(g) {
   });
 }
 
+function subgroupMenu(parent, sg) {
+  const resolve = () => groupById(parent.id)?.subgroups?.find(s => s.id === sg.id);
+  mHead(subgroupName(sg));
+  mForm('Subgroup name', app.ui.obfuscate ? '' : sg.name, 'Rename', name => {
+    const cur = resolve();
+    if (!cur || cur.name === name) return;
+    cur.name = name;
+    changed('Renamed subgroup to ' + subgroupName(cur));
+  });
+  hueRow(sg.hue, hue => {
+    const cur = resolve();
+    if (!cur) return;
+    if (hue) cur.hue = hue; else delete cur.hue;
+    changed('Changed colour of ' + subgroupName(cur));
+  });
+  mItem('Zoom to subgroup', () => fitSubgroup(parent, sg, true));
+  mItem('Ungroup', () => {
+    const cur = resolve();
+    if (!cur) return;
+    const name = subgroupName(cur);
+    ungroupSubgroup(groupById(parent.id), cur);
+    changed('Ungrouped ' + name);
+  });
+}
+
 stage.addEventListener('contextmenu', function (e) {
   if (!canEdit()) return;
-  if (e.target.closest(CHROME)) return;
+  if (e.target.closest(CHROME) && !e.target.closest('#focus-title')) return;
   if (drag) { e.preventDefault(); return; }   // no menu in the middle of a move
   const t = hoverTarget(e.target);
   if (!t) { closeMenu(); return; }   // background: the browser's own menu
   e.preventDefault();
-  openMenu(t.kind, t.id, e.clientX, e.clientY);
+  openMenu(t.kind, t.id, e.clientX, e.clientY, t.gid);
 });
 
 document.addEventListener('pointerdown', function (e) {
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-attention, #btn-layouts')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #bar-fyi, #bar-now, #btn-layouts')) closePopover();
 }, true);

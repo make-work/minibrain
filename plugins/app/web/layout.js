@@ -2,10 +2,11 @@
 // They update absolute positions and the current layout without drawing or writing.
 // Automatic placement never shifts an established box.
 
-import { app, compose, currentLayout, groupOf, membership, visible } from './state.js';
-import { CW, CH, GAPX, GAPY, bounds, framePixels, gather, nearestFree, pack, settle, tidy } from './grid.js';
+import { app, compose, currentLayout, groupOf, membership, subgroupOf, visible } from './state.js';
+import { CW, CH, GAPX, GAPY, bounds, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
 import { discoveryPoint } from './server.js';
 import { forceLayout } from './forces.js';
+import { HUES, groupHue } from './colors.js';
 import { sizeBox } from './model.js';
 import { byName, cleanName } from './util.js';
 
@@ -230,6 +231,25 @@ function moveBlocks(positions) {
   return patch;
 }
 
+export function subgroupBoxes(parent, boxes = scene()) {
+  const members = membership(parent.subgroups || []);
+  return new Map(parent.members.flatMap(id => boxes.has(id) ? [[id, {...boxes.get(id), g: members.get(id) || null}]] : []));
+}
+
+function tidyGroupSubgroups(parent) {
+  return applyPositions(tidy(subgroupBoxes(parent), true));
+}
+
+function arrangeSubgroups(parent, arrange) {
+  let changed = false;
+  const boxes = subgroupBoxes(parent);
+  for (const sg of parent.subgroups) {
+    const members = new Map(sg.members.flatMap(id => boxes.has(id) ? [[id, {...boxes.get(id), g: null}]] : []));
+    if (members.size > 1 && applyPositions(arrange(members))) changed = true;
+  }
+  return applyPositions(arrange(subgroupBoxes(parent))) || changed;
+}
+
 export function tidyMembers() {
   const groups = new Map();
   for (const b of scene().values()) {
@@ -239,8 +259,10 @@ export function tidyMembers() {
     groups.get(b.g).set(b.id, {...b, g: null});
   }
   let changed = false;
-  for (const members of groups.values()) {
-    if (applyPositions(tidy(members, true))) changed = true;
+  for (const g of app.arr.groups) {
+    if (!groups.has(g.id)) continue;
+    if (g.subgroups?.length ? arrangeSubgroups(g, boxes => tidy(boxes, true))
+      : applyPositions(tidy(groups.get(g.id), true))) changed = true;
   }
   return changed;
 }
@@ -251,6 +273,10 @@ export function packMembers() {
   const boxes = scene();
   let changed = false;
   for (const g of app.arr.groups) {
+    if (g.subgroups?.length) {
+      if (arrangeSubgroups(g, members => pack(members, {anchor: 'top-left'}))) changed = true;
+      continue;
+    }
     const members = new Map(), fixed = [];
     for (const id of g.members) {
       const b = boxes.get(id);
@@ -273,7 +299,22 @@ export function packAll() { return moveBlocks(pack(scene())); }
 // nearest to the wanted cells. `wanted` maps window id -> {x, y}. Returns the final
 // cells per id (same shape), without changing the arrangement; null when a group
 // member has no free spot (its group's frame would cover other boxes wherever it went).
+export function subgroupLanding(parent, sg, wins, wanted) {
+  const boxes = scene(), local = subgroupBoxes(parent, boxes);
+  const moving = wins.map(w => ({...boxOf(w), ...wanted.get(w.id), g: sg?.id || null}));
+  const clearLocal = placementCheck(local, moving);
+  const off = nearestFree(boxes, moving.map(b => ({...b, g: parent.id})), null, Infinity, clearLocal);
+  if (off.stuck) return null;
+  return new Map(moving.map(b => [b.id, {...b, x: b.x + off.dx, y: b.y + off.dy}]));
+}
+
 export function landing(wins, wanted) {
+  const parent = wins.length === 1 && groupOf(wins[0].id);
+  if (parent?.subgroups?.length) return subgroupLanding(parent, subgroupOf(wins[0].id, parent), wins, wanted);
+  return groupLanding(wins, wanted);
+}
+
+export function groupLanding(wins, wanted) {
   const moving = wins.map(function (w) {
     const g = groupOf(w.id), p = wanted.get(w.id);
     return { id: w.id, x: p.x, y: p.y, w: w.wc, h: w.hc, g: g ? g.id : null };
@@ -304,8 +345,136 @@ export function setCols(w, cols) {
 // ---- groups: membership is stored; the frame is always derived from the members ----
 
 function leaveGroups(wid) {
-  app.arr.groups.forEach(function (g) { g.members = g.members.filter(function (id) { return id !== wid; }); });
+  for (const g of app.arr.groups) {
+    g.members = g.members.filter(id => id !== wid);
+    removeFromSubgroup(g, {id: wid});
+  }
   app.arr.groups = app.arr.groups.filter(function (g) { return g.members.length; });
+}
+
+export function newSubgroupId(parent) {
+  const ids = new Set([...app.arr.groups, parent].flatMap(g => (g.subgroups || []).map(sg => sg.id)));
+  let id;
+  do { id = 's' + Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, '0')).join(''); }
+  while (ids.has(id));
+  return id;
+}
+
+export function clearSubgroups(parent) { delete parent.subgroups; }
+
+export function ungroupSubgroup(parent, sg) {
+  parent.subgroups = (parent.subgroups || []).filter(s => s.id !== sg.id);
+  if (!parent.subgroups.length) clearSubgroups(parent);
+}
+
+export function removeFromSubgroup(parent, w) {
+  const sg = subgroupOf(w.id, parent);
+  if (!sg) return;
+  sg.members = sg.members.filter(id => id !== w.id);
+  if (!sg.members.length) ungroupSubgroup(parent, sg);
+}
+
+function parentEnvelope(parent) {
+  const boxes = openMembers(parent).filter(w => entry(w.id)).map(boxOf);
+  return frameRect(boxes);
+}
+
+function tidyAndClear(parent, before) {
+  tidyGroupSubgroups(parent);
+  const after = parentEnvelope(parent);
+  if (after.x < before.x || after.y < before.y || after.x + after.w > before.x + before.w
+      || after.y + after.h > before.y + before.h) ensureClear(openMembers(parent));
+}
+
+export function createSubgroup(parent, name, w) {
+  const previous = subgroupOf(w.id, parent);
+  if (!parent.members.includes(w.id) || ((parent.subgroups?.length ?? 0) >= 100 && previous?.members.length !== 1)) return null;
+  const before = parentEnvelope(parent);
+  removeFromSubgroup(parent, w);
+  const sg = {id: newSubgroupId(parent), name: cleanName(name) || 'subgroup', members: [w.id]};
+  (parent.subgroups ||= []).push(sg);
+  tidyAndClear(parent, before);
+  return sg;
+}
+
+export function addToSubgroup(parent, sg, w) {
+  if (!parent.members.includes(w.id) || !parent.subgroups?.includes(sg) || sg.members.includes(w.id)) return false;
+  const before = parentEnvelope(parent);
+  removeFromSubgroup(parent, w);
+  sg.members.push(w.id);
+  tidyAndClear(parent, before);
+  return true;
+}
+
+function folderBuckets(parent) {
+  const buckets = new Map();
+  for (const id of parent.members) {
+    const w = app.model.allWinById.get(id);
+    if (!w?.folder || !entry(id)) continue;
+    const key = w.folder.toLowerCase();
+    if (!buckets.has(key)) buckets.set(key, {name: w.folder, members: []});
+    buckets.get(key).members.push(id);
+  }
+  const plans = [...buckets.values()].filter(sg => sg.members.length >= 2);
+  if (plans.length === 1 && plans[0].members.length === parent.members.length) return [];
+  return plans.sort((a, b) => b.members.length - a.members.length).slice(0, 100);
+}
+
+export function canSubgroupByFolder(parent) { return folderBuckets(parent).length > 0; }
+
+function sharedArea(a, b) {
+  return Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x))
+    * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+}
+
+function nudgeFolderMembers(parent) {
+  const boxes = subgroupBoxes(parent);
+  const blocks = parent.subgroups.map(sg => sg.members.map(id => boxes.get(id)).filter(Boolean)).filter(b => b.length);
+  for (const b of boxes.values()) {
+    if (b.g || !blocks.some(block => hit(b, frameRect(block)))) continue;
+    const off = nearestFree(boxes, [b]);
+    b.x += off.dx; b.y += off.dy;
+  }
+  for (const block of blocks) {
+    if (block.length < 2) continue;
+    const siblings = blocks.filter(other => other !== block);
+    for (const b of block) {
+      const outer = frameRect(block), others = siblings.map(frameRect);
+      if (!siblings.some((other, i) => other.length > 1 && hit(b, others[i]))) continue;
+      const rest = block.filter(o => o !== b), inner = frameRect(rest);
+      if (others.every(o => sharedArea(inner, o) === sharedArea(outer, o))) continue;
+      const center = bounds(rest);
+      const wanted = {...b, x: Math.round((center.x0 + center.x1 - b.w) / 2),
+        y: Math.round((center.y0 + center.y1 - b.h) / 2)};
+      const obstacles = new Map([...boxes].map(([id, box]) => [id, box.g === b.g ? {...box, g: null} : box]));
+      const improves = ([moved]) => {
+        const next = frameRect([...rest, moved]);
+        const deltas = others.map(o => sharedArea(next, o) - sharedArea(outer, o));
+        return deltas.every(d => d <= 0) && deltas.some(d => d < 0);
+      };
+      // Only search around the remaining members, not across the map.
+      const off = nearestFree(obstacles, [{...wanted, g: null}], null, Math.max(b.w * CW, b.h * CH) * 2, improves);
+      if (!off.stuck) Object.assign(b, {x: wanted.x + off.dx, y: wanted.y + off.dy});
+    }
+  }
+  applyPositions(boxes);
+}
+
+export function subgroupByFolder(parent) {
+  const plans = folderBuckets(parent);
+  if (!plans.length) return null;
+  const before = parentEnvelope(parent);
+  const parentHue = groupHue(parent);
+  const hues = ['blue', 'green', 'orange', 'violet', 'teal', 'red', 'yellow',
+    'magenta', 'aqua', 'lime', 'pink', 'indigo', 'brown', 'grey']
+    .filter(id => id !== parentHue && HUES.some(([hue]) => hue === id));
+  parent.subgroups = [];
+  for (const [i, plan] of plans.entries()) {
+    parent.subgroups.push({...plan, name: cleanName(plan.name) || 'subgroup', id: newSubgroupId(parent), hue: hues[i % hues.length]});
+  }
+  nudgeFolderMembers(parent);
+  tidyAndClear(parent, before);
+  return parent.subgroups;
 }
 
 function newGroup(name, wins) {

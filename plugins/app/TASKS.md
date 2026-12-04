@@ -24,12 +24,25 @@ A task is a record in a `collection.<name>/` folder in your own brain. Write onl
 
 One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both.
 
+Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide.
+
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
 - FYI: an open notification. Records dated more than 14 days ago appear under Older unread.
 - Backlog: other open `awaiting-user` tasks with no unmet needs. Undated tasks with a known record age of at least 21 days are stale.
 - Coming once others deliver: an open `awaiting-user` task with unmet or unresolved needs.
 
 Other open work, including `blocked` tasks with `needs`, appears under Team open and does not count toward Now, FYI, or Backlog. Roadmap graphs collections whose tasks use `needs` or `serves`.
+
+## Example: undated approval
+
+Write `approve-preview.md` when work needs approval:
+```markdown
+# Approve the preview
+- state: awaiting-user
+- now: Approval is needed before publishing
+```
+With no `due` or unmet `needs`, `now` puts the task in Now.
+When the user approves, set `state: done` and remove `now` in the same file. The task leaves Now.
 
 ## Register a collection
 

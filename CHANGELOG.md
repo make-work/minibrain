@@ -46,7 +46,8 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 - Agents update task records before asking, handing off or pausing. Titles and summaries give you enough context to act without reading the chat. FYI notifications stay separate from requests for your action.
 - Agents Map separates Now, FYI and Backlog. It lists dependency waits separately and groups older unread notifications. Agents can flag work for Now or choose how far ahead of a due date it appears there. Backlog shows when dated tasks move to Now.
-- Switching layouts fits the map to the window. The map can find RepoPrompt workspaces after their files move and use more recent session details when available.
+- The map shows separate Now and FYI buttons for the current view. Switching layouts fits the map to the window, and groups can be divided into subgroups by folder.
+- Agents Map shows which brains report an older minibrain version. It can also find RepoPrompt workspaces after their files move and use more recent session details when available.
 - Setup and upgrades preserve local collection names and record the adopted version after verification. The app bundle records the same version as the release.
 
 ## 0.10.4

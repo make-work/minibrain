@@ -19,9 +19,12 @@ import glob
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import time
 import urllib.parse
+
+from . import read_version_file
 
 APP_SUPPORT = os.path.expanduser("~/Library/Application Support/RepoPrompt CE")
 APPLE_EPOCH = 978307200  # the app stores dates as seconds since 2001-01-01
@@ -286,19 +289,67 @@ def session_facts(path):
     return hit[2] + (info.st_mtime,)
 
 
+_GENERIC_REPO_PARENTS = frozenset(
+    "users home projects repos repositories code src dev workspace workspaces desktop documents downloads tmp var opt library volumes".split()
+)
+
+
+def repo_folder(path):
+    """Return only a safe parent directory name."""
+    if not isinstance(path, str) or not path.strip():
+        return None
+    parent = os.path.basename(os.path.dirname(path.rstrip("/")))
+    username = os.path.basename(os.path.expanduser("~")).casefold()
+    if (parent in ("", ".", "..") or "/" in parent or "\\" in parent or len(parent) > 80
+            or parent.casefold() == username or parent.casefold() in _GENERIC_REPO_PARENTS):
+        return None
+    return parent
+
+
+def minibrain_roots(paths):
+    """Expose marker versions and root basenames, never repository paths."""
+    entries, seen = [], set()
+
+    def regular(path):
+        try:
+            return stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            return False
+
+    for root in paths:
+        if not isinstance(root, str) or not os.path.isabs(root) or not os.path.isdir(root):
+            continue
+        name = os.path.basename(root.rstrip("/"))[:80]
+        if name in ("", ".", "..") or "/" in name or "\\" in name:
+            continue
+        root = os.path.realpath(root)
+        if root in seen:
+            continue
+        seen.add(root)
+        version = read_version_file(os.path.join(root, ".minibrain-version"))
+        if version is not None or all(regular(os.path.join(root, file))
+                                      for file in ("AGENTS.md", "MEMORY.md", "MAP.md")):
+            entries.append({"name": name, "version": version})
+    return entries
+
+
 def collect(base, recent=False, known=()):
     """One graph document. Only the fields named here leave the app's files."""
     warnings = []
-    windows, seen = [], {}
+    windows, seen, primary_paths = [], {}, {}
     for entry in load_json(os.path.join(base, "windowSessions.json")).get("windows", []):
         wid = upper(entry.get("workspaceID")) if isinstance(entry, dict) else None
         if not wid:
             continue
+        primary_paths.setdefault(wid, []).append(entry.get("primaryRepoPath"))
         if wid in seen:  # two windows on one workspace share its tabs: one box
             seen[wid]["count"] += 1
             continue
         seen[wid] = {"id": wid, "name": str(entry.get("workspaceName") or "Untitled workspace"), "count": 1,
                      "tab": None, "session": None}
+        folder = repo_folder(entry.get("primaryRepoPath"))
+        if folder is not None:
+            seen[wid]["folder"] = folder
         windows.append(seen[wid])
 
     started = app_started()
@@ -327,6 +378,15 @@ def collect(base, recent=False, known=()):
             seen[wid] = {"id": wid, "name": name, "count": 0, "closed": True,
                          "tab": None, "session": None}
             windows.append(seen[wid])
+        paths = workspace.get("repoPaths")
+        if "folder" not in seen[wid] and isinstance(paths, list):
+            folder = repo_folder(next((p for p in paths if isinstance(p, str)), None))
+            if folder is not None:
+                seen[wid]["folder"] = folder
+        roots = [*(paths if isinstance(paths, list) else []), *primary_paths.get(wid, [])]
+        minibrains = minibrain_roots(roots)
+        if minibrains:
+            seen[wid]["minibrain"] = minibrains
         color = workspace.get("color")
         if isinstance(color, str):
             color = color.strip().lower()

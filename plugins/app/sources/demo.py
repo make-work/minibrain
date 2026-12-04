@@ -42,6 +42,11 @@ def collect(recent=False, known=()):
                                lane_of=agent_id(bosses[i]) if i in bosses else None,
                                wake=dict(all=i == 0, lanes=[], limit=0, idle=0),
                                out_hidden=0, in_hidden=0, linked=i in linked, pinned=False, stale=False))
+    for index, folder in ((2, "design"), (3, "design"), (4, "ops"), (5, "ops")):
+        windows[index]["folder"] = folder
+    windows[0]["minibrain"] = [dict(name="studio-notes", version="0.10.6", status="current")]
+    windows[2]["minibrain"] = [dict(name="workshop-notes", version="0.10.4", status="outdated"),
+                                dict(name="workshop-docs", version=None, status="unknown")]
     windows[0]["color"] = "violet"
     windows[2]["color"] = "teal"
     links = [dict(o=agent_id(o), t=agent_id(t)) for o, t in EDGES]
@@ -49,4 +54,4 @@ def collect(recent=False, known=()):
         links[(tick + offset * 3) % len(links)][kind] = now - offset * 10
     return dict(schema=2, generated=now, windows=windows, agents=agents, links=links,
                 hidden=dict(archived=0, no_window=0, no_tab=0, missing=0, links=0),
-                warnings=[], app_running=True, demo=True)
+                warnings=[], app_running=True, demo=True, appVersion="0.10.6")

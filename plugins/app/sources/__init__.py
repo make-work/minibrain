@@ -1,0 +1,45 @@
+"""Shared helpers for source metadata."""
+import os
+import re
+import stat
+from functools import lru_cache
+
+
+_VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", re.ASCII)
+
+
+def parse_version(s):
+    """Return a semantic ordering key for a validated version."""
+    major, minor, patch, pre = _VERSION.fullmatch(s).groups()
+    identifiers = tuple((0, int(part)) if part.isdigit() else (1, part)
+                        for part in pre.split(".")) if pre else ()
+    return int(major), int(minor), int(patch or 0), pre is None, identifiers
+
+
+def read_version_file(path):
+    """Read a small version marker without following symlinks."""
+    try:
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 64:
+            return None
+        return _read_version(path, info.st_mtime_ns, info.st_size)
+    except (OSError, ValueError):
+        return None
+
+
+@lru_cache(maxsize=256)
+def _read_version(path, mtime, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_mtime_ns, info.st_size) != (mtime, size):
+            return None
+        raw = handle.read(65)
+    if len(raw) > 64:
+        return None
+    lines = raw.decode("ascii").splitlines()
+    if len(lines) == 1:
+        value = lines[0].strip()
+        if _VERSION.fullmatch(value):
+            return value
+    return None

@@ -4,9 +4,9 @@
 import { app, currentLayout, groupOf } from './state.js';
 import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
-import { cliOrder, duration, groupName, layoutName, stateText, wakingLanes } from './model.js';
+import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitGroup, fitWindow, frames, workspaceLink } from './render.js';
+import { CRIT, WARN, centerOn, fit, fitGroup, fitSubgroup, fitWindow, frames, viewportScope, workspaceLink } from './render.js';
 import { ackPayload, bellIcon, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
@@ -48,7 +48,7 @@ function restoreAckFocus(panel, focus) {
     .find(control => control.getClientRects().length && getComputedStyle(control).visibility === 'visible');
   const outside = panel === tip
     ? (tipTarget?.kind === 'agent' ? app.model?.byId.get(tipTarget.id)?.el : null)
-    : panel === popover ? $('btn-attention') : null;
+    : panel === popover ? tierFocusTarget() : null;
   const emptyFyi = panel === tip && tipTarget?.mode === 'fyi' && !rows.length;
   (match || rowControl || (emptyFyi ? outside : panelControl || outside))?.focus({ preventScroll: true });
 }
@@ -358,6 +358,7 @@ export function fillTip(target) {
       ['Last active', ago(a.last)],
       ['Window', a.win.name]
     ];
+    if (a.win.minibrain?.length) rows.push(['minibrain', minibrainVersions(a.win)]);
     if (a.linked) {
       rows.push(['Oversees', names(a.out, function (l) { return l.dst; }, a.out_hidden)]);
       rows.push(['Overseen by', names(a.inn, function (l) { return l.src; }, a.in_hidden)]);
@@ -511,6 +512,7 @@ export function showTip(target) {
       markAckSeen(a);
       a.el?.querySelector('.ack-pill')?.classList.remove('unseen');
       renderActiveCount(app.model);
+      renderBarTiers();
     }
   }
   fillTip(target); tip.hidden = false; placeTip(target);
@@ -560,7 +562,7 @@ function restoreTierView(parent, view) {
       : view.heading ? $(view.heading) : null;
     const row = view.rowKey && [...parent.querySelectorAll('[data-item-key]')]
       .find(node => node.dataset.itemKey === view.rowKey);
-    const fallback = parent === popover ? $('btn-attention') : app.model.byId.get(tipTarget?.id)?.el;
+    const fallback = parent === popover ? tierFocusTarget() : app.model.byId.get(tipTarget?.id)?.el;
     (candidate || row || fallback)?.focus({ preventScroll: true });
   }
 }
@@ -778,12 +780,7 @@ export function renderPanels() {
   if (!m) { renderAge(); return; }
 
   renderActiveCount(m);
-  const barAll = m.attention?.general || [], barActive = m.attention?.activeGeneral || [];
-  const attention = $('btn-attention');
-  attention.hidden = !barAll.length;
-  attention.textContent = barActive.length ? barActive.length + ' attention' : 'Attention';
-  attention.classList.toggle('waiting', barActive.length > 0);
-  if (popover.dataset.kind === 'attention') fillAttention();
+  renderBarTiers();
 
   renderCliLegend(m.agents);
   const notes = [];   // only what is wrong now; the counts of hidden agents are in the table's data, not the footer
@@ -868,6 +865,15 @@ export function renderIndex() {
   for (const g of groups) {
     const wins = g.members.map(id => m.allWinById.get(id)).filter(Boolean);
     box('group', g.id, groupName(g), wins.length || (hidden[g.id] ? null : 'closed'), wins, () => fitGroup(g, true));
+    if (hidden[g.id]) continue;
+    for (const sg of g.subgroups || []) {
+      const count = openMembers(sg).filter(w => !w.closed && app.arr.windows[w.id]).length;
+      if (!count) continue;
+      const row = indexItem('subgroup', subgroupName(sg), count, {kind: 'subgroup', gid: g.id, id: sg.id},
+        () => fitSubgroup(g, sg, true));
+      row.dataset.id = sg.id;
+      body.appendChild(row);
+    }
   }
   const loose = m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
@@ -882,9 +888,56 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: Attention, Save, Saves and Layouts ---------- */
+/* ---------- popover: FYI, Now, Save, Saves and Layouts ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
+const tierButtons = { fyi: $('bar-fyi'), now: $('bar-now') };
+let scopeAck = [], scopeNow = [];
+
+function tierFocusTarget(kind = popover.dataset.kind) {
+  return [tierButtons[kind], ...Object.values(tierButtons)].find(button => button && !button.hidden) || search;
+}
+
+export function renderBarTiers() {
+  const m = app.model;
+  if (!m) return;
+  const {winIds, focusedGroupId} = viewportScope();
+  const agentIds = new Set(), names = new Set();
+  for (const id of winIds) {
+    const w = m.winById.get(id);
+    if (!w) continue;
+    names.add(w.sourceName.toLowerCase());
+    for (const a of w.agents) {
+      agentIds.add(a.id);
+      names.add(a.sourceName.toLowerCase());
+    }
+  }
+  // Use original lane names for matching only; rendered items still use masked text.
+  const matching = new Map();
+  if (focusedGroupId && app.ui.obfuscate) {
+    for (const collection of app.graph?.collections || []) {
+      matching.set(collection.id, new Set((collection.items || [])
+        .filter(it => names.has((it.lane || '').toLowerCase())).map(it => it.id)));
+    }
+  }
+  const inScope = it => it.agentId ? agentIds.has(it.agentId) : !focusedGroupId ||
+    (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase()));
+  scopeAck = m.attention.allAck.filter(inScope);
+  scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
+  const {fyi, now} = tierButtons;
+  const focusedPill = document.activeElement;
+  const fyiLabel = scopeAck.length + ' fyi', nowLabel = scopeNow.length + ' now';
+  if (fyi.textContent !== fyiLabel) fyi.replaceChildren(bellIcon(), fyiLabel);
+  if (now.textContent !== nowLabel) now.textContent = nowLabel;
+  fyi.classList.toggle('unseen', scopeAck.some(it => !it.ackSeen));
+  now.classList.toggle('alert', scopeNow.some(it => !it.snoozedUntil));
+  fyi.hidden = !scopeAck.length;
+  now.hidden = !scopeNow.length;
+  $('bar-tiers').hidden = fyi.hidden && now.hidden;
+  if (tierButtons[popover.dataset.kind]) fillTierPopover();
+  else if ((focusedPill === fyi || focusedPill === now) && focusedPill.hidden) tierFocusTarget().focus({preventScroll: true});
+}
+
 
 export function closePopover(restoreFocus = false) {
   const kind = popover.dataset.kind;
@@ -896,50 +949,59 @@ export function closePopover(restoreFocus = false) {
   popover.removeAttribute('role');
   popover.removeAttribute('aria-labelledby');
   $('btn-layouts').setAttribute('aria-expanded', 'false');
-  $('btn-attention').setAttribute('aria-expanded', 'false');
+  for (const button of Object.values(tierButtons)) button.setAttribute('aria-expanded', 'false');
   if (restoreFocus && kind === 'layouts') $('btn-layouts').focus();
-  if (restoreFocus && kind === 'attention') {
-    const anchor = $('btn-attention');
-    (anchor.hidden ? search : anchor).focus({ preventScroll: true });
-  }
+  if (restoreFocus && tierButtons[kind]) tierFocusTarget(kind).focus({ preventScroll: true });
+}
+
+function placePopover(anchor, alignRight) {
+  const rect = anchor.getBoundingClientRect(), width = popover.offsetWidth;
+  popover.style.left = clamp(alignRight ? rect.right - width : rect.left, 8, window.innerWidth - width - 8) + 'px';
+  popover.style.top = (rect.bottom + 6) + 'px';
 }
 
 function openPopover(anchor) {
   closePopover();
   popover.hidden = false;
-  const r = anchor.getBoundingClientRect();
-  popover.style.left = clamp(r.left, 8, window.innerWidth - 310) + 'px';
-  popover.style.top = (r.bottom + 6) + 'px';
+  placePopover(anchor, anchor.parentElement.id === 'bar-tiers');
 }
 
-function fillAttention() {
-  const general = app.model?.attention?.general || [];
-  if (!general.length) {
-    closePopover(popover.contains(document.activeElement));
+function fillTierPopover() {
+  const kind = popover.dataset.kind, fyi = kind === 'fyi';
+  if (!(fyi ? scopeAck : scopeNow).length) {
+    closePopover(true);
     return;
   }
   const saved = captureTierView(popover), scrollTop = popover.scrollTop;
-  const [nowItems, ackItems, laterItems, comingItems] = ['now', 'ack', 'later', 'coming']
-    .map(tier => general.filter(it => it.tier === tier));
-  const title = el('div', 'p-title', 'Attention');
-  title.id = 'attention-title';
-  title.tabIndex = -1;
-  popover.replaceChildren(title);
-  renderTiers(popover, {nowItems, ackItems, laterItems, comingItems, teamItems: []}, false, undefined, 'all', true);
+  popover.replaceChildren();
+  if (fyi) renderAckSection(popover, scopeAck, false, true);
+  else {
+    popover.appendChild(tierHeading('Now', scopeNow.length, 'tier-now'));
+    renderTaskList(popover, scopeNow);
+  }
+  placePopover(tierButtons[kind], true);
   restoreTierView(popover, saved);
   popover.scrollTop = scrollTop;
 }
 
-export function openAttention(anchor) {
+export function openTierPopover(kind, anchor) {
+  if (popover.dataset.kind === kind) { closePopover(true); return; }
+  if (anchor.hidden) return;
   hideTip();
-  openPopover(anchor);
-  popover.dataset.kind = 'attention';
+  // Switching tiers keeps the dialog open, but starts the new tier at its heading.
+  if (tierButtons[popover.dataset.kind]) {
+    popExpandedAcks.clear();
+    tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
+    popover.replaceChildren();
+    popover.scrollTop = 0;
+  } else openPopover(anchor);
+  popover.dataset.kind = kind;
+  const heading = kind === 'fyi' ? 'tier-ack' : 'tier-now';
   popover.setAttribute('role', 'dialog');
-  popover.setAttribute('aria-labelledby', 'attention-title');
+  popover.setAttribute('aria-labelledby', heading);
   anchor.setAttribute('aria-expanded', 'true');
-  popover.style.left = clamp(anchor.getBoundingClientRect().left, 8, window.innerWidth - popover.offsetWidth - 8) + 'px';
-  fillAttention();
-  $('attention-title')?.focus({ preventScroll: true });
+  fillTierPopover();
+  $(heading)?.focus({ preventScroll: true });
 }
 
 export function openLayouts() {

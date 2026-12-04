@@ -55,6 +55,8 @@ export function groupHue(g) {
   return m ? known(m[1]) : null;
 }
 
+export function subgroupHue(group, subgroup) { return subgroup?.hue || groupHue(group); }
+
 // Heat 1 (quiet) to 4 (running or waiting) as an intensity row; agents outside a hued group are grey.
 const HEAT_LEVEL = [1, 1, 2, 3, 4];
 export function heatFill(hue, heat) { return fillId(hue || 'grey', HEAT_LEVEL[heat] || 1); }

@@ -94,6 +94,12 @@ function clear(ob, moved) {
 
 export function isFree(boxes, moving) { return clear(obstacles(boxes, moving), moving); }
 
+// Prepare collision checks for repeated candidate positions of the same boxes.
+export function placementCheck(boxes, moving) {
+  const ob = obstacles(boxes, moving);
+  return moved => clear(ob, moved);
+}
+
 // Smallest shift {dx, dy} in cells that puts the moving boxes on a free spot, by
 // distance on screen. `boxes` is a Map of every placed box; entries with the moving
 // ids are ignored. Optional bounds and pixel distance limit constrain the search.
@@ -102,14 +108,15 @@ export function isFree(boxes, moving) { return clear(obstacles(boxes, moving), m
 // A whole box or a whole group is always free there. A single member of a group may
 // have no free spot at all (its frame would stretch over other boxes whichever way it
 // goes): then the result is {dx: 0, dy: 0, stuck: true}.
-export function nearestFree(boxes, moving, within = null, limit = Infinity) {
+export function nearestFree(boxes, moving, within = null, limit = Infinity, accept = null) {
   const ob = obstacles(boxes, moving);
   const every = bounds(Array.from(boxes.values()).concat(moving)), own = bounds(moving);
   const reach = Math.max(every.x1 - every.x0 + own.x1 - own.x0 + 4, Math.ceil((every.y1 - every.y0 + own.y1 - own.y0 + 8) / 2));
   function test(dx, dy) {
     if (within && (own.x0 + dx < within.x0 || own.x1 + dx > within.x1 ||
                    own.y0 + dy < within.y0 || own.y1 + dy > within.y1)) return false;
-    return clear(ob, moving.map(function (m) { return { x: m.x + dx, y: m.y + dy, w: m.w, h: m.h }; }));
+    const moved = moving.map(m => ({x: m.x + dx, y: m.y + dy, w: m.w, h: m.h}));
+    return clear(ob, moved) && (!accept || accept(moved));
   }
   if (test(0, 0)) return { dx: 0, dy: 0 };
   let best = null, bestD = Infinity;

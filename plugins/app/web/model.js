@@ -119,7 +119,25 @@ export function layoutName(layout) {
   return app.ui.obfuscate ? 'Layout ' + (app.layouts.indexOf(layout) + 1) : layout.name;
 }
 
+export function subgroupName(sg) {
+  if (!app.ui.obfuscate) return sg.name;
+  for (const g of app.arr.groups) {
+    const index = g.subgroups?.findIndex(s => s.id === sg.id) ?? -1;
+    if (index >= 0) return 'Subgroup ' + (index + 1);
+  }
+  return 'Subgroup';
+}
+
 export function groupName(group) { return app.ui.obfuscate ? app.model.groupNames.get(group.id) ?? 'Group' : group.name; }
+
+export function minibrainVersions(win) {
+  const multiple = win.minibrain.length > 1;
+  return win.minibrain.map(({ name, version, status }) => {
+    const value = version ?? (multiple ? 'unmarked' : 'version unmarked');
+    const target = status === 'outdated' ? ' (map bundles ' + win.appVersion + ')' : '';
+    return (multiple ? name + ': ' : '') + value + target;
+  }).join(', ');
+}
 
 export function buildModel(graph, arr, layout, shared) {
   const obscure = app.ui.obfuscate;
@@ -131,8 +149,14 @@ export function buildModel(graph, arr, layout, shared) {
     const count = w.count || 1;
     const sourceName = String(w.name), name = windowNames ? windowNames.get(w.id) : sourceName;
     const o = { id: w.id, name, sourceName, count, title: windowTitle(name, count),
-      workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true,
+      folder: app.ui.obfuscate ? null : (w.folder || null), workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true,
       agents: [], peers: new Map(), px: 0, py: 0 };
+    if (w.minibrain?.length) {
+      o.appVersion = graph.appVersion;
+      o.minibrain = w.minibrain.map(({ name, version, status }, i) => ({
+        name: obscure ? 'Brain ' + (i + 1) : name, version, status
+      }));
+    }
     allWinById.set(o.id, o);
     return o;
   });

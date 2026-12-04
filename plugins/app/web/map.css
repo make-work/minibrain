@@ -149,7 +149,11 @@ body.dragging #stage { cursor: grabbing; }
 #landing { position: absolute; left: 0; top: 0; pointer-events: none; border: 2px dashed var(--ink-2); border-radius: 12px; }
 
 /* A group's hue, and an agent's hue at its activity's intensity (colors.js), arrive as --fill-* variables on the element. */
-.frame { position: absolute; left: 0; top: 0; background: var(--fill-bg, var(--frame)); border: 1.5px solid var(--fill-border, var(--muted)); border-radius: 18px; pointer-events: none; }
+.frame { position: absolute; left: 0; top: 0; background: var(--fill-bg, var(--frame)); border: 1.5px solid var(--fill-border, var(--muted)); border-radius: 18px; pointer-events: none; transition: opacity 180ms ease; }
+.frame.dissolved, .frame.subframe { opacity: 0; pointer-events: none; }
+.frame.subframe.visible { opacity: 1; }
+.frame.dissolved .frame-title, .subframe:not(.visible) .frame-title { pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { .frame { transition: none; } }
 .frame.filled { border-width: 1.5px; }
 .frame.overlap { border-style: dashed; }
 .frame.hl { border-color: var(--ink); }
@@ -169,18 +173,25 @@ body.dragging #stage { cursor: grabbing; }
 .win { position: absolute; left: 0; top: 0; cursor: grab; }
 .win:hover { z-index: 3; }
 .win.lifted { z-index: 5; }
+.win-header {
+  position: absolute; left: 3px; bottom: calc(100% + 5px);
+  display: flex; align-items: center; gap: 4px;
+  max-width: calc(100% / var(--title-scale, 1));
+  transform-origin: left bottom; transform: scale(var(--title-scale, 1));
+}
+.win-header:has(.win-title:hover) { max-width: none; }
 .win-title {
-  position: absolute; left: 3px; bottom: calc(100% + 5px); white-space: nowrap;
-  max-width: calc(100% / var(--title-scale, 1)); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   font-size: 13px; font-weight: 650; color: var(--ink-2); text-decoration: none;
   /* every title the same size, growing as the map is zoomed out; truncated to its box width
      so neighbours never collide, and hovering expands the full title over a crisp pill */
-  transform-origin: left bottom; transform: scale(var(--title-scale, 1));
   padding: 0 4px; margin-left: -4px; border-radius: 5px; background: transparent;
   -webkit-user-drag: none;
 }
 a.win-title { cursor: pointer; }
 a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: none; background: var(--surface); }
+.mb-badge { display: flex; flex: none; color: light-dark(#5076a3, #84a9d1); }
+.mb-badge.outdated { color: light-dark(#986410, #e2ac55); }
 .win-title .n { margin-left: 6px; font-weight: 500; color: var(--muted); }
 .workspace-dot {
   display: inline-block; width: 8px; height: 8px;
@@ -251,7 +262,16 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .agent.running { border-color: var(--good); }
 .agent.waiting { border-color: var(--warning); }
 .agent.failed { border-color: var(--critical); }
-#btn-active.waiting, #btn-attention.waiting { border-color: var(--warning); }
+#btn-active.waiting { border-color: var(--warning); }
+#bar-tiers { display: inline-flex; min-height: calc(1lh + 12px); align-items: center; gap: 4px; flex: none; }
+#bar .bar-pill {
+  display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
+  border-radius: 999px; padding: 2px 7px; font-size: 11px; font-weight: 650;
+}
+#bar .bar-fyi { background: var(--ack-soft-bg); color: var(--ack-soft-fg); border-color: var(--ack-soft-border); }
+#bar .bar-fyi.unseen { box-shadow: 0 0 4px var(--ack-glow); }
+#bar .bar-now.alert { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+#bar .bar-pill[aria-expanded="true"] { outline: 1.5px solid var(--ink); }
 @media (prefers-reduced-motion: no-preference) {
   @keyframes march {
     from { stroke-dashoffset: 0; }
@@ -489,7 +509,7 @@ body.dragging .agent { pointer-events: none; }
 #menu input, #popover input { flex: 1; min-width: 0; padding: 4px 7px; border-radius: 6px; border: 1px solid var(--border); background: var(--chip); }
 #menu form button, #popover form button { padding: 4px 9px; border-radius: 6px; border: 1px solid var(--border); background: var(--chip); cursor: pointer; }
 
-#popover { position: fixed; z-index: 40; width: 300px; max-height: 60vh; overflow: auto; padding: 8px; font-size: 12.5px; cursor: default; }
+#popover { position: fixed; z-index: 40; width: min(300px, calc(100vw - 16px)); max-height: 60vh; overflow: auto; padding: 8px; font-size: 12.5px; cursor: default; }
 #popover .p-title { padding: 2px 8px 6px; font-weight: 650; }
 #popover .p-empty { padding: 4px 8px 6px; color: var(--ink-2); }
 #popover .p-item { padding: 4px 8px; border-radius: 6px; }
@@ -530,6 +550,16 @@ body.dragging .agent { pointer-events: none; }
 #index button.tool { padding: 2px 8px; font-size: 11.5px; }
 #index.collapsed button.tool { display: none; }
 
+#index button.i-item.subgroup { padding-left: 24px; }
+#focus-title {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 15;
+  display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px;
+  border-radius: 999px; font-size: 13px; font-weight: 650; cursor: pointer; color: var(--ink);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+}
+#focus-title[hidden] { display: none; }
+#focus-title .n { color: var(--muted); font-weight: 500; }
+.focus-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); border: 1px solid var(--muted); }
 #view { position: absolute; right: 12px; bottom: 12px; z-index: 15; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; cursor: default; }
 body.table-open #view { right: calc(min(960px, 70vw) + 12px); }
 #btn-view { border-radius: 16px; padding: 6px 14px; box-shadow: var(--shadow); background: var(--surface); }
@@ -602,24 +632,25 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 .reason-chip.soon { background: var(--alert-bg); color: var(--alert-ink); border-color: var(--warning); }
 .reason-chip.flag { background: var(--rm-chip-bg); color: var(--rm-chip-ink); border-color: var(--rm-chip-border); }
 .reason-chip.stale { color: light-dark(#60288a, #dab0ff); background: light-dark(#f2e9fb, #38244d); }
-#popover[data-kind="attention"] {
+#popover:is([data-kind="fyi"], [data-kind="now"]) {
   width: min(420px, calc(100vw - 16px)); max-height: 70vh; box-sizing: border-box;
   overscroll-behavior: contain; scrollbar-gutter: stable;
 }
 #popover .t-sec-head, #tip h2.t-sec-head { font-size: 12px; margin: 10px 0 5px; }
 #popover .ack-heading, #tip .ack-heading { display: flex; align-items: center; justify-content: space-between; }
-#popover .t-items { list-style: none; display: grid; gap: 4px; padding: 0; margin: 0 0 8px; }
+#popover .t-items { list-style: none; display: flex; flex-direction: column; gap: 4px; padding: 0; margin: 0 0 8px; }
 #popover .t-item { display: flex; gap: 6px; }
 #popover .t-body { flex: 1; min-width: 0; }
 #popover .p-sub { color: var(--muted); font-size: 11px; }
 #popover .t-kind { flex: none; color: var(--ack-soft-fg); }
 #popover .t-kind svg { width: 10px; height: 10px; }
 #popover .t-item, .tier-item { border: 1px solid var(--border); padding: 5px 7px; border-radius: 7px; }
+.tier-item { min-width: 0; }
 .tier-item-row { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 4px 8px; }
 .tier-item-main { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
 .tier-detail { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--ink-2); font-size: 11px; }
 .tier-meta { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 0; }
-.reason-chip { border: 1px solid var(--border); border-radius: 6px; padding: 1px 4px; background: var(--chip); font-size: 10px; }
+.reason-chip { max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 6px; padding: 1px 4px; background: var(--chip); font-size: 10px; }
 .reason-chip.lane-badge { font-weight: 650; }
 .tier-item .item-controls { justify-content: flex-end; }
 #popover .nest, #tip .nest { padding-inline-start: 9px; border-inline-start: 2px solid var(--border); margin: 5px 0 0; }
