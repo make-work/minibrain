@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.6-rc.1](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6-rc.1) | `AGENTS.md`: Memory rules, Resume and Checkpoint. |
 | [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.4](https://github.com/crstdr/minibrain/compare/v0.10.3...v0.10.4) | `.agents/skills/reflect/SKILL.md`: Destinations. |
 | [0.10.3](https://github.com/crstdr/minibrain/compare/v0.10.2...v0.10.3) | Nothing. |
@@ -41,6 +42,11 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.6-rc.1
+
+- Trial: agents update task records before asking, handing off or pausing. Requests for your action stay separate from FYI notifications.
+- Setup and upgrades preserve local collections and record the adopted version after verification. The app bundle records the same version as the release.
 
 ## 0.10.5
 

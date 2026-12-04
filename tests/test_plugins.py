@@ -44,6 +44,12 @@ class PluginTests(unittest.TestCase):
             with self.subTest(path=path.relative_to(ROOT)):
                 self.assertNotIn("TODO", path.read_text(encoding="utf-8"))
 
+    def test_packaged_app_matches_the_distribution_version(self):
+        self.assertEqual((APP / 'VERSION').read_bytes(), (ROOT / 'VERSION').read_bytes())
+        result = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/package_app.py'), '--check'],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_plugin_folders_match_their_manifests(self):
         for folder in (APP,):
             listed = {}
