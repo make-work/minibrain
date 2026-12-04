@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +56,14 @@ class TaskTrialTest(unittest.TestCase):
             marker = brain / '.minibrain-version'
             self.assertFalse(marker.exists())
             task, ack = 'collection.tasks', 'collection.awaiting-acknowledgment'
-            hold = record(task, 'approve-cover', 'awaiting-user', now='Approve blue cover (recommended) or choose red.')
+            rule = (brain / 'AGENTS.md').read_text().split('**Track work as it changes:**', 1)[1]
+            example = textwrap.dedent(rule.split('```markdown\n', 1)[1].split('  ```', 1)[0])
+            self.assertEqual(example.splitlines()[:3], ['# Approve the cover', '', '- state: awaiting-user'])
+            self.assertEqual(len(example.splitlines()), 4)
+            self.assertTrue(example.splitlines()[3].startswith('- now: '))
+            hold = f'{task}/approve-cover.md'
+            (brain / task).mkdir()
+            (brain / hold).write_text(example)
             due = (datetime.date.today() + datetime.timedelta(days=30)).isoformat()
             deferred = record(task, 'deferred', 'awaiting-user', due=due, lead=7)
             teammate = record(task, 'teammate', 'blocked', needs='supplier')
@@ -69,7 +77,7 @@ class TaskTrialTest(unittest.TestCase):
                 'approve-cover': 'now', 'deferred': 'later', 'teammate': 'team',
                 'supplier': 'team', 'unexpected-proof': 'ack',
             })
-            self.assertIn('Approve blue cover', before['approve-cover']['now_reason'])
+            self.assertIn('Approve the blue cover', before['approve-cover']['now_reason'])
             self.assertEqual(before['teammate']['waiting_on'], ['supplier'])
             self.assertIn('top-bar Attention', run(sys.executable, '-B', str(APP), '--demo',
                                                     '--check-collections', '--collections', str(registry)))
