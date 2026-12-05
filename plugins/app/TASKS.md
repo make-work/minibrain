@@ -16,7 +16,7 @@ A task is a record in a `collection.<name>/` folder in your own brain. Write onl
 - `due`: `YYYY-MM-DD`.
 - `now`: optional one-line reason the task belongs in Now.
 - `lead`: optional positive integer days (1 to 3650, default 14).
-- Record date: first valid `YYYY-MM-DD` in `updated`, `evidenced`, `fact-date`, or `date`; otherwise one unambiguous date after ` @ ` in `source`.
+- Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it on updates); otherwise one unambiguous date after ` @ ` in `source`.
 - `lane`, `lane-link`: the owning agent's name and deep link (`repoprompt-ce://...`); default to the collection's.
 - Other headers are shown as written.
 

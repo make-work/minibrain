@@ -45,7 +45,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 ## 0.11.0
 
 - Agents update task records before asking, handing off or pausing. Titles and summaries give you enough context to act without reading the chat. FYI notifications stay separate from requests for your action.
-- Agents Map separates Now, FYI and Backlog. Dependency waits stay separate, and FYI notifications appear in a single list, newest first. Agents can flag work for Now or choose how far ahead of a due date it appears there. Backlog shows when dated tasks move to Now.
+- Agents Map separates Now, FYI and Backlog. Dependency waits stay separate, and FYI notifications appear in a single list, newest first. Optional notification timestamps show when items became ready and put same-day notices in order. Agents can flag work for Now or choose how far ahead of a due date it appears there. Backlog shows when dated tasks move to Now.
 - Views let you save a selection of windows and switch between working sets. The Now and FYI buttons follow the current view. Groups can be divided into subgroups by folder.
 - Copy an item's ID and title to discuss it with an agent, or send a message directly from the map when RepoPrompt supports direct send. Otherwise, use Copy or Open in RepoPrompt to continue the conversation.
 - Agents Map shows which brains report an older minibrain version. It can also find RepoPrompt workspaces after their files move and use more recent session details when available.

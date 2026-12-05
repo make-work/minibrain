@@ -7,7 +7,7 @@ import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitGroup, fitSubgroup, fitWindow, frames, viewportScope, workspaceLink } from './render.js';
-import { ackPayload, bellIcon, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { ackPayload, bellIcon, formatRecordDate, formatRecordDay, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
@@ -436,7 +436,7 @@ function ackDetail(it) {
 
 function renderAckRow(body, it, inTip) {
   const titleClass = inTip ? 't-reason' : 'p-name';
-  const meta = [inTip ? '' : (it.agentName || it.lane || it.sourceTitle), it.recordDate, itemMeta(it)].filter(Boolean).join(' · ');
+  const meta = [inTip ? '' : (it.agentName || it.lane || it.sourceTitle), formatRecordDate(it), itemMeta(it)].filter(Boolean).join(' · ');
   const key = ackItemKey(it);
   const expandedAcks = inTip ? tipExpandedAcks : popExpandedAcks;
   const hasDetails = it.summary || it.recordSource || it.sourceUrl || it.next;
@@ -523,7 +523,7 @@ function taskChips(it) {
   } else if (it.tier === 'later') {
     if (it.due) chip('', 'due ' + it.due);
     if (it.entersNow) chip('', 'moves to Now ' + it.entersNow);
-    if (it.stale) chip('stale', it.recordDate + ' · stale');
+    if (it.stale) chip('stale', formatRecordDay(it.recordDate) + ' · stale');
   } else {
     const meta = itemMeta(it);
     if (meta) chip('', meta);

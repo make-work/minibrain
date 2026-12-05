@@ -204,14 +204,32 @@ def _day(value):
         return None
 
 
+_RECORD_TIME = r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?"
+
+
+def _parse_record_date(value):
+    text = (value or "").strip()
+    day = _day(text)
+    if day is not None:
+        return day, None
+    if re.fullmatch(_RECORD_TIME, text):
+        try:
+            dt = datetime.datetime.fromisoformat(text[:-1] + "+00:00" if text[-1] in "Zz" else text)
+            return dt.date(), dt
+        except ValueError:
+            pass
+    return None, None
+
+
 def _record_date(fields, source):
     for key in ("updated", "evidenced", "fact-date", "date"):
-        day = _day(fields.get(key))
-        if day is not None:
-            return day
+        parsed = _parse_record_date(fields.get(key))
+        if parsed[0] is not None:
+            return parsed
     _, sep, observation = source.rpartition(" @ ")
-    dates = re.findall(r"(?<![\w-])[0-9]{4}-[0-9]{2}-[0-9]{2}(?![\w-])", observation) if sep else []
-    return _day(dates[0]) if len(dates) == 1 else None
+    # Capture the entire date-like token so malformed times cannot become date-only records.
+    dates = re.findall(r"(?<![\w-])[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt][^\s.,;)\]}]*| [0-9]{2}:[^\s.,;)\]}]*)?(?![\w-])", observation) if sep else []
+    return _parse_record_date(dates[0]) if len(dates) == 1 else (None, None)
 
 
 def _lead_days(value):
@@ -364,6 +382,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     needs_local, needs_ext = _parse_refs(fields.get("needs"), cname)
     serves_local, serves_ext = _parse_refs(fields.get("serves"), cname)
     generic = [[k, v] for k, v in headers if k not in SEMANTIC_FIELDS and v]
+    record_day, record_dt = _record_date(fields, fields.get("source", ""))
     return {
         "id": label,
         "title": title,
@@ -373,7 +392,8 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "state": state,
         "state_detail": state_detail,
         "due": fields.get("due", "").strip(),
-        "_record_day": _record_date(fields, fields.get("source", "")),
+        "_record_day": record_day,
+        "_record_dt": record_dt,
         "_lead_days": _lead_days(fields.get("lead")),
         "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 240),
         "lane": fields.get("lane", "").strip(),
@@ -637,6 +657,16 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
         due = _day(item["due"])
         days = (due - today).days if due is not None else None
         record_day = item.get("_record_day")
+        record_dt = item.get("_record_dt")
+        record_at = None
+        if record_dt is not None:
+            tz = now.tzinfo if isinstance(now, datetime.datetime) else None
+            if record_dt.tzinfo is not None:
+                record_day = record_dt.astimezone(tz).date()
+                record_at = int(record_dt.timestamp())
+            else:
+                record_day = record_dt.date()
+                record_at = int(record_dt.replace(tzinfo=tz).timestamp())
         age = (today - record_day).days if record_day is not None else None
         lead = item.get("_lead_days") or DEFAULT_LEAD_DAYS
         overdue = opened and days is not None and days < 0
@@ -682,7 +712,7 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
         item.update(open=opened, overdue=overdue, attention=tier == "now", blocked=blocked,
                     due_epoch=_due_epoch(due), days_until_due=days, tier=tier, now_bucket=bucket,
                     now_kind=kind, lead=lead, enters_now=enters, stale=stale, waiting_on=waiting,
-                    record_date=record_day.isoformat() if record_day else "", record_age_days=age)
+                    record_date=record_day.isoformat() if record_day else "", record_at=record_at, record_age_days=age)
 
 
 def has_graph_links(items, has_incoming=False):
@@ -802,7 +832,8 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
 
 def _item_sort_key(item):
     tier, rid = item["tier"], item["id"]
-    date_rank = -int(item["record_date"].replace("-", "") or 0)
+    date_rank = (-int(item["record_date"].replace("-", "") or 0),
+                 -(item["record_at"] if item.get("record_at") is not None else -1))
     if tier == "now":
         days = item["days_until_due"]
         return (0, item["now_bucket"], days if days is not None else float("inf"), rid)
@@ -872,7 +903,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
                 slot[it["tier"]] += 1
         out.append({
             **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead",
-                                        "days_until_due", "enters_now", "record_date", "stale", "waiting_on")},
+                                        "days_until_due", "enters_now", "record_date", "record_at", "stale", "waiting_on")},
             "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
                        if all(SLUG.fullmatch(part) for part in ref.split("/"))],
             "summary": _clean_text(_redact_host_paths(it["summary"]), 2000),
@@ -988,7 +1019,7 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "archived_needs": [{**ref, "id": _redact_host_paths(ref["id"])} for ref in it["archived_needs"]],
             "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
             "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
-            **{field: it[field] for field in ("tier", "record_date", "days_until_due", "now_bucket", "enters_now",
+            **{field: it[field] for field in ("tier", "record_date", "record_at", "days_until_due", "now_bucket", "enters_now",
                                               "stale", "now_reason", "lead")},
             "behind": waiting[key],
             "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],

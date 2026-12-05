@@ -126,17 +126,24 @@ class PluginTests(unittest.TestCase):
             root = Path(tmp)
             inbox = root / 'collection.awaiting-acknowledgment'
             inbox.mkdir()
-            for key, date in [('old', '2026-01-01'), ('new', '2026-11-30'), ('unknown', None)]:
+            for key, date in [('old', '2026-01-01'), ('new', '2026-11-30'), ('unknown', None),
+                              ('early', '2026-11-30T15:00Z'), ('late', '2026-11-30T23:00Z'),
+                              ('rollover', '2026-11-30T00:15Z')]:
                 (inbox / f'{key}.md').write_text(f'# {key}\n- state: awaiting-user\n' +
                                                 (f'- date: {date}\n' if date else ''))
             registry = root / 'collections.json'
             registry.write_text(json.dumps([{'id': 'notices', 'collection': str(inbox)}]))
             result = subprocess.run([sys.executable, '-B', str(APP / 'agents_map.py'), '--demo', '--json',
-                                     '--collections', str(registry)], env={**os.environ, 'HOME': tmp},
+                                     '--collections', str(registry)], env={**os.environ, 'HOME': tmp, 'TZ': 'America/New_York'},
                                     text=True, capture_output=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             block = json.loads(result.stdout)['collections'][0]
-            self.assertEqual([item['id'] for item in block['items']], ['new', 'old', 'unknown'])
+            self.assertEqual([item['id'] for item in block['items']], ['late', 'early', 'new', 'rollover', 'old', 'unknown'])
+            items = {item['id']: item for item in block['items']}
+            self.assertEqual(items['rollover']['record_date'], '2026-11-29')
+            self.assertEqual(items['new']['record_date'], '2026-11-30')
+            self.assertIsNone(items['new']['record_at'])
+            self.assertGreater(items['late']['record_at'], items['early']['record_at'])
             self.assertTrue(all(item['tier'] == 'ack' and 'ack_old' not in item for item in block['items']))
 
     def test_direct_send_capability_fallback_uses_no_live_cli(self):

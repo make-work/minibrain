@@ -73,7 +73,33 @@ function keySource(k) {
 
 const compareNow = (a, b) => Number(!!a.snoozedUntil) - Number(!!b.snoozedUntil) ||
   a.now_bucket - b.now_bucket || (a.due || '9999').localeCompare(b.due || '9999') || a.id.localeCompare(b.id);
-const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) || a.id.localeCompare(b.id);
+const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) ||
+  (b.recordAt ?? -1) - (a.recordAt ?? -1) || a.id.localeCompare(b.id);
+
+const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const pad = n => String(n).padStart(2, '0');
+const localDay = d => `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+export function formatRecordDay(isoDate, now = new Date()) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate || '')) return isoDate || '';
+  const date = new Date(isoDate + 'T12:00:00');
+  if (!Number.isFinite(date.getTime()) || localDay(date) !== isoDate) return isoDate;
+  if (isoDate === localDay(now)) return 'Today';
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (isoDate === localDay(yesterday)) return 'Yesterday';
+  return `${date.getDate()} ${months[date.getMonth()]}${date.getFullYear() === now.getFullYear() ? '' : ' ' + date.getFullYear()}`;
+}
+
+export function formatRecordDate(it, now = new Date()) {
+  if (Number.isFinite(it.recordAt)) {
+    const date = new Date(it.recordAt * 1000);
+    if (Number.isFinite(date.getTime())) {
+      return `${formatRecordDay(localDay(date), now)} · ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+    }
+  }
+  return formatRecordDay(it.recordDate, now);
+}
 const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
 const compareLater = (a, b) => laterRank(a) - laterRank(b) || (a.due
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
@@ -151,6 +177,7 @@ export function applyCollections(collections, agents, allById, obscure) {
         sourceUrl: obscure ? '' : validHttpsUrl(source_url),
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
         recordDate: raw.record_date || '',
+        recordAt: Number.isFinite(raw.record_at) ? raw.record_at : null,
         entersNow: raw.enters_now || '',
         serves: raw.serves || [],
         agentId: target?.id ?? null,
