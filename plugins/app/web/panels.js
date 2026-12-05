@@ -346,7 +346,7 @@ function names(list, pick, hiddenCount) {
 
 function appendAckControl(parent, items, bulkLabel = '') {
   const payload = ackPayload(items);
-  if (payload.length < (bulkLabel ? 2 : 1) || !canEdit()) return;
+  if (payload.length < (bulkLabel ? 4 : 1) || !canEdit()) return;
   const button = el('button', bulkLabel ? 'ack-all' : 'ack-one', bulkLabel || 'Ack');
   button.type = 'button';
   tagAckControl(button, bulkLabel ? '' : ackItemKey(items[0]), bulkLabel || 'ack');
@@ -492,7 +492,6 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   if (hideEmpty && !items.length) return;
   const head = tierHeading('FYI', items.length, inTip ? '' : 'tier-ack');
   head.classList.add('ack-heading');
-  appendAckControl(head, items, 'Ack all');
   parent.appendChild(head);
   if (!items.length) return;
   const list = el('ul', 't-items');
@@ -506,6 +505,9 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
     list.appendChild(li);
   }
   parent.appendChild(list);
+  const foot = el('div', 'ack-foot');
+  appendAckControl(foot, items, 'Ack all');
+  if (foot.childNodes.length) parent.appendChild(foot);
 }
 
 function taskChips(it) {
