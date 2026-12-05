@@ -1,10 +1,12 @@
 // The only module that talks to the local server. Full state replaces the working
 // copy; write acknowledgments never do.
 
-import { app, compose, currentLayout, decompose, emptyArrangement } from './state.js';
+import { app, compose, currentLayout, decompose, emptyArrangement, reconcileViewMembership } from './state.js';
 
-async function api(method, path, body) {
-  const init = { method: method, headers: {} };
+const sendToken = document.querySelector('meta[name="agents-map-token"]')?.content || '';
+
+async function api(method, path, body, headers = {}) {
+  const init = { method: method, headers: {...headers} };
   if (method !== 'GET') { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
   let res;
   try { res = await fetch(path, init); }
@@ -38,6 +40,14 @@ function adopt(state) {
   forgetDiscovery(pendingDiscovery);
   generation++;
 }
+
+function send(path, body) {
+  return api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken});
+}
+
+export function resolveSend(target) { return send('/resolve', {target}); }
+export function submitSend(request_id, target, text) { return send('', {request_id, target, text}); }
+export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
 
 export function ackItems(items, undo = false) { return api('POST', '/api/ack', {items, undo}); }
 
@@ -76,7 +86,7 @@ function handleWriteError(e, label, firstSave = null) {
 }
 
 async function write(body) {
-  if (body.op === 'save' || body.op === 'forget' || body.op === 'layout' && ['groups', 'windows', 'hidden'].some(k => k in body.patch)) body.base_rev = app.rev;
+  if (body.op === 'save' || body.op === 'forget' || body.op === 'layout' && ['groups', 'windows', 'include'].some(k => k in body.patch)) body.base_rev = app.rev;
   const reply = await api('PUT', '/api/arrangement', body);
   if (body.op === 'save' || body.op === 'forget') acknowledge(reply);
 }
@@ -93,17 +103,16 @@ function mutation(body, label) {
 
 function captureSave() {
   const layout = currentLayout();
-  // A migrated group can lack an anchor and a visibility entry until its first save.
-  for (const g of app.arr.groups) {
-    layout.groups[g.id] ??= {x: 0, y: 0};
-    layout.hidden[g.id] ??= false;
-  }
+  // A migrated group can lack an anchor until its first save.
+  for (const g of app.arr.groups) layout.groups[g.id] ??= {x: 0, y: 0};
   app.shared = decompose(app.arr, app.shared, layout);
   return app.shared;
 }
 
 export function commit(label, amend, { seeds = {}, layoutPatch = null } = {}) {
+  const before = app.shared;
   captureSave();
+  for (const layout of app.layouts) reconcileViewMembership(before, app.shared, layout, layout === currentLayout());
   const body = { op: 'save', layout_id: currentLayout().id, save: app.shared, label: label.slice(0, 120), amend: !!amend, mode: 'edit', seeds };
   if (layoutPatch) body.layout_patch = layoutPatch;
   return mutation(body, label);
@@ -119,10 +128,15 @@ export function forgetWindow(id, label) {
       return 'failed';
     }
     delete app.shared.windows[id];
-    for (const group of app.shared.groups) group.members = group.members.filter(wid => wid !== id);
+    const removed = new Set([id]);
+    for (const group of app.shared.groups) {
+      if (!group.members.includes(id)) continue;
+      group.members = group.members.filter(wid => wid !== id);
+      if (!group.members.length) removed.add(group.id);
+    }
     for (const layout of app.layouts) {
       delete layout.windows[id];
-      delete layout.hidden[id];
+      if (layout.include) layout.include = layout.include.filter(key => !removed.has(key));
       delete layout.links.windows[id];
     }
     delete discoveredPoints[id];
@@ -155,6 +169,8 @@ export function retryUnsaved() {
   if (!app.unsaved) return Promise.resolve('dropped');
   const save = structuredClone(captureSave());
   const {id, name, ...patch} = structuredClone(currentLayout());
+  delete patch.hidden;
+  if (id === 'main') delete patch.include;
   const settings = Object.fromEntries([...dirtySettings.keys()].map(k => [k, app.settings[k]]));
   const settingsSaved = captureSettings(settings);
   const label = app.unsaved.label, made = generation;

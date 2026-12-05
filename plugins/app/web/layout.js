@@ -101,7 +101,7 @@ export function placeMissing(viewW, viewH) {
   const mainArr = current === main ? arr : compose(app.shared, main);
   const boxes = scene(main.id), localBoxes = current === main ? boxes : scene();
   const members = membership(arr.groups), seeds = {main_windows: {}}, patch = {windows: {}};
-  let saveChanged = false, visibilityChanged = false;
+  let saveChanged = false;
   const wins = app.model.allWins.filter(w => !w.closed).sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
   const first = !boxes.size && wins.length
     ? forcePositions(wins.filter(w => !members.has(w.id) && visible(main, w.id)), boxes, viewW, viewH)
@@ -122,12 +122,7 @@ export function placeMissing(viewW, viewH) {
       if (discovered) {
         const point = {x: p.x, y: p.y};
         seeds.main_windows[id] = point;
-        if (current === main) main.hidden[id] ??= false;
         current.windows[id] ??= point;
-        if (current !== main && current.hidden[id] === undefined) {
-          current.hidden[id] = true;
-          if (!gid) visibilityChanged = true;
-        }
         saveChanged = true;
       }
     }
@@ -154,7 +149,7 @@ export function placeMissing(viewW, viewH) {
     }
     if (w.colsKeep && entry(id).cols !== w.colsKeep) { entry(id).cols = w.colsKeep; saveChanged = true; }
   }
-  return {saveChanged, seeds, patch, visibilityChanged};
+  return {saveChanged, seeds, patch};
 }
 
 // Temporarily normalise each rigid block for the force solver.
@@ -480,7 +475,7 @@ export function subgroupByFolder(parent) {
 function newGroup(name, wins) {
   let id;
   do { id = 'g' + Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, '0')).join(''); }
-  while (app.arr.groups.some(g => g.id === id) || app.layouts.some(l => id in l.groups || id in l.hidden || id in l.links.groups));
+  while (app.arr.groups.some(g => g.id === id) || app.layouts.some(l => id in l.groups || l.include?.includes(id) || id in l.links.groups));
   wins.forEach(function (w) { leaveGroups(w.id); });
   const g = { id: id, name: cleanName(name) || 'group', members: wins.map(function (w) { return w.id; }) };
   app.arr.groups.push(g);
@@ -496,7 +491,6 @@ export function createGroup(name, w) {
 function seedGroup(g) {
   const bb = bounds(g.members.filter(entry).map(entry).map(p => ({...p, w: 0, h: 0})));
   const point = currentLayout().groups[g.id] = {x: bb.x0, y: bb.y0};
-  currentLayout().hidden[g.id] = false;
   return {groups: {[g.id]: point}};
 }
 
@@ -515,7 +509,6 @@ export function addToGroup(g, w) {
 
 export function removeFromGroup(w) {
   leaveGroups(w.id);
-  currentLayout().hidden[w.id] = false;
   ensureClear([w]);   // it may sit inside its former group's frame
   return detach([w.id]);
 }
@@ -528,7 +521,6 @@ export function ungroup(g) {
 function detach(ids) {
   const windows = {};
   for (const id of ids) {
-    currentLayout().hidden[id] = false;
     const p = entry(id);
     if (p) Object.assign(windows, setStandalone(id, p.x, p.y).windows);
   }

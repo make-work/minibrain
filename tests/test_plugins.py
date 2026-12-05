@@ -121,6 +121,54 @@ class PluginTests(unittest.TestCase):
             self.assertIn("1 -> top-bar Attention", routed.stdout)
             self.assertIn("warning:", routed.stdout)
 
+    def test_fyi_is_one_newest_first_list_without_age_cutoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox = root / 'collection.awaiting-acknowledgment'
+            inbox.mkdir()
+            for key, date in [('old', '2026-01-01'), ('new', '2026-11-30'), ('unknown', None)]:
+                (inbox / f'{key}.md').write_text(f'# {key}\n- state: awaiting-user\n' +
+                                                (f'- date: {date}\n' if date else ''))
+            registry = root / 'collections.json'
+            registry.write_text(json.dumps([{'id': 'notices', 'collection': str(inbox)}]))
+            result = subprocess.run([sys.executable, '-B', str(APP / 'agents_map.py'), '--demo', '--json',
+                                     '--collections', str(registry)], env={**os.environ, 'HOME': tmp},
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            block = json.loads(result.stdout)['collections'][0]
+            self.assertEqual([item['id'] for item in block['items']], ['new', 'old', 'unknown'])
+            self.assertTrue(all(item['tier'] == 'ack' and 'ack_old' not in item for item in block['items']))
+
+    def test_direct_send_capability_fallback_uses_no_live_cli(self):
+        script = '''
+import json, pathlib, subprocess, tempfile, uuid
+from unittest.mock import patch
+from sources import repoprompt as source
+with tempfile.TemporaryDirectory() as d:
+    cli = pathlib.Path(d) / 'fake-cli'
+    cli.touch()
+    unsupported = subprocess.CompletedProcess([], 2, b'', b'unknown command')
+    supported = subprocess.CompletedProcess([], 0, json.dumps({
+        'version': 1, 'status': 'error', 'reason': {'code': 'invalid_request'}
+    }).encode(), b'')
+    with patch.object(source.subprocess, 'run', return_value=unsupported) as run:
+        assert not source.supports_direct_send(str(cli))
+        assert not source.supports_direct_send(str(cli)) and run.call_count == 1
+    cli.write_text('new version')
+    with patch.object(source.subprocess, 'run', return_value=supported) as run:
+        assert source.supports_direct_send(str(cli)) and run.call_count == 1
+        assert run.call_args.kwargs['input'] == b'{}'
+    request = {'version': 1, 'op': 'resolve', 'target': {'session_id': str(uuid.uuid4())}}
+    with patch.object(source, 'find_direct_send_cli', return_value=None), patch.object(source.subprocess, 'run') as run:
+        response = source.direct_send(request)
+        assert response['reason']['code'] == 'app_unavailable'
+        assert not response['reason']['acceptance_unknown']
+        run.assert_not_called()
+'''
+        result = subprocess.run([sys.executable, '-B', '-c', script], cwd=APP,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_sample_roadmap_passes_both_checks(self):
         result = self.roadmap("check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

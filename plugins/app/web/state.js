@@ -8,7 +8,7 @@ export const app = {
   arr: emptyArrangement(),
   shared: emptyArrangement(),
   layouts: [],
-  settings: { current: "main", live: true, theme: null },
+  settings: { current: "main", live: true, theme: null, transition: 'none' },
   rev: 0,               // server revision of the arrangement
   undo: null,           // label of the step Undo would take back, or null
   redo: null,
@@ -17,9 +17,11 @@ export const app = {
     view: { k: 1, tx: 0, ty: 0, auto: true },   // auto: keep fitting on resize until the user pans or zooms
     links: true,        // global links toggle
     recent: true,       // also show recent agents without links
+    autofit: false,
     autopack: false,    // keep the map packed and fitted on changes
     wake: false,        // overseers' second line shows their auto-wake settings
     live: true,         // refresh on a timer
+    transition: 'none',
     obfuscate: false,
     counts: false,      // numbers after window, group and index names
     pin: null,          // {kind: 'agent'|'window', id} kept highlighted
@@ -49,7 +51,36 @@ export function membership(groups) {
   return new Map(groups.flatMap(g => g.members.map(id => [id, g.id])));
 }
 
-export function visible(layout, id, gid) { return !layout.hidden[gid || id]; }
+export function visible(layout, id, gid) {
+  return layout.id === 'main' || layout.include == null || layout.include.includes(gid || id);
+}
+
+export function topLevelIds() {
+  const members = membership(app.arr.groups);
+  return [...new Set([
+    ...app.arr.groups.map(g => g.id),
+    ...app.model.allWins.filter(w => !members.has(w.id) && (!w.closed || app.arr.windows[w.id])).map(w => w.id)
+  ])];
+}
+
+export function reconcileViewMembership(before, after, layout, primary) {
+  if (!Array.isArray(layout.include)) return;
+  const oldMembers = membership(before.groups), members = membership(after.groups);
+  const oldGroups = new Set(before.groups.map(g => g.id)), groups = new Set(after.groups.map(g => g.id));
+  const original = new Set(layout.include);
+  const included = new Set(layout.include.filter(id => !members.has(id) && (!oldGroups.has(id) || groups.has(id))));
+  for (const g of after.groups) {
+    if (oldGroups.has(g.id)) continue;
+    const contributors = g.members.filter(id => oldMembers.has(id) || Object.hasOwn(before.windows, id) ||
+      Object.hasOwn(layout.windows, id) || original.has(id));
+    if (primary || (contributors.length && contributors.every(id => original.has(oldMembers.get(id) || id)))) included.add(g.id);
+  }
+  for (const id of [...oldMembers.keys()].sort()) {
+    const gid = oldMembers.get(id);
+    if (!members.has(id) && (groups.has(gid) ? primary : original.has(gid))) included.add(id);
+  }
+  layout.include = [...included].slice(0, 5000);
+}
 
 export function effectivePosition(shared, layout, wid, members = membership(shared.groups)) {
   const gid = members.get(wid);

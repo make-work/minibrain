@@ -1,7 +1,8 @@
 """RepoPrompt CE source: reads the app's saved state and returns one graph document.
 
-Read-only: no app, MCP or network call. What leaves this module holds names, models
-and usage numbers, never transcripts or paths.
+Graph collection is read-only and does not call MCP or the network. Graph data
+contains no transcripts or host paths. Direct send invokes the bundled CLI only
+in response to an explicit user action.
 
 Files read (under ~/Library/Application Support/RepoPrompt CE):
   windowSessions.json                        open windows, one workspace each
@@ -18,11 +19,14 @@ are counted, not drawn.
 import glob
 import json
 import os
+import re
 import sqlite3
 import stat
 import subprocess
+import sys
 import time
 import urllib.parse
+import uuid
 
 from . import read_version_file
 
@@ -34,6 +38,184 @@ ACTIVE = {"running", "waitingForUser", "waitingForQuestion", "waitingForApproval
 WORKSPACE_COLORS = {"red", "orange", "yellow", "lime", "green", "teal", "aqua",
                     "blue", "indigo", "violet", "magenta", "pink", "brown", "grey"}
 APP_BINARY = "/RepoPrompt CE.app/Contents/MacOS/RepoPrompt"
+
+
+SEND_TARGET_KEYS = {
+    "window_id", "workspace_id", "tab_id", "session_id", "app_epoch",
+    "persistent_binding_generation", "binding_transition_generation",
+}
+
+
+_DIRECT_SEND_SUPPORT = {}
+
+
+def supports_direct_send(cli_path):
+    """Probe once per CLI file version whether it understands --agents-map-send."""
+    try:
+        st = os.stat(cli_path)
+    except (OSError, TypeError, ValueError):
+        return False
+    key = (os.path.realpath(cli_path), st.st_mtime_ns, st.st_size)
+    if key in _DIRECT_SEND_SUPPORT:
+        return _DIRECT_SEND_SUPPORT[key]
+    supported = False
+    try:
+        result = subprocess.run([cli_path, "--backend", "app", "--agents-map-send"], input=b"{}",
+                                capture_output=True, timeout=3, check=False)
+        lines = result.stdout.splitlines()
+        if result.returncode == 0 and len(lines) == 1:
+            response = json.loads(lines[0].decode("utf-8"))
+            if isinstance(response, dict):
+                reason = response.get("reason")
+                supported = (response.get("version") == 1 and response.get("status") == "error"
+                             and isinstance(reason, dict) and reason.get("code") == "invalid_request")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        supported = False
+    _DIRECT_SEND_SUPPORT[key] = supported
+    return supported
+
+
+def find_direct_send_cli():
+    def executable(path):
+        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    def usable(path):
+        return executable(path) and supports_direct_send(path)
+
+    override = os.environ.get("AGENTS_MAP_RPCE_CLI")
+    if usable(override):
+        return override
+    try:
+        commands = subprocess.run(["ps", "-eo", "command="], capture_output=True,
+                                  text=True, timeout=2, check=False).stdout
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        commands = ""
+    for command in commands.splitlines():
+        command = command.strip()
+        if command.endswith(APP_BINARY):
+            path = os.path.join(os.path.dirname(command), "repoprompt-mcp")
+            if usable(path):
+                return path
+    fallback = "/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp"
+    return fallback if usable(fallback) else None
+
+
+def _send_uuid(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _send_target(target):
+    return (isinstance(target, dict) and target.keys() == SEND_TARGET_KEYS
+            and type(target["window_id"]) is int
+            and all(isinstance(target[key], str) for key in SEND_TARGET_KEYS - {"window_id"})
+            and re.fullmatch(r"[0-9]+", target["binding_transition_generation"]) is not None)
+
+
+def encode_direct_send(payload):
+    if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1:
+        raise ValueError("invalid send version")
+    op = payload.get("op")
+    keys = {"version", "op"}
+    if op == "resolve":
+        target = payload.get("target")
+        if (not isinstance(target, dict) or target.keys() - {"session_id", "workspace_id", "tab_id"}
+                or not _send_uuid(target.get("session_id"))
+                or any(not isinstance(v, str) or not v.strip() for v in target.values())):
+            raise ValueError("invalid resolve target")
+        keys.add("target")
+    elif op == "submit":
+        text = payload.get("text")
+        if not _send_target(payload.get("target")) or not _send_uuid(payload.get("request_id")):
+            raise ValueError("invalid submit target or request ID")
+        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 8192:
+            raise ValueError("invalid send text")
+        keys.update(("request_id", "target", "text"))
+    elif op == "receipt":
+        if not all(_send_uuid(payload.get(key)) for key in ("request_id", "app_epoch")):
+            raise ValueError("invalid receipt IDs")
+        keys.update(("request_id", "app_epoch"))
+    else:
+        raise ValueError("invalid send operation")
+    if payload.keys() != keys:
+        raise ValueError("invalid send fields")
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(raw) > 16384:
+        raise ValueError("send payload too large")
+    return raw
+
+
+def direct_send_error(payload, unavailable=False):
+    op = payload["op"]
+    code = "app_unavailable" if unavailable or op == "resolve" else (
+        "outcome_unknown" if op == "submit" else "receipt_unavailable")
+    result = {"version": 1, "status": "error", "reason": {
+        "code": code, "acceptance_unknown": not unavailable and op != "resolve",
+    }}
+    if op != "resolve":
+        result.update(request_id=payload["request_id"], accepted=False, persisted=False,
+                      dispatched=False, transcript_item_id=None)
+    if op != "resolve" or not unavailable:
+        result["target"] = None
+    return result
+
+
+def direct_send(payload, *, cli_path=None, timeout=45):
+    raw = encode_direct_send(payload)
+    cli = cli_path or find_direct_send_cli()
+    if cli is None:
+        return direct_send_error(payload, unavailable=True)
+    try:
+        result = subprocess.run([cli, "--backend", "app", "--agents-map-send"], input=raw,
+                                capture_output=True, timeout=timeout, check=False)
+        lines = result.stdout.splitlines()
+        if result.returncode != 0 or len(lines) != 1:
+            raise ValueError("unexpected CLI output")
+        response = json.loads(lines[0].decode("utf-8"))
+        if not isinstance(response, dict):
+            raise ValueError("unexpected CLI response")
+        return response
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        print("RepoPrompt direct-send CLI did not return a response", file=sys.stderr)
+        return direct_send_error(payload)
+
+
+def sanitize_direct_send(payload, response):
+    """Project the CLI protocol onto the browser boundary, never forwarding free text."""
+    if not isinstance(response, dict):
+        return direct_send_error(payload)
+    status = response.get("status")
+    if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,40}", status):
+        return direct_send_error(payload)
+    result = {"version": 1, "status": status}
+    if "target" in response:
+        target = response["target"]
+        result["target"] = target if _send_target(target) and all(
+            re.fullmatch(r"[A-Za-z0-9_-]{1,256}", target[key])
+            for key in SEND_TARGET_KEYS - {"window_id"}
+        ) else None
+    if payload["op"] != "resolve":
+        result.update(request_id=payload["request_id"], **{
+            key: response.get(key) is True for key in ("accepted", "persisted", "dispatched")
+        })
+        item_id = response.get("transcript_item_id")
+        result["transcript_item_id"] = item_id if _send_uuid(item_id) else None
+        result.setdefault("target", None)
+        if type(response.get("accepted")) is not bool:
+            return direct_send_error(payload)
+    reason = response.get("reason")
+    if isinstance(reason, dict):
+        code = reason.get("code")
+        result["reason"] = {
+            "code": code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,40}", code) else "error",
+        }
+        if type(reason.get("acceptance_unknown")) is bool:
+            result["reason"]["acceptance_unknown"] = reason["acceptance_unknown"]
+    return result
 
 
 def read_json(path):

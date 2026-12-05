@@ -116,7 +116,7 @@ function aliases(items, label) {
 }
 
 export function layoutName(layout) {
-  return app.ui.obfuscate ? 'Layout ' + (app.layouts.indexOf(layout) + 1) : layout.name;
+  return app.ui.obfuscate ? 'View ' + (app.layouts.indexOf(layout) + 1) : layout.name;
 }
 
 export function subgroupName(sg) {

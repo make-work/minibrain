@@ -3,9 +3,9 @@
 import { app } from './state.js';
 import { $, el, store } from './util.js';
 import { applyView, fit, fitGroup, fitWindow, onViewportScopeChange } from './render.js';
-import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
+import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, renderIndex, renderView, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, renderIndex, renderView, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -40,7 +40,7 @@ function setBarOpen(open) {
   closePopover();
   store('local', barKey, open);
   renderBar(open);
-  if (app.model && app.ui.view.auto) fit(false, false);
+  if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
 }
 barToggle.addEventListener('click', () => setBarOpen(bar.classList.contains('collapsed')));
 barItems.addEventListener('focusin', function (e) {
@@ -59,6 +59,7 @@ document.addEventListener('pointerdown', function (e) { if (!e.target.closest('#
 renderView();
 $('opt-obfuscate').addEventListener('change', function () {
   app.ui.obfuscate = $('opt-obfuscate').checked;
+  closeComposer();
   store('local', obfuscationKey, app.ui.obfuscate);
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
@@ -72,7 +73,9 @@ $('opt-counts').addEventListener('change', ready(function () { setCounts($('opt-
 $('opt-wake').addEventListener('change', ready(function () { setWake($('opt-wake').checked); }));
 $('opt-recent').addEventListener('change', function () { setRecent($('opt-recent').checked); });
 $('opt-autopack').addEventListener('change', ready(function () { setAutopack($('opt-autopack').checked); }));
+$('opt-autofit').addEventListener('change', ready(function () { setAutofit($('opt-autofit').checked); }));
 $('opt-live').addEventListener('change', function () { setLive($('opt-live').checked); });
+$('opt-transition').addEventListener('change', function () { setTransition($('opt-transition').value); });
 window.setInterval(function () { if (app.ui.live && app.model && !document.hidden) refresh(); }, 5000);
 window.setInterval(function () { if (!app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
@@ -107,6 +110,7 @@ $('index-toggle').addEventListener('click', ready(function () {
   app.ui.indexCollapsed = !app.ui.indexCollapsed;
   store('local', 'agents-map.index.v2', app.ui.indexCollapsed);
   renderIndex();
+  if (app.ui.autofit) fit(false, false);
 }));
 function renderLegend() {
   $('legend').classList.toggle('collapsed', !app.ui.legendOpen);
@@ -118,15 +122,16 @@ $('legend-toggle').addEventListener('click', function () {
   app.ui.legendOpen = !app.ui.legendOpen;
   store('local', 'agents-map.legend.v1', app.ui.legendOpen);
   renderLegend();
-  if (app.model && app.ui.view.auto) fit(false, false);   // the map area changed height
+  if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);   // the map area changed height
 });
 $('btn-group-prefix').addEventListener('click', ready(groupByName));
 search.addEventListener('input', applyFilter);
 
 /* ---------- keyboard ---------- */
 document.addEventListener('keydown', function (e) {
-  const typing = e.target instanceof HTMLInputElement && e.target.type !== 'checkbox';   // a focused switch still lets keys through
+  const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement;
   if (e.key === 'Escape') {
+    if (closeComposer()) { e.preventDefault(); return; }
     hideTip();
     if (cancelDrag() || closeMenu()) return;
     if (closeRoadmapDrawer()) return;
@@ -169,7 +174,7 @@ document.addEventListener('keydown', function (e) {
 
 window.addEventListener('resize', function () {
   if (!app.model) return;
-  if (app.ui.view.auto) fit(false, false);
+  if (app.ui.autofit || app.ui.view.auto) fit(false, false);
   else applyView(false);
 });
 

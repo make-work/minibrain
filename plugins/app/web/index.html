@@ -14,7 +14,7 @@
 <body>
 <header id="bar" class="collapsed">
   <div id="bar-items">
-    <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>Layout ▾</button>
+    <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>View ▾</button>
     <button id="btn-active" type="button" aria-pressed="false" hidden></button>
     <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents">
     <span id="match" aria-live="polite"></span>
@@ -34,10 +34,6 @@
     <span id="sample-data" hidden>Sample data</span>
     <span id="status" hidden></span>
   </div>
-  <span id="bar-tiers" class="bar-tiers" hidden>
-    <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-    <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-  </span>
   <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
 </header>
 <div id="workspace">
@@ -59,23 +55,40 @@
     <div id="layer-fg"></div>
     <div id="landing" hidden></div>
   </div>
-  <nav id="index" class="card" aria-label="Groups and windows">
-    <div id="index-head"><b>Map</b><button id="btn-group-prefix" class="tool" type="button" hidden>Group by name</button><button id="index-toggle" type="button" aria-expanded="true" title="Collapse or expand this list">&#9666;</button></div>
-    <div id="index-body"></div>
-  </nav>
+  <div id="map-corner">
+    <nav id="index" class="card" aria-label="Groups and windows">
+      <div id="index-head">
+        <button id="index-toggle" type="button" aria-expanded="true"><span class="i-title">Map</span><span class="i-arrow" aria-hidden="true">&#9666;</span></button>
+        <button id="btn-group-prefix" class="tool" type="button" hidden>Group by name</button>
+      </div>
+      <div id="index-body"></div>
+    </nav>
+    <div id="bar-tiers" class="bar-tiers" hidden>
+      <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+    </div>
+  </div>
   <button id="focus-title" type="button" class="card" hidden></button>
   <div id="view">
-    <div id="view-panel" class="card" role="group" aria-label="View" hidden>
+    <div id="view-panel" class="card" role="group" aria-label="Display" hidden>
       <label><input type="checkbox" id="opt-links"> All links <kbd>L</kbd></label>
       <label><input type="checkbox" id="opt-counts"> Counts after names</label>
       <label><input type="checkbox" id="opt-wake"> Auto-wake settings <kbd>W</kbd></label>
       <label><input type="checkbox" id="opt-recent"> Agents without links (24 h)</label>
       <label><input type="checkbox" id="opt-autopack"> Auto-pack</label>
+      <label><input type="checkbox" id="opt-autofit"> Auto-fit</label>
+      <label class="view-select"><span>View transition</span>
+        <select id="opt-transition">
+          <option value="none">None</option>
+          <option value="fade">Fade</option>
+          <option value="glide">Glide</option>
+        </select>
+      </label>
       <label><input type="checkbox" id="opt-live"> Live (every 5 s)</label>
       <label><input type="checkbox" id="opt-obfuscate"> Obfuscate names</label>
       <label><input type="checkbox" id="opt-dark"> Dark theme</label>
     </div>
-    <button id="btn-view" class="pill" type="button" aria-expanded="false" aria-controls="view-panel">View</button>
+    <button id="btn-view" class="pill" type="button" aria-expanded="false" aria-controls="view-panel">Display</button>
   </div>
   <aside id="table-panel" class="card" hidden aria-label="Agents table">
     <div id="table-head"><b>Agents</b><span id="table-count"></span></div>

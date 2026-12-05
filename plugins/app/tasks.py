@@ -41,7 +41,6 @@ RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
 SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link", "now", "lead"})
 DEFAULT_LEAD_DAYS = 14
 SOON_WINDOW_DAYS = 7
-OLD_ACK_DAYS = 14
 STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
 ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
@@ -683,8 +682,7 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
         item.update(open=opened, overdue=overdue, attention=tier == "now", blocked=blocked,
                     due_epoch=_due_epoch(due), days_until_due=days, tier=tier, now_bucket=bucket,
                     now_kind=kind, lead=lead, enters_now=enters, stale=stale, waiting_on=waiting,
-                    record_date=record_day.isoformat() if record_day else "", record_age_days=age,
-                    ack_old=tier == "ack" and age is not None and age > OLD_ACK_DAYS)
+                    record_date=record_day.isoformat() if record_day else "", record_age_days=age)
 
 
 def has_graph_links(items, has_incoming=False):
@@ -809,7 +807,7 @@ def _item_sort_key(item):
         days = item["days_until_due"]
         return (0, item["now_bucket"], days if days is not None else float("inf"), rid)
     if tier == "ack":
-        return (1, item["ack_old"], date_rank, rid)
+        return (1, date_rank, rid)
     if tier == "later":
         if item["due"]:
             return (2, 0, item["enters_now"], rid)
@@ -874,7 +872,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
                 slot[it["tier"]] += 1
         out.append({
             **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead",
-                                        "days_until_due", "enters_now", "record_date", "stale", "ack_old", "waiting_on")},
+                                        "days_until_due", "enters_now", "record_date", "stale", "waiting_on")},
             "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
                        if all(SLUG.fullmatch(part) for part in ref.split("/"))],
             "summary": _clean_text(_redact_host_paths(it["summary"]), 2000),
@@ -991,7 +989,7 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
             "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
             **{field: it[field] for field in ("tier", "record_date", "days_until_due", "now_bucket", "enters_now",
-                                              "ack_old", "stale", "now_reason", "lead")},
+                                              "stale", "now_reason", "lead")},
             "behind": waiting[key],
             "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],
             "body": _redact_host_paths(it["body"]),

@@ -1,14 +1,14 @@
 // Everything around the map: the bar (stats, status, history, saves), the tooltip,
 // the filter, the table, the group index and the legend's notes.
 
-import { app, currentLayout, groupOf } from './state.js';
-import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store } from './util.js';
+import { app, currentLayout, groupOf, topLevelIds, visible } from './state.js';
+import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store, svg } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
-import { addSave, deleteSave, listSaves } from './server.js';
+import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitGroup, fitSubgroup, fitWindow, frames, viewportScope, workspaceLink } from './render.js';
 import { ackPayload, bellIcon, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
+import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
 const STALE_MINUTES = 15;
@@ -61,6 +61,282 @@ function tagAckControl(control, key, ctrl) {
 
 function ackItemKey(it) { return it.source + '/' + it.id; }
 
+const copiedRefs = new Map();
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Try the legacy clipboard path if the browser rejects the write.
+  }
+  const active = document.activeElement;
+  const field = el('textarea');
+  field.value = text;
+  field.readOnly = true;
+  field.style.cssText = 'position:fixed;top:0;left:0;opacity:0;pointer-events:none';
+  document.body.appendChild(field);
+  try {
+    field.select();
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    active?.focus({ preventScroll: true });
+  }
+}
+
+function setCopyState(btn, copied) {
+  const icon = svg('svg', {
+    width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25,
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  });
+  if (copied) {
+    icon.append(svg('path', { d: 'M2.5 6.5 5 9l4.5-5.5' }));
+  } else {
+    icon.append(
+      svg('rect', { x: 4.5, y: 4.5, width: 6, height: 6, rx: 1.2 }),
+      svg('path', { d: 'M2.5 7.5H2a1 1 0 0 1-1-1V2a1 1 0 0 1 1-1h4.5a1 1 0 0 1 1 1v.5' }),
+    );
+  }
+  btn.classList.toggle('copied', copied);
+  btn.setAttribute('aria-label', copied ? 'Copied' : 'Copy reference');
+  btn.replaceChildren(icon);
+}
+
+function updateCopyControls(key) {
+  for (const btn of document.querySelectorAll('#tip .copy-ref, #popover .copy-ref')) {
+    if (btn.dataset.ackKey === key || btn.dataset.tierControl === 'copy:' + key) {
+      setCopyState(btn, copiedRefs.has(key));
+    }
+  }
+}
+
+function appendCopyControl(controls, it) {
+  if (app.ui.obfuscate || !it.id) return;
+  const key = ackItemKey(it);
+  const btn = el('button', 'copy-ref');
+  btn.type = 'button';
+  setCopyState(btn, copiedRefs.has(key));
+  if (it.role === 'acknowledgment') tagAckControl(btn, key, 'copy');
+  else btn.dataset.tierControl = 'copy:' + key;
+  btn.addEventListener('click', async () => {
+    if (app.ui.obfuscate || !await copyText(String(it.id).trim() + ': ' + String(it.title || '').trim())) return;
+    clearTimeout(copiedRefs.get(key));
+    copiedRefs.set(key, setTimeout(() => {
+      copiedRefs.delete(key);
+      updateCopyControls(key);
+    }, 1200));
+    updateCopyControls(key);
+  });
+  controls.appendChild(btn);
+}
+
+const sendNotices = new Map([
+  ['Waiting for approval in RepoPrompt', ['protected_prompt', 'provider_review', 'needs_approval']],
+  ['Session changed', ['target_changed']],
+  ['Session not open in RepoPrompt', ['closed_or_missing', 'target_unavailable', 'target_not_resident',
+    'workspace_not_active', 'window_tools_disabled', 'ambiguous_target', 'epoch_mismatch']],
+  ['Session busy', ['busy', 'not_sendable', 'ledger_full']],
+  ['RepoPrompt unavailable', ['app_unavailable', 'connection_denied', 'unauthorized']],
+].flatMap(([notice, codes]) => codes.map(code => [code, notice])));
+const pendingSends = new Map();
+let composer = null;
+
+function sendEnabled(agent) {
+  return app.graph?.can_send && !app.ui.obfuscate && canEdit() && agent?.id && agent.ws;
+}
+
+export function closeComposer(restoreFocus = true) {
+  if (!composer) return false;
+  const {form, trigger, panel} = composer;
+  composer = null;
+  form.remove();
+  trigger.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) trigger.focus({preventScroll: true});
+  if (panel === tip && tipTarget && !tip.hidden) placeTip(tipTarget);
+  return true;
+}
+
+function requestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+  return hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+}
+
+function sendButton(agent, item, container) {
+  if (!sendEnabled(agent)) return null;
+  const trigger = el('button', item ? 'reply-ref' : 'message-agent', item ? '' : 'Message');
+  trigger.type = 'button';
+  trigger.setAttribute('aria-expanded', 'false');
+  if (item) {
+    trigger.setAttribute('aria-label', 'Reply');
+    const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
+    icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-linejoin': 'round'}));
+    trigger.appendChild(icon);
+  }
+  trigger.addEventListener('click', () => {
+    const open = composer?.trigger === trigger;
+    closeComposer(false);
+    if (!open && sendEnabled(agent)) openComposer(agent, item, container, trigger);
+  });
+  return trigger;
+}
+
+function openComposer(agent, item, container, trigger) {
+  const panel = trigger.closest('#tip, #popover');
+  const key = JSON.stringify([agent.ws, agent.id, item?.source, item?.id]);
+  const prefix = item ? `Re: ${item.role === 'acknowledgment' ? 'FYI' : 'task'} ${item.id} - ${item.title}\n\n` : '';
+  const lookup = {session_id: agent.id, workspace_id: agent.ws};
+  if (agent.tab) lookup.tab_id = agent.tab;
+  const state = pendingSends.get(key) || {draft: ''};
+  const form = el('form', 'send-composer');
+  const label = el('label', 'send-label', 'To ' + agent.name);
+  const input = el('textarea');
+  input.rows = 2;
+  input.value = state.draft;
+  label.appendChild(input);
+  const controls = el('div', 'item-controls send-actions');
+  const send = el('button', '', 'Send');
+  const check = el('button', '', 'Check status');
+  check.type = 'button';
+  const cancel = el('button', 'send-cancel', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => closeComposer());
+  const open = el('a', '', 'Open in ' + agent.name);
+  open.href = 'repoprompt-ce://agent/session?' + new URLSearchParams({workspace_id: agent.ws, session_id: agent.id});
+  const notice = el('span', 'send-notice');
+  notice.setAttribute('role', 'status');
+  controls.append(send, check, cancel, open, notice);
+  form.append(label, controls);
+  const current = {form, trigger, panel};
+  composer = current;
+  trigger.setAttribute('aria-expanded', 'true');
+  if (item) container.appendChild(form);
+  else (tip.querySelector('.t-sub') || tip.querySelector('.t-head')).after(form);
+
+  function render() {
+    const tooLong = new TextEncoder().encode(prefix + input.value).length > 8192;
+    const busy = !!state.busy;
+    input.readOnly = busy || !!state.request;
+    send.hidden = !!state.uncertain;
+    send.disabled = busy || !!state.request || tooLong || !input.value.trim();
+    check.hidden = !state.uncertain;
+    check.disabled = busy;
+    cancel.disabled = busy;
+    open.hidden = !state.failed && !state.uncertain;
+    notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
+    if (composer === current && panel === tip && tipTarget) placeTip(tipTarget);
+  }
+  state.render = render;
+
+  function fail(result) {
+    state.notice = sendNotices.get(result?.reason?.code) || sendNotices.get(result?.status) || 'Not sent';
+    state.failed = true;
+    state.target = null;
+  }
+
+  async function resolve() {
+    state.notice = 'Checking...';
+    state.failed = false;
+    state.render();
+    try {
+      const result = await resolveSend(lookup);
+      if (result?.target) { state.target = result.target; state.notice = ''; }
+      else fail(result);
+    } catch { fail({status: 'app_unavailable'}); }
+  }
+
+  async function accept(result) {
+    pendingSends.delete(key);
+    if (composer?.trigger === state.trigger) closeComposer();
+    if (item?.role === 'acknowledgment') await changeAcks(ackPayload([item]));
+    if (!app.ui.obfuscate) flash((result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name);
+    setTimeout(refresh, 400);
+  }
+  state.trigger = trigger;
+
+  input.addEventListener('input', () => { state.draft = input.value; render(); });
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (state.uncertain) return;
+    form.requestSubmit();
+  });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const text = prefix + input.value;
+    if (!sendEnabled(agent) || state.busy || state.request || !input.value.trim() ||
+        new TextEncoder().encode(text).length > 8192) return;
+    state.busy = true;
+    state.render();
+    if (!state.target) await (state.resolving || resolve());
+    if (composer !== current || !state.target || !sendEnabled(agent)) {
+      state.busy = false;
+      state.render();
+      return;
+    }
+    state.request = {id: requestId(), epoch: state.target.app_epoch};
+    state.draft = input.value;
+    pendingSends.set(key, state);
+    state.notice = 'Sending...';
+    state.render();
+    let result;
+    try { result = await submitSend(state.request.id, state.target, text); }
+    catch (error) {
+      // These HTTP errors are emitted before invoking the CLI.
+      if ([400, 403, 415].includes(error.status)) {
+        result = {accepted: false, reason: {code: error.data?.error === 'direct send unavailable'
+          ? 'app_unavailable' : 'refused'}};
+      }
+    }
+    state.busy = false;
+    if (result?.accepted === true) { await accept(result); return; }
+    if (!result || result.reason?.acceptance_unknown === true) {
+      state.uncertain = true;
+      state.notice = 'Delivery uncertain';
+    } else {
+      state.request = null;
+      if (composer?.trigger === state.trigger) pendingSends.delete(key);
+      fail(result);
+    }
+    state.render();
+  });
+  check.addEventListener('click', async () => {
+    if (state.busy || !state.uncertain || !sendEnabled(agent)) return;
+    state.busy = true;
+    state.notice = 'Checking...';
+    state.render();
+    let result;
+    try { result = await receiptSend(state.request.id, state.request.epoch); }
+    catch { /* A failed lookup does not settle delivery. */ }
+    state.busy = false;
+    if (result?.accepted === true) { await accept(result); return; }
+    if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
+      state.uncertain = false;
+      state.request = null;
+      pendingSends.delete(key);
+      fail(result);
+    } else if (result?.reason?.code === 'in_progress') {
+      state.notice = 'Still delivering...';
+    } else {
+      state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
+        ? 'Delivery uncertain; check RepoPrompt' : 'Delivery uncertain';
+    }
+    state.render();
+  });
+  if (!state.request) state.resolving = resolve().finally(() => { state.resolving = null; state.render(); });
+  render();
+  input.focus();
+}
+
 function names(list, pick, hiddenCount) {
   const shown = list.slice(0, 6).map(function (l) { return pick(l).name; }).join(', ');
   const more = list.length > 6 ? ', +' + (list.length - 6) + ' more' : '';
@@ -78,7 +354,7 @@ function appendAckControl(parent, items, bulkLabel = '') {
   parent.appendChild(button);
 }
 
-function itemControls(it) {
+function itemControls(it, container) {
   const controls = el('span', 'item-controls');
   function button(label, duration) {
     const b = el('button', '', label);
@@ -91,11 +367,14 @@ function itemControls(it) {
     });
     controls.appendChild(b);
   }
+  appendCopyControl(controls, it);
+  const agent = app.model.allById.get(it.agentId);
+  const reply = sendButton(agent, it, container);
+  if (reply) controls.appendChild(reply);
   if (it.role === 'acknowledgment') {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
-  const agent = app.model.allById.get(it.agentId);
   const href = agent && workspaceLink(agent.ws, agent.tab, agent.id);
   if (href) {
     const link = el('a', '', 'Open in ' + agent.name);
@@ -162,7 +441,7 @@ function renderAckRow(body, it, inTip) {
   const expandedAcks = inTip ? tipExpandedAcks : popExpandedAcks;
   const hasDetails = it.summary || it.recordSource || it.sourceUrl || it.next;
   const head = el('div', 'ack-head');
-  const controls = itemControls(it);
+  const controls = itemControls(it, body);
   let toggle, detail;
   function updateDetail() {
     const expanded = expandedAcks.has(key);
@@ -215,30 +494,18 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   head.classList.add('ack-heading');
   appendAckControl(head, items, 'Ack all');
   parent.appendChild(head);
-  function rows(target, acks) {
-    if (!acks.length) return;
-    const list = el('ul', 't-items');
-    for (const it of acks) {
-      const li = el('li', 't-item ack');
-      const mark = el('span', 't-kind');
-      mark.appendChild(bellIcon());
-      const body = el('div', 't-body');
-      renderAckRow(body, it, inTip);
-      li.append(mark, body);
-      list.appendChild(li);
-    }
-    target.appendChild(list);
+  if (!items.length) return;
+  const list = el('ul', 't-items');
+  for (const it of items) {
+    const li = el('li', 't-item ack');
+    const mark = el('span', 't-kind');
+    mark.appendChild(bellIcon());
+    const body = el('div', 't-body');
+    renderAckRow(body, it, inTip);
+    li.append(mark, body);
+    list.appendChild(li);
   }
-  rows(parent, items.filter(it => !it.ackOld));
-  const older = items.filter(it => it.ackOld);
-  if (older.length) {
-    const details = tierDetails('ack-older', 'Older unread', older.length);
-    const controls = el('div', 'tier-bulk');
-    appendAckControl(controls, older, 'Ack all older');
-    details.appendChild(controls);
-    rows(details, older);
-    parent.appendChild(details);
-  }
+  parent.appendChild(list);
 }
 
 function taskChips(it) {
@@ -277,7 +544,7 @@ function renderTaskList(parent, items, nested = false) {
     if (it.next || it.summary) main.appendChild(el('div', 'tier-detail', it.next || it.summary));
     main.appendChild(taskChips(it));
     row.appendChild(main);
-    const controls = itemControls(it);
+    const controls = itemControls(it, li);
     if (controls) row.appendChild(controls);
     li.appendChild(row);
     if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, true);
@@ -311,6 +578,8 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   const heading = el('div', 't-name', title);
   heading.id = 'tip-name';
   head.appendChild(heading);
+  const message = sendButton(agentObj, null, tip);
+  if (message) head.appendChild(message);
   if (laneHref) {
     const open = el('a', 't-open', 'Open ↗');
     open.href = laneHref;
@@ -501,6 +770,11 @@ let tipTarget = null, keptId = null;
 
 export function showTip(target) {
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
+  if (composer?.panel === tip) {
+    // Do not detach a focused textarea during live refresh.
+    if (sameTarget && app.graph?.can_send && !app.ui.obfuscate) { placeTip(target); return; }
+    closeComposer(false);
+  }
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) tipExpandedAcks.clear();
@@ -536,6 +810,7 @@ export function refreshTip() {
 }
 
 export function hideTip() {
+  if (composer?.panel === tip) closeComposer(false);
   tipExpandedAcks.clear();
   tip.hidden = true; tipTarget = null; keptId = null;
 }
@@ -690,6 +965,7 @@ export function toggleTable(show) {
   document.body.classList.toggle('table-open', !panel.hidden);
   store('session', 'agents-map.table.v2', !panel.hidden);
   if (!panel.hidden) { renderHead(); renderTable(); }
+  if (app.model && app.ui.autofit) fit(false, false);
 }
 
 /* ---------- bar: stats, status, history, snapshot age ---------- */
@@ -759,7 +1035,9 @@ export function renderView() {
   $('opt-wake').checked = app.ui.wake;
   $('opt-recent').checked = app.ui.recent;
   $('opt-autopack').checked = !!app.ui.autopack;
+  $('opt-autofit').checked = !!app.ui.autofit;
   $('opt-live').checked = app.ui.live;
+  $('opt-transition').value = app.ui.transition || 'none';
   $('opt-dark').checked = document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
@@ -795,7 +1073,7 @@ export function renderPanels() {
   redo.disabled = !app.redo || !!pending;
   redo.title = app.redo && !pending ? 'Redo: ' + (app.ui.obfuscate ? 'change' : app.redo) + '  (Right arrow)' : 'Nothing to redo';
   const layoutButton = $('btn-layouts');
-  layoutButton.textContent = 'Layout: ' + layoutName(currentLayout()) + ' ▾';
+  layoutButton.textContent = 'View: ' + layoutName(currentLayout()) + ' ▾';
   layoutButton.disabled = !!pending;
   renderView();
   renderStatus();
@@ -845,13 +1123,14 @@ function indexItem(cls, name, count, target, onClick, needs = false) {
 export function renderIndex() {
   const m = app.model, body = $('index-body'), index = $('index');
   index.classList.toggle('collapsed', app.ui.indexCollapsed);
-  $('index-toggle').textContent = app.ui.indexCollapsed ? '▸' : '◂';
+  $('index-toggle').querySelector('.i-arrow').textContent = app.ui.indexCollapsed ? '▸' : '◂';
   $('index-toggle').setAttribute('aria-expanded', String(!app.ui.indexCollapsed));
   body.textContent = '';
   body.appendChild(indexItem('all', 'Whole map', m.wins.length, null, function () { fit(true); }));
-  const {hidden} = currentLayout();
+  const layout = currentLayout();
+  const shown = (kind, id) => visible(layout, id, kind === 'group' ? id : null);
   function box(kind, id, name, count, wins, fitBox) {
-    const off = !!hidden[id], closed = !wins.length;
+    const off = !shown(kind, id), closed = !wins.length;
     const target = off || closed ? null : {kind, id};
     const row = indexItem(kind + (off ? ' i-hidden' : closed ? ' gone' : ''), name, count, target,
       () => off ? setBoxHidden(kind, id, false) : !closed && fitBox(),
@@ -864,8 +1143,8 @@ export function renderIndex() {
   if (groups.length) body.appendChild(el('div', 'i-head', 'Groups'));
   for (const g of groups) {
     const wins = g.members.map(id => m.allWinById.get(id)).filter(Boolean);
-    box('group', g.id, groupName(g), wins.length || (hidden[g.id] ? null : 'closed'), wins, () => fitGroup(g, true));
-    if (hidden[g.id]) continue;
+    box('group', g.id, groupName(g), wins.length || (shown('group', g.id) ? 'closed' : null), wins, () => fitGroup(g, true));
+    if (!shown('group', g.id)) continue;
     for (const sg of g.subgroups || []) {
       const count = openMembers(sg).filter(w => !w.closed && app.arr.windows[w.id]).length;
       if (!count) continue;
@@ -878,7 +1157,7 @@ export function renderIndex() {
   const loose = m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
   for (const w of loose) box('window', w.id, w.title, w.agents.length, [w], () => fitWindow(w, true));
-  $('btn-group-prefix').hidden = loose.filter(w => !hidden[w.id]).length < 2;
+  $('btn-group-prefix').hidden = loose.filter(w => shown('window', w.id)).length < 2;
 }
 
 export function groupByName() {
@@ -913,14 +1192,15 @@ export function renderBarTiers() {
     }
   }
   // Use original lane names for matching only; rendered items still use masked text.
+  const scoped = focusedGroupId || currentLayout().id !== 'main';
   const matching = new Map();
-  if (focusedGroupId && app.ui.obfuscate) {
+  if (scoped && app.ui.obfuscate) {
     for (const collection of app.graph?.collections || []) {
       matching.set(collection.id, new Set((collection.items || [])
         .filter(it => names.has((it.lane || '').toLowerCase())).map(it => it.id)));
     }
   }
-  const inScope = it => it.agentId ? agentIds.has(it.agentId) : !focusedGroupId ||
+  const inScope = it => it.agentId ? agentIds.has(it.agentId) : !scoped ||
     (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase()));
   scopeAck = m.attention.allAck.filter(inScope);
   scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
@@ -940,6 +1220,7 @@ export function renderBarTiers() {
 
 
 export function closePopover(restoreFocus = false) {
+  if (composer?.panel === popover) closeComposer(false);
   const kind = popover.dataset.kind;
   popExpandedAcks.clear();
   popoverTurn++;
@@ -954,19 +1235,23 @@ export function closePopover(restoreFocus = false) {
   if (restoreFocus && tierButtons[kind]) tierFocusTarget(kind).focus({ preventScroll: true });
 }
 
-function placePopover(anchor, alignRight) {
+function placePopover(anchor) {
   const rect = anchor.getBoundingClientRect(), width = popover.offsetWidth;
-  popover.style.left = clamp(alignRight ? rect.right - width : rect.left, 8, window.innerWidth - width - 8) + 'px';
+  popover.style.left = clamp(rect.left, 8, window.innerWidth - width - 8) + 'px';
   popover.style.top = (rect.bottom + 6) + 'px';
 }
 
 function openPopover(anchor) {
   closePopover();
   popover.hidden = false;
-  placePopover(anchor, anchor.parentElement.id === 'bar-tiers');
+  placePopover(anchor);
 }
 
 function fillTierPopover() {
+  if (composer?.panel === popover) {
+    if (app.graph?.can_send && !app.ui.obfuscate) return;
+    closeComposer(false);
+  }
   const kind = popover.dataset.kind, fyi = kind === 'fyi';
   if (!(fyi ? scopeAck : scopeNow).length) {
     closePopover(true);
@@ -979,7 +1264,7 @@ function fillTierPopover() {
     popover.appendChild(tierHeading('Now', scopeNow.length, 'tier-now'));
     renderTaskList(popover, scopeNow);
   }
-  placePopover(tierButtons[kind], true);
+  placePopover(tierButtons[kind]);
   restoreTierView(popover, saved);
   popover.scrollTop = scrollTop;
 }
@@ -990,6 +1275,7 @@ export function openTierPopover(kind, anchor) {
   hideTip();
   // Switching tiers keeps the dialog open, but starts the new tier at its heading.
   if (tierButtons[popover.dataset.kind]) {
+    if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();
@@ -1012,7 +1298,7 @@ export function openLayouts() {
   popover.setAttribute('role', 'dialog');
   popover.setAttribute('aria-labelledby', 'layouts-title');
   anchor.setAttribute('aria-expanded', 'true');
-  const title = el('div', 'p-title', 'Layouts');
+  const title = el('div', 'p-title', 'Views');
   title.id = 'layouts-title';
   popover.appendChild(title);
 
@@ -1035,7 +1321,7 @@ export function openLayouts() {
     input.value = value;
     input.maxLength = 80;
     input.required = true;
-    input.setAttribute('aria-label', 'Layout name');
+    input.setAttribute('aria-label', 'View name');
     submit.type = 'submit';
     form.append(input, submit);
     form.addEventListener('submit', e => {
@@ -1061,7 +1347,7 @@ export function openLayouts() {
     }
     row.appendChild(select);
     if (index < 9) row.appendChild(el('span', 'p-key', '⌘' + (index + 1)));
-    if (layout.id === current.id) {
+    if (layout.id === current.id && layout.id !== 'main') {
       row.appendChild(button('Rename', () => nameForm('rename', app.ui.obfuscate ? '' : layout.name, {layout_id: layout.id})));
       const del = button('Delete', () => {
         if (del.textContent === 'Delete') {
@@ -1069,13 +1355,18 @@ export function openLayouts() {
           del.classList.add('confirm');
         } else run('delete', {layout_id: layout.id});
       });
-      del.disabled = layout.id === 'main';
       row.appendChild(del);
     }
     popover.appendChild(row);
   }
   const tools = el('div', 'p-row');
-  tools.appendChild(button('New', () => nameForm('create', '', {source_id: current.id})));
+  tools.appendChild(button('New', () => {
+    const {winIds} = viewportScope();
+    const captured = [...new Set([...winIds].map(id => groupOf(id)?.id || id))];
+    if (!captured.length) captured.push(...topLevelIds().filter(id => visible(current, id)));
+    const group = captured.length === 1 && !app.ui.obfuscate && app.arr.groups.find(g => g.id === captured[0]);
+    nameForm('create', group ? group.name : '', {source_id: current.id, include: captured});
+  }));
   popover.appendChild(tools);
   selected?.focus();
 }

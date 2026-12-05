@@ -76,7 +76,7 @@ export function setDrawerPreset(pct) {
     controller.setAsideCollapsed(pct <= 25, true);
     requestAnimationFrame(() => controller && controller.fit());
   }
-  if (app.model && app.ui.view.auto) requestAnimationFrame(() => fit(false, false));
+  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
 }
 
 export function collapseRoadmapDrawer() {
@@ -86,7 +86,7 @@ export function collapseRoadmapDrawer() {
   if (resizer) resizer.hidden = true;
   updateTabLabel();
   if (tabBtn) tabBtn.hidden = false;
-  if (app.model && app.ui.view.auto) requestAnimationFrame(() => fit(false, false));
+  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
   return true;
 }
 
@@ -100,7 +100,7 @@ export function expandRoadmapDrawer() {
   controller.refresh(app.model?.roadmaps || []);
   requestAnimationFrame(() => {
     if (controller) controller.fit();
-    if (app.model && app.ui.view.auto) fit(false, false);
+    if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
   });
   return true;
 }
@@ -159,7 +159,7 @@ export async function openRoadmapDrawer(roadmapId, lane = null, nodeId = null) {
     controller.load(targetId, lane, nodeId, roadmaps);
     if (wasHidden) requestAnimationFrame(() => controller && controller.fit());
   }
-  if (wasHidden && app.model && app.ui.view.auto) requestAnimationFrame(() => fit(false, false));
+  if (wasHidden && app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
 }
 
 export function closeRoadmapDrawer() {
@@ -169,7 +169,7 @@ export function closeRoadmapDrawer() {
   if (resizer) resizer.hidden = true;
   if (tabBtn) tabBtn.hidden = true;
   if (controller) { controller.destroy(); controller = null; }
-  if (app.model && app.ui.view.auto) requestAnimationFrame(() => fit(false, false));
+  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
   return true;
 }
 
@@ -227,7 +227,7 @@ if (resizer) {
     if (!dragging) return;
     dragging = null;
     resizer.classList.remove('dragging');
-    if (app.model && app.ui.view.auto) fit(false, false);
+    if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
   };
   resizer.addEventListener('pointerup', end);
   resizer.addEventListener('pointercancel', end);

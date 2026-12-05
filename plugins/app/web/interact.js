@@ -8,14 +8,14 @@ import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
-import { applyView, fitGroup, fitSubgroup, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
-import { canEdit, changed, doPack, flash, layoutChanged, persistViewport, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin } from './actions.js';
+import { applyView, cancelViewTransition, fitGroup, fitSubgroup, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
+import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin } from './actions.js';
 import { closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
-const CHROME = '#table-panel, #index, #view, #focus-title';
+const CHROME = '#table-panel, #index, #bar-tiers, #view, #focus-title';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -89,7 +89,10 @@ function endDrag(d, apply) {
   } else sync();
   if (apply && d.moved && !cells) flash('No free spot there');
   setDragging(false);
-  if (cells && (dx || dy) && app.ui.autopack) doPack(true);
+  if (cells && (dx || dy)) {
+    if (app.ui.autopack) doPack(true);
+    refitChangedMap();
+  }
 }
 
 stage.addEventListener('pointerdown', function (e) {
@@ -106,6 +109,7 @@ stage.addEventListener('pointerdown', function (e) {
   } else if (winEl && app.model.winById.get(winEl.dataset.id)) {
     drag = { kind: 'win', wins: [app.model.winById.get(winEl.dataset.id)] };
   } else drag = { kind: 'pan', wins: [], view: {...view} };
+  cancelViewTransition();
   drag.sx = e.clientX; drag.sy = e.clientY; drag.moved = false;
   drag.start = drag.wins.map(function (w) { return [w.px, w.py]; });
   drag.links = linksOf(drag.wins);
@@ -166,6 +170,7 @@ stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 stage.addEventListener('wheel', function (e) {
   if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
   e.preventDefault();
+  cancelViewTransition();
   closeMenu();
   const box = stage.getBoundingClientRect();
   zoomAt(e.clientX - box.left, e.clientY - box.top, Math.exp(-e.deltaY * (e.ctrlKey ? 0.011 : 0.0017)));
@@ -542,7 +547,10 @@ function windowMenu(w) {
     }
     mSep();
   }
-  if (!g) mItem('Hide window', () => setBoxHidden('window', id, true));
+  if (!g) {
+    mItem('Hide window', () => setBoxHidden('window', id, true));
+    mItem('New view', () => createBoxView(w.sourceName, id));
+  }
   if (w.closed) mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
   pinItem({ kind: 'window', id: id });
 }
@@ -581,6 +589,7 @@ function groupMenu(g) {
     changed('Cleared subgroups of ' + groupName(cur));
   });
   mItem('Hide group', () => setBoxHidden('group', id, true));
+  mItem('New view', () => createBoxView(g.name, id));
   mItem('Zoom to group', function () { const cur = groupById(id); if (cur) fitGroup(cur, true); });
   mItem('Ungroup', function () {
     const cur = groupById(id);

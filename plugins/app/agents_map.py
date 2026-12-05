@@ -22,10 +22,12 @@ Usage:
 import argparse
 import datetime
 import glob
+import hmac
 import json
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import signal
 import stat
@@ -51,7 +53,7 @@ LOGIN_ITEM_LABEL = "io.github.crstdr.minibrain"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 DEFAULT_PORT = 47613  # fixed, so the page keeps one origin (browser settings stick to it)
-SERVER_VERSION = "5"
+SERVER_VERSION = "7"
 GRID = [60, 31]  # cell size in page pixels; an arrangement stores positions in cells
 HISTORY_LIMIT = 50
 MAX_BODY = 1 << 20
@@ -211,9 +213,11 @@ def write_json(path, data):
 
 LAYOUT_ID_RE = re.compile(r"main|l[0-9a-f]{12}")
 CELL_LIMIT = 1_000_000
-SWITCH_DEFAULTS = {"links": True, "counts": False, "wake": False, "recent": True, "autopack": False}
+SWITCH_DEFAULTS = {"links": True, "counts": False, "wake": False, "recent": True, "autopack": False, "autofit": False}
 REQUIRED_SWITCHES = ("links", "counts", "wake", "recent")
-SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None}
+TRANSITION_CHOICES = ("none", "fade", "glide")
+SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None, "transition": "none"}
+REQUIRED_SETTINGS = ("current", "live", "theme")
 LINK_KINDS = {"agents": ID_RE, "windows": ID_RE, "groups": GROUP_ID_RE}
 
 
@@ -355,10 +359,30 @@ def _viewport(raw):
     return dict(raw)
 
 
+INCLUDE_LIMIT = 5000
+
+
+def _include(raw):
+    if not isinstance(raw, list) or len(raw) > INCLUDE_LIMIT:
+        raise Invalid("include")
+    if any(not isinstance(key, str) or not (ID_RE.fullmatch(key) or GROUP_ID_RE.fullmatch(key)) for key in raw):
+        raise Invalid("include")
+    return list(dict.fromkeys(raw))
+
+
+def _top_level(save, windows):
+    save = save or {"windows": {}, "groups": []}
+    members = _membership(save)
+    return list(dict.fromkeys([g["id"] for g in save["groups"]] +
+                              [wid for wid in (*save["windows"], *windows) if wid not in members]))
+
+
 def _layout_patch(raw, stored=False):
     keys = ("groups", "windows", "hidden", "viewport", "switches", "links")
-    _fields(raw, keys, "patch", keys if stored else ())
+    _fields(raw, (*keys, "include"), "patch", keys if stored else ())
     out = {}
+    if "include" in raw:
+        out["include"] = None if stored and raw["include"] is None else _include(raw["include"])
     for kind in ("groups", "windows"):
         if kind in raw:
             out[kind] = _positions(raw[kind], LINK_KINDS[kind], kind)
@@ -391,16 +415,18 @@ def _layout_patch(raw, stored=False):
 
 
 def _settings_patch(raw):
-    _fields(raw, ("live", "theme"), "settings")
+    _fields(raw, ("live", "theme", "transition"), "settings")
     if "live" in raw:
         _bool(raw["live"], "live")
     if "theme" in raw:
         _choice(raw["theme"], (None, "light", "dark"), "theme")
+    if "transition" in raw:
+        _choice(raw["transition"], TRANSITION_CHOICES, "transition")
     return dict(raw)
 
 
 def _main_layout():
-    return {"id": "main", "name": "Main", "groups": {}, "windows": {}, "hidden": {},
+    return {"id": "main", "name": "Everything", "groups": {}, "windows": {}, "hidden": {}, "include": None,
             "viewport": None, "switches": dict(SWITCH_DEFAULTS), "links": {kind: {} for kind in LINK_KINDS}}
 
 
@@ -500,14 +526,28 @@ def _load_v2(raw):
         if lid in ids or (not layouts and lid != "main"):
             raise Invalid("layouts.id")
         ids.add(lid)
-        patch = _layout_patch({key: val for key, val in record.items() if key not in ("id", "name")}, stored=True)
-        layouts.append(dict(patch, id=lid, name=_text(record.get("name"), 80, "name")))
-    prefs = _fields(raw.get("settings"), SETTINGS_DEFAULTS, "settings", SETTINGS_DEFAULTS)
+        fields = {key: val for key, val in record.items() if key not in ("id", "name")}
+        if lid == "main":
+            fields.pop("include", None)
+        patch = _layout_patch(fields, stored=True)
+        if lid == "main":
+            name, include = "Everything", None
+        else:
+            name = _text(record.get("name"), 80, "name")
+            if "include" in patch:
+                include = _include(patch["include"])
+            else:
+                save = history[cursor]["save"] if cursor >= 0 else None
+                include = [key for key in _top_level(save, patch["windows"])
+                           if patch["hidden"].get(key) is not True][:INCLUDE_LIMIT]
+        layouts.append(dict(patch, id=lid, name=name, include=include, hidden={}))
+    prefs = _fields(raw.get("settings"), SETTINGS_DEFAULTS, "settings", REQUIRED_SETTINGS)
     current = _id(prefs["current"], LAYOUT_ID_RE, "settings.current")
     if current not in ids:
         raise Invalid("settings.current")
+    patch = _settings_patch({key: value for key, value in prefs.items() if key != "current"})
     return {"version": 2, "rev": rev, "cursor": cursor, "entries": history, "layouts": layouts,
-            "settings": dict(_settings_patch({key: prefs[key] for key in ("live", "theme")}), current=current)}
+            "settings": dict(SETTINGS_DEFAULTS, **patch, current=current)}
 
 
 def _membership(save):
@@ -537,6 +577,8 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
     main = layouts[0]
     initiating = next(layout for layout in layouts if layout["id"] == initiating_id)
     group_seeds, window_seeds, discovery = (seeds.get(key, {}) for key in ("groups", "windows", "main_windows"))
+    remaining_groups = {g["id"] for g in after["groups"]}
+    removed_groups = old_groups.keys() - remaining_groups
     changed_groups = {g["id"] for g in after["groups"] if old_groups.get(g["id"]) != g["members"]}
     standalone = after["windows"].keys() - new_members.keys()
     known = after["windows"].keys() | new_members.keys()
@@ -551,7 +593,14 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
         primary = layout is initiating
         # Read former geometry and visibility before making any changes in this layout.
         positions = {wid: _effective(before, old_members, layout, wid) for wid in known | detached}
-        hidden = dict(layout["hidden"])
+        layout["hidden"] = {}
+        if layout is main:
+            layout["include"] = None
+        include = layout.get("include")
+        included = (dict.fromkeys(key for key in include if key not in new_members and key not in removed_groups)
+                    if isinstance(include, list) else None)
+        original = set(include or ())
+        active_edit = primary and mode == "edit"
         for group in after["groups"]:
             gid, members = group["id"], group["members"]
             if primary and gid in group_seeds:
@@ -563,31 +612,30 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
                                and "dx" in after["windows"].get(wid, {})), None)
                 layout["groups"][gid] = _derived_slot(
                     anchor if anchor is not None else initiating["groups"].get(gid, {"x": 0, "y": 0}))
-            if mode == "edit" and gid not in old_groups and primary:
-                layout["hidden"][gid] = False
-            else:
+            if included is not None and gid not in old_groups:
                 contributors = [old_members.get(wid, wid) for wid in members
                                 if wid in old_members or wid in before["windows"]
-                                or positions[wid] is not None or wid in hidden]
-                layout["hidden"].setdefault(gid, bool(contributors) and all(hidden.get(key, False) for key in contributors))
+                                or positions[wid] is not None or wid in original]
+                if active_edit or (contributors and all(key in original for key in contributors)):
+                    included[gid] = None
 
-        for wid in detached:
+        for wid in sorted(detached):
+            gid = old_members[wid]
+            if included is not None and ((gid not in remaining_groups and gid in original)
+                                         or (gid in remaining_groups and active_edit)):
+                included[wid] = None
             if history_step and wid not in known and wid not in layout["windows"]:
                 continue
             if mode == "edit":
                 if positions[wid] is not None:
                     layout["windows"][wid] = _derived_slot(positions[wid])
-                layout["hidden"][wid] = not primary
             else:
                 if positions[wid] is not None:
                     layout["windows"].setdefault(wid, _derived_slot(positions[wid]))
-                layout["hidden"].setdefault(wid, hidden.get(old_members[wid], layout is not main))
-        if mode == "restore":
-            for wid in standalone - detached:
-                layout["hidden"].setdefault(wid, layout is not main)
+        if included is not None:
+            layout["include"] = list(included)[:INCLUDE_LIMIT]
         for wid, point in discovery.items():
             layout["windows"].setdefault(wid, point)
-            layout["hidden"].setdefault(wid, layout is not main)
         if primary:
             layout["windows"].update(window_seeds)
 
@@ -703,14 +751,16 @@ class Store:
         elif op == "layout":
             _fields(data, ("op", "layout_id", "patch", "base_rev"), "layout request")
             patch = _layout_patch(data.get("patch"))
-            if patch.keys() & {"groups", "windows", "hidden"}:
+            if patch.keys() & {"groups", "windows", "hidden", "include"}:
                 base_rev = _revision(data.get("base_rev"))
         elif op == "settings":
             _fields(data, ("op", "patch"), "settings request")
             patch = _settings_patch(data.get("patch"))
         elif op in ("create", "rename"):
-            _fields(data, ("op", "source_id" if op == "create" else "layout_id", "name"), op)
+            keys = ("op", "source_id", "name", "include") if op == "create" else ("op", "layout_id", "name")
+            _fields(data, keys, op)
             name = _text(data.get("name"), 80, "name")
+            include = _include(data["include"]) if "include" in data else None
         elif op in ("delete", "select"):
             _fields(data, ("op", "layout_id"), op)
         else:
@@ -731,6 +781,11 @@ class Store:
                     return ack
                 raise Conflict()
 
+            if lid == "main" and op in ("rename", "delete"):
+                raise Invalid("Everything cannot be renamed or deleted")
+            if op == "layout" and (patch.get("hidden") or (lid == "main" and "include" in patch)):
+                raise Invalid("View membership must use include on a custom View")
+
             layout_delta = None
             if op == "save":
                 reconcile(self._save(doc), save, layouts, lid, mode, seeds)
@@ -745,9 +800,12 @@ class Store:
             elif op == "forget":
                 save = deepcopy(self._save(doc)) or clean_save({"grid": GRID})
                 save["windows"].pop(wid, None)
+                emptied = set()
                 for group in save["groups"]:
                     if wid in group["members"]:
                         group["members"].remove(wid)
+                        if not group["members"]:
+                            emptied.add(group["id"])
                         if "subgroups" in group:
                             subgroups = group.pop("subgroups")
                             for sg in subgroups:
@@ -757,7 +815,8 @@ class Store:
                                 group["subgroups"] = [sg for sg in subgroups if sg["members"]]
                 for item in layouts:
                     item["windows"].pop(wid, None)
-                    item["hidden"].pop(wid, None)
+                    if item["include"] is not None:
+                        item["include"] = [key for key in item["include"] if key != wid and key not in emptied]
                     item["links"]["windows"].pop(wid, None)
 
             if op in ("save", "forget"):
@@ -773,7 +832,9 @@ class Store:
                     cursor = len(entries) - 1
                 doc.update(entries=entries, cursor=cursor, rev=doc["rev"] + 1)
             elif op == "layout":
-                for key in ("groups", "windows", "hidden", "switches"):
+                if "include" in patch:
+                    layout["include"] = patch["include"]
+                for key in ("groups", "windows", "switches"):
                     if key in patch:
                         layout[key].update(patch[key])
                 if "viewport" in patch:
@@ -793,13 +854,15 @@ class Store:
                 new_id = "l" + os.urandom(6).hex()
                 while new_id in ids:
                     new_id = "l" + os.urandom(6).hex()
-                layouts.append(dict(deepcopy(layout), id=new_id, name=name))
+                if include is None:
+                    include = layout["include"]
+                    if include is None:
+                        include = _top_level(self._save(doc), layout["windows"])[:INCLUDE_LIMIT]
+                layouts.append(dict(deepcopy(layout), id=new_id, name=name, include=list(include), hidden={}, viewport=None))
                 settings["current"] = ack["id"] = new_id
             elif op == "rename":
                 layout["name"] = name
             elif op == "delete":
-                if lid == "main":
-                    raise Invalid("Main cannot be deleted")
                 layouts.remove(layout)
                 if settings["current"] == lid:
                     settings["current"] = "main"
@@ -1245,16 +1308,27 @@ class MapServer(ThreadingHTTPServer):
     # request in about 25 loads, which left the page blank.
     request_queue_size = 128
 
-    def __init__(self, port, collect, store, web_dir=WEB_DIR, collections_file=None, *, demo_mode=False):
+    def __init__(self, port, collect, store, web_dir=WEB_DIR, collections_file=None, *,
+                 demo_mode=False, direct_send=None):
         self.collect = collect
         self.store = store
-        self.acks = AckStore(store.dir, demo_mode or collect is demo.collect)
+        self.send_token = secrets.token_hex(24)
+        self.custom_send = direct_send is not None
+        self.demo_mode = demo_mode or collect is demo.collect
+        self.direct_send = None if self.demo_mode else (
+            direct_send if self.custom_send else repoprompt.direct_send)
+        self.acks = AckStore(store.dir, self.demo_mode)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         # the only files ever served: names found in the page folder at start
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
         if "index.html" not in self.static:
             raise SystemExit("page files not found in " + web_dir)
         super().__init__(("127.0.0.1", port), Handler)  # loopback only
+
+
+    def can_send(self):
+        return self.direct_send is not None and (
+            self.custom_send or repoprompt.find_direct_send_cli() is not None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1301,7 +1375,7 @@ class Handler(BaseHTTPRequestHandler):
                 return 415
         return 0
 
-    def body(self):
+    def body(self, *, strict=False):
         try:
             length = int(self.headers.get("Content-Length") or "")
         except ValueError:
@@ -1310,9 +1384,16 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("length")
         if length > MAX_BODY:
             raise OverflowError()
+        def unique_fields(pairs):
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate fields")
+            return result
+
         try:
-            data = json.loads(self.rfile.read(length).decode("utf-8"))
-        except ValueError:
+            data = json.loads(self.rfile.read(length).decode("utf-8"),
+                              object_pairs_hook=unique_fields if strict else None)
+        except (ValueError, RecursionError):
             raise Invalid("json")
         if not isinstance(data, dict):
             raise Invalid("body")
@@ -1327,9 +1408,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(status, {"error": "refused"})
         store = self.server.store
         try:
+            send_ops = {"/api/send/resolve": "resolve", "/api/send": "submit", "/api/send/receipt": "receipt"}
+            if method == "POST" and path in send_ops:
+                return self.send_message(send_ops[path])
             data = None if method == "GET" else self.body()  # always read: the connection is reused
             if method == "GET" and path == "/":
-                return self.static_file("index.html")
+                return self.static_file("index.html", inject_send_token=True)
             if method == "GET" and (path in ("/roadmap", "/roadmap/") or path.startswith("/roadmap/")):
                 return self.static_file("roadmap.html")
             if method == "GET" and path.startswith("/static/"):
@@ -1380,12 +1464,39 @@ class Handler(BaseHTTPRequestHandler):
             print("disk error: %r" % error, file=sys.stderr)
             return self.reply_json(500, {"error": "could not read or write the layout files"})
 
-    def static_file(self, name):
+    def send_message(self, op):
+        tokens = self.headers.get_all("X-Agents-Map-Token", [])
+        if (self.headers.get_all("Origin") != ["http://" + self.headers["Host"]]
+                or len(tokens) != 1
+                or not hmac.compare_digest(tokens[0].encode("latin-1"), self.server.send_token.encode("ascii"))):
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode or not self.server.can_send():
+            return self.reply_json(400, {"error": "direct send unavailable"})
+        data = self.body(strict=True)
+        if data.keys() & {"version", "op"}:
+            raise Invalid("send fields")
+        payload = {**data, "version": 1, "op": op}
+        try:
+            repoprompt.encode_direct_send(payload)
+        except ValueError:
+            raise Invalid("send payload") from None
+        try:
+            response = self.server.direct_send(payload)
+        except Exception:
+            print("RepoPrompt direct send failed", file=sys.stderr)
+            response = repoprompt.direct_send_error(payload)
+        return self.reply_json(200, repoprompt.sanitize_direct_send(payload, response))
+
+    def static_file(self, name, *, inject_send_token=False):
         path = self.server.static.get(name)
         if not path:
             return self.reply_json(404, {"error": "not found"})
         with open(path, "rb") as handle:
-            self.reply(200, handle.read(), CONTENT_TYPES[os.path.splitext(name)[1]])
+            body = handle.read()
+        if inject_send_token:
+            meta = '<meta name="agents-map-token" content="%s">' % self.server.send_token
+            body = body.replace(b"</head>", meta.encode("ascii") + b"</head>", 1)
+        self.reply(200, body, CONTENT_TYPES[os.path.splitext(name)[1]])
 
     def graph(self, recent):
         # Errors can disclose file paths; log them only to the terminal.
@@ -1404,6 +1515,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = (["Acknowledgments are unreadable."] + data["warnings"])[:20]
+        data["can_send"] = bool(self.server.can_send() and not data.get("demo"))
         self.reply_json(200, data)
 
     def roadmaps_list(self):

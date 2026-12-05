@@ -1,13 +1,13 @@
 // What the map can do, as functions the input handlers call: refresh, record a
 // change, undo, tidy, pin. Each keeps the drawing, the panels and the server in step.
 
-import { app, currentLayout, membership } from './state.js';
+import { app, currentLayout, membership, topLevelIds, visible } from './state.js';
 import { store } from './util.js';
-import { buildModel, heatOf, linkActivity } from './model.js';
+import { buildModel, heatOf, layoutName, linkActivity } from './model.js';
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
-import { fit, fitGroup, fitWindow, refreshHighlight, renderAll, restoreView, sync, targetAgents, visibleArea } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, renderAll, restoreView, sync, targetAgents, visibleArea } from './render.js';
 import { applyFilter, renderPanels, renderStatus, renderView, refreshTip, closePopover } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -57,7 +57,7 @@ export async function changeAcks(items, undo = false) {
 
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
-export function rebuild() {
+export function rebuild(focused) {
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   const note = document.getElementById('empty');   // left by a start that could not load
   if (note) note.remove();
@@ -65,8 +65,7 @@ export function rebuild() {
   const layout = currentLayout();
   app.model = buildModel(app.graph, app.arr, layout, app.shared);
   const area = visibleArea();
-  const {saveChanged, seeds, patch, visibilityChanged} = placeMissing(area.w, area.h);
-  if (visibilityChanged) app.model = buildModel(app.graph, app.arr, layout, app.shared);
+  const {saveChanged, seeds, patch} = placeMissing(area.w, area.h);
   let membersTidied = false;
   if (canEdit() && !app.unsaved) {
     const c = conflicts(scene());
@@ -105,7 +104,8 @@ export function rebuild() {
     store('session', 'agents-map.pin.v2', null);
     flash('The pinned ' + pin.kind + ' is no longer shown');
   }
-  renderAll();
+  renderAll(focused);
+  refitChangedMap();
   reconcilePointer();
   refreshTip();
   refreshMenu();
@@ -125,6 +125,9 @@ export function expireSnoozes() {
 
 // The arrangement changed in place (a move, a group, a link setting): redraw cheaply.
 let tidying = false, packing = false;
+export function refitChangedMap() {
+  if (app.ui.autofit && !dragging && !transition) fitChangedBounds();
+}
 export function redraw() {
   if (expireSnoozes()) return;
   sync();
@@ -135,6 +138,7 @@ export function redraw() {
   if (app.ui.autopack && canEdit() && !app.unsaved && !dragging && !packing) {
     if (doPack(true)) handled = true;
   }
+  refitChangedMap();
   if (!handled) renderPanels();
 }
 
@@ -164,12 +168,32 @@ export function layoutChanged(patch) {
   return done;
 }
 
-export function setBoxHidden(kind, id, hidden) {
-  if (!canEdit()) return;
+function uniqueViewName(base) {
+  const names = new Set(app.layouts.map(l => l.name));
+  let name = base.slice(0, 80);
+  for (let n = 2; names.has(name); n++) {
+    const suffix = ' ' + n;
+    name = base.slice(0, 80 - suffix.length) + suffix;
+  }
+  return name;
+}
+
+export function createBoxView(name, id) {
+  return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(name), include: [id]});
+}
+
+export async function setBoxHidden(kind, id, hidden) {
+  if (!canEdit() || app.unsaved) return;
   const layout = currentLayout();
-  if (!!layout.hidden[id] === hidden) return;
-  layout.hidden[id] = hidden;
-  showResult(commitLayout({hidden: {[id]: hidden}}));
+  if (visible(layout, id) !== hidden) return;
+  if (layout.id === 'main') {
+    const include = topLevelIds().filter(key => key !== id);
+    const result = await changeLayout('create', {source_id: 'main', name: uniqueViewName('Custom'), include}, {fit: false});
+    if (result === 'ok') flash('Created view "' + layoutName(currentLayout()) + '"');
+    return;
+  }
+  const include = layout.include = hidden ? layout.include.filter(key => key !== id) : [...layout.include, id];
+  showResult(commitLayout({include}));
   rebuild();
   if (hidden) return;
   if (kind === 'group') {
@@ -238,8 +262,9 @@ export async function refreshFromServer() {
   if (!recovering && currentLayout()) { applyView(); return refresh(); }
 }
 
-export async function changeLayout(op, fields = {}) {
+export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = {}) {
   if (!canEdit() || app.unsaved) return 'dropped';
+  cancelViewTransition();
   transition = true;
   cancelDrag();
   closeMenu();
@@ -248,13 +273,19 @@ export async function changeLayout(op, fields = {}) {
   layoutTurn++;
   const result = await catalogue({op, ...fields});
   const loaded = result === 'ok' || result === 'conflict';
-  if (loaded) {
-    rebuild();
-    if (op !== 'select') restoreView();
-  }
+  const fitting = result === 'ok' && (op === 'select' || (op === 'create' && fitOnCreate));
+  const snapshot = fitting ? captureViewTransition() : null;
+  if (loaded) rebuild(snapshot?.focused);
   recovering = result === 'failed';
   transition = false;
-  if (loaded && op === 'select') fit(false);
+  if (fitting) {
+    fit(false);
+    playViewTransition(snapshot);
+  } else if (result === 'ok' && op === 'create' && !app.ui.autofit) {
+    app.ui.view.auto = false;
+    applyCamera(false);
+    persistViewport();
+  } else if (loaded) restoreView();
   renderPanels();
   if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh();
   return result;
@@ -271,6 +302,7 @@ export async function removeWindow(w) {
     if (result === 'failed') flash('Could not remove window');
   } finally {
     transition = false;
+    refitChangedMap();
     refresh();
   }
 }
@@ -417,6 +449,7 @@ export function doPack(auto = false) {
     const saved = commit(auto ? 'Auto-pack' : 'Pack', false, { layoutPatch: hasLayoutMoves ? patch : null });
     sync();
     if (!auto) fit(true);
+    else refitChangedMap();
     renderPanels();
     showResult(saved);
     return true;
@@ -454,7 +487,7 @@ export function currentView() { return {...currentLayout().switches}; }
 
 export function applyView() {
   const recent = app.ui.recent, {live, theme} = app.settings;
-  Object.assign(app.ui, currentView(), {live});
+  Object.assign(app.ui, currentView(), {live, transition: app.settings.transition || 'none'});
   if (theme) document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
   store('local', 'agents-map.theme.v1', theme);
@@ -465,7 +498,7 @@ export function applyView() {
 function setView(key, value) {
   if (!canEdit()) { renderView(); return; }
   const patch = {[key]: value};
-  const global = key === 'live' || key === 'theme';
+  const global = key === 'live' || key === 'theme' || key === 'transition';
   Object.assign(global ? app.settings : currentLayout().switches, patch);
   const refetch = applyView();
   if (global) { showResult(commitSettings(patch)); redraw(); }
@@ -477,6 +510,7 @@ export function setLinks(on) { setView('links', on); }
 export function setCounts(on) { setView('counts', on); }
 export function setWake(on) { setView('wake', on); }
 export function setLive(on) { setView('live', on); }
+export function setTransition(mode) { setView('transition', mode); }
 export function setRecent(on) { setView('recent', on); }
 export function setAutopack(on) {
   if (!canEdit()) { renderView(); return; }
@@ -485,5 +519,14 @@ export function setAutopack(on) {
   try { setView('autopack', true); }
   finally { packing = false; }
   doPack(true);
+}
+export function setAutofit(on) {
+  if (!canEdit()) { renderView(); return; }
+  const switches = {autofit: on};
+  Object.assign(currentLayout().switches, switches);
+  applyView();
+  showResult(commitLayout({switches}));
+  if (on) fit(true);
+  renderView();
 }
 export function setDark(on) { setView('theme', on ? 'dark' : 'light'); }

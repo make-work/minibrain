@@ -78,7 +78,6 @@ const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
 const compareLater = (a, b) => laterRank(a) - laterRank(b) || (a.due
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
   : byRecordDate(a, b));
-const compareAck = (a, b) => Number(a.ackOld) - Number(b.ackOld) || byRecordDate(a, b);
 
 export function nestServedItems(items) {
   const keyOf = it => it.source + '/' + it.id;
@@ -112,7 +111,7 @@ export function topUserItems(nowItems, laterItems) {
 }
 
 const tiers = ['now', 'ack', 'later', 'coming', 'team'];
-const comparators = { now: compareNow, ack: compareAck, later: compareLater };
+const comparators = { now: compareNow, ack: byRecordDate, later: compareLater };
 const itemField = tier => tier + 'Items';
 
 export function applyCollections(collections, agents, allById, obscure) {
@@ -153,7 +152,6 @@ export function applyCollections(collections, agents, allById, obscure) {
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
         recordDate: raw.record_date || '',
         entersNow: raw.enters_now || '',
-        ackOld: !!raw.ack_old,
         serves: raw.serves || [],
         agentId: target?.id ?? null,
         agentName: target?.name ?? '',

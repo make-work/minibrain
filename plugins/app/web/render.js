@@ -171,11 +171,123 @@ function minibrainBadge(win) {
   return badge;
 }
 
+let viewTransition;
+const frameKey = f => JSON.stringify([f.g.id, f.sg?.id]);
+const visibleFrames = () => [...frames.filter(f => !f.el.classList.contains('dissolved')),
+  ...subframes.filter(f => f.el.classList.contains('visible'))];
+
+export function cancelViewTransition() {
+  if (!viewTransition) return;
+  const {ghost, nodes, timer} = viewTransition;
+  viewTransition = null;
+  clearTimeout(timer);
+  ghost.remove();
+  for (const node of nodes) {
+    node.style.transition = '';
+    node.style.transformOrigin = '';
+    node.style.opacity = '';
+  }
+}
+
+export function captureViewTransition() {
+  const mode = app.ui.transition || 'none';
+  if (mode === 'none' || !app.model?.wins.length || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const oldView = {...app.ui.view};
+  const oldWins = new Map(app.model.wins.map(({id, px, py, w, h, bg, fg}) => [id, {px, py, w, h, bg, fg}]));
+  const oldFrames = new Map(visibleFrames().map(f => [frameKey(f), f]));
+  const ghost = el('div', world.className);
+  ghost.id = 'view-ghost';
+  ghost.inert = true;
+  ghost.setAttribute('aria-hidden', 'true');
+  for (const name of ['--title-scale', '--name-fs', '--inv-k', '--att-scale']) {
+    ghost.style.setProperty(name, world.style.getPropertyValue(name));
+  }
+  const {tx, ty, k} = oldView;
+  ghost.style.transform = `translate(${tx}px,${ty}px) scale(${k})`;
+  world.classList.remove('anim');
+  const focused = document.activeElement;
+  const outgoingFg = Array.from(layerFg.children);
+  for (const {bg, fg} of oldWins.values()) { bg.remove(); fg.remove(); }
+  for (const f of oldFrames.values()) f.el.remove();
+  return {mode, oldView, oldWins, oldFrames, outgoingFg, ghost, focused};
+}
+
+export function playViewTransition(snapshot) {
+  if (!snapshot) return;
+  const {oldView, oldWins, oldFrames, outgoingFg, ghost} = snapshot;
+  const {tx, ty, k} = app.ui.view;
+  const s = oldView.k / k;
+  const nodes = [], finish = [];
+  const move = 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+  function prepare(node, transition, from, to) {
+    nodes.push(node);
+    node.style.transition = 'none';
+    from();
+    finish.push(() => { node.style.transition = transition; to(); });
+  }
+  function fade(node, timing = '190ms ease-out') {
+    prepare(node, 'opacity ' + timing, () => { node.style.opacity = '0'; }, () => { node.style.opacity = ''; });
+  }
+  function start(duration) {
+    void world.offsetWidth;
+    for (const end of finish) end();
+    ghost.style.opacity = '0';
+    viewTransition = {ghost, nodes, timer: setTimeout(cancelViewTransition, duration)};
+  }
+  const title = $('focus-title');
+  if (snapshot.mode === 'fade') {
+    for (const f of oldFrames.values()) ghost.append(f.el);
+    for (const {bg} of oldWins.values()) ghost.append(bg);
+    ghost.append(...outgoingFg);
+    ghost.style.transition = 'opacity 160ms ease-out';
+    world.before(ghost);
+    fade(world, '160ms ease-out');
+    if (!title.hidden) fade(title, '160ms ease-out');
+    start(220);
+    return;
+  }
+  function flip(elements, x, y, sx, sy, place) {
+    const startX = (oldView.tx + x * oldView.k - tx) / k;
+    const startY = (oldView.ty + y * oldView.k - ty) / k;
+    for (const node of elements) {
+      prepare(node, move, () => {
+        node.style.transformOrigin = '0 0';
+        node.style.transform = `translate(${startX}px,${startY}px) scale(${sx},${sy})`;
+      }, place);
+    }
+  }
+  for (const w of app.model.wins) {
+    const old = oldWins.get(w.id);
+    if (old) flip([w.bg, w.fg], old.px, old.py, s * old.w / w.w, s * old.h / w.h, () => placeWin(w));
+    else { fade(w.bg); fade(w.fg); }
+  }
+  const incomingFrames = new Set();
+  for (const f of visibleFrames()) {
+    const key = frameKey(f), old = oldFrames.get(key);
+    incomingFrames.add(key);
+    if (old && Math.abs((old.w / f.w) / (old.h / f.h) - 1) < 0.05) {
+      flip([f.el], old.x, old.y, s, s, () => placeFrame(f));
+    } else fade(f.el);
+  }
+  for (const [key, f] of oldFrames) if (!incomingFrames.has(key)) ghost.append(f.el);
+  const leavingFg = new Set();
+  for (const [id, old] of oldWins) {
+    if (app.model.winById.has(id)) continue;
+    ghost.append(old.bg);
+    leavingFg.add(old.fg);
+  }
+  for (const fg of outgoingFg) if (leavingFg.has(fg)) ghost.append(fg);
+  if (ghost.childElementCount) world.before(ghost);
+  if (!title.hidden) fade(title);
+  fade($('edges'), '180ms ease-out 80ms');
+  start(320);
+}
+
 // Rebuilds the map's DOM from app.model. Used at start and by every Refresh, so there
 // is one drawing path.
-export function renderAll() {
+export function renderAll(focused = document.activeElement) {
+  cancelViewTransition();
   const m = app.model;
-  const focused = document.activeElement;
   const focusedChip = focused.closest('.agent');
   layerBg.textContent = ''; layerFg.textContent = ''; edgeG.textContent = '';
   lit = [];
@@ -196,8 +308,9 @@ export function renderAll() {
     title.appendChild(el('span', '', w.title));
     if (w.agents.length) title.appendChild(el('span', 'n', String(w.agents.length)));
     const header = el('div', 'win-header');
+    w.mbEl = w.minibrain?.length ? minibrainBadge(w) : null;
+    if (w.mbEl) header.appendChild(w.mbEl);
     header.appendChild(title);
-    if (w.minibrain?.length) header.appendChild(minibrainBadge(w));
     w.fg.appendChild(header);
     if (!w.agents.length) w.fg.appendChild(el('div', 'none', 'no agents shown'));
     w.agents.forEach(function (a) { w.fg.appendChild(buildChip(a)); });
@@ -385,7 +498,13 @@ function applyFocusState() {
   } else delete title.dataset.gid;
   for (const w of app.model.wins) {
     const g = groupOf(w.id), sg = g?.id === id ? subgroupOf(w.id, g) : null;
-    for (const a of w.agents) applyFill(a.el, heatFill(subgroupHue(g, sg), a.heat), mode);
+    const hue = subgroupHue(g, sg);
+    if (w.mbEl) {
+      const tint = hue && scheme(fillId(hue, 3), mode);
+      if (tint) w.mbEl.style.setProperty('--mb-color', tint.border);
+      else w.mbEl.style.removeProperty('--mb-color');
+    }
+    for (const a of w.agents) applyFill(a.el, heatFill(hue, a.heat), mode);
   }
 }
 
@@ -444,12 +563,12 @@ export function applyView(animate) {
 export function restoreView() {
   const layout = currentLayout(), viewport = layout.viewport;
   const saved = viewport || (layout.id === 'main' && store('session', VIEW_KEY));
-  if (saved && !saved.auto && Number.isFinite(saved.k) && saved.k >= 0.12 && saved.k <= 2.6
+  if (!app.ui.autofit && saved && !saved.auto && Number.isFinite(saved.k) && saved.k >= 0.12 && saved.k <= 2.6
       && [saved.tx, saved.ty].every(n => Number.isFinite(n) && Math.abs(n) <= 1e9)) {
     app.ui.view = {k: saved.k, tx: saved.tx, ty: saved.ty, auto: false};
     applyView(false);
   } else fit(false, false);
-  if (!viewport) persistViewport();
+  if (!viewport && !app.ui.autofit) persistViewport();
   if (layout.id === 'main') store('session', VIEW_KEY, null);
 }
 
@@ -464,19 +583,24 @@ export function visibleArea() {
 function mapBounds() {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   function add(x, y, w, h) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); }
-  app.model.wins.forEach(function (w) { add(w.px, w.py, w.w, w.h); });
+  app.model.wins.forEach(function (w) {
+    const title = groupOf(w.id) ? 0 : 28;
+    add(w.px, w.py - title, w.w, w.h + title);
+  });
   frames.forEach(function (f) { add(f.x, f.y - CH, f.w, f.h + CH); });
   return isFinite(x0) ? { x0: x0, y0: y0, x1: x1, y1: y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
 }
 
 export function fitRect(b, animate, persist = true, top = 0) {
   if (persist && !canEdit()) return;
-  const view = app.ui.view, area = visibleArea(), m = 56;
-  const bw = b.x1 - b.x0 + 2 * m, bh = b.y1 - b.y0 + 2 * m + 40;   // 40: titles above the top row
-  const h = Math.max(200, area.h - top);
-  view.k = clamp(Math.min(area.w / bw, h / bh), 0.12, 1.25);
-  view.tx = area.left + (area.w - (b.x0 + b.x1) * view.k) / 2;
-  view.ty = top + (h - (b.y0 + b.y1 - 40) * view.k) / 2;
+  const view = app.ui.view, area = visibleArea();
+  const padX = 24, padTop = Math.max(top, 44), padBottom = 24;
+  const bw = Math.max(1, b.x1 - b.x0), bh = Math.max(1, b.y1 - b.y0);
+  const availW = Math.max(120, area.w - 2 * padX);
+  const availH = Math.max(120, area.h - padTop - padBottom);
+  view.k = clamp(Math.min(availW / bw, availH / bh), 0.12, 1.25);
+  view.tx = area.left + padX + (availW - bw * view.k) / 2 - b.x0 * view.k;
+  view.ty = padTop + (availH - bh * view.k) / 2 - b.y0 * view.k;
   view.auto = false;
   applyView(animate);
   if (persist) persistViewport();
@@ -484,16 +608,23 @@ export function fitRect(b, animate, persist = true, top = 0) {
 
 const FOCUS_TITLE_TOP = 42;
 
+let fittedBounds;
+export function fitChangedBounds() {
+  const bounds = mapBounds();
+  if (Object.keys(bounds).some(key => bounds[key] !== fittedBounds?.[key])) fit(true, false);
+}
+
 export function fit(animate, persist = true) {
   if (persist && !canEdit()) return;
   const solo = frames.length === 1 && app.model.wins.every(w => groupOf(w.id));
-  fitRect(mapBounds(), animate, false, solo ? FOCUS_TITLE_TOP : 0);
+  fittedBounds = mapBounds();
+  fitRect(fittedBounds, animate, false, solo ? FOCUS_TITLE_TOP : 0);
   app.ui.view.auto = true;   // keep fitting when the browser window is resized
   applyView(false);
   if (persist) persistViewport();
 }
 
-export function fitWindow(w, animate, persist = true) { fitRect({ x0: w.px, y0: w.py, x1: w.px + w.w, y1: w.py + w.h }, animate, persist); }
+export function fitWindow(w, animate, persist = true) { fitRect({ x0: w.px, y0: w.py - 28, x1: w.px + w.w, y1: w.py + w.h }, animate, persist); }
 
 export function fitGroup(g, animate, persist = true) {
   const f = frames.filter(function (x) { return x.g.id === g.id; })[0];

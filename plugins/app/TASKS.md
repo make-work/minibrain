@@ -27,7 +27,7 @@ One home per item: if the user needs to act, write a task. If it is news only, w
 Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide.
 
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
-- FYI: an open notification. Records dated more than 14 days ago appear under Older unread.
+- FYI: an open notification, listed newest to oldest.
 - Backlog: other open `awaiting-user` tasks with no unmet needs. Undated tasks with a known record age of at least 21 days are stale.
 - Coming once others deliver: an open `awaiting-user` task with unmet or unresolved needs.
 
@@ -54,7 +54,7 @@ Only with the user's approval, add it to `collections.json` (path in `INSTALL.md
 ]}
 ```
 
-`id` is a unique slug, not `default`; `title`, `lane` and `lane-link` are optional.
+`id` is a unique slug, not `default`; `title`, `lane` and `lane-link` are optional. Set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card.
 After editing, or anytime you need to verify that your own collection is registered and routing to your card without opening the app, run `python3 -B "<app folder>/agents_map.py" --check-collections` (passing any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`) and report each collection's assigned target (card/session or top-bar Attention).
 
 ## Check
