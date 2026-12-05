@@ -2,8 +2,8 @@
 
 import { app } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
-import { applyView, fit, fitGroup, fitWindow, onViewportScopeChange } from './render.js';
-import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
+import { applyView, fit, fitWindow, onViewportScopeChange } from './render.js';
+import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
 import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
@@ -142,10 +142,15 @@ function setTextSize(size, persist = true) {
 for (const b of textSizeButtons) b.addEventListener('click', () => setTextSize(b.dataset.size));
 window.addEventListener('storage', e => { if (e.key === TEXT_SIZE_KEY || e.key === null) setTextSize(textSize(), false); });
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { syncThemeColor(); if (app.model) redraw(); });
-$('focus-title').addEventListener('click', ready(function () {
-  const g = app.arr.groups.find(g => g.id === $('focus-title').dataset.gid);
-  if (g) fitGroup(g, true);
-}));
+// The zoom path: the View steps out of zoom, a group or subgroup zooms (or re-fits) there.
+$('focus-title').addEventListener('click', function (e) {
+  const crumb = e.target.closest('.crumb');
+  if (!crumb || !canEdit()) return;
+  const {act, gid, sgid} = crumb.dataset;
+  if (act === 'view') zoomOutAll();
+  else if (act === 'subgroup') zoomToSubgroup(gid, sgid);
+  else zoomToGroup(gid);
+});
 $('btn-fit').addEventListener('click', ready(function () { fit(true); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
@@ -189,11 +194,14 @@ document.addEventListener('keydown', function (e) {
   const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement;
   if (e.key === 'Escape') {
     if (closeComposer()) { e.preventDefault(); return; }
+    const tipOpen = !$('tip').hidden;
     hideTip();
     if (cancelDrag() || closeMenu()) return;
     if (closeRoadmapDrawer()) return;
     if (!$('view-panel').hidden) { toggleView(false); return; }
     if (!$('popover').hidden) { closePopover(true); return; }
+    // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
+    if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;
     // Escape clears the filter from anywhere, not only while the box has focus.
     if (search.value) { search.value = ''; applyFilter(); }
     if (e.target === search) search.blur();

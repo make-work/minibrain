@@ -764,10 +764,17 @@ class Store:
             include = _include(data["include"]) if "include" in data else None
         elif op in ("delete", "select"):
             _fields(data, ("op", "layout_id"), op)
+        elif op == "reorder":
+            _fields(data, ("op", "layout_ids"), op, ("layout_ids",))
+            order = data["layout_ids"]
+            if (not isinstance(order, list) or not order or len(order) > 20 or order[0] != "main"
+                    or not all(isinstance(i, str) and LAYOUT_ID_RE.fullmatch(i) for i in order)
+                    or len(set(order)) != len(order)):
+                raise Invalid("layout_ids")
         else:
             raise Invalid("op")
 
-        lid = None if op in ("settings", "forget") else _id(data.get("source_id" if op == "create" else "layout_id"),
+        lid = None if op in ("settings", "forget", "reorder") else _id(data.get("source_id" if op == "create" else "layout_id"),
                                                 LAYOUT_ID_RE, "layout id")
         with self.lock:
             if base_rev is not None:
@@ -869,6 +876,11 @@ class Store:
                     settings["current"] = "main"
             elif op == "select":
                 settings["current"] = lid
+            elif op == "reorder":
+                by_id = {item["id"]: item for item in layouts}
+                if set(order) != by_id.keys():
+                    raise Conflict()   # another tab created or deleted a View
+                doc["layouts"] = [by_id[i] for i in order]
 
             self._publish(doc)
             return self._state(full=False) if op in ("save", "forget") else ack

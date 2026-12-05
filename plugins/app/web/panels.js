@@ -6,9 +6,9 @@ import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store, svg, ui
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitGroup, fitSubgroup, fitWindow, frames, viewportScope, workspaceLink } from './render.js';
+import { CRIT, WARN, centerOn, fit, fitWindow, frames, viewportScope, workspaceLink, zoomWinIds } from './render.js';
 import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeAcks, changeLayout, changed, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin } from './actions.js';
+import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
 const STALE_MINUTES = 15;
@@ -974,21 +974,28 @@ export function activeQuery() {
 // The button's own filters: a click sets one or clears whichever is on, and it counts as pressed while one is.
 export function isActiveQuery(q) { return q === 'attention' || q === 'active'; }
 
+// The agents the filter and the table cover: while zoomed in, only those shown.
+function shownAgents() {
+  const only = zoomWinIds();
+  return only ? app.model.agents.filter(a => only.has(a.win.id)) : app.model.agents;
+}
+
 export function applyFilter() {
   const m = app.model;
   if (!m) return;
   const q = search.value.trim().toLowerCase();
   const terms = q ? q.split(/\s+/) : [];
+  const shown = new Set(shownAgents());
   let hits = 0;
   m.agents.forEach(function (a) {
     a.match = terms.every(function (t) { return a.hay.indexOf(t) >= 0; });
     a.el.classList.toggle('nomatch', !a.match);
-    if (a.match) hits++;
+    if (a.match && shown.has(a)) hits++;
   });
   m.links.forEach(function (l) { l.path.classList.toggle('nomatch', !(l.src.match && l.dst.match)); });
   $('world').classList.toggle('filtering', terms.length > 0);
   $('btn-active').setAttribute('aria-pressed', String(isActiveQuery(q)));
-  $('match').textContent = terms.length ? hits + ' of ' + m.agents.length + ' match' : '';
+  $('match').textContent = terms.length ? hits + ' of ' + shown.size + ' match' : '';
   store('session', queryKey(), q || null);
   renderTable();
 }
@@ -1013,7 +1020,7 @@ function pctCell(a) { return a.pct != null ? Math.round(a.pct) + '% of ' + fmtTo
 function tableRows() {
   const m = app.model, sort = app.ui.sort;
   const col = COLS.filter(function (c) { return c.key === sort.key; })[0] || COLS[0];
-  return m.agents.filter(function (a) { return a.match !== false; }).sort(function (a, b) {
+  return shownAgents().filter(function (a) { return a.match !== false; }).sort(function (a, b) {
     const x = col.get(a), y = col.get(b);
     return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || byName(a, b);
   });
@@ -1094,7 +1101,8 @@ export function renderTable() {
     rowById.set(a.id, tr);
     body.appendChild(tr);
   });
-  $('table-count').textContent = rows.length === m.agents.length ? String(m.agents.length) : rows.length + ' of ' + m.agents.length;
+  const total = shownAgents().length;
+  $('table-count').textContent = rows.length === total ? String(total) : rows.length + ' of ' + total;
   syncTableSelection();
 }
 
@@ -1282,7 +1290,7 @@ export function renderIndex() {
   $('index-toggle').querySelector('.i-arrow').textContent = app.ui.indexCollapsed ? '▸' : '◂';
   $('index-toggle').setAttribute('aria-expanded', String(!app.ui.indexCollapsed));
   body.textContent = '';
-  body.appendChild(indexItem('all', 'Whole map', m.wins.length, null, function () { fit(true); }));
+  body.appendChild(indexItem('all', 'Whole map', m.wins.length, null, () => zoomOutAll()));
   const layout = currentLayout();
   const shown = (kind, id) => visible(layout, id, kind === 'group' ? id : null);
   function box(kind, id, name, count, wins, fitBox) {
@@ -1299,20 +1307,20 @@ export function renderIndex() {
   if (groups.length) body.appendChild(el('div', 'i-head', 'Groups'));
   for (const g of groups) {
     const wins = g.members.map(id => m.allWinById.get(id)).filter(Boolean);
-    box('group', g.id, groupName(g), wins.length || (shown('group', g.id) ? 'closed' : null), wins, () => fitGroup(g, true));
+    box('group', g.id, groupName(g), wins.length || (shown('group', g.id) ? 'closed' : null), wins, () => zoomToGroup(g.id));
     if (!shown('group', g.id)) continue;
     for (const sg of g.subgroups || []) {
       const count = openMembers(sg).filter(w => !w.closed && app.arr.windows[w.id]).length;
       if (!count) continue;
       const row = indexItem('subgroup', subgroupName(sg), count, {kind: 'subgroup', gid: g.id, id: sg.id},
-        () => fitSubgroup(g, sg, true));
+        () => zoomToSubgroup(g.id, sg.id));
       row.dataset.id = sg.id;
       body.appendChild(row);
     }
   }
   const loose = m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
-  for (const w of loose) box('window', w.id, w.title, w.agents.length, [w], () => fitWindow(w, true));
+  for (const w of loose) box('window', w.id, w.title, w.agents.length, [w], () => { zoomOutAll(false); fitWindow(w, true); });
   $('btn-group-prefix').hidden = loose.filter(w => shown('window', w.id)).length < 2;
 }
 
@@ -1387,6 +1395,7 @@ export function closePopover(restoreFocus = false) {
   popoverTurn++;
   popover.hidden = true;
   popover.textContent = '';
+  popover.classList.remove('reordering');
   delete popover.dataset.kind;
   popover.removeAttribute('role');
   popover.removeAttribute('aria-labelledby');
@@ -1463,7 +1472,7 @@ export function openTierPopover(kind, anchor) {
   $(heading)?.focus({ preventScroll: true });
 }
 
-export function openLayouts() {
+export function openLayouts(focusGrip = null) {
   const anchor = $('btn-layouts'), current = currentLayout();
   openPopover(anchor);
   const turn = popoverTurn;
@@ -1507,9 +1516,79 @@ export function openLayouts() {
     input.select();
   }
 
+  // Custom Views reorder by their grip (drag, or Alt+Up/Down); Everything stays first.
+  const order = () => ['main', ...[...popover.querySelectorAll('.p-row[data-layout]')].map(r => r.dataset.layout)];
+  const before = app.layouts.map(l => l.id).join();
+  function renumber() {
+    popover.querySelectorAll('.p-row.layout-row').forEach((r, i) => {
+      const key = r.querySelector('.p-key');
+      if (key) key.textContent = i < 9 ? '⌘' + (i + 1) : '';
+    });
+  }
+  async function saveOrder(grip) {
+    const ids = order();
+    if (ids.join() === before) return;
+    const moved = grip?.closest('.p-row').dataset.layout;
+    const result = await changeLayout('reorder', {layout_ids: ids});
+    if (result !== 'dropped' && popover.hidden) openLayouts(moved);
+  }
+  // Puts `row` at `index` among the custom rows by moving the others around it: moving the row
+  // itself would detach its grip and drop the pointer capture mid-drag.
+  function place(row, index) {
+    const rows = [...popover.querySelectorAll('.p-row[data-layout]')], others = rows.filter(r => r !== row);
+    if (rows.indexOf(row) === index) return;
+    for (const r of others.slice(0, index)) row.before(r);
+    for (const r of others.slice(index).reverse()) row.after(r);
+    renumber();
+  }
+  function grip(row, layout) {
+    const g = el('button', 'p-grip', '⋮⋮');
+    g.type = 'button';
+    g.setAttribute('aria-label', 'Reorder ' + layoutName(layout));
+    g.addEventListener('pointerdown', e => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      g.setPointerCapture(e.pointerId);
+      row.classList.add('dragging');
+      popover.classList.add('reordering');
+      const move = ev => {
+        const rows = [...popover.querySelectorAll('.p-row[data-layout]')].filter(r => r !== row);
+        const index = rows.findIndex(r => { const b = r.getBoundingClientRect(); return ev.clientY < b.top + b.height / 2; });
+        place(row, index < 0 ? rows.length : index);
+      };
+      const end = ev => {
+        g.removeEventListener('pointermove', move);
+        g.removeEventListener('pointerup', end);
+        g.removeEventListener('pointercancel', end);
+        g.removeEventListener('lostpointercapture', end);
+        row.classList.remove('dragging');
+        popover.classList.remove('reordering');
+        if (ev.type === 'pointerup') saveOrder(g);
+      };
+      g.addEventListener('pointermove', move);
+      g.addEventListener('pointerup', end);
+      g.addEventListener('pointercancel', end);
+      g.addEventListener('lostpointercapture', end);   // closed or redrawn mid-drag
+    });
+    g.addEventListener('keydown', e => {
+      if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rows = [...popover.querySelectorAll('.p-row[data-layout]')], index = rows.indexOf(row) + (e.key === 'ArrowUp' ? -1 : 1);
+      if (index < 0 || index >= rows.length) return;
+      place(row, index);
+      saveOrder(g);
+    });
+    return g;
+  }
+
   let selected;
   for (const [index, layout] of app.layouts.entries()) {
-    const row = el('div', 'p-row');
+    const row = el('div', 'p-row layout-row');
+    if (layout.id !== 'main') {
+      row.dataset.layout = layout.id;
+      row.appendChild(grip(row, layout));
+    }
     const select = button(layoutName(layout), () => {
       if (layout.id === current.id) closePopover(true);
       else run('select', {layout_id: layout.id});
@@ -1519,7 +1598,7 @@ export function openLayouts() {
       selected = select;
     }
     row.appendChild(select);
-    if (index < 9) row.appendChild(el('span', 'p-key', '⌘' + (index + 1)));
+    row.appendChild(el('span', 'p-key', index < 9 ? '⌘' + (index + 1) : ''));
     if (layout.id === current.id && layout.id !== 'main') {
       row.appendChild(button('Rename', () => nameForm('rename', app.ui.obfuscate ? '' : layout.name, {layout_id: layout.id})));
       const del = button('Delete', () => {
@@ -1533,6 +1612,8 @@ export function openLayouts() {
     popover.appendChild(row);
   }
   const tools = el('div', 'p-row');
+  const zoomed = app.ui.zoom && !app.ui.zoom.baseSolo && app.arr.groups.find(g => g.id === app.ui.zoom.groupId);
+  if (zoomed) tools.appendChild(button('Save "' + groupName(zoomed) + '" as view', () => createBoxView(zoomed.name, zoomed.id), 'p-quick'));
   tools.appendChild(button('New', () => {
     const {winIds} = viewportScope();
     const captured = [...new Set([...winIds].map(id => groupOf(id)?.id || id))];
@@ -1541,7 +1622,8 @@ export function openLayouts() {
     nameForm('create', group ? group.name : '', {source_id: current.id, include: captured});
   }));
   popover.appendChild(tools);
-  selected?.focus();
+  const moved = focusGrip && popover.querySelector('.p-row[data-layout="' + focusGrip + '"] .p-grip');
+  (moved || selected)?.focus();
 }
 
 function stamp(seconds) {

@@ -7,7 +7,7 @@ import { buildModel, heatOf, layoutName, linkActivity, pctOf } from './model.js'
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, renderAll, restoreView, sync, targetAgents, visibleArea } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale } from './render.js';
 import { applyFilter, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -191,6 +191,45 @@ function uniqueViewName(base) {
   return name;
 }
 
+/* ---------- zoom: one group or subgroup alone, for this tab only ---------- */
+function zoomChanged() {
+  cancelViewTransition();
+  refreshZoom();
+  applyFilter();   // the filter's count and the table cover only what is shown
+}
+
+// Shows one group (or one of its subgroups) alone and fits it. In a View that is that one
+// group already, only a subgroup zooms; the group itself just fits.
+export function zoomTo(groupId, subgroupId = null) {
+  if (!canEdit() || !app.arr.groups.some(g => g.id === groupId)) return;
+  const baseSolo = app.ui.zoom ? app.ui.zoom.baseSolo : soloView();
+  app.ui.zoom = baseSolo && !subgroupId ? null : {groupId, subgroupId, fitK: app.ui.view.k, baseSolo};
+  setHover(null);
+  zoomChanged();
+  fit(true);
+}
+export function zoomToGroup(groupId) { zoomTo(groupId); }
+export function zoomToSubgroup(groupId, subgroupId) { zoomTo(groupId, subgroupId); }
+
+// Back to the whole View; fitting it unless `fitting` is false.
+export function zoomOutAll(fitting = true) {
+  if (!canEdit()) return;
+  if (app.ui.zoom) { app.ui.zoom = null; zoomChanged(); }
+  if (fitting) fit(true);
+}
+
+// One level up: subgroup -> group -> whole View. Without `fitting` the camera stays where the
+// user zoomed out to and the neighbours fade back in around it.
+export function zoomStepOut(fitting) {
+  const z = app.ui.zoom;
+  if (!z || !canEdit()) return false;
+  app.ui.zoom = z.subgroupId && !z.baseSolo ? {...z, subgroupId: null} : null;
+  zoomChanged();
+  if (fitting) fit(true);
+  else if (app.ui.zoom) app.ui.zoom.fitK = zoomFitScale();
+  return true;
+}
+
 export function createBoxView(name, id) {
   return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(name), include: [id]});
 }
@@ -251,7 +290,7 @@ export async function syncArrangement() {
   try {
     const changed = await loadArrangement(() => !transition && !dragging && !historyPending && !viewTimer && made === dragTurn);
     if (changed && app.graph) {
-      if (outgoing !== currentLayout().id) { layoutTurn++; closePopover(); }
+      if (outgoing !== currentLayout().id) { layoutTurn++; closePopover(); app.ui.zoom = null; }
       rebuild();
       restoreView();
     }
@@ -287,6 +326,7 @@ export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = 
   const result = await catalogue({op, ...fields});
   const loaded = result === 'ok' || result === 'conflict';
   const fitting = result === 'ok' && (op === 'select' || (op === 'create' && fitOnCreate));
+  if (loaded && op !== 'rename' && op !== 'reorder') app.ui.zoom = null;
   const snapshot = fitting ? captureViewTransition() : null;
   if (loaded) rebuild(snapshot?.focused);
   recovering = result === 'failed';
@@ -339,7 +379,7 @@ export async function restoreNamedSave(id, name) {
       }
     }
     const result = await showResult(restoreSave(save, 'Restored "' + name + '"'));
-    if (result === 'ok') { rebuild(); restoreView(); }
+    if (result === 'ok') { app.ui.zoom = null; rebuild(); restoreView(); }
     else if (result === 'failed' && !app.unsaved) recovering = true;
   } catch (e) { flash('Not restored: ' + e.message); }
   finally { transition = false; renderPanels(); if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh(); }
@@ -527,11 +567,13 @@ export function doPack(auto = false) {
       if (tidyMembers()) membersMoved = true;
       merge(tidyAll());
     }
-    if (packMembers()) {
+    // Zoomed in: pack only the group shown, never the hidden neighbours around it.
+    const zoomed = app.ui.zoom?.groupId;
+    if (packMembers(zoomed)) {
       membersMoved = true;
       if (conflicts(scene()).external.size) merge(tidyAll());
     }
-    merge(packAll());
+    if (!zoomed) merge(packAll());
     const hasLayoutMoves = !!(Object.keys(patch.groups).length || Object.keys(patch.windows).length);
     if (!membersMoved && !hasLayoutMoves) {
       if (!auto) fit(true);

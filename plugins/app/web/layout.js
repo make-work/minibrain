@@ -264,10 +264,12 @@ export function tidyMembers() {
 
 export function tidyAll() { return moveBlocks(tidy(scene())); }
 
-export function packMembers() {
+// Packs each group's members (only group `only`'s when given).
+export function packMembers(only = null) {
   const boxes = scene();
   let changed = false;
   for (const g of app.arr.groups) {
+    if (only && g.id !== only) continue;
     if (g.subgroups?.length) {
       if (arrangeSubgroups(g, members => pack(members, {anchor: 'top-left'}))) changed = true;
       continue;

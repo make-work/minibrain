@@ -2,7 +2,7 @@ import { canEdit, persistViewport } from './actions.js';
 // Everything drawn on the map: boxes, chips, group frames, links, the view transform
 // and the highlight. The only module that creates map DOM.
 
-import { groupName, minibrainVersions, subgroupName } from './model.js';
+import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
 import { bellIcon, phaseDelay, topUserItems } from './attention.js';
@@ -421,6 +421,7 @@ export function sync() {
     l.path.classList.toggle('force', s.show);
     ['c1', 'c2', 'c3'].forEach(function (slot) { l.path.classList.toggle(slot, s.color === slot); });
   });
+  applyZoom();
   world.classList.toggle('nolinks', !app.ui.links);
   world.classList.toggle('wake', app.ui.wake);
   world.classList.toggle('nocounts', !app.ui.counts);
@@ -476,6 +477,69 @@ export function linksOf(wins) {
   return Array.from(seen);
 }
 
+/* ---------- zoom: one group or subgroup shown alone (app.ui.zoom, this tab only) ---------- */
+let zoomIds = null;   // ids of the windows shown while zoomed in, else null
+
+const shownMembers = t => t ? openMembers(t).filter(w => app.arr.windows[w.id]) : [];
+function zoomTarget(z = app.ui.zoom) {
+  const g = z && app.arr.groups.find(g => g.id === z.groupId);
+  return g ? {g, sg: z.subgroupId ? g.subgroups?.find(s => s.id === z.subgroupId) || null : null} : null;
+}
+
+// The zoomed group or subgroup may have gone (another tab, undo, a changed View): step up.
+function reconcileZoom() {
+  const z = app.ui.zoom, t = zoomTarget();
+  if (!z) return;
+  if (!t || !shownMembers(t.g).length) { app.ui.zoom = null; return; }
+  if (z.subgroupId && !shownMembers(t.sg).length) {
+    if (z.baseSolo) app.ui.zoom = null;
+    else z.subgroupId = null;
+  }
+}
+
+function applyZoom() {
+  reconcileZoom();
+  const z = app.ui.zoom, t = zoomTarget();
+  zoomIds = t ? new Set(shownMembers(t.sg || t.g).map(w => w.id)) : null;
+  const hide = (node, off) => {
+    node.classList.toggle('zoom-hidden', off);
+    if ('inert' in node && node.inert !== off) node.inert = off;
+  };
+  for (const w of app.model.wins) {
+    const off = !!zoomIds && !zoomIds.has(w.id);
+    hide(w.bg, off); hide(w.fg, off);
+  }
+  for (const f of frames) hide(f.el, !!z && f.g.id !== z.groupId);
+  for (const f of subframes) hide(f.el, !!z && (f.g.id !== z.groupId || (!!z.subgroupId && f.sg.id !== z.subgroupId)));
+  for (const l of app.model.links) {
+    l.path.classList.toggle('zoom-hidden', !!zoomIds && !(zoomIds.has(l.src.win.id) && zoomIds.has(l.dst.win.id)));
+  }
+}
+
+export function zoomWinIds() { return zoomIds; }
+
+// A View that shows one group and nothing else: its group is already the whole View.
+export function soloView() { return frames.length === 1 && app.model.wins.every(w => groupOf(w.id)); }
+
+let zoomFadeTimer = 0;
+// After app.ui.zoom changed: hide or show the neighbours (fading) and redraw the breadcrumb.
+export function refreshZoom() {
+  if (!app.model) return;
+  world.classList.add('zoom-fade');
+  clearTimeout(zoomFadeTimer);
+  zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade'), 220);
+  applyZoom();
+  updateViewportScope(true);
+}
+
+function zoomBounds() {
+  const z = app.ui.zoom;
+  if (!z) return null;
+  const f = z.subgroupId ? subframes.find(f => f.g.id === z.groupId && f.sg.id === z.subgroupId)
+    : frames.find(f => f.g.id === z.groupId);
+  return f ? {x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h} : null;
+}
+
 /* ---------- view: pan, zoom, fit ---------- */
 let scope = { winIds: new Set(), focusedGroupId: null };
 let scopeListener;
@@ -483,20 +547,49 @@ let scopeListener;
 export function viewportScope() { return scope; }
 export function onViewportScopeChange(listener) { scopeListener = listener; }
 
+function crumb(act, label, hue, count, current, gid, sgid) {
+  const b = el('button', 'crumb');
+  b.type = 'button';
+  b.dataset.act = act;
+  if (gid) b.dataset.gid = gid;
+  if (sgid) b.dataset.sgid = sgid;
+  if (act !== 'view') {
+    const dot = el('span', 'focus-dot'), tint = hue && scheme(fillId(hue, 1), theme());
+    if (tint) { dot.style.background = tint.frameBg; dot.style.borderColor = tint.frameBorder; }
+    b.appendChild(dot);
+  }
+  b.appendChild(el('span', 'crumb-name', label));
+  if (current) {
+    b.setAttribute('aria-current', 'location');
+    if (app.ui.counts) b.appendChild(el('span', 'n', String(count)));
+  }
+  return b;
+}
+
 function applyFocusState() {
-  const id = scope.focusedGroupId, mode = theme(), title = $('focus-title');
+  const id = scope.focusedGroupId, mode = theme(), title = $('focus-title'), z = app.ui.zoom;
   const focused = frames.find(f => f.g.id === id);
+  const zoomedSg = z?.subgroupId && z.groupId === id ? z.subgroupId : null;
   for (const f of frames) f.el.classList.toggle('dissolved', f === focused);
-  for (const f of subframes) f.el.classList.toggle('visible', f.g.id === id);
+  for (const f of subframes) {
+    const zoomed = f.g.id === id && f.sg.id === zoomedSg;
+    f.el.classList.toggle('visible', f.g.id === id && !zoomed);
+    f.el.classList.toggle('dissolved', zoomed);
+  }
   title.hidden = !focused;
   title.replaceChildren();
+  delete title.dataset.sgid;
   if (focused) {
     title.dataset.gid = id;
-    const dot = el('span', 'focus-dot'), hue = groupHue(focused.g);
-    const tint = hue && scheme(fillId(hue, 1), mode);
-    if (tint) { dot.style.background = tint.frameBg; dot.style.borderColor = tint.frameBorder; }
-    title.append(dot, el('span', '', groupName(focused.g)));
-    if (app.ui.counts) title.append(el('span', 'n', String(focused.members.length)));
+    const g = focused.g, sg = zoomedSg && g.subgroups?.find(s => s.id === zoomedSg);
+    const crumbs = [];
+    if (z && !z.baseSolo) crumbs.push(crumb('view', layoutName(currentLayout())));
+    crumbs.push(crumb('group', groupName(g), groupHue(g), focused.members.length, !sg, g.id));
+    if (sg) crumbs.push(crumb('subgroup', subgroupName(sg), subgroupHue(g, sg), shownMembers(sg).length, true, g.id, sg.id));
+    crumbs.forEach((c, i) => {
+      if (i) title.appendChild(el('span', 'crumb-sep', '›')).setAttribute('aria-hidden', 'true');
+      title.appendChild(c);
+    });
   } else delete title.dataset.gid;
   for (const w of app.model.wins) {
     const g = groupOf(w.id), sg = g?.id === id ? subgroupOf(w.id, g) : null;
@@ -521,13 +614,15 @@ function updateViewportScope(force = false) {
   const winIds = new Set();
   const loose = app.model.wins.filter(w => !groupOf(w.id));
   for (const w of app.model.wins) {
+    if (zoomIds && !zoomIds.has(w.id)) continue;   // zoomed in: the neighbours are hidden, not on screen
     if (empty || intersects(w.px, w.py, w.w, w.h)) winIds.add(w.id);
   }
   const hits = (f, margin = 0) => intersects(f.x, f.y - CH, f.w, f.h + CH, margin);
   const hasLoose = margin => loose.some(w => intersects(w.px, w.py, w.w, w.h, margin));
   const prev = frames.find(f => f.g.id === scope.focusedGroupId);
   let focusedGroupId = null;
-  if (!empty && prev && hits(prev, 24 / k) && !hasLoose(-24 / k)
+  if (app.ui.zoom) focusedGroupId = app.ui.zoom.groupId;
+  else if (!empty && prev && hits(prev, 24 / k) && !hasLoose(-24 / k)
       && !frames.some(f => f !== prev && hits(f, -24 / k))) {
     focusedGroupId = prev.g.id;
   } else if (!empty && !hasLoose(0)) {
@@ -601,14 +696,19 @@ function mapBounds() {
   return isFinite(x0) ? { x0: x0, y0: y0, x1: x1, y1: y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
 }
 
-export function fitRect(b, animate, persist = true, top = 0) {
-  if (persist && !canEdit()) return;
-  const view = app.ui.view, area = visibleArea();
+function fitGeometry(b, top) {
+  const area = visibleArea();
   const padX = 24, padTop = Math.max(top, 44), padBottom = 24;
   const bw = Math.max(1, b.x1 - b.x0), bh = Math.max(1, b.y1 - b.y0);
   const availW = Math.max(120, area.w - 2 * padX);
   const availH = Math.max(120, area.h - padTop - padBottom);
-  view.k = clamp(Math.min(availW / bw, availH / bh), 0.12, 1.25);
+  return {area, padX, padTop, bw, bh, availW, availH, k: clamp(Math.min(availW / bw, availH / bh), 0.12, 1.25)};
+}
+
+export function fitRect(b, animate, persist = true, top = 0) {
+  if (persist && !canEdit()) return;
+  const view = app.ui.view, {area, padX, padTop, bw, bh, availW, availH, k} = fitGeometry(b, top);
+  view.k = k;
   view.tx = area.left + padX + (availW - bw * view.k) / 2 - b.x0 * view.k;
   view.ty = padTop + (availH - bh * view.k) / 2 - b.y0 * view.k;
   view.auto = false;
@@ -620,15 +720,24 @@ const FOCUS_TITLE_TOP = 42;
 
 let fittedBounds;
 export function fitChangedBounds() {
-  const bounds = mapBounds();
+  const bounds = zoomBounds() || mapBounds();
   if (Object.keys(bounds).some(key => bounds[key] !== fittedBounds?.[key])) fit(true, false);
 }
 
+// The scale Fit would choose for the zoomed group or subgroup, without moving the camera.
+export function zoomFitScale() {
+  const b = zoomBounds();
+  return b ? fitGeometry(b, FOCUS_TITLE_TOP).k : app.ui.view.k;
+}
+
+// Fits the whole View, or while zoomed in, the zoomed group or subgroup.
 export function fit(animate, persist = true) {
   if (persist && !canEdit()) return;
-  const solo = frames.length === 1 && app.model.wins.every(w => groupOf(w.id));
-  fittedBounds = mapBounds();
+  const zoomed = zoomBounds();
+  const solo = zoomed || soloView();
+  fittedBounds = zoomed || mapBounds();
   fitRect(fittedBounds, animate, false, solo ? FOCUS_TITLE_TOP : 0);
+  if (zoomed) app.ui.zoom.fitK = app.ui.view.k;
   app.ui.view.auto = true;   // keep fitting when the browser window is resized
   applyView(false);
   if (persist) persistViewport();
@@ -639,11 +748,6 @@ export function fitWindow(w, animate, persist = true) { fitRect({ x0: w.px, y0: 
 export function fitGroup(g, animate, persist = true) {
   const f = frames.filter(function (x) { return x.g.id === g.id; })[0];
   if (f) fitRect({ x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h }, animate, persist, FOCUS_TITLE_TOP);
-}
-
-export function fitSubgroup(g, sg, animate, persist = true) {
-  const f = subframes.find(f => f.g.id === g.id && f.sg.id === sg.id);
-  if (f) fitRect({x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h}, animate, persist);
 }
 
 export function zoomAt(px, py, factor) {

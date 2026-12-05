@@ -8,8 +8,8 @@ import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
-import { applyView, cancelViewTransition, fitGroup, fitSubgroup, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
-import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin } from './actions.js';
+import { applyView, cancelViewTransition, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
+import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
@@ -167,6 +167,10 @@ window.addEventListener('pointercancel', function () { abortDrag(false); });
 
 stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 
+// Zooming out well past the zoomed group's fit (about 18%) steps out one level, where the
+// camera is. After leaving a subgroup a short pause keeps one flick from passing its group too.
+const STEP_OUT = 0.82, STEP_PAUSE_MS = 350;
+let stepPauseUntil = 0;
 stage.addEventListener('wheel', function (e) {
   if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
   e.preventDefault();
@@ -174,6 +178,12 @@ stage.addEventListener('wheel', function (e) {
   closeMenu();
   const box = stage.getBoundingClientRect();
   zoomAt(e.clientX - box.left, e.clientY - box.top, Math.exp(-e.deltaY * (e.ctrlKey ? 0.011 : 0.0017)));
+  const z = app.ui.zoom;
+  if (z && e.deltaY > 0 && app.ui.view.k < z.fitK * STEP_OUT && Date.now() >= stepPauseUntil) {
+    const toGroup = !!z.subgroupId && !z.baseSolo;
+    zoomStepOut(false);
+    if (toGroup) stepPauseUntil = Date.now() + STEP_PAUSE_MS;
+  }
 }, { passive: false });
 
 /* ---------- click: agent card, chat link, or highlight pin ---------- */
@@ -225,9 +235,13 @@ stage.addEventListener('click', function (e) {
   else if (winEl && e.shiftKey) { e.preventDefault(); togglePin({ kind: 'window', id: winEl.dataset.id }); }
   else if (e.target.closest('a.win-title')) return;   // a plain click on a title opens that window
   else if (e.target.closest('.frame-title') && groupById(e.target.closest('.frame-title').dataset.gid)) {
-    const t = hoverTarget(e.target);
-    if (t) togglePin(t);
-    if (!app.ui.pin) setHover(null);   // let go at once, though the pointer still rests on the name
+    const title = e.target.closest('.frame-title'), {gid, sgid} = title.dataset;
+    if (e.shiftKey) {
+      const t = hoverTarget(e.target);
+      if (t) togglePin(t);
+      if (!app.ui.pin) setHover(null);   // let go at once, though the pointer still rests on the name
+    } else if (!sgid) zoomToGroup(gid);
+    else if (title.closest('.subframe.visible')) zoomToSubgroup(gid, sgid);
   }
   else setPin(null);
   syncTableSelection();
@@ -239,6 +253,8 @@ function hoverTarget(node) {
   if (chip) return { kind: 'agent', id: chip.dataset.id };
   const winEl = node.closest('.win');
   if (winEl) return { kind: 'window', id: winEl.dataset.id };
+  const crumb = node.closest('#focus-title .crumb[data-sgid]');
+  if (crumb && groupById(crumb.dataset.gid)) return {kind: 'subgroup', gid: crumb.dataset.gid, id: crumb.dataset.sgid};
   const title = node.closest('.frame-title, #focus-title');
   if (title && groupById(title.dataset.gid)) {
     const {gid, sgid} = title.dataset;
@@ -595,7 +611,7 @@ function groupMenu(g) {
   });
   mItem('Hide group', () => setBoxHidden('group', id, true));
   mItem('New view', () => createBoxView(g.name, id));
-  mItem('Zoom to group', function () { const cur = groupById(id); if (cur) fitGroup(cur, true); });
+  mItem('Zoom to group', () => zoomToGroup(id));
   mItem('Ungroup', function () {
     const cur = groupById(id);
     if (!cur) return;
@@ -619,7 +635,7 @@ function subgroupMenu(parent, sg) {
     if (hue) cur.hue = hue; else delete cur.hue;
     changed('Changed colour of ' + subgroupName(cur));
   });
-  mItem('Zoom to subgroup', () => fitSubgroup(parent, sg, true));
+  mItem('Zoom to subgroup', () => zoomToSubgroup(parent.id, sg.id));
   mItem('Ungroup', () => {
     const cur = resolve();
     if (!cur) return;
