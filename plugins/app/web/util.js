@@ -30,6 +30,24 @@ export function store(kind, key, value) {
 
 export function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+// Display > Text size, kept per browser. roadmap_page.js keeps its own copy (it stays import-free).
+export const TEXT_SIZE_KEY = 'agents-map.text-size.v1';
+export const TEXT_SIZES = ['100', '115', '130', '145'];
+export function textSize() {
+  const saved = String(store('local', TEXT_SIZE_KEY));
+  return TEXT_SIZES.includes(saved) ? saved : '100';
+}
+// Sets --ui-scale on <html> for CSS, and data-text-size when it is not the default.
+export function applyTextSize(size) {
+  const root = document.documentElement;
+  if (size === '100') delete root.dataset.textSize; else root.dataset.textSize = size;
+  root.style.setProperty('--ui-scale', String(Number(size) / 100));
+}
+// 1, 1.15, 1.3 or 1.45: the factor panels and map labels use.
+export function uiScale() {
+  return parseFloat(document.documentElement.style.getPropertyValue('--ui-scale')) || 1;
+}
+
 export function fmtTokens(n) {
   if (n == null) return '';
   if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M';

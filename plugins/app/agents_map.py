@@ -22,6 +22,7 @@ Usage:
 import argparse
 import datetime
 import glob
+import hashlib
 import hmac
 import json
 import os
@@ -1284,7 +1285,9 @@ def ack_hash(acks, key):
 
 
 def filter_acks(data, acks):
-    for block in data.get("collections", []):
+    """Drop acknowledged items. Blocks may be shared with the collections cache: replace, never change them."""
+    cols = data.get("collections", [])
+    for i, block in enumerate(cols):
         if block.get("role") != "acknowledgment":
             continue
         items = [it for it in block["items"] if not it.get("content_hash") or
@@ -1299,7 +1302,17 @@ def filter_acks(data, acks):
                 if it.get("tier") in ("now", "later", "coming"):
                     slot[it["tier"]] += 1
         counts = {tier: sum(it.get("tier") == tier for it in items) for tier in ("now", "later", "coming")}
-        block.update(items=items, open=len(items), attention=sum(bool(it["attention"]) for it in items), lanes=lanes, **counts)
+        cols[i] = {**block, "items": items, "open": len(items), "lanes": lanes, **counts,
+                   "attention": sum(bool(it["attention"]) for it in items)}
+
+
+def etag_matches(header, etag):
+    """Whether an If-None-Match header names this entity tag (weak tags compare equal)."""
+    for tag in (header or "").split(","):
+        tag = tag.strip()
+        if tag == "*" or (tag[2:] if tag.startswith("W/") else tag) == etag:
+            return True
+    return False
 
 
 class MapServer(ThreadingHTTPServer):
@@ -1339,9 +1352,9 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):  # quiet: only problems are printed
         pass
 
-    def reply(self, code, body=b"", content_type="application/json; charset=utf-8"):
+    def reply(self, code, body=b"", content_type="application/json; charset=utf-8", headers=()):
         self.send_response(code)
-        for name, value in RESPONSE_HEADERS:
+        for name, value in (*RESPONSE_HEADERS, *headers):
             self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -1516,7 +1529,22 @@ class Handler(BaseHTTPRequestHandler):
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = (["Acknowledgments are unreadable."] + data["warnings"])[:20]
         data["can_send"] = bool(self.server.can_send() and not data.get("demo"))
-        self.reply_json(200, data)
+        # The tag covers everything but the snapshot time, so Live polls of an unchanged
+        # map get an empty 304 (with the new time in X-Generated).
+        generated = data.pop("generated", None)
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        etag = '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()
+        stamp = json.dumps(generated).encode("ascii")
+        headers = (("ETag", etag), ("X-Generated", stamp.decode("ascii")))
+        if etag_matches(self.headers.get("If-None-Match"), etag):
+            self.send_response(304)
+            for name, value in (*RESPONSE_HEADERS, *headers):
+                self.send_header(name, value)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        body = b'{"generated":' + stamp + (b"}" if body == b"{}" else b"," + body[1:])
+        return self.reply(200, body, headers=headers)
 
     def roadmaps_list(self):
         if not self.server.collections_file:

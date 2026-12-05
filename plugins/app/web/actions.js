@@ -3,12 +3,12 @@
 
 import { app, currentLayout, membership, topLevelIds, visible } from './state.js';
 import { store } from './util.js';
-import { buildModel, heatOf, layoutName, linkActivity } from './model.js';
+import { buildModel, heatOf, layoutName, linkActivity, pctOf } from './model.js';
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, renderAll, restoreView, sync, targetAgents, visibleArea } from './render.js';
-import { applyFilter, renderPanels, renderStatus, renderView, refreshTip, closePopover } from './panels.js';
+import { applyFilter, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
@@ -109,12 +109,20 @@ export function rebuild(focused) {
     store('session', 'agents-map.pin.v2', null);
     flash('The pinned ' + pin.kind + ' is no longer shown');
   }
-  renderAll(focused);
-  refitChangedMap();
-  reconcilePointer();
-  refreshTip();
-  refreshMenu();
-  applyFilter();
+  // Draw the final state in one go: transitions would fade new nodes and filter classes in.
+  const world = document.getElementById('world');
+  world.classList.add('rebuilding');
+  try {
+    renderAll(focused);
+    applyFilter();
+    refitChangedMap();
+    reconcilePointer();
+    refreshTip();
+    refreshMenu();
+    void world.offsetWidth;   // commit final styles before re-enabling transitions
+  } finally {
+    world.classList.remove('rebuilding');
+  }
   renderPanels();
   window.dispatchEvent(new Event('agents-map-rebuilt'));
   for (const done of writes) showResult(done);
@@ -337,48 +345,126 @@ export async function restoreNamedSave(id, name) {
   finally { transition = false; renderPanels(); if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh(); }
 }
 
-let lastRecent;
-export async function refresh() {
-  if (transition || recovering || !currentLayout()) return;
-  if (dragging) { refreshWanted = true; return; }
-  if (busy) { again = true; return; }   // asked again while loading: load once more afterwards
+// What a redraw depends on. Timestamps and token counts move on every Live poll; they count
+// only where the drawing shows them: rounded context %, its ring colour, heat, whether or
+// which way a link moves, and the save time of a waiting or failed agent (its attention mark).
+function computeGraphKey(graph) {
+  const generated = graph.generated, heat = new Map();
+  const agents = graph.agents.map(function (raw) {
+    const { last, state_at, used, ...agent } = raw;
+    const pct = pctOf(raw), h = heatOf(raw, generated);
+    const marked = raw.stale !== true && (String(raw.state).indexOf('waitingFor') === 0 || raw.state === 'failed' || raw.state === 'error');
+    heat.set(raw.id, h);
+    return Object.assign(agent, { _pct: pct != null ? Math.round(pct) : null, _pctTier: pct == null ? 0 : pct >= 80 ? 2 : pct >= 60 ? 1 : 0,
+      _heat: h, _mark: marked ? state_at ?? null : null });
+  });
+  const links = graph.links.map(({ wake, watch, attn, msg, ...link }) =>
+    Object.assign(link, { activity: linkActivity({ wake, watch, attn, msg }, { heat: heat.get(link.t) }, generated) }));
+  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links }));
+}
+
+// Whether moving the snapshot time alone changes an agent's heat or a link's activity.
+function thresholdsMoved(graph, before, after) {
+  const heat = new Map();
+  for (const raw of graph.agents) {
+    const h = heatOf(raw, after);
+    if (h !== heatOf(raw, before)) return true;
+    heat.set(raw.id, h);
+  }
+  return graph.links.some(raw => linkActivity(raw, { heat: heat.get(raw.t) }, after) !== linkActivity(raw, { heat: heat.get(raw.t) }, before));
+}
+
+// Only times and counts changed: update the drawn model and the text that shows them, in place.
+function showVolatile(graph) {
+  const m = app.model;
+  if (graph) {
+    for (const raw of graph.agents) {
+      const a = m.allById.get(raw.id);
+      if (!a) continue;
+      a.last = raw.last; a.state_at = raw.state_at; a.used = raw.used; a.pct = pctOf(raw);
+    }
+  }
+  m.generated = app.graph.generated;
+  if (!document.getElementById('tip').hidden) refreshTip();   // keeps an open composer (showTip)
+  updateTableVolatile();
+  renderAge();
+  renderStatus();
+}
+
+let lastRecent, lastEtag = null, refreshSeq = 0, againManual = false;
+// Resolves false when the server could not be reached or answered with an error, else true
+// (also for a skipped or aborted load). Live polls pass live: no busy blink, conditional GET.
+export async function refresh({ live = false, signal = null } = {}) {
+  if (transition || recovering || !currentLayout()) return true;
+  if (dragging) { refreshWanted = true; return true; }
+  if (busy) {   // asked again while loading: load once more afterwards (a Live poll needs no second load)
+    if (!live) { again = true; againManual = true; }
+    return true;
+  }
   busy = true;
-  document.getElementById('btn-refresh').classList.add('busy');
+  const button = document.getElementById('btn-refresh');
+  if (!live) button.classList.add('busy');
   const recent = app.ui.recent, first = !app.model, layoutId = currentLayout().id, turn = layoutTurn;
-  const ackVersion = ackTurn;
+  const ackVersion = ackTurn, seq = ++refreshSeq;
+  // Only a Live poll of the very document drawn now may be answered "unchanged".
+  const etag = live && !first && app.graph && recent === lastRecent && appliedAckTurn === ackVersion ? lastEtag : null;
+  let ok = true, drawn = false;
   try {
-    const graph = await fetchGraph(recent);
-    if (ackVersion !== ackTurn) again = true;
+    const res = await fetchGraph(recent, { etag, signal });
+    if (seq !== refreshSeq) { /* a newer load answers */ }
+    else if (ackVersion !== ackTurn) again = true;
     else if (transition || recovering || turn !== layoutTurn || layoutId !== currentLayout().id || recent !== app.ui.recent) {
       if (lastRecent !== app.ui.recent) again = true;
     }
     else if (dragging) refreshWanted = true;
-    else {
-      // Live asks every few seconds: redraw only when something other than the time changed.
-      // An agent crossing a heat threshold is a change too, though only the time moved.
+    else if (res.status === 304) {
+      app.ui.refreshError = null;
+      const before = app.graph.generated, generated = res.generated || Math.floor(Date.now() / 1000);
+      app.graph.generated = generated;
+      if (thresholdsMoved(app.graph, before, generated)) {
+        graphKey = computeGraphKey(app.graph);
+        rebuild();
+        drawn = true;
+      } else showVolatile(null);
+    } else {
+      const graph = res.data;
       lastRecent = recent;
       appliedAckTurn = ackVersion;
-      const heat = new Map(graph.agents.map(function (a) { return [a.id, heatOf(a, graph.generated)]; }));
-      // Link timestamps matter only when they change whether or which way a link moves.
-      const links = graph.links.map(({ wake, watch, attn, msg, ...link }) =>
-        Object.assign(link, { activity: linkActivity({ wake, watch, attn, msg }, { heat: heat.get(link.t) }, graph.generated) }));
-      const key = JSON.stringify(Object.assign({}, graph, { generated: 0, links })) + Array.from(heat.values()).join('');
+      lastEtag = res.etag || null;
       app.ui.refreshError = null;
+      const key = computeGraphKey(graph);
+      app.graph = graph;
       if (first || key !== graphKey) {
         graphKey = key;
-        app.graph = graph;
         rebuild();
         if (first) restoreView();
-      } else app.graph.generated = app.model.generated = graph.generated;
+        drawn = true;
+      } else showVolatile(graph);
     }
   } catch (e) {
-    if (!transition && !recovering && turn === layoutTurn && layoutId === currentLayout().id) app.ui.refreshError = e.message;
+    lastEtag = null;
+    // A Live poll that timed out is an error (shown, and Live backs off); one cancelled
+    // because Live was turned off or the page hidden is not.
+    const timedOut = !!signal?.aborted && signal.reason?.name === 'TimeoutError';
+    if (timedOut || (e.name !== 'AbortError' && !signal?.aborted)) {
+      ok = false;
+      if (!transition && !recovering && turn === layoutTurn && layoutId === currentLayout().id) {
+        app.ui.refreshError = timedOut ? 'request timed out' : e.message;
+      }
+    }
   }
   busy = false;
-  expireSnoozes();
-  document.getElementById('btn-refresh').classList.remove('busy');
-  renderPanels();
-  if (again) { again = false; return refresh(); }
+  if (expireSnoozes()) drawn = true;
+  if (!live) button.classList.remove('busy');
+  // A Live poll that redrew nothing touches only the age and status; Refresh redraws the panels.
+  if (drawn || !live || !app.model) renderPanels();
+  else { renderAge(); renderStatus(); }
+  if (again) {
+    const manual = againManual;
+    again = againManual = false;
+    return refresh({ live: !manual });
+  }
+  return ok;
 }
 
 export async function boot() {
@@ -490,9 +576,14 @@ export function syncThemeColor() {
 
 export function currentView() { return {...currentLayout().switches}; }
 
+// Live polling (main.js) follows app.ui.live however it changes: the switch, undo, another tab.
+let liveListener = null;
+export function onLiveChange(fn) { liveListener = fn; }
+
 export function applyView() {
-  const recent = app.ui.recent, {live, theme} = app.settings;
+  const recent = app.ui.recent, wasLive = app.ui.live, {live, theme} = app.settings;
   Object.assign(app.ui, currentView(), {live, transition: app.settings.transition || 'none'});
+  if (app.ui.live !== wasLive && liveListener) liveListener(app.ui.live);
   if (theme) document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
   store('local', 'agents-map.theme.v1', theme);
@@ -508,7 +599,7 @@ function setView(key, value) {
   const refetch = applyView();
   if (global) { showResult(commitSettings(patch)); redraw(); }
   else layoutChanged({switches: patch});
-  if (refetch || (key === 'live' && value)) refresh();
+  if (refetch) refresh();   // turning Live on polls at once (onLiveChange)
 }
 
 export function setLinks(on) { setView('links', on); }

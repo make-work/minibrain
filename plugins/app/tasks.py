@@ -25,6 +25,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -416,6 +417,68 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     }
 
 
+# ---------------------------------------------------------------- read caches
+# Parsed files are reused while their (inode, mtime_ns, size) stays the same. Only immutable
+# parse results are kept; every load builds fresh item dicts from them, so derive() and
+# cross-collection resolution never see another call's state.
+_CACHE_LOCK = threading.Lock()
+_FILE_CACHE = {}      # str(path) -> (sig, (title, headers, fields, body, seen_keys, parse_errors, content_hash))
+_ARCHIVE_CACHE = {}   # str(archive path) -> (sig, ((rid, title, headers, fields, body), ...), problems, incomplete)
+_DIR_CACHE = {}       # str(collection dir) -> ((ino, mtime_ns), md file names)
+_SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings)
+_FILE_CACHE_MAX = 4096
+_SNAPSHOT_MAX = 8
+
+
+def _stat_sig(path):
+    """(inode, mtime_ns, size) without following a symlink, or None."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _cache_get(cache, key, sig):
+    with _CACHE_LOCK:
+        hit = cache.get(key)
+    return hit[1:] if hit and hit[0] == sig else None
+
+
+def _cache_put(cache, key, value, limit=_FILE_CACHE_MAX):
+    with _CACHE_LOCK:
+        if len(cache) >= limit and key not in cache:
+            cache.clear()
+        cache[key] = value
+
+
+def _parse_archive(text, archive_name):
+    archived, block, problems, incomplete = {}, None, [], False
+    for line in re.findall(r"[^\n]*\n|[^\n]+\Z", text):
+        start = ARCHIVED.fullmatch(line)
+        if block is None and start:
+            rid = start.group(1)
+            if rid in archived:
+                problems.append("%s: %s archived twice" % (archive_name, rid))
+            block = (rid, [])
+        elif block and line in ("<!-- end archived: %s -->%s" % (block[0], end) for end in ("\n", "\r\n")):
+            rid, block_lines = block
+            if rid not in archived:
+                title, headers, fields, body, _, _ = _parse_record("".join(block_lines))
+                archived[rid] = (rid, title, tuple(headers), fields, body)
+            block = None
+        elif block is not None:
+            block[1].append(line)
+        elif ARCHIVE_MARKER.search(line) or (archived and line.strip()):
+            problems.append("%s: malformed archive marker" % archive_name)
+            incomplete = True
+            break
+    if block:
+        problems.append("%s: archive block %s has no end marker" % (archive_name, block[0]))
+        incomplete = True
+    return tuple(archived.values()), tuple(problems), incomplete
+
+
 def _load_archived(folder, cname):
     """(archived_items_by_id, problems, incomplete) from optional collection.<name>.archive.md."""
     archive_path = folder.parent / (folder.name + ".archive.md")
@@ -427,34 +490,19 @@ def _load_archived(folder, cname):
         return {}, ["%s: archive file is unreadable" % archive_path.name], True
     if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
         return {}, ["%s: archive is not a regular file" % archive_path.name], True
-    try:
-        text = archive_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        return {}, ["%s: unreadable (%s)" % (archive_path.name, type(error).__name__)], True
-    archived, block, problems, incomplete = {}, None, [], False
-    for line in re.findall(r"[^\n]*\n|[^\n]+\Z", text):
-        start = ARCHIVED.fullmatch(line)
-        if block is None and start:
-            rid = start.group(1)
-            if rid in archived:
-                problems.append("%s: %s archived twice" % (archive_path.name, rid))
-            block = (rid, [])
-        elif block and line in ("<!-- end archived: %s -->%s" % (block[0], end) for end in ("\n", "\r\n")):
-            rid, block_lines = block
-            if rid not in archived:
-                title, headers, fields, body, _, _ = _parse_record("".join(block_lines))
-                archived[rid] = _build_item(rid, title, headers, fields, body, cname, archived=True)
-            block = None
-        elif block is not None:
-            block[1].append(line)
-        elif ARCHIVE_MARKER.search(line) or (archived and line.strip()):
-            problems.append("%s: malformed archive marker" % archive_path.name)
-            incomplete = True
-            break
-    if block:
-        problems.append("%s: archive block %s has no end marker" % (archive_path.name, block[0]))
-        incomplete = True
-    return archived, problems, incomplete
+    sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+    hit = _cache_get(_ARCHIVE_CACHE, str(archive_path), sig)
+    if hit is None:
+        try:
+            text = archive_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            return {}, ["%s: unreadable (%s)" % (archive_path.name, type(error).__name__)], True
+        hit = _parse_archive(text, archive_path.name)
+        _cache_put(_ARCHIVE_CACHE, str(archive_path), (sig,) + hit)
+    templates, problems, incomplete = hit
+    archived = {rid: _build_item(rid, title, headers, fields, body, cname, archived=True)
+                for rid, title, headers, fields, body in templates}
+    return archived, list(problems), incomplete
 
 
 def _closure(start, edges):
@@ -545,9 +593,17 @@ def _load_all(collection_dir, warn_external=True):
                 problems.append("%s: skipped non-regular file" % path.name)
                 incomplete = True
                 continue
-            raw_text = path.read_bytes().decode("utf-8")
-            normalized = raw_text.replace("\r\n", "\n")
-            title, headers, fields, body, seen_keys, parse_errors = _parse_record(normalized.replace("\r", "\n"))
+            sig = (pst.st_ino, pst.st_mtime_ns, pst.st_size)
+            hit = _cache_get(_FILE_CACHE, str(path), sig)
+            if hit is None:
+                normalized = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
+                title, headers, fields, body, seen_keys, parse_errors = _parse_record(normalized.replace("\r", "\n"))
+                hit = (title, tuple(headers), fields, body, frozenset(seen_keys), tuple(parse_errors),
+                       hashlib.sha256(normalized.strip().encode("utf-8")).hexdigest())
+                _cache_put(_FILE_CACHE, str(path), (sig, hit))
+            else:
+                hit = hit[0]
+            title, headers, fields, body, seen_keys, parse_errors, content_hash = hit
         except (OSError, UnicodeError) as error:
             problems.append("%s: unreadable (%s)" % (path.name, type(error).__name__))
             incomplete = True
@@ -558,7 +614,7 @@ def _load_all(collection_dir, warn_external=True):
         if label in archived:
             problems.append("%s: archived ID reused by an active record" % label)
         items[label] = _build_item(label, title, headers, fields, body, cname, archived=False)
-        items[label]["content_hash"] = hashlib.sha256(normalized.strip().encode("utf-8")).hexdigest()
+        items[label]["content_hash"] = content_hash
         seen_keys_by_id[label] = seen_keys
 
     # Resolve archived internal needs/serves so multi-hop archived chains work cleanly.
@@ -1268,13 +1324,73 @@ def _load_registry_graph(entries, now=None):
     return records, by_id, external_items, incoming
 
 
+def _md_names(folder):
+    """Sorted *.md names in a collection folder, listed again only when the folder changes."""
+    key = str(folder)
+    dir_sig = _stat_sig(folder)
+    if dir_sig is None:
+        return None, ()
+    dir_sig = dir_sig[:2]
+    with _CACHE_LOCK:
+        hit = _DIR_CACHE.get(key)
+    if hit and hit[0] == dir_sig:
+        return dir_sig, hit[1]
+    try:
+        with os.scandir(folder) as children:
+            names = tuple(sorted(c.name for c in children if Path(c.name).suffix == ".md"))
+    except OSError:
+        return dir_sig, None
+    _cache_put(_DIR_CACHE, key, (dir_sig, names))
+    return dir_sig, names
+
+
+def _collection_sigs(collection_dir):
+    """Everything on disk one collection's load depends on: folder, archive and record files."""
+    folder = Path(collection_dir)
+    archive_sig = _stat_sig(folder.parent / (folder.name + ".archive.md"))
+    for attempt in range(2):
+        dir_sig, names = _md_names(folder)
+        files = tuple((name, _stat_sig(folder / name)) for name in names or ())
+        if attempt or all(sig is not None for _, sig in files):
+            break
+        with _CACHE_LOCK:   # a listed file is gone without the folder looking changed: list it again
+            _DIR_CACHE.pop(str(folder), None)
+    return (str(collection_dir), dir_sig, names is None, archive_sig, files)
+
+
 def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
-    Returns (blocks, warnings). Zero host paths returned.
+    Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
+    entries, open agents, the local day, record files), the last result is reused; callers
+    get fresh top-level block dicts and must not change anything nested inside them.
     """
+    key = (
+        _local_today(now),
+        now.tzinfo if isinstance(now, datetime.datetime) else None,
+        tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link")) for e in entries),
+        tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
+        tuple(allowed_schemes),
+        tuple(_collection_sigs(e.get("collection")) for e in entries),
+    )
+    with _CACHE_LOCK:
+        hit = _SNAPSHOT_CACHE.get(key)
+    if hit is None:
+        hit = _load_collections(entries, agents, now, allowed_schemes)
+        if hit[2]:
+            with _CACHE_LOCK:
+                while len(_SNAPSHOT_CACHE) >= _SNAPSHOT_MAX:
+                    _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+                _SNAPSHOT_CACHE[key] = hit
+    blocks, warnings, _ = hit
+    return [dict(b) for b in blocks], list(warnings)
+
+
+def _load_collections(entries, agents, now, allowed_schemes):
+    """(blocks, warnings, cacheable): not cacheable when any collection was partly unreadable."""
     records, _, external_items, incoming = _load_registry_graph(entries, now=now)
     blocks, warnings = [], []
+    cacheable = not any(rec["incomplete"] or rec["load_errors"] for rec in records)
     for rec in records:
         if rec["items"] is None:
             warnings.extend(rec["load_errors"])
@@ -1286,7 +1402,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
         )
         blocks.append(block)
         warnings.extend(notes)
-    return blocks, warnings
+    return blocks, warnings, cacheable
 
 
 def document_from_registry(entries, collection_id, now=None):

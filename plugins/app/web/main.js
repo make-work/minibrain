@@ -1,11 +1,11 @@
 // Start-up and the controls in the bar and on the keyboard.
 
 import { app } from './state.js';
-import { $, el, store } from './util.js';
+import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
 import { applyView, fit, fitGroup, fitWindow, onViewportScopeChange } from './render.js';
-import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
+import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, renderIndex, renderView, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -14,10 +14,12 @@ const obfuscationKey = 'agents-map.obfuscate.v1';
 app.ui.obfuscate = store('local', obfuscationKey) === true;
 
 /* ---------- remembered preferences ---------- */
-// Only the theme is cached here for first paint.
+// Only the theme and the text size are cached here for first paint.
 const savedTheme = store('local', 'agents-map.theme.v1');
 if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 syncThemeColor();
+let textSizeNow = textSize();
+applyTextSize(textSizeNow);
 app.ui.indexCollapsed = store('local', 'agents-map.index.v2') === true;
 app.ui.legendOpen = store('local', 'agents-map.legend.v1') === true;
 app.ui.sort = store('session', 'agents-map.sort.v2') || app.ui.sort;
@@ -76,7 +78,40 @@ $('opt-autopack').addEventListener('change', ready(function () { setAutopack($('
 $('opt-autofit').addEventListener('change', ready(function () { setAutofit($('opt-autofit').checked); }));
 $('opt-live').addEventListener('change', function () { setLive($('opt-live').checked); });
 $('opt-transition').addEventListener('change', function () { setTransition($('opt-transition').value); });
-window.setInterval(function () { if (app.ui.live && app.model && !document.hidden) refresh(); }, 5000);
+
+/* ---------- Live: poll every second while the page is visible ---------- */
+// One poll at a time, each scheduled when the last one ends. An unchanged map costs an
+// empty 304; errors back off (2, 4, 8, 10 s) until the first success.
+const LIVE_MS = 1000, MAX_BACKOFF_MS = 10000, LIVE_TIMEOUT_MS = 5000;
+let liveTimer = 0, liveErrors = 0, liveCtrl = null;
+function liveWanted() { return !!app.ui.live && !document.hidden; }
+function scheduleLive(delay) {
+  clearTimeout(liveTimer);
+  liveTimer = liveWanted() ? setTimeout(liveTick, delay) : 0;
+}
+async function liveTick() {
+  liveTimer = 0;
+  if (!liveWanted() || liveCtrl) return;   // a poll still running schedules the next one
+  if (!app.model) { scheduleLive(LIVE_MS); return; }   // the first load is not done yet
+  const ctrl = liveCtrl = new AbortController();
+  let timedOut = false, ok = false;
+  // A timeout aborts with its own reason, so refresh() reports it; Live off or a hidden page aborts plainly.
+  const timeout = setTimeout(function () { timedOut = true; ctrl.abort(new DOMException('request timed out', 'TimeoutError')); }, LIVE_TIMEOUT_MS);
+  try { ok = await refresh({ live: true, signal: ctrl.signal }); }
+  catch (e) { ok = false; }
+  finally { clearTimeout(timeout); liveCtrl = null; }
+  if (ctrl.signal.aborted && !timedOut) { if (!liveTimer) scheduleLive(0); return; }   // stopped (or restarted) by the switch
+  liveErrors = ok && !timedOut ? 0 : liveErrors + 1;
+  if (!liveTimer) scheduleLive(liveErrors ? Math.min(MAX_BACKOFF_MS, LIVE_MS * 2 ** liveErrors) : LIVE_MS);
+}
+// Follows the switch, however it changed, and the page's visibility.
+function syncLive() {
+  if (!app.ui.live) liveCtrl?.abort();
+  if (!liveWanted()) { clearTimeout(liveTimer); liveTimer = 0; return; }
+  liveErrors = 0;
+  if (!liveCtrl) scheduleLive(0);
+}
+onLiveChange(syncLive);
 window.setInterval(function () { if (!app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
   // Clears its own filter even when the counts have moved on to the other one.
@@ -84,6 +119,28 @@ $('btn-active').addEventListener('click', ready(function () {
   applyFilter();
 }));
 $('opt-dark').addEventListener('change', function () { setDark($('opt-dark').checked); });
+
+/* ---------- Text size: panels and map labels, kept per browser ---------- */
+const textSizeButtons = [...document.querySelectorAll('#view-panel .text-sizes button')];
+function renderTextSize() {
+  for (const b of textSizeButtons) b.setAttribute('aria-pressed', String(b.dataset.size === textSizeNow));
+}
+renderTextSize();
+// persist: false when another tab already saved it (the storage event below).
+function setTextSize(size, persist = true) {
+  if (size === textSizeNow) return;
+  textSizeNow = size;
+  if (persist) store('local', TEXT_SIZE_KEY, size);
+  applyTextSize(size);
+  renderTextSize();
+  if (!app.model) return;
+  applyView(false);
+  if (app.ui.autofit || app.ui.view.auto) fit(false, false);   // the bar may have changed height
+  if (!$('tip').hidden) refreshTip();
+  replacePopover();
+}
+for (const b of textSizeButtons) b.addEventListener('click', () => setTextSize(b.dataset.size));
+window.addEventListener('storage', e => { if (e.key === TEXT_SIZE_KEY || e.key === null) setTextSize(textSize(), false); });
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { syncThemeColor(); if (app.model) redraw(); });
 $('focus-title').addEventListener('click', ready(function () {
   const g = app.arr.groups.find(g => g.id === $('focus-title').dataset.gid);
@@ -188,11 +245,13 @@ window.addEventListener('focus', syncOnFocus);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushViewport();
   else syncOnFocus();
+  syncLive();   // paused while hidden; on return, poll at once
 });
 
 /* ---------- go ---------- */
 initLegend();
 boot().then(function () {
+  syncLive();
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
   const wanted = new URLSearchParams(location.search).get('agent');
   if (wanted && app.model?.byId.has(wanted)) {
@@ -206,4 +265,4 @@ boot().then(function () {
   $('stage').appendChild(note);
 });
 
-window.agents_map = { app: app, rebuild: rebuild, idle: idle, history: history, changed: changed, changeLayout, fitWindow: fitWindow, openRoadmapDrawer, closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, setDrawerPreset };   // for the page checks and the console
+window.agents_map = { app: app, rebuild: rebuild, refresh, idle: idle, history: history, changed: changed, changeLayout, fitWindow: fitWindow, openRoadmapDrawer, closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, setDrawerPreset };   // for the page checks and the console

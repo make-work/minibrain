@@ -16,7 +16,6 @@ Shown: open windows and known closed windows. Within each, show agents in saved 
 if they are linked, pinned or (optionally) active in the last 24 hours. Archived agents
 are counted, not drawn.
 """
-import glob
 import json
 import os
 import re
@@ -24,9 +23,11 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
+from collections import namedtuple
 
 from . import read_version_file
 
@@ -75,29 +76,83 @@ def supports_direct_send(cli_path):
     return supported
 
 
-def find_direct_send_cli():
-    def executable(path):
-        return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+# One process-list probe shared by app_started() and find_direct_send_cli(). A found app is
+# trusted for 15 s while its pid is alive; an absent app is re-probed after 5 s. The age is
+# measured on both clocks, so a sleep/wake (monotonic time stands still) still expires it.
+AppProcess = namedtuple("AppProcess", "pid started_at command probed_mono probed_wall")
+APP_PROCESS_TTL = 15.0
+APP_ABSENT_TTL = 5.0
+_app_lock = threading.Lock()
+_app_process = None
 
-    def usable(path):
-        return executable(path) and supports_direct_send(path)
 
-    override = os.environ.get("AGENTS_MAP_RPCE_CLI")
-    if usable(override):
-        return override
+def _probe_app_process():
+    mono, wall = time.monotonic(), time.time()
     try:
-        commands = subprocess.run(["ps", "-eo", "command="], capture_output=True,
-                                  text=True, timeout=2, check=False).stdout
+        # comm= is the full executable path (spaces kept) without arguments, so a launch with
+        # arguments still ends with APP_BINARY.
+        out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,lstart=,comm="], capture_output=True, text=True,
+                             timeout=3, check=False, env=dict(os.environ, LC_ALL="C")).stdout  # C locale: one date format
     except (OSError, subprocess.SubprocessError, UnicodeError):
-        commands = ""
-    for command in commands.splitlines():
-        command = command.strip()
-        if command.endswith(APP_BINARY):
-            path = os.path.join(os.path.dirname(command), "repoprompt-mcp")
-            if usable(path):
-                return path
+        out = ""
+    for line in out.splitlines():
+        parts = line.strip().split(None, 6)   # pid, 5 lstart tokens, executable path (may contain spaces)
+        if len(parts) != 7 or not parts[6].rstrip().endswith(APP_BINARY):
+            continue
+        try:
+            pid = int(parts[0])
+        except ValueError:
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y"))
+        except ValueError:
+            started = None
+        return AppProcess(pid, started, parts[6].rstrip(), mono, wall)
+    return AppProcess(None, None, None, mono, wall)
+
+
+def _get_app_process():
+    global _app_process
+    with _app_lock:
+        hit = _app_process
+        if hit is not None:
+            age = max(time.monotonic() - hit.probed_mono, abs(time.time() - hit.probed_wall))
+            if hit.pid is not None and age < APP_PROCESS_TTL:
+                try:
+                    os.kill(hit.pid, 0)
+                    return hit
+                except PermissionError:
+                    return hit
+                except OSError:
+                    pass   # gone: probe again now
+            elif hit.pid is None and age < APP_ABSENT_TTL:
+                return hit
+        hit = _app_process = _probe_app_process()
+        return hit
+
+
+def _clear_app_process_cache():
+    global _app_process
+    with _app_lock:
+        _app_process = None
+
+
+def _usable_cli(path):
+    return (bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+            and supports_direct_send(path))
+
+
+def find_direct_send_cli():
+    override = os.environ.get("AGENTS_MAP_RPCE_CLI")
+    if _usable_cli(override):
+        return override
+    command = _get_app_process().command
+    if command:
+        path = os.path.join(os.path.dirname(command), "repoprompt-mcp")
+        if _usable_cli(path):
+            return path
     fallback = "/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp"
-    return fallback if usable(fallback) else None
+    return fallback if _usable_cli(fallback) else None
 
 
 def _send_uuid(value):
@@ -170,8 +225,23 @@ def direct_send(payload, *, cli_path=None, timeout=45):
     if cli is None:
         return direct_send_error(payload, unavailable=True)
     try:
-        result = subprocess.run([cli, "--backend", "app", "--agents-map-send"], input=raw,
-                                capture_output=True, timeout=timeout, check=False)
+        try:
+            result = subprocess.run([cli, "--backend", "app", "--agents-map-send"], input=raw,
+                                    capture_output=True, timeout=timeout, check=False)
+        except OSError:
+            # The CLI could not be started (missing, not executable, or a half-updated binary):
+            # the cached app path may be from a moved or updated app. Look once more, then try
+            # a different path once.
+            if cli_path:
+                raise
+            _clear_app_process_cache()
+            retry = find_direct_send_cli()
+            if retry is None:
+                return direct_send_error(payload, unavailable=True)
+            if retry == cli:
+                raise
+            result = subprocess.run([retry, "--backend", "app", "--agents-map-send"], input=raw,
+                                    capture_output=True, timeout=timeout, check=False)
         lines = result.stdout.splitlines()
         if result.returncode != 0 or len(lines) != 1:
             raise ValueError("unexpected CLI output")
@@ -223,25 +293,57 @@ def read_json(path):
         return json.load(handle)
 
 
-_json_cache = {}  # path -> (mtime, size, parsed); the small index files are parsed again only when they change
+_cache_lock = threading.Lock()   # guards _json_cache, _entries_cache and _session_cache
+_json_cache = {}     # path -> ((ino, mtime_ns, size), parsed); the small index files are parsed again only when they change
+_entries_cache = {}  # path -> ((ino, mtime_ns, size), tuple of the file's dict entries)
+
+
+def _load_json_info(path, invalidate=True):
+    """(parsed, os.stat result) from one stat. A missing file clears the directory caches
+    unless the caller expects files to be missing (invalidate=False)."""
+    try:
+        info = os.stat(path)
+        key = (info.st_ino, info.st_mtime_ns, info.st_size)
+        with _cache_lock:
+            hit = _json_cache.get(path)
+        if hit and hit[0] == key:
+            return hit[1], info
+        data = read_json(path)
+    except FileNotFoundError:
+        if invalidate:
+            _invalidate_dir_caches()   # a listed file is gone: list the directories again next time
+        raise
+    with _cache_lock:
+        _json_cache[path] = (key, data)
+    return data, info
 
 
 def load_json(path):
     """A parsed index or workspace file. Shared between collections: callers only read it."""
-    info = os.stat(path)
-    hit = _json_cache.get(path)
-    if not hit or hit[:2] != (info.st_mtime, info.st_size):
-        hit = _json_cache[path] = (info.st_mtime, info.st_size, read_json(path))
-    return hit[2]
+    return _load_json_info(path)[0]
+
+
+def _entries_with_mtime(path, invalidate=True):
+    """(tuple of dict entries, st_mtime) of one of the app's JSON files, from a single stat;
+    ValueError if it has another shape."""
+    data, info = _load_json_info(path, invalidate)
+    key = (info.st_ino, info.st_mtime_ns, info.st_size)
+    with _cache_lock:
+        hit = _entries_cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1], info.st_mtime
+    entries = data.get("entries", []) if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("unexpected shape")
+    entries = tuple(entry for entry in entries if isinstance(entry, dict))
+    with _cache_lock:
+        _entries_cache[path] = (key, entries)
+    return entries, info.st_mtime
 
 
 def entries_of(path):
     """The "entries" list of one of the app's JSON files; ValueError if it has another shape."""
-    data = load_json(path)
-    entries = data.get("entries", []) if isinstance(data, dict) else None
-    if not isinstance(entries, list):
-        raise ValueError("unexpected shape")
-    return [entry for entry in entries if isinstance(entry, dict)]
+    return list(_entries_with_mtime(path)[0])
 
 
 def upper(value):
@@ -322,11 +424,110 @@ def read_link_activity(db_path):
     return activity
 
 
+DIR_CACHE_TTL = 30.0   # safety net: directory listings are redone at least this often
+PENDING_TTL = 30.0     # how long a new child folder without its file is checked on every call
+_dir_lock = threading.Lock()
+_child_cache = {}       # (parent, leaf) -> (parent sig, mono, wall, {child dir: file}, {new child dir: deadline},
+                        #                    sorted files, child names)
+_ws_files_cache = {}    # base -> (key, mono, wall, found, names)
+_ws_dir_cache = {}      # Workspaces dir -> (sig, ((wid, normpath), ...))
+
+
+def _dir_sig(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns)
+
+
+def _fresh(mono, wall):
+    return max(time.monotonic() - mono, abs(time.time() - wall)) < DIR_CACHE_TTL
+
+
+def _invalidate_dir_caches():
+    with _dir_lock:
+        _child_cache.clear()
+        _ws_files_cache.clear()
+
+
+def _child_files(parent, leaf):
+    """Sorted paths parent/<child>/leaf that are files (like glob, dot-children skipped).
+
+    Rescans only when parent's (inode, mtime) changes or the safety TTL passes. A child folder
+    that appears after the first scan without leaf is checked again on each call for up to
+    PENDING_TTL seconds, so a file written just after its folder shows up at once; old empty
+    folders are never re-checked between scans."""
+    sig = _dir_sig(parent)
+    if sig is None:
+        return ()
+    key = (parent, leaf)
+    now = time.monotonic()
+    with _dir_lock:
+        hit = _child_cache.get(key)
+        if hit and hit[0] == sig and _fresh(hit[1], hit[2]):
+            found, pending = hit[3], hit[4]
+            if not pending:
+                return hit[5]
+            live = {d: due for d, due in pending.items() if due > now}
+            appeared = [d for d in live if os.path.isfile(os.path.join(d, leaf))]
+            if appeared:
+                found = {**found, **{d: os.path.join(d, leaf) for d in appeared}}
+                for d in appeared:
+                    del live[d]
+            result = tuple(sorted(found.values())) if appeared else hit[5]
+            _child_cache[key] = (sig, hit[1], hit[2], found, live, result, hit[6])
+            return result
+        before = hit[6] if hit else None   # child names at the last scan; None: first scan
+        carried = {d: due for d, due in hit[4].items() if due > now} if hit else {}
+    mono, wall = now, time.time()
+    found, pending, names = {}, {}, set()
+    try:
+        with os.scandir(parent) as children:
+            for child in children:
+                if child.name.startswith("."):
+                    continue
+                try:
+                    if not child.is_dir():   # follows symlinks, as glob does
+                        continue
+                except OSError:
+                    continue
+                names.add(child.name)
+                path = os.path.join(child.path, leaf)
+                if os.path.isfile(path):
+                    found[child.path] = path
+                elif child.path in carried:
+                    pending[child.path] = carried[child.path]
+                elif before is not None and child.name not in before:
+                    pending[child.path] = now + PENDING_TTL
+    except OSError:
+        return ()
+    result = tuple(sorted(found.values()))
+    with _dir_lock:
+        _child_cache[key] = (sig, mono, wall, found, pending, result, frozenset(names))
+    return result
+
+
 def workspace_files(base):
     """Workspace paths and catalog names, keyed by workspace id."""
+    catalogs = _child_files(os.path.join(base, "DomainRuntime", "v1"), "workspace-catalog.json")
+    catalog_sigs = []
+    for catalog in catalogs:
+        try:
+            st = os.stat(catalog)
+        except OSError:
+            continue
+        catalog_sigs.append((st.st_mtime, catalog, st.st_ino, st.st_mtime_ns, st.st_size))
+    workspaces_dir = os.path.join(base, "Workspaces")
+    fallbacks = _child_files(workspaces_dir, "workspace.json")
+    key = (tuple(catalog_sigs), _dir_sig(workspaces_dir), fallbacks)
+    with _dir_lock:
+        hit = _ws_files_cache.get(base)
+        if hit and hit[0] == key and _fresh(hit[1], hit[2]):
+            return dict(hit[3]), dict(hit[4])
+    mono, wall = time.monotonic(), time.time()
     found, names = {}, {}
-    catalogs = glob.glob(os.path.join(base, "DomainRuntime", "v1", "*", "workspace-catalog.json"))
-    for catalog in sorted(catalogs, key=os.path.getmtime):  # newest wins
+    for catalog in [sig[1] for sig in sorted(catalog_sigs)]:  # newest wins
         try:
             entries = entries_of(catalog)
         except (OSError, ValueError):
@@ -341,7 +542,7 @@ def workspace_files(base):
                 names[wid] = entry.get("workspaceName") or entry.get("name")
     catalog_files = {wid for wid, path in found.items() if os.path.isfile(path)}
     fallback_mtimes = {}
-    for path in glob.glob(os.path.join(base, "Workspaces", "*", "workspace.json")):
+    for path in fallbacks:
         wid = os.path.basename(os.path.dirname(path))[-36:].upper()
         if wid in catalog_files:
             continue
@@ -352,20 +553,55 @@ def workspace_files(base):
         if wid not in fallback_mtimes or mtime > fallback_mtimes[wid]:
             found[wid] = path
             fallback_mtimes[wid] = mtime
-    return found, names
+    with _dir_lock:
+        _ws_files_cache[base] = (key, mono, wall, found, names)
+    return dict(found), dict(names)
+
+
+def _workspace_dirs(workspaces_dir):
+    """((wid, normpath), ...) for each folder in Workspaces/, listed again only when it changes."""
+    sig = _dir_sig(workspaces_dir)
+    if sig is None:
+        return ()
+    with _dir_lock:
+        hit = _ws_dir_cache.get(workspaces_dir)
+        if hit and hit[0] == sig:
+            return hit[1]
+    listing = []
+    try:
+        with os.scandir(workspaces_dir) as siblings:
+            for sibling in siblings:
+                try:
+                    if sibling.is_dir():
+                        listing.append((sibling.name[-36:].upper(), os.path.normpath(sibling.path)))
+                except OSError:
+                    continue
+    except OSError:
+        return ()  # catalog paths are still usable
+    listing = tuple(listing)
+    with _dir_lock:
+        _ws_dir_cache[workspaces_dir] = (sig, listing)
+    return listing
+
+
+_norm_dirs = {}   # workspace file path -> its normalized folder
+
+
+def _norm_dir(path):
+    folder = _norm_dirs.get(path)
+    if folder is None:
+        if len(_norm_dirs) >= 16384:
+            _norm_dirs.clear()
+        folder = _norm_dirs[path] = os.path.normpath(os.path.dirname(path))
+    return folder
 
 
 def session_dirs(base, ws_files, wids):
     """Session indexes can live beside, rather than inside, their catalog workspace directory."""
-    pairs = dict.fromkeys((wid, os.path.normpath(os.path.dirname(path))) for wid, path in ws_files.items())
-    try:
-        with os.scandir(os.path.join(base, "Workspaces")) as siblings:
-            for sibling in siblings:
-                wid = sibling.name[-36:].upper()
-                if wid in wids and sibling.is_dir():
-                    pairs[wid, os.path.normpath(sibling.path)] = None
-    except OSError:
-        pass  # catalog paths are still usable
+    pairs = dict.fromkeys((wid, _norm_dir(path)) for wid, path in ws_files.items())
+    for wid, path in _workspace_dirs(os.path.join(base, "Workspaces")):
+        if wid in wids:
+            pairs[wid, path] = None
     return pairs.keys()
 
 
@@ -422,22 +658,11 @@ def context_usage(session):
 
 def app_started():
     """When the running app was launched (unix seconds), or None when it is not running.
-    Reads the process list only; the app is never contacted."""
-    try:
-        out = subprocess.run(["/bin/ps", "-axo", "lstart=,comm="], capture_output=True, text=True, timeout=5,
-                             env=dict(os.environ, LC_ALL="C")).stdout  # C locale: one date format to parse
-    except (OSError, subprocess.SubprocessError):
-        return None
-    for line in out.splitlines():
-        if line.rstrip().endswith(APP_BINARY):
-            try:
-                return time.mktime(time.strptime(line[:24].strip(), "%a %b %d %H:%M:%S %Y"))
-            except ValueError:
-                return None
-    return None
+    Reads the process list only (cached, see _get_app_process); the app is never contacted."""
+    return _get_app_process().started_at
 
 
-_session_cache = {}  # session file path -> (mtime, size, facts); only changed files are parsed again
+_session_cache = {}  # session file path -> ((ino, mtime_ns), size, facts); only changed files are parsed again
 
 
 def sent_times(session):
@@ -457,8 +682,10 @@ def sent_times(session):
 def session_facts(path):
     """Usage, run state, message times, display metadata and save time from one session file."""
     info = os.stat(path)
-    hit = _session_cache.get(path)
-    if not hit or hit[:2] != (info.st_mtime, info.st_size):
+    key = (info.st_ino, info.st_mtime_ns)
+    with _cache_lock:
+        hit = _session_cache.get(path)
+    if not hit or hit[:2] != (key, info.st_size):
         session = read_json(path)   # large: only the facts are kept
         if not isinstance(session, dict):
             raise ValueError("not an object")
@@ -466,8 +693,9 @@ def session_facts(path):
         metadata = tuple((value.strip() or None) if isinstance(value, str) else None
                          for value in (session.get(key) for key in ("name", "agentKind", "agentModel", "agentReasoningEffort")))
         facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session)) + metadata
-        hit = (info.st_mtime, info.st_size, facts)
-        _session_cache[path] = hit
+        hit = (key, info.st_size, facts)
+        with _cache_lock:
+            _session_cache[path] = hit
     return hit[2] + (info.st_mtime,)
 
 
@@ -596,8 +824,7 @@ def collect(base, recent=False, known=()):
     for wid, ws_dir in session_dirs(base, ws_files, seen.keys() | ws_files.keys()):
         index_path = os.path.join(ws_dir, "AgentSessions", "AgentSessionIndex.json")
         try:
-            index_mtime = os.path.getmtime(index_path)
-            entries = entries_of(index_path)
+            entries, index_mtime = _entries_with_mtime(index_path, invalidate=False)   # many have no index
         except FileNotFoundError:
             continue
         except (OSError, ValueError):

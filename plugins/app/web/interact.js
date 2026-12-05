@@ -15,7 +15,7 @@ import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.j
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
-const CHROME = '#table-panel, #index, #bar-tiers, #view, #focus-title';
+const CHROME = '#table-panel, #index, #view, #focus-title';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -279,6 +279,11 @@ function onOut(e) {
   layer.addEventListener('pointermove', rememberPointer);
   layer.addEventListener('pointerout', onOut);
 });
+// A redraw can remove the node under the pointer; leaving it then sends no pointerout through
+// the layers, and the next redraw would light up whatever sits at the stale position again.
+document.addEventListener('pointerover', function (e) {
+  if (pointer && !layerFg.contains(e.target) && !layerFrames.contains(e.target)) onOut(e);
+}, true);
 
 layerFg.addEventListener('focusin', function (e) {
   const chip = e.target.closest('.agent');

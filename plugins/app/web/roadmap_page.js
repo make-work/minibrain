@@ -3,6 +3,8 @@ import { mountRoadmap } from './roadmap_view.js';
 
 const THEME_KEY = 'agents-map.theme.v1';
 const OBFUSCATE_KEY = 'agents-map.obfuscate.v1';
+const TEXT_SIZE_KEY = 'agents-map.text-size.v1';   // Agents Map's Display > Text size (util.js)
+const TEXT_SIZES = ['100', '115', '130', '145'];
 
 function readPref(key) {
   try { return JSON.parse(localStorage.getItem(key)); }
@@ -15,6 +17,15 @@ function applyTheme() {
   else delete document.documentElement.dataset.theme;
 }
 applyTheme();
+
+function applyTextSize() {
+  const saved = String(readPref(TEXT_SIZE_KEY));
+  const size = TEXT_SIZES.includes(saved) ? saved : '100';
+  const root = document.documentElement;
+  if (size === '100') delete root.dataset.textSize; else root.dataset.textSize = size;
+  root.style.setProperty('--ui-scale', String(Number(size) / 100));
+}
+applyTextSize();
 
 const parts = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
 const urlId = parts[0] === 'roadmap' && parts[1] ? decodeURIComponent(parts[1]) : null;
@@ -64,7 +75,17 @@ const ctrl = mountRoadmap(document.getElementById('rm-page-root'), {
 window.addEventListener('storage', e => {
   if (e.key === OBFUSCATE_KEY || e.key === null) ctrl.setObfuscate(readPref(OBFUSCATE_KEY) === true);
   if (e.key === THEME_KEY || e.key === null) applyTheme();
+  if (e.key === TEXT_SIZE_KEY || e.key === null) applyTextSize();
 });
 
-window.setInterval(() => { if (!document.hidden) ctrl.refresh(); }, 5000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) ctrl.refresh(); });
+// Every 5 s while visible: paused when hidden, refreshed at once on return.
+let timer = 0;
+function schedule() {
+  clearTimeout(timer);
+  timer = document.hidden ? 0 : setTimeout(() => { ctrl.refresh(); schedule(); }, 5000);
+}
+schedule();
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) ctrl.refresh();
+  schedule();
+});

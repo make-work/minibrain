@@ -6,7 +6,7 @@ import { groupName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
 import { bellIcon, phaseDelay, topUserItems } from './attention.js';
-import { $, el, svg, clamp, plural, store } from './util.js';
+import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
 import { CHIP_W, CHIP_H, CW, CH, conflicts, framePixels } from './grid.js';
 import { boxOf, openMembers, scene, subgroupBoxes } from './layout.js';
 import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
@@ -73,6 +73,7 @@ function buildChip(a) {
   if (a.ackItems && a.ackItems.length) {
     const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
     ack.type = 'button';
+    if (a.unseenAcks) ack.style.animationDelay = phaseDelay(1800);   // a redraw keeps the glow's phase (map.css)
     ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
     ack.appendChild(bellIcon());
     ack.appendChild(el('span', 'ack-n', String(a.ackItems.length)));
@@ -83,6 +84,7 @@ function buildChip(a) {
     const kind = a.run === 'running' ? 'play' : a.run === 'waiting' ? 'pause' : 'error';
     const hp = el('span', 'host-pill ' + kind);
     hp.setAttribute('aria-hidden', 'true');
+    if (kind === 'error') hp.style.animationDelay = phaseDelay(1600);
     hp.appendChild(hostIcon(kind));
     node.appendChild(hp);
   }
@@ -199,7 +201,7 @@ export function captureViewTransition() {
   ghost.id = 'view-ghost';
   ghost.inert = true;
   ghost.setAttribute('aria-hidden', 'true');
-  for (const name of ['--title-scale', '--name-fs', '--inv-k', '--att-scale']) {
+  for (const name of ['--title-scale', '--name-fs', '--far-name-lh', '--map-meta-scale', '--pill-cap', '--host-cap', '--inv-k', '--att-scale']) {
     ghost.style.setProperty(name, world.style.getPropertyValue(name));
   }
   const {tx, ty, k} = oldView;
@@ -542,12 +544,20 @@ export function applyView(animate) {
   const view = app.ui.view;
   if (animate) { world.classList.add('anim'); setTimeout(function () { world.classList.remove('anim'); }, 300); }
   world.style.transform = 'translate(' + view.tx + 'px,' + view.ty + 'px) scale(' + view.k + ')';
-  world.style.setProperty('--title-scale', clamp(0.95 / view.k, 1, 3.4).toFixed(3));
-  const nameSize = clamp(9.4 / view.k, 12.5, 20);          // world px; about 9 px on screen when far out
+  // Display > Text size (1 to 1.45) enlarges map labels too; world geometry never changes.
+  // At 1 every value below is the same as without the setting.
+  const s = uiScale(), more = (s - 1) / 0.45;              // 0 at 100%, 1 at 145%
+  world.style.setProperty('--title-scale', clamp((0.95 * s) / view.k, s, 3.4 * s).toFixed(3));
+  // world px; about 9 px on screen when far out (more with larger text), capped so two lines fit the 54 px box
+  const nameSize = clamp((9.4 * s) / view.k, 12.5 * Math.min(s, 1.3), s === 1 ? 20 : Math.min(23, 20 * s));
   world.style.setProperty('--name-fs', nameSize.toFixed(2) + 'px');
+  world.style.setProperty('--far-name-lh', s > 1 ? '1.1' : '1.18');
+  world.style.setProperty('--map-meta-scale', Math.min(s, 1.18).toFixed(3));
+  world.style.setProperty('--pill-cap', (1.15 + 0.15 * more).toFixed(3));
+  world.style.setProperty('--host-cap', (1.2 + 0.12 * more).toFixed(3));
   world.style.setProperty('--inv-k', (1 / view.k).toFixed(4));   // world px per screen px, so marching dashes keep their size on screen
   world.style.setProperty('--att-scale', Math.max(1, 1 / view.k).toFixed(3));   // badges never read smaller than at zoom 1
-  world.classList.toggle('far', nameSize > 16.5);          // no room left for the model line
+  world.classList.toggle('far', nameSize > 16.5 || (s > 1 && nameSize > 15));   // no room left for the model line
   let gw = (CW / 2) * view.k, gh = CH * view.k;
   if (gw < 14) { gw = CW * view.k; gh = 2 * CH * view.k; }
   if (gw < 12) {

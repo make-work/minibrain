@@ -2,7 +2,7 @@
 // the filter, the table, the group index and the legend's notes.
 
 import { app, currentLayout, groupOf, topLevelIds, visible } from './state.js';
-import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store, svg } from './util.js';
+import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store, svg, uiScale } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
@@ -778,7 +778,8 @@ export function fillTip(target) {
 // The card sits beside the selected agent's window, not in a corner and not under the pointer:
 // to its right when the whole card fits in the map, else below, above or left; otherwise on the
 // side with the most room, capped and scrolling as before. It never covers that window.
-const TIP_INSET = 12, TIP_GAP = 10, TIP_MAX = 380;   // from the map's edges, from the window, and wide
+const TIP_INSET = 12, TIP_GAP = 10, TIP_WIDTH = 380;   // from the map's edges, from the window, and wide at 100% text
+const tipMax = () => TIP_WIDTH * uiScale();
 
 function frameOf(target) {
   const m = app.model;
@@ -812,7 +813,7 @@ function placeTip(target) {
   };
   const bw = bounds.right - bounds.left, bh = bounds.bottom - bounds.top;
   const measure = function (maxW, maxH) {
-    tip.style.maxWidth = Math.max(1, Math.min(TIP_MAX, maxW)) + 'px';
+    tip.style.maxWidth = Math.max(1, Math.min(tipMax(), maxW)) + 'px';
     tip.style.maxHeight = Math.max(1, Math.min(bh, maxH)) + 'px';
     tip.style.left = '0px'; tip.style.top = '0px';   // measure at a known spot
     return { w: tip.offsetWidth, h: tip.offsetHeight };
@@ -861,7 +862,7 @@ function placeTip(target) {
   let side = 'right';
   ['below', 'above', 'left'].forEach(function (s) { if (room[s] > room[side]) side = s; });
   const sideways = side === 'right' || side === 'left';
-  const capped = measure(sideways ? Math.min(TIP_MAX, bw, Math.max(1, room[side])) : bw,
+  const capped = measure(sideways ? Math.min(tipMax(), bw, Math.max(1, room[side])) : bw,
                          sideways ? bh : Math.min(bh, Math.max(1, room[side])));
   let c = put(side, capped.w, capped.h);
   if (covers(rect(c), index)) {   // shrink into the strip clear of the index panel
@@ -902,7 +903,6 @@ export function showTip(target) {
     if (a && a.unseenAcks) {
       markAckSeen(a);
       a.el?.querySelector('.ack-pill')?.classList.remove('unseen');
-      renderActiveCount(app.model);
       renderBarTiers();
     }
   }
@@ -964,9 +964,11 @@ function restoreTierView(parent, view) {
 const search = $('search');
 export function queryKey() { return app.ui.obfuscate ? 'agents-map.obfuscated-query.v1' : 'agents-map.query.v2'; }
 
-// What the bar count filters to: agents needing Attention, or if none does, those at work.
+// What the bar count filters to: agents needing Attention, or if none on screen does, those at work.
+// It reads the same on-screen agents the count shows (renderBarTiers).
 export function activeQuery() {
-  return app.model && app.model.allAgents.some(function (a) { return a.needs; }) ? 'attention' : 'active';
+  const agents = scopeReady ? scopeAgents : app.model?.agents || [];   // before the first count, the whole map
+  return agents.some(a => a.needs) ? 'attention' : 'active';
 }
 
 // The button's own filters: a click sets one or clears whichever is on, and it counts as pressed while one is.
@@ -1004,6 +1006,35 @@ const COLS = [
   { key: 'last', label: 'Active', title: 'Time since the last activity', num: true, get: function (a) { return a.last || 0; } }
 ];
 const rowById = new Map();
+const volatileCells = new Map();   // agent id -> {pct, last}: the cells a Live poll can change
+
+function pctCell(a) { return a.pct != null ? Math.round(a.pct) + '% of ' + fmtTokens(a.window) : (a.used ? fmtTokens(a.used) : '–'); }
+
+function tableRows() {
+  const m = app.model, sort = app.ui.sort;
+  const col = COLS.filter(function (c) { return c.key === sort.key; })[0] || COLS[0];
+  return m.agents.filter(function (a) { return a.match !== false; }).sort(function (a, b) {
+    const x = col.get(a), y = col.get(b);
+    return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || byName(a, b);
+  });
+}
+
+// After a Live poll that changed only times and token counts: rewrite those cells in place,
+// keeping rows (and a click in progress). Sorted by one of them, re-sort only if the order moved.
+export function updateTableVolatile() {
+  if ($('table-panel').hidden || !app.model) return;
+  if (app.ui.sort.key === 'pct' || app.ui.sort.key === 'last') {
+    const ids = [...rowById.keys()], rows = tableRows();
+    if (rows.length !== ids.length || rows.some((a, i) => a.id !== ids[i])) { renderTable(); return; }
+  }
+  volatileCells.forEach(function (cells, id) {
+    const a = app.model.byId.get(id);
+    if (!a) return;
+    const pct = pctCell(a), last = ago(a.last, true);
+    if (cells.pct.textContent !== pct) cells.pct.textContent = pct;
+    if (cells.last.textContent !== last) cells.last.textContent = last;
+  });
+}
 
 function renderHead() {
   const tr = $('thead-row'), sort = app.ui.sort;
@@ -1026,14 +1057,9 @@ function renderHead() {
 
 export function renderTable() {
   if ($('table-panel').hidden || !app.model) return;
-  const m = app.model, sort = app.ui.sort;
-  const col = COLS.filter(function (c) { return c.key === sort.key; })[0] || COLS[0];
-  const rows = m.agents.filter(function (a) { return a.match !== false; }).sort(function (a, b) {
-    const x = col.get(a), y = col.get(b);
-    return (x < y ? -1 : x > y ? 1 : 0) * sort.dir || byName(a, b);
-  });
+  const m = app.model, rows = tableRows();
   const body = $('tbody');
-  body.textContent = ''; rowById.clear();
+  body.textContent = ''; rowById.clear(); volatileCells.clear();
   rows.forEach(function (a) {
     const tr = el('tr');
     const name = el('td', 'agent-cell');
@@ -1054,11 +1080,13 @@ export function renderTable() {
     k.appendChild(el('span', 'sw ' + a.cliClass)); k.appendChild(el('span', '', a.cliName)); cli.appendChild(k);
     tr.appendChild(cli);
     tr.appendChild(el('td', '', a.model + (a.effort ? ' · ' + a.effort : '')));
-    tr.appendChild(el('td', 'num', a.pct != null ? Math.round(a.pct) + '% of ' + fmtTokens(a.window) : (a.used ? fmtTokens(a.used) : '–')));
+    const pct = el('td', 'num', pctCell(a)), last = el('td', 'num', ago(a.last, true));
+    tr.appendChild(pct);
     tr.appendChild(el('td', 'num', String(a.out.length)));
     tr.appendChild(el('td', 'num', String(a.inn.length)));
     tr.appendChild(el('td', '', stateText(a, true)));
-    tr.appendChild(el('td', 'num', ago(a.last, true)));
+    tr.appendChild(last);
+    volatileCells.set(a.id, { pct, last });
     tr.addEventListener('click', function (e) {
       if (e.target.closest('a')) return;
       setPin({ kind: 'agent', id: a.id }); centerOn(a); syncTableSelection();
@@ -1129,7 +1157,7 @@ function placeAge(age) {
   if (age.parentNode !== destination) destination.appendChild(age);
 }
 
-function renderAge() {
+export function renderAge() {
   const age = $('age'), m = app.model;
   if (!m) {   // Before the first load, show only refresh errors.
     age.textContent = app.ui.refreshError ? 'Refresh failed: ' + app.ui.refreshError : '';
@@ -1170,9 +1198,10 @@ export function renderView() {
     ? document.documentElement.dataset.theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-function renderActiveCount(m) {
-  const running = m.allAgents.filter(a => a.run === 'running').length;
-  const needing = m.allAgents.filter(a => a.needs).length;
+// The Live capsule's first pill: agents on screen needing Attention, and those at work.
+function renderActiveCount(agents) {
+  const running = agents.filter(a => a.run === 'running').length;
+  const needing = agents.filter(a => a.needs).length;
   const active = $('btn-active');
   active.hidden = !running && !needing;
   active.textContent = [needing ? needing + ' attention' : '', running ? running + ' running' : ''].filter(Boolean).join(' · ');
@@ -1185,7 +1214,6 @@ export function renderPanels() {
   const m = app.model;
   if (!m) { renderAge(); return; }
 
-  renderActiveCount(m);
   renderBarTiers();
 
   renderCliLegend(m.agents);
@@ -1299,7 +1327,7 @@ export function groupByName() {
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
 const tierButtons = { fyi: $('bar-fyi'), now: $('bar-now') };
-let scopeAck = [], scopeNow = [];
+let scopeAck = [], scopeNow = [], scopeAgents = [], scopeReady = false;
 
 function tierFocusTarget(kind = popover.dataset.kind) {
   return [tierButtons[kind], ...Object.values(tierButtons)].find(button => button && !button.hidden) || search;
@@ -1330,6 +1358,9 @@ export function renderBarTiers() {
   }
   const inScope = it => it.agentId ? agentIds.has(it.agentId) : !scoped ||
     (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase()));
+  scopeAgents = m.agents.filter(a => agentIds.has(a.id));
+  scopeReady = true;
+  renderActiveCount(scopeAgents);
   scopeAck = m.attention.allAck.filter(inScope);
   scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
   const {fyi, now} = tierButtons;
@@ -1342,6 +1373,7 @@ export function renderBarTiers() {
   fyi.hidden = !scopeAck.length;
   now.hidden = !scopeNow.length;
   $('bar-tiers').hidden = fyi.hidden && now.hidden;
+  $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
   if (tierButtons[popover.dataset.kind]) fillTierPopover();
   else if ((focusedPill === fyi || focusedPill === now) && focusedPill.hidden) tierFocusTarget().focus({preventScroll: true});
 }
@@ -1364,10 +1396,19 @@ export function closePopover(restoreFocus = false) {
   if (restoreFocus && tierButtons[kind]) tierFocusTarget(kind).focus({ preventScroll: true });
 }
 
+// Below its button: centred under a Live capsule pill (the capsule sits mid-bar), else left-aligned.
+let popoverAnchor = null;
 function placePopover(anchor) {
+  popoverAnchor = anchor;
   const rect = anchor.getBoundingClientRect(), width = popover.offsetWidth;
-  popover.style.left = clamp(rect.left, 8, window.innerWidth - width - 8) + 'px';
+  const want = anchor.closest('#bar-live') ? rect.left + rect.width / 2 - width / 2 : rect.left;
+  popover.style.left = clamp(want, 8, window.innerWidth - width - 8) + 'px';
   popover.style.top = (rect.bottom + 6) + 'px';
+}
+
+// After the text size changes: the popover and its button have new sizes.
+export function replacePopover() {
+  if (!popover.hidden && popoverAnchor?.isConnected && !popoverAnchor.hidden) placePopover(popoverAnchor);
 }
 
 function openPopover(anchor) {

@@ -105,6 +105,9 @@ export function linkActivity(raw, target, generated) {
   return direction || (target.heat === 4 && Number.isFinite(raw.msg) && generated - raw.msg <= HEAT_RECENT ? 'down' : null);
 }
 
+// Context used, in percent of the window, or null when either is unknown.
+export function pctOf(raw) { return raw.used && raw.window ? Math.min(100, raw.used / raw.window * 100) : null; }
+
 function windowTitle(name, count) { return name + (count > 1 ? ' ×' + count : ''); }
 
 function groupLetters(n) {
@@ -172,7 +175,7 @@ export function buildModel(graph, arr, layout, shared) {
     a.run = a.stale ? null : a.state === 'running' ? 'running' : a.state.indexOf('waitingFor') === 0 ? 'waiting' : (a.state === 'failed' || a.state === 'error') ? 'failed' : null;
     a.needs = a.run === 'waiting' || a.run === 'failed';   // needs Attention: bar count and filter read this flag
     a.heat = heatOf(raw, graph.generated);
-    a.pct = a.used && a.window ? Math.min(100, a.used / a.window * 100) : null;
+    a.pct = pctOf(a);
     const c = Object.prototype.hasOwnProperty.call(CLI, a.cli) ? CLI[a.cli] : [a.cli, a.cli.slice(0, 2).toUpperCase()];
     a.cliName = c[0]; a.abbr = c[1];
     a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';

@@ -65,7 +65,31 @@ export function receiptSend(request_id, app_epoch) { return send('/receipt', {re
 
 export function ackItems(items, undo = false) { return api('POST', '/api/ack', {items, undo}); }
 
-export function fetchGraph(recent) { return api('GET', '/api/graph' + (recent ? '?recent=1' : '')); }
+// {status: 200, data, etag} or, when the map is unchanged since `etag`, {status: 304, generated, etag}.
+// An abort through `signal` rejects with the browser's AbortError.
+export async function fetchGraph(recent, { etag = null, signal = null } = {}) {
+  const init = { cache: 'no-store', headers: etag ? { 'If-None-Match': etag } : {} };
+  if (signal) init.signal = signal;
+  let res;
+  try { res = await fetch('/api/graph' + (recent ? '?recent=1' : ''), init); }
+  catch (e) {
+    if (e.name === 'AbortError' || signal?.aborted) throw e;   // refresh() reads signal.reason
+    const down = new Error('the map server is not running'); down.status = 0; throw down;
+  }
+  const tag = res.headers.get('ETag');
+  if (res.status === 304) {
+    const generated = Number(res.headers.get('X-Generated'));
+    return { status: 304, generated: Number.isFinite(generated) && generated > 0 ? generated : null, etag: tag || etag };
+  }
+  let data = null;
+  try { data = await res.json(); } catch (e) { if (e.name === 'AbortError' || signal?.aborted) throw e; }
+  if (!res.ok || !data) {
+    const err = new Error((data && data.error) || ('HTTP ' + res.status));
+    err.status = res.status; err.data = data;
+    throw err;
+  }
+  return { status: 200, data, etag: tag };
+}
 
 function enqueue(run) {
   turn++;

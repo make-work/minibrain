@@ -13,28 +13,38 @@
 </head>
 <body>
 <header id="bar" class="collapsed">
-  <div id="bar-items">
+  <div id="bar-left">
     <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>View ▾</button>
-    <button id="btn-active" type="button" aria-pressed="false" hidden></button>
     <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents">
     <span id="match" aria-live="polite"></span>
-    <button id="btn-refresh" type="button" title="R">Refresh</button>
-    <span class="pair">
-      <button id="btn-undo" type="button" disabled aria-label="Undo" title="Nothing to undo">&#9664;</button>
-      <button id="btn-redo" type="button" disabled aria-label="Redo" title="Nothing to redo">&#9654;</button>
-    </span>
-    <button id="btn-save" type="button">Save</button>
-    <button id="btn-saves" type="button">Saves &#9662;</button>
-    <button id="btn-table" type="button" aria-pressed="false" title="T">Table</button>
-    <button id="btn-fit" type="button" title="F">Fit</button>
-    <button id="btn-pack" type="button" title="P">Pack</button>
-    <span id="age"></span>
   </div>
-  <div id="bar-alerts">
-    <span id="sample-data" hidden>Sample data</span>
-    <span id="status" hidden></span>
+  <div id="bar-live" class="bar-live" role="region" aria-label="On-screen status" hidden>
+    <button id="btn-active" type="button" aria-pressed="false" hidden></button>
+    <div id="bar-tiers" class="bar-tiers" hidden>
+      <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+    </div>
   </div>
-  <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
+  <div id="bar-right">
+    <div id="bar-items">
+      <button id="btn-refresh" type="button" title="R">Refresh</button>
+      <span class="pair">
+        <button id="btn-undo" type="button" disabled aria-label="Undo" title="Nothing to undo">&#9664;</button>
+        <button id="btn-redo" type="button" disabled aria-label="Redo" title="Nothing to redo">&#9654;</button>
+      </span>
+      <button id="btn-save" type="button">Save</button>
+      <button id="btn-saves" type="button">Saves &#9662;</button>
+      <button id="btn-table" type="button" aria-pressed="false" title="T">Table</button>
+      <button id="btn-fit" type="button" title="F">Fit</button>
+      <button id="btn-pack" type="button" title="P">Pack</button>
+      <span id="age"></span>
+    </div>
+    <div id="bar-alerts">
+      <span id="sample-data" hidden>Sample data</span>
+      <span id="status" hidden></span>
+    </div>
+    <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
+  </div>
 </header>
 <div id="workspace">
 <main id="stage">
@@ -63,10 +73,6 @@
       </div>
       <div id="index-body"></div>
     </nav>
-    <div id="bar-tiers" class="bar-tiers" hidden>
-      <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-      <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-    </div>
   </div>
   <button id="focus-title" type="button" class="card" hidden></button>
   <div id="view">
@@ -84,8 +90,13 @@
           <option value="glide">Glide</option>
         </select>
       </label>
-      <label><input type="checkbox" id="opt-live"> Live (every 5 s)</label>
+      <label><input type="checkbox" id="opt-live"> Live</label>
       <label><input type="checkbox" id="opt-obfuscate"> Obfuscate names</label>
+      <div class="view-select text-size" role="group" aria-labelledby="text-size-label"><span id="text-size-label">Text size</span>
+        <span class="text-sizes">
+          <button type="button" data-size="100" aria-pressed="true">100%</button><button type="button" data-size="115" aria-pressed="false">115%</button><button type="button" data-size="130" aria-pressed="false">130%</button><button type="button" data-size="145" aria-pressed="false">145%</button>
+        </span>
+      </div>
       <label><input type="checkbox" id="opt-dark"> Dark theme</label>
     </div>
     <button id="btn-view" class="pill" type="button" aria-expanded="false" aria-controls="view-panel">Display</button>
