@@ -101,6 +101,11 @@ input:focus-visible, button:focus-visible, .agent:focus-visible, th:focus-visibl
 #status.info { font-weight: 500; }
 #status.info::before { content: none; }
 #status button { flex: none; padding: 2px 8px; font-weight: 500; }
+#status a.status-link {
+  flex: none; padding: 2px 8px; font-weight: 500; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--chip); color: var(--ink); text-decoration: none; white-space: nowrap;
+}
+#status a.status-link:hover { border-color: var(--muted); }
 #age.stale, #age.failed { color: var(--ink); font-weight: 600; }
 #age.stale::before, #age.failed::before { margin-right: 5px; }
 
@@ -412,14 +417,31 @@ body.dragging .agent { pointer-events: none; }
 #legend b { color: var(--ink); font-weight: 600; }
 
 #tip { position: fixed; z-index: 30; max-width: 380px; padding: 9px 11px; font-size: 12px; overflow: auto; }
-#tip .t-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+#tip .t-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #tip .t-name { font-weight: 650; font-size: 13px; overflow-wrap: anywhere; }
 #tip :is(.t-open, .message-agent) {
-  flex: none; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 5px;
+  flex: none; box-sizing: border-box; height: 18px; font-size: 11px; font-weight: 600; line-height: 14px;
+  padding: 1px 6px; border-radius: 5px;
   border: 1px solid var(--border); background: var(--chip); color: var(--ink); text-decoration: none; white-space: nowrap;
 }
 #tip :is(.t-open, .message-agent):hover { border-color: var(--muted); }
-#tip .message-agent { margin-inline-start: auto; cursor: pointer; }
+#tip .message-agent {
+  display: inline-flex; align-items: center; justify-content: center;
+  margin-inline-start: auto; padding-block: 0; cursor: pointer;
+}
+#tip .message-agent svg { display: block; flex: none; }
+/* The receipt of an accepted direct send, in place of or below what was answered.
+   The element type outranks the later #popover .t-item and #tip .t-item rules. */
+:is(#tip, #popover) .sent-receipt:is(div, li) {
+  display: flex; align-items: center; gap: 6px; min-width: 0; box-sizing: border-box;
+  margin: 4px 0 0; padding: 2px 3px 2px 7px; font-size: 11px; color: var(--ink-2);
+  border: 1px solid color-mix(in srgb, var(--good) 35%, var(--border)); border-radius: 5px;
+  background: color-mix(in srgb, var(--good) 8%, transparent);
+}
+:is(#tip, #popover) .t-items > li.sent-receipt { margin: 0; }
+.sent-receipt-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(#tip, #popover) .sent-receipt .item-controls { flex: none; flex-wrap: nowrap; margin: 0; }
+:is(#tip, #popover) .sent-receipt .item-controls :is(a, button) { white-space: nowrap; }
 #popover form.send-composer, .send-composer { display: grid; gap: 4px; margin: 5px 0; padding: 0; min-width: 0; }
 .send-label { display: grid; gap: 3px; color: var(--ink-2); font-size: 11px; }
 .send-composer textarea {

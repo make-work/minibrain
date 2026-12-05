@@ -22,16 +22,20 @@ export function setDragging(on) {
 }
 
 let flashTimer = 0;
-export function flash(text, action = null, duration = null) {
-  app.flash = {text, action};
+// action: [label, fn] for a button, or {label, href} for a link. A sensitive notice
+// names private things and is not shown while obfuscated.
+export function flash(text, action = null, duration = null, {sensitive = false} = {}) {
+  app.flash = {text, action, sensitive};
   clearTimeout(flashTimer);
   flashTimer = setTimeout(function () { app.flash = null; renderStatus(); }, duration ?? (action === null ? 5000 : 15000));
   renderStatus();
 }
 
 let ackPending = false, ackTurn = 0, appliedAckTurn = 0;
-export async function changeAcks(items, undo = false) {
-  if (!canEdit() || ackPending || !items.length) return;
+// Resolves {saved, failed}: whether any item was saved, and whether saving failed (and said so).
+// Both are false when the change was skipped. Silent skips the success notice (errors still show).
+export async function changeAcks(items, undo = false, {silent = false} = {}) {
+  if (!canEdit() || ackPending || !items.length) return {saved: false, failed: false};
   ackPending = true;
   clearTimeout(flashTimer);
   const saved = [];
@@ -52,7 +56,8 @@ export async function changeAcks(items, undo = false) {
   const action = undoItems.length ? [undo ? 'Retry' : 'Undo', () => changeAcks(undoItems, true)] : null;
   if (failed) flash(undo ? 'Could not undo acknowledgment' : 'Could not acknowledge', action);
   else if (undo) flash('Acknowledgment undone');
-  else flash(saved.length === 1 ? 'Acknowledged' : 'Acknowledged ' + saved.length + ' items', action);
+  else if (!silent) flash(saved.length === 1 ? 'Acknowledged' : 'Acknowledged ' + saved.length + ' items', action);
+  return {saved: saved.length > 0, failed};
 }
 
 // The graph or the whole arrangement was replaced: build the model, give new windows

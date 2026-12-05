@@ -16,11 +16,20 @@ const STALE_MINUTES = 15;
 /* ---------- tooltip ---------- */
 const tip = $('tip');
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
+// The last accepted direct send, shown as a one-line receipt where it was sent from:
+// {panel, agentId, agentName, href, text, itemKey, ackIndex, undoPayload}.
+let sentReceipt = null;
 
 function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   tipExpandedAcks.clear();
   popExpandedAcks.clear();
+  clearSentReceipt();
+  // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
+  if (app.flash?.sensitive) {
+    app.flash = null;
+    renderStatus();
+  }
 }
 
 function ackRows(panel) {
@@ -173,15 +182,13 @@ function requestId() {
 
 function sendButton(agent, item, container) {
   if (!sendEnabled(agent)) return null;
-  const trigger = el('button', item ? 'reply-ref' : 'message-agent', item ? '' : 'Message');
+  const trigger = el('button', item ? 'reply-ref' : 'message-agent');
   trigger.type = 'button';
   trigger.setAttribute('aria-expanded', 'false');
-  if (item) {
-    trigger.setAttribute('aria-label', 'Reply');
-    const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
-    icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-linejoin': 'round'}));
-    trigger.appendChild(icon);
-  }
+  trigger.setAttribute('aria-label', item ? 'Reply' : 'Message ' + agent.name);
+  const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
+  icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-linejoin': 'round'}));
+  trigger.appendChild(icon);
   trigger.addEventListener('click', () => {
     const open = composer?.trigger === trigger;
     closeComposer(false);
@@ -190,7 +197,59 @@ function sendButton(agent, item, container) {
   return trigger;
 }
 
+// Drop the receipt and its rows. An FYI popover kept open only for the receipt closes.
+function clearSentReceipt() {
+  if (!sentReceipt) return;
+  const {panel} = sentReceipt;
+  sentReceipt = null;
+  for (const node of panel.querySelectorAll('.sent-receipt')) node.remove();
+  if (panel === popover && popover.dataset.kind === 'fyi' && !scopeAck.length) closePopover();
+}
+
+function rerenderPanel(panel) {
+  if (panel === tip) { if (!tip.hidden) refreshTip(); }
+  else if (tierButtons[popover.dataset.kind]) fillTierPopover();
+}
+
+function sentReceiptEl(receipt, asListItem) {
+  const box = el(asListItem ? 'li' : 'div', asListItem ? 't-item sent-receipt' : 'sent-receipt');
+  box.appendChild(el('span', 'sent-receipt-text', receipt.text));
+  const controls = el('span', 'item-controls');
+  if (receipt.href) {
+    const open = el('a', 'sent-receipt-open', 'Open ' + receipt.agentName + ' ↗');
+    open.href = receipt.href;
+    open.draggable = false;
+    open.dataset.tierControl = 'receipt-open';
+    controls.appendChild(open);
+  }
+  if (receipt.undoPayload) {
+    const undo = el('button', 'sent-receipt-undo', 'Undo');
+    undo.type = 'button';
+    undo.dataset.tierControl = 'receipt-undo';
+    undo.disabled = !!receipt.undoing;
+    undo.addEventListener('click', async () => {
+      if (sentReceipt !== receipt || receipt.undoing) return;
+      // The receipt holds the panel open until the restored FYI row is drawn (renderAckSection).
+      receipt.undoing = true;
+      undo.disabled = true;
+      const {saved} = await changeAcks(receipt.undoPayload, true);
+      if (!saved && sentReceipt === receipt) {
+        receipt.undoing = false;
+        rerenderPanel(receipt.panel);
+      }
+    });
+    controls.appendChild(undo);
+  }
+  if (controls.hasChildNodes()) box.appendChild(controls);
+  return box;
+}
+
+function shownReceipt(panel) {
+  return !app.ui.obfuscate && sentReceipt?.panel === panel ? sentReceipt : null;
+}
+
 function openComposer(agent, item, container, trigger) {
+  clearSentReceipt();
   const panel = trigger.closest('#tip, #popover');
   const key = JSON.stringify([agent.ws, agent.id, item?.source, item?.id]);
   const prefix = item ? `Re: ${item.role === 'acknowledgment' ? 'FYI' : 'task'} ${item.id} - ${item.title}\n\n` : '';
@@ -259,12 +318,41 @@ function openComposer(agent, item, container, trigger) {
 
   async function accept(result) {
     pendingSends.delete(key);
-    if (composer?.trigger === state.trigger) closeComposer();
-    if (item?.role === 'acknowledgment') await changeAcks(ackPayload([item]));
-    if (!app.ui.obfuscate) flash((result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name);
+    const panel = state.panel, ack = item?.role === 'acknowledgment';
+    const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
+    const href = workspaceLink(agent.ws, agent.tab, agent.id);
+    let receipt = null;
+    if (composer?.trigger === state.trigger) {
+      closeComposer(!ack);   // an acknowledged FYI row is about to vanish
+      if (!app.ui.obfuscate) {
+        // Where the FYI row sat, read before the acknowledgment refreshes the lists.
+        const acks = panel === popover ? scopeAck : (app.model?.byId.get(agent.id)?.ackItems || []);
+        receipt = sentReceipt = {
+          panel, agentId: agent.id, agentName: agent.name, href, text,
+          itemKey: item ? ackItemKey(item) : null,
+          ackIndex: ack ? Math.max(0, acks.findIndex(it => ackItemKey(it) === ackItemKey(item))) : null,
+          undoPayload: null,
+        };
+      }
+    }
+    const payload = ack ? ackPayload([item]) : [];
+    const {saved: acked, failed} = ack ? await changeAcks(payload, false, {silent: true}) : {};
+    if (sentReceipt === receipt && receipt && acked) receipt.undoPayload = payload;
+    // A failed acknowledgment keeps its own notice.
+    if (!app.ui.obfuscate && !failed) {
+      flash(text, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
+    }
+    if (receipt && sentReceipt === receipt && !app.ui.obfuscate && !panel.hidden) {
+      rerenderPanel(panel);
+      const active = document.activeElement;
+      if (!active || active === document.body || !active.isConnected) {
+        panel.querySelector('.sent-receipt :is(a, button)')?.focus({preventScroll: true});
+      }
+    }
     setTimeout(refresh, 400);
   }
   state.trigger = trigger;
+  state.panel = panel;
 
   input.addEventListener('input', () => { state.draft = input.value; render(); });
   input.addEventListener('keydown', e => {
@@ -492,11 +580,18 @@ function tierDetails(cls, label, count) {
 }
 
 function renderAckSection(parent, items, inTip, hideEmpty) {
-  if (hideEmpty && !items.length) return;
+  const receipt = shownReceipt(inTip ? tip : popover);
+  let ackReceipt = receipt?.ackIndex != null ? receipt : null;
+  // An undone acknowledgment is done once its row is back.
+  if (ackReceipt?.undoing && items.some(it => ackItemKey(it) === ackReceipt.itemKey)) {
+    sentReceipt = null;
+    ackReceipt = null;
+  }
+  if (hideEmpty && !items.length && !ackReceipt) return;
   const head = tierHeading('FYI', items.length, inTip ? '' : 'tier-ack');
   head.classList.add('ack-heading');
   parent.appendChild(head);
-  if (!items.length) return;
+  if (!items.length && !ackReceipt) return;
   const list = el('ul', 't-items');
   for (const it of items) {
     const li = el('li', 't-item ack');
@@ -507,6 +602,8 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
     li.append(mark, body);
     list.appendChild(li);
   }
+  // The receipt takes the place of the acknowledged row.
+  if (ackReceipt) list.insertBefore(sentReceiptEl(ackReceipt, true), list.children[Math.min(ackReceipt.ackIndex, items.length)] || null);
   parent.appendChild(list);
   const foot = el('div', 'ack-foot');
   appendAckControl(foot, items, 'Ack all');
@@ -543,8 +640,9 @@ function taskChips(it) {
   return chips;
 }
 
-function renderTaskList(parent, items, nested = false) {
+function renderTaskList(parent, items, panel, nested = false) {
   if (!items.length) return;
+  const receipt = shownReceipt(panel);
   const list = el('ul', 't-items' + (nested ? ' nest' : ''));
   for (const it of items) {
     const li = el('li', 'tier-item' + (it.snoozedUntil ? ' snoozed' : ''));
@@ -559,7 +657,8 @@ function renderTaskList(parent, items, nested = false) {
     const controls = itemControls(it, li);
     if (controls) row.appendChild(controls);
     li.appendChild(row);
-    if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, true);
+    if (receipt?.itemKey === li.dataset.itemKey) li.appendChild(sentReceiptEl(receipt, false));
+    if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, panel, true);
     list.appendChild(li);
   }
   parent.appendChild(list);
@@ -567,19 +666,20 @@ function renderTaskList(parent, items, nested = false) {
 
 function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamItems}, inTip,
                      {topNow, topLater} = topUserItems(nowItems, laterItems), mode = 'all', hideEmpty = inTip) {
+  const panel = inTip ? tip : popover;
   for (const [tier, label, items] of [['now', 'Now', topNow], ['ack', 'FYI', ackItems], ['later', 'Backlog', topLater]]) {
     if (mode !== 'all' && mode !== tier && !(mode === 'tasks' && tier !== 'ack')) continue;
     if (tier === 'ack') renderAckSection(parent, items, inTip, hideEmpty && mode !== 'ack');
     else if (!hideEmpty || items.length) {
       parent.appendChild(tierHeading(label, items.length, inTip ? '' : 'tier-' + tier));
-      renderTaskList(parent, items);
+      renderTaskList(parent, items, panel);
     }
   }
   if (mode !== 'all' && mode !== 'tasks' && mode !== 'later') return;
   for (const [items, cls, label] of [[comingItems, 'coming-sec', 'Coming once others deliver'], [teamItems, 'team-sec', 'Team open']]) {
     if (!items?.length) continue;
     const section = tierDetails(cls, label, items.length);
-    renderTaskList(section, items);
+    renderTaskList(section, items, panel);
     parent.appendChild(section);
   }
 }
@@ -600,6 +700,8 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   }
   tip.appendChild(head);
   if (sub) tip.appendChild(el('div', 't-sub', sub));
+  const receipt = shownReceipt(tip);
+  if (receipt && !receipt.itemKey && receipt.agentId === agentObj?.id) tip.appendChild(sentReceiptEl(receipt, false));
   if (roadmaps && roadmaps.length) {
     const box = el('div', 't-roadmaps');
     roadmaps.forEach(function (r) {
@@ -789,7 +891,10 @@ export function showTip(target) {
   }
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTierView(tip) : null;
-  if (!sameTarget) tipExpandedAcks.clear();
+  if (!sameTarget) {
+    tipExpandedAcks.clear();
+    if (sentReceipt?.panel === tip) sentReceipt = null;
+  }
   clearObfuscatedAcks();
   tipTarget = target;
   if (!sameTarget && target.kind === 'agent' && target.mode !== 'tasks') {
@@ -824,6 +929,7 @@ export function refreshTip() {
 export function hideTip() {
   if (composer?.panel === tip) closeComposer(false);
   tipExpandedAcks.clear();
+  if (sentReceipt?.panel === tip) sentReceipt = null;
   tip.hidden = true; tipTarget = null; keptId = null;
 }
 
@@ -985,21 +1091,31 @@ let lastStatus;
 export function renderStatus() {
   const s = $('status');
   let text = null, action = null;
+  const flashed = app.flash?.sensitive && app.ui.obfuscate ? null : app.flash;
   if (app.unsaved) { text = 'Not saved: ' + app.unsaved.reason; action = ['Retry', retry]; }
-  else if (app.flash) ({text, action} = app.flash);
+  else if (flashed) ({text, action} = flashed);
   else if (app.tooClose) text = plural(app.tooClose, 'box is', 'boxes are') + ' too close';
-  const [actionLabel, actionFn] = action || [];
+  // An action is [label, fn] for a button or {label, href} for a link.
+  const link = action && !Array.isArray(action) ? action : null;
+  const [actionLabel, actionFn] = link ? [link.label, null] : action || [];
+  const actionHref = link?.href;
   const unsaved = !!app.unsaved;
   // Keep the live button in place during refreshes so an in-progress click survives.
   if (lastStatus && lastStatus.text === text && lastStatus.actionLabel === actionLabel &&
-      lastStatus.actionFn === actionFn && lastStatus.unsaved === unsaved) return;
-  lastStatus = {text, actionLabel, actionFn, unsaved};
+      lastStatus.actionFn === actionFn && lastStatus.actionHref === actionHref && lastStatus.unsaved === unsaved) return;
+  lastStatus = {text, actionLabel, actionFn, actionHref, unsaved};
   s.textContent = '';
   s.hidden = !text;
   s.classList.toggle('info', !unsaved);   // a plain notice carries no warning mark
   if (!text) return;
   s.appendChild(el('span', '', text));
-  if (action) {
+  if (link) {
+    const a = el('a', 'status-link', actionLabel);
+    a.id = 'btn-status';
+    a.href = actionHref;
+    a.draggable = false;
+    s.appendChild(a);
+  } else if (action) {
     const b = el('button', '', actionLabel);
     b.type = 'button'; b.id = 'btn-status';
     b.addEventListener('click', actionFn);
@@ -1235,6 +1351,7 @@ export function closePopover(restoreFocus = false) {
   if (composer?.panel === popover) closeComposer(false);
   const kind = popover.dataset.kind;
   popExpandedAcks.clear();
+  if (sentReceipt?.panel === popover) sentReceipt = null;
   popoverTurn++;
   popover.hidden = true;
   popover.textContent = '';
@@ -1265,7 +1382,8 @@ function fillTierPopover() {
     closeComposer(false);
   }
   const kind = popover.dataset.kind, fyi = kind === 'fyi';
-  if (!(fyi ? scopeAck : scopeNow).length) {
+  // The receipt for the last FYI keeps the popover open after its row is acknowledged.
+  if (!(fyi ? scopeAck : scopeNow).length && !(fyi && shownReceipt(popover)?.ackIndex != null)) {
     closePopover(true);
     return;
   }
@@ -1274,9 +1392,10 @@ function fillTierPopover() {
   if (fyi) renderAckSection(popover, scopeAck, false, true);
   else {
     popover.appendChild(tierHeading('Now', scopeNow.length, 'tier-now'));
-    renderTaskList(popover, scopeNow);
+    renderTaskList(popover, scopeNow, popover);
   }
-  placePopover(tierButtons[kind]);
+  // A hidden pill has no box; keep the popover where it is.
+  if (!tierButtons[kind].hidden) placePopover(tierButtons[kind]);
   restoreTierView(popover, saved);
   popover.scrollTop = scrollTop;
 }
@@ -1289,6 +1408,7 @@ export function openTierPopover(kind, anchor) {
   if (tierButtons[popover.dataset.kind]) {
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
+    if (sentReceipt?.panel === popover) sentReceipt = null;
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();
     popover.scrollTop = 0;
