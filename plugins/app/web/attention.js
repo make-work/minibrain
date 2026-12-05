@@ -80,15 +80,29 @@ const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const pad = n => String(n).padStart(2, '0');
 const localDay = d => `${String(d.getFullYear()).padStart(4, '0')}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-export function formatRecordDay(isoDate, now = new Date()) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate || '')) return isoDate || '';
+// Parses a strict local YYYY-MM-DD at noon (DST-safe); null when the string is not a real calendar day.
+function parseDay(isoDate) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(isoDate || '')) return null;
   const date = new Date(isoDate + 'T12:00:00');
-  if (!Number.isFinite(date.getTime()) || localDay(date) !== isoDate) return isoDate;
+  return Number.isFinite(date.getTime()) && localDay(date) === isoDate ? date : null;
+}
+const dayLabel = (date, now) =>
+  `${date.getDate()} ${months[date.getMonth()]}${date.getFullYear() === now.getFullYear() ? '' : ' ' + date.getFullYear()}`;
+
+// "6 Dec" in the current year, "1 Jan 2020" otherwise; invalid input is returned unchanged.
+export function formatCalendarDay(isoDate, now = new Date()) {
+  const date = parseDay(isoDate);
+  return date ? dayLabel(date, now) : isoDate || '';
+}
+
+export function formatRecordDay(isoDate, now = new Date()) {
+  const date = parseDay(isoDate);
+  if (!date) return isoDate || '';
   if (isoDate === localDay(now)) return 'Today';
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   if (isoDate === localDay(yesterday)) return 'Yesterday';
-  return `${date.getDate()} ${months[date.getMonth()]}${date.getFullYear() === now.getFullYear() ? '' : ' ' + date.getFullYear()}`;
+  return dayLabel(date, now);
 }
 
 export function formatRecordDate(it, now = new Date()) {
@@ -324,7 +338,7 @@ export function itemMeta(it) {
     (it.state === 'awaiting-user' || it.state === 'open');
   if (st && !bareAckState) parts.push(st);
   if (it.overdue) parts.push('overdue');
-  if (it.due) parts.push('due ' + it.due);
+  if (it.due) parts.push('due ' + formatCalendarDay(it.due));
   if (it.blocked && it.state !== 'blocked') parts.push('blocked');
   if (it.kind) parts.push(it.kind);
   return parts.join(' · ');

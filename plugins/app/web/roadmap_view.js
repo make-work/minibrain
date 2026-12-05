@@ -15,6 +15,18 @@ function h(tag, cls, text) {
   return e;
 }
 
+// Local copy of attention.js formatCalendarDay (this file stays import-free for standalone serve).
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
+function formatCalendarDay(isoDate, now = new Date()) {
+  if (!ISO_DAY.test(isoDate || '')) return isoDate || '';
+  const date = new Date(isoDate + 'T12:00:00');
+  const pad = n => String(n).padStart(2, '0');
+  const local = `${String(date.getFullYear()).padStart(4, '0')}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  if (!Number.isFinite(date.getTime()) || local !== isoDate) return isoDate;
+  return `${date.getDate()} ${MONTHS[date.getMonth()]}${date.getFullYear() === now.getFullYear() ? '' : ' ' + date.getFullYear()}`;
+}
+
 function svgEl(tag, attrs) {
   const e = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const k in attrs) e.setAttribute(k, String(attrs[k]));
@@ -737,9 +749,10 @@ export function mountRoadmap(container, opts = {}) {
       const targetLane = effectiveLane(n);
       if (n.external && n.source_title) kv('Collection', mask(n.source_title, 'Collection'));
       kv('Lane', displayLane(targetLane));
-      if (n.due) kv('Due', n.due + (n.overdue ? ' (overdue)' : ''));
+      if (n.due) kv('Due', formatCalendarDay(n.due) + (n.overdue ? ' (overdue)' : ''));
       if (n.behind) kv('Unlocks', `${n.behind} open`);
-      (n.headers || []).forEach(([k, v]) => kv(k, mask(v)));
+      (n.headers || []).forEach(([k, v]) =>
+        kv(k, mask(ISO_DAY.test(v || '') ? formatCalendarDay(v) : v)));
 
       const acts = h('div', 'rm-actions');
       if (n.external && n.source && st.roadmaps.some(r => r.id === n.source)) {
