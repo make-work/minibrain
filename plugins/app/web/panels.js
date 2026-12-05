@@ -210,7 +210,7 @@ function openComposer(agent, item, container, trigger) {
   const cancel = el('button', 'send-cancel', 'Cancel');
   cancel.type = 'button';
   cancel.addEventListener('click', () => closeComposer());
-  const open = el('a', '', 'Open in ' + agent.name);
+  const open = el('a', '', 'Open ' + agent.name);
   open.href = 'repoprompt-ce://agent/session?' + new URLSearchParams({workspace_id: agent.ws, session_id: agent.id});
   const notice = el('span', 'send-notice');
   notice.setAttribute('role', 'status');
@@ -251,7 +251,10 @@ function openComposer(agent, item, container, trigger) {
       const result = await resolveSend(lookup);
       if (result?.target) { state.target = result.target; state.notice = ''; }
       else fail(result);
-    } catch { fail({status: 'app_unavailable'}); }
+    } catch (error) {
+      if (error?.status === 0 || error?.data?.error === 'direct send unavailable') fail({status: 'app_unavailable'});
+      else fail({reason: {code: 'refused'}});
+    }
   }
 
   async function accept(result) {
@@ -367,17 +370,17 @@ function itemControls(it, container) {
     });
     controls.appendChild(b);
   }
-  appendCopyControl(controls, it);
   const agent = app.model.allById.get(it.agentId);
   const reply = sendButton(agent, it, container);
   if (reply) controls.appendChild(reply);
+  appendCopyControl(controls, it);
   if (it.role === 'acknowledgment') {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
   const href = agent && workspaceLink(agent.ws, agent.tab, agent.id);
   if (href) {
-    const link = el('a', '', 'Open in ' + agent.name);
+    const link = el('a', '', 'Open ' + agent.name);
     link.href = href;
     link.dataset.tierControl = 'lane:' + ackItemKey(it);
     controls.appendChild(link);

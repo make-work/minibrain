@@ -3,7 +3,7 @@
 
 import { app, compose, currentLayout, decompose, emptyArrangement, reconcileViewMembership } from './state.js';
 
-const sendToken = document.querySelector('meta[name="agents-map-token"]')?.content || '';
+let sendToken = document.querySelector('meta[name="agents-map-token"]')?.content || '';
 
 async function api(method, path, body, headers = {}) {
   const init = { method: method, headers: {...headers} };
@@ -41,8 +41,22 @@ function adopt(state) {
   generation++;
 }
 
-function send(path, body) {
-  return api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken});
+// A server restart mints a new token; an open page re-reads it from same-origin GET /.
+async function refreshSendToken() {
+  const res = await fetch('/', { cache: 'no-store' });
+  const html = await res.text();
+  const token = html.match(/<meta name="agents-map-token" content="([0-9a-f]+)">/i)?.[1];
+  if (!token || token === sendToken) return false;
+  sendToken = token;
+  return true;
+}
+
+async function send(path, body) {
+  try { return await api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken}); }
+  catch (err) {
+    if (err.status !== 403 || !await refreshSendToken().catch(() => false)) throw err;
+    return api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken});
+  }
 }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
