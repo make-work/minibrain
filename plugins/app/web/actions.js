@@ -192,44 +192,89 @@ function uniqueViewName(base) {
 }
 
 /* ---------- zoom: one group or subgroup alone, for this tab only ---------- */
-function zoomChanged() {
+function zoomChanged(moveCamera) {
   cancelViewTransition();
-  refreshZoom();
+  refreshZoom(moveCamera);   // the camera moves in the same frame as the zoom change
   applyFilter();   // the filter's count and the table cover only what is shown
 }
 
 // Zoom fits glide the camera only under the Glide transition; None snaps and Fade fades in place.
-const fitZoom = () => fit(zoomTransitionMode() === 'glide');
+const fitZoom = (persist = !app.ui.zoom) => fit(zoomTransitionMode() === 'glide', persist);
+
+// The camera saved when the first zoom level was entered from the whole View.
+function rootPrevView(z) {
+  while (z?.prev) z = z.prev;
+  return z?.prevView || null;
+}
+
+// Puts back the camera saved before zooming in, or fits when there is none or it was fitting.
+function restoreZoomCamera(saved) {
+  const animate = zoomTransitionMode() === 'glide';
+  if (!saved || saved.auto) { fit(animate, !app.ui.zoom); return; }
+  Object.assign(app.ui.view, {k: saved.k, tx: saved.tx, ty: saved.ty, auto: false});
+  applyCamera(animate);
+  if (app.ui.zoom) app.ui.zoom.fitK = zoomFitScale();
+  else persistViewport();
+}
 
 // Shows one group (or one of its subgroups) alone and fits it. In a View that is that one
-// group already, only a subgroup zooms; the group itself just fits.
+// group already, only a subgroup zooms; the group itself just fits. Each zoom remembers the
+// zoom and camera it came from, so zooming out goes back to exactly that.
 export function zoomTo(groupId, subgroupId = null) {
   if (!canEdit() || !app.arr.groups.some(g => g.id === groupId)) return;
-  const baseSolo = app.ui.zoom ? app.ui.zoom.baseSolo : soloView();
-  app.ui.zoom = baseSolo && !subgroupId ? null : {groupId, subgroupId, fitK: app.ui.view.k, baseSolo};
+  const cur = app.ui.zoom, baseSolo = cur ? cur.baseSolo : soloView();
   setHover(null);
-  zoomChanged();
-  fitZoom();
+  if (baseSolo && !subgroupId) {
+    const saved = cur ? rootPrevView(cur) : null;
+    app.ui.zoom = null;
+    zoomChanged(() => restoreZoomCamera(saved));
+    return;
+  }
+  if (cur && cur.groupId === groupId && cur.subgroupId && !subgroupId) {
+    // Up from a subgroup to its group.
+    if (cur.prev && cur.prev.groupId === groupId && !cur.prev.subgroupId) {
+      const saved = cur.prevView;
+      app.ui.zoom = cur.prev;
+      zoomChanged(() => restoreZoomCamera(saved));
+    } else {
+      app.ui.zoom = {groupId, subgroupId: null, fitK: app.ui.view.k, baseSolo, prev: null, prevView: cur.prevView};
+      zoomChanged(() => fitZoom(false));
+    }
+    return;
+  }
+  let prev, prevView;
+  if (!cur) { prev = null; prevView = {...app.ui.view}; }
+  else if (cur.groupId === groupId && !cur.subgroupId && subgroupId) { prev = cur; prevView = {...app.ui.view}; }
+  else if (cur.groupId === groupId && (cur.subgroupId === subgroupId || (cur.subgroupId && subgroupId))) {
+    prev = cur.prev; prevView = cur.prevView;
+  } else { prev = null; prevView = rootPrevView(cur); }
+  app.ui.zoom = {groupId, subgroupId, fitK: app.ui.view.k, baseSolo, prev, prevView};
+  zoomChanged(() => fitZoom(false));
 }
 export function zoomToGroup(groupId) { zoomTo(groupId); }
 export function zoomToSubgroup(groupId, subgroupId) { zoomTo(groupId, subgroupId); }
 
-// Back to the whole View; fitting it unless `fitting` is false.
+// Back to the whole View and the camera from before zooming in, unless `fitting` is false.
 export function zoomOutAll(fitting = true) {
   if (!canEdit()) return;
-  if (app.ui.zoom) { app.ui.zoom = null; zoomChanged(); }
-  if (fitting) fitZoom();
+  if (app.ui.zoom) {
+    const saved = rootPrevView(app.ui.zoom);
+    app.ui.zoom = null;
+    zoomChanged(() => { if (fitting) restoreZoomCamera(saved); });
+  } else if (fitting) fitZoom(true);
 }
 
-// One level up: subgroup -> group -> whole View. Without `fitting` the camera stays where the
-// user zoomed out to and the neighbours fade back in around it.
-export function zoomStepOut(fitting) {
+// One level back, to the zoom and camera from before the last zoom in. Without `fitting` the
+// camera stays where the user zoomed out to and the neighbours fade back in around it.
+export function zoomStepOut(fitting = true) {
   const z = app.ui.zoom;
   if (!z || !canEdit()) return false;
-  app.ui.zoom = z.subgroupId && !z.baseSolo ? {...z, subgroupId: null} : null;
-  zoomChanged();
-  if (fitting) fitZoom();
-  else if (app.ui.zoom) app.ui.zoom.fitK = zoomFitScale();
+  const saved = z.prevView;
+  app.ui.zoom = z.prev || null;
+  zoomChanged(() => {
+    if (fitting) restoreZoomCamera(saved);
+    else if (app.ui.zoom) app.ui.zoom.fitK = zoomFitScale();
+  });
   return true;
 }
 
@@ -272,6 +317,7 @@ function resetViewportTimer() {
   sendViewport = null;
 }
 export function persistViewport(debounce = false) {
+  if (app.ui.zoom) return;   // a zoom is for this tab only; the View keeps its own camera
   resetViewportTimer();
   const layout = currentLayout();
   if (!layout) return;

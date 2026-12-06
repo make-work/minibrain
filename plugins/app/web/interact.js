@@ -8,7 +8,7 @@ import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
-import { applyView, cancelViewTransition, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt } from './render.js';
+import { applyView, cancelCameraAnim, cancelViewTransition, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
 import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
@@ -108,7 +108,11 @@ stage.addEventListener('pointerdown', function (e) {
     drag = {kind: f.sg ? 'subgroup' : 'group', group: g, subgroup: f.sg, wins: f.members, frame: f};
   } else if (winEl && app.model.winById.get(winEl.dataset.id)) {
     drag = { kind: 'win', wins: [app.model.winById.get(winEl.dataset.id)] };
-  } else drag = { kind: 'pan', wins: [], view: {...view} };
+  } else {
+    drag = { kind: 'pan', wins: [], view: {...view} };
+    cancelCameraAnim();
+  }
+  settleUntil = 0; absorbTail = false;
   cancelViewTransition();
   drag.sx = e.clientX; drag.sy = e.clientY; drag.moved = false;
   drag.start = drag.wins.map(function (w) { return [w.px, w.py]; });
@@ -167,24 +171,38 @@ window.addEventListener('pointercancel', function () { abortDrag(false); });
 
 stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 
-// Zooming out a little past the zoomed group's fit (about 6%, more than a trackpad nudge) steps
-// out one level, where the camera is. After leaving a subgroup a short pause keeps one flick from
-// passing its group too. Later wheel events only move the camera, so the reveal keeps fading.
-const STEP_OUT = 0.94, STEP_PAUSE_MS = 350;
-let stepPauseUntil = 0;
+// While zoomed in, the first wheel tick out of the zoomed group's fit steps out one level and
+// puts back the camera from before zooming in. The rest of that flick (and a trackpad's momentum
+// tail) is absorbed so it lands on the restored view; a pause or a stronger new flick goes on.
+const WHEEL_GAP_MS = 140;
+let settleUntil = 0, absorbTail = false, lastWheelAt = 0, lastWheelDelta = 0;
 stage.addEventListener('wheel', function (e) {
   if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
   e.preventDefault();
+  const now = Date.now(), dy = e.deltaY, gap = now - lastWheelAt;
+  if (dy === 0) return;   // horizontal trackpad scroll
+  if (dy < 0) { settleUntil = 0; absorbTail = false; }   // zooming back in works at once
+  else if (absorbTail) {
+    const sameBurst = gap < WHEEL_GAP_MS;
+    const freshImpulse = now >= settleUntil && dy > lastWheelDelta * 1.5 + 4;
+    if (now < settleUntil || (sameBurst && !freshImpulse)) { lastWheelAt = now; lastWheelDelta = dy; return; }
+    absorbTail = false;
+  }
+  lastWheelAt = now; lastWheelDelta = dy;
   cancelViewTransition();
   closeMenu();
   const box = stage.getBoundingClientRect();
-  zoomAt(e.clientX - box.left, e.clientY - box.top, Math.exp(-e.deltaY * (e.ctrlKey ? 0.011 : 0.0017)));
+  const factor = Math.exp(-dy * (e.ctrlKey ? 0.011 : 0.0017));
+  const nextK = clamp(app.ui.view.k * factor, 0.12, 2.6);
   const z = app.ui.zoom;
-  if (z && e.deltaY > 0 && app.ui.view.k < z.fitK * STEP_OUT && Date.now() >= stepPauseUntil) {
-    const toGroup = !!z.subgroupId && !z.baseSolo;
-    zoomStepOut(false);
-    if (toGroup) stepPauseUntil = Date.now() + STEP_PAUSE_MS;
+  if (z && dy > 0 && (app.ui.view.k <= z.fitK + 1e-4 || nextK < z.fitK)) {
+    const mode = zoomTransitionMode();
+    zoomStepOut(true);
+    settleUntil = now + (mode === 'glide' ? 340 : mode === 'fade' ? 280 : 180);
+    absorbTail = true;
+    return;
   }
+  zoomAt(e.clientX - box.left, e.clientY - box.top, factor);
 }, { passive: false });
 
 /* ---------- click: agent card, chat link, or highlight pin ---------- */
@@ -299,7 +317,8 @@ function onOut(e) {
 // A redraw can remove the node under the pointer; leaving it then sends no pointerout through
 // the layers, and the next redraw would light up whatever sits at the stale position again.
 document.addEventListener('pointerover', function (e) {
-  if (pointer && !layerFg.contains(e.target) && !layerFrames.contains(e.target)) onOut(e);
+  // onOut would bail here: relatedTarget is the node just left, inside the layers.
+  if (pointer && !layerFg.contains(e.target) && !layerFrames.contains(e.target)) { pointer = null; setHover(null); }
 }, true);
 
 layerFg.addEventListener('focusin', function (e) {

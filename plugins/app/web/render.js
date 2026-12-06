@@ -173,10 +173,16 @@ function minibrainBadge(win) {
   return badge;
 }
 
-let viewTransition;
+let viewTransition, zoomFadeTimer = 0;
 const frameKey = f => JSON.stringify([f.g.id, f.sg?.id]);
 const visibleFrames = () => [...frames.filter(f => !f.el.classList.contains('dissolved')),
   ...subframes.filter(f => f.el.classList.contains('visible'))];
+
+function clearZoomFade() {
+  clearTimeout(zoomFadeTimer);
+  zoomFadeTimer = 0;
+  world.classList.remove('zoom-fade', 'zoom-glide');
+}
 
 export function cancelViewTransition() {
   if (!viewTransition) return;
@@ -192,6 +198,7 @@ export function cancelViewTransition() {
 }
 
 export function captureViewTransition() {
+  clearZoomFade();
   const mode = app.ui.transition || 'none';
   if (mode === 'none' || !app.model?.wins.length || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
   const oldView = {...app.ui.view};
@@ -289,6 +296,7 @@ export function playViewTransition(snapshot) {
 // is one drawing path.
 export function renderAll(focused = document.activeElement) {
   cancelViewTransition();
+  clearZoomFade();
   const m = app.model;
   const focusedChip = focused.closest('.agent');
   layerBg.textContent = ''; layerFg.textContent = ''; edgeG.textContent = '';
@@ -493,7 +501,8 @@ function reconcileZoom() {
   if (!t || !shownMembers(t.g).length) { app.ui.zoom = null; return; }
   if (z.subgroupId && !shownMembers(t.sg).length) {
     if (z.baseSolo) app.ui.zoom = null;
-    else z.subgroupId = null;
+    else if (z.prev && z.prev.groupId === z.groupId && !z.prev.subgroupId) app.ui.zoom = z.prev;
+    else app.ui.zoom = {groupId: z.groupId, subgroupId: null, fitK: z.fitK, baseSolo: false, prev: null, prevView: z.prevView};
   }
 }
 
@@ -526,10 +535,10 @@ export function zoomTransitionMode() {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : app.ui.transition || 'none';
 }
 
-let zoomFadeTimer = 0;
 // After app.ui.zoom changed: hide or show the neighbours (fading or gliding, per the View
 // transition setting) and redraw the breadcrumb. Opacity and `scale` only, so nothing re-lays out.
-export function refreshZoom() {
+// `moveCamera` runs in the same frame, so the camera, frames and focus change together.
+export function refreshZoom(moveCamera) {
   if (!app.model) return;
   const mode = zoomTransitionMode(), title = $('focus-title'), titleWasHidden = title.hidden;
   clearTimeout(zoomFadeTimer);
@@ -538,12 +547,14 @@ export function refreshZoom() {
     world.classList.add(mode === 'glide' ? 'zoom-glide' : 'zoom-fade');
     void world.offsetWidth;   // commit the hidden neighbours' start state with the transition rule active
     applyZoom();
+    moveCamera?.();
     updateViewportScope(true);
     zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade', 'zoom-glide'), 380);
     if (titleWasHidden && !title.hidden) title.animate([{opacity: 0}, {opacity: 1}], {duration: 240, easing: 'ease-out'});
   } else {
     world.classList.add('zoom-snap');   // no frame fade either: everything changes at once
     applyZoom();
+    moveCamera?.();
     updateViewportScope(true);
     void world.offsetWidth;
     world.classList.remove('zoom-snap');
@@ -653,9 +664,20 @@ function updateViewportScope(force = false) {
   if (focusChanged || force) applyFocusState();
   if (focusChanged || idsChanged) scopeListener?.();
 }
+let animTimer = 0;
+export function cancelCameraAnim() {
+  clearTimeout(animTimer);
+  animTimer = 0;
+  world.classList.remove('anim');
+}
+
 export function applyView(animate) {
   const view = app.ui.view;
-  if (animate) { world.classList.add('anim'); setTimeout(function () { world.classList.remove('anim'); }, 340); }
+  if (animate) {
+    clearTimeout(animTimer);
+    world.classList.add('anim');
+    animTimer = setTimeout(function () { animTimer = 0; world.classList.remove('anim'); }, 340);
+  }
   world.style.transform = 'translate(' + view.tx + 'px,' + view.ty + 'px) scale(' + view.k + ')';
   // Display > Text size (1 to 1.45) enlarges map labels too; world geometry never changes.
   // At 1 every value below is the same as without the setting.
@@ -757,7 +779,6 @@ export function fit(animate, persist = true) {
   fitRect(fittedBounds, animate, false, solo ? FOCUS_TITLE_TOP : 0);
   if (zoomed) app.ui.zoom.fitK = app.ui.view.k;
   app.ui.view.auto = true;   // keep fitting when the browser window is resized
-  applyView(false);
   if (persist) persistViewport();
 }
 
@@ -769,6 +790,7 @@ export function fitGroup(g, animate, persist = true) {
 }
 
 export function zoomAt(px, py, factor) {
+  cancelCameraAnim();
   const view = app.ui.view, k = clamp(view.k * factor, 0.12, 2.6);
   view.tx = px - (px - view.tx) * (k / view.k);
   view.ty = py - (py - view.ty) * (k / view.k);
