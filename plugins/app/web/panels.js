@@ -16,6 +16,8 @@ const STALE_MINUTES = 15;
 /* ---------- tooltip ---------- */
 const tip = $('tip');
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
+// Long `now:` notes the user expanded, per surface, keyed by item.
+const tipExpandedFlags = new Set(), popExpandedFlags = new Set();
 // The last accepted direct send, shown as a one-line receipt where it was sent from:
 // {panel, agentId, agentName, href, text, itemKey, ackIndex, undoPayload}.
 let sentReceipt = null;
@@ -24,6 +26,8 @@ function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   tipExpandedAcks.clear();
   popExpandedAcks.clear();
+  tipExpandedFlags.clear();
+  popExpandedFlags.clear();
   clearSentReceipt();
   // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
   if (app.flash?.sensitive) {
@@ -445,7 +449,8 @@ function appendAckControl(parent, items, bulkLabel = '') {
   parent.appendChild(button);
 }
 
-function itemControls(it, container) {
+// hideOpen: the row sits in its own agent's #tip, whose header already links to the agent.
+function itemControls(it, container, hideOpen = false) {
   const controls = el('span', 'item-controls');
   function button(label, duration) {
     const b = el('button', '', label);
@@ -466,7 +471,7 @@ function itemControls(it, container) {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
-  const href = agent && workspaceLink(agent.ws, agent.tab, agent.id);
+  const href = !hideOpen && agent && workspaceLink(agent.ws, agent.tab, agent.id);
   if (href) {
     const link = el('a', '', 'Open ' + agent.name);
     link.href = href;
@@ -620,11 +625,50 @@ function dueChip(it) {
   return Number.isFinite(days) && days > 1 ? label + ' · ' + days + ' d' : label;
 }
 
-function taskChips(it) {
+// A `now:` note: clamped to three lines, click to expand when it overflows (see syncFlagExpanders).
+function flagNote(it, panel) {
+  const key = ackItemKey(it);
+  const expandedFlags = panel === tip ? tipExpandedFlags : popExpandedFlags;
+  const btn = el('button', 'reason-chip flag');
+  btn.type = 'button';
+  btn.dataset.tierControl = 'flag:' + key;
+  // An inner span carries the line clamp; Chromium does not clamp a <button> itself reliably.
+  btn.appendChild(el('span', 'flag-text', it.nowReason));
+  if (expandedFlags.has(key)) btn.classList.add('expanded');
+  btn.addEventListener('click', () => {
+    if (btn.disabled) return;
+    const scrollTop = panel.scrollTop;
+    if (!expandedFlags.delete(key)) expandedFlags.add(key);
+    btn.classList.toggle('expanded', expandedFlags.has(key));
+    if (panel === tip && tipTarget) placeTip(tipTarget);
+    syncFlagExpanders(panel);
+    panel.scrollTop = scrollTop;
+  });
+  return btn;
+}
+
+// Only notes that overflow their clamp (or are expanded) are clickable; needs laid-out panels.
+function syncFlagExpanders(panel) {
+  if (panel.hidden) return;
+  for (const btn of panel.querySelectorAll('button.reason-chip.flag')) {
+    const text = btn.querySelector('.flag-text');
+    if (!text) continue;
+    const expanded = btn.classList.contains('expanded');
+    const overflows = !expanded && text.scrollHeight > text.clientHeight + 1;
+    const interactive = expanded || overflows;
+    btn.disabled = !interactive;
+    btn.classList.toggle('expandable', interactive);
+    if (interactive) btn.setAttribute('aria-expanded', String(expanded));
+    else btn.removeAttribute('aria-expanded');
+  }
+}
+
+// sameAgent: the row is in its own agent's #tip, so the lane badge would only repeat the header.
+function taskChips(it, panel, sameAgent = false) {
   const chips = el('div', 'tier-meta');
   const chip = (cls, text) => chips.appendChild(el('span', 'reason-chip ' + cls, text));
   const lane = it.agentName || it.lane || it.sourceTitle;
-  if (lane) chip('lane-badge', lane);
+  if (lane && !sameAgent) chip('lane-badge', lane);
   if (it.tier === 'now' || it.tier === 'later') {
     if (it.priority === 'high') chip('prio-high', 'high priority');
     else if (it.priority === 'low') chip('prio-low', 'low priority');
@@ -634,7 +678,7 @@ function taskChips(it) {
   } else if (it.tier === 'now') {
     if (it.overdue) chip('over', 'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime(it));
     else if (it.due) chip('soon', dueChip(it));
-    if (it.nowReason) chip('flag', (lane ? 'flagged by ' + lane : 'flagged') + ': ' + it.nowReason);
+    if (it.nowReason) chips.appendChild(flagNote(it, panel));
   } else if (it.tier === 'later') {
     if (it.due) chip('', 'due ' + formatCalendarDay(it.due) + dueTime(it));
     if (it.entersNow) chip('', 'moves to Now ' + formatCalendarDay(it.entersNow));
@@ -650,7 +694,9 @@ function renderTaskList(parent, items, panel, nested = false) {
   if (!items.length) return;
   const receipt = shownReceipt(panel);
   const list = el('ul', 't-items' + (nested ? ' nest' : ''));
+  const tipAgentId = panel === tip && tipTarget?.kind === 'agent' ? tipTarget.id : null;
   for (const it of items) {
+    const sameAgent = Boolean(tipAgentId && it.agentId === tipAgentId);
     const li = el('li', 'tier-item' + (it.snoozedUntil ? ' snoozed' : ''));
     li.dataset.itemKey = ackItemKey(it);
     li.tabIndex = -1;
@@ -658,9 +704,10 @@ function renderTaskList(parent, items, panel, nested = false) {
     const main = el('div', 'tier-item-main');
     main.appendChild(el('div', 't-reason', it.title));
     if (it.next || it.summary) main.appendChild(el('div', 'tier-detail', it.next || it.summary));
-    main.appendChild(taskChips(it));
+    const chips = taskChips(it, panel, sameAgent);
+    if (chips.hasChildNodes()) main.appendChild(chips);
     row.appendChild(main);
-    const controls = itemControls(it, li);
+    const controls = itemControls(it, li, sameAgent);
     if (controls) row.appendChild(controls);
     li.appendChild(row);
     if (receipt?.itemKey === li.dataset.itemKey) li.appendChild(sentReceiptEl(receipt, false));
@@ -900,6 +947,7 @@ export function showTip(target) {
   const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) {
     tipExpandedAcks.clear();
+    tipExpandedFlags.clear();
     if (sentReceipt?.panel === tip) sentReceipt = null;
   }
   clearObfuscatedAcks();
@@ -913,6 +961,7 @@ export function showTip(target) {
     }
   }
   fillTip(target); tip.hidden = false; placeTip(target);
+  syncFlagExpanders(tip);
   tip.scrollTop = scrollTop;
   restoreTierView(tip, snapshot);
 }
@@ -935,6 +984,7 @@ export function refreshTip() {
 export function hideTip() {
   if (composer?.panel === tip) closeComposer(false);
   tipExpandedAcks.clear();
+  tipExpandedFlags.clear();
   if (sentReceipt?.panel === tip) sentReceipt = null;
   tip.hidden = true; tipTarget = null; keptId = null;
 }
@@ -1398,6 +1448,7 @@ export function closePopover(restoreFocus = false) {
   if (composer?.panel === popover) closeComposer(false);
   const kind = popover.dataset.kind;
   popExpandedAcks.clear();
+  popExpandedFlags.clear();
   if (sentReceipt?.panel === popover) sentReceipt = null;
   popoverTurn++;
   popover.hidden = true;
@@ -1425,6 +1476,7 @@ function placePopover(anchor) {
 // After the text size changes: the popover and its button have new sizes.
 export function replacePopover() {
   if (!popover.hidden && popoverAnchor?.isConnected && !popoverAnchor.hidden) placePopover(popoverAnchor);
+  syncFlagExpanders(popover);
 }
 
 function openPopover(anchor) {
@@ -1453,6 +1505,7 @@ function fillTierPopover() {
   }
   // A hidden pill has no box; keep the popover where it is.
   if (!tierButtons[kind].hidden) placePopover(tierButtons[kind]);
+  syncFlagExpanders(popover);
   restoreTierView(popover, saved);
   popover.scrollTop = scrollTop;
 }
@@ -1465,6 +1518,7 @@ export function openTierPopover(kind, anchor) {
   if (tierButtons[popover.dataset.kind]) {
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
+    popExpandedFlags.clear();
     if (sentReceipt?.panel === popover) sentReceipt = null;
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();

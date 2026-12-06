@@ -806,6 +806,24 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 .tier-meta { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 0; }
 .reason-chip { max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 6px; padding: 1px 4px; background: var(--chip); font-size: calc(10px * var(--ui-scale, 1)); }
 .reason-chip.lane-badge { font-weight: 650; }
+/* A `now:` note: a full-width green callout, clamped to three lines until expanded. */
+:is(#tip, #popover) button.reason-chip.flag {
+  display: block; width: 100%; margin: 0; padding: 3px 6px; border-radius: 6px;
+  border: 1px solid var(--rm-chip-border); background: var(--rm-chip-bg); color: var(--rm-chip-ink);
+  text-align: left; white-space: normal; font: inherit; font-size: calc(10px * var(--ui-scale, 1)); line-height: 1.38;
+  appearance: none; cursor: default;
+}
+.reason-chip.flag .flag-text {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.reason-chip.flag.expanded .flag-text { display: block; -webkit-line-clamp: unset; overflow: visible; }
+:is(#tip, #popover) button.reason-chip.flag:disabled,
+:is(#tip, #popover) button.reason-chip.flag:disabled:hover { opacity: 1; cursor: default; border-color: var(--rm-chip-border); }
+:is(#tip, #popover) button.reason-chip.flag.expandable { cursor: pointer; }
+:is(#tip, #popover) button.reason-chip.flag.expandable:hover {
+  border-color: color-mix(in srgb, var(--rm-chip-border), var(--rm-chip-ink) 45%);
+}
+:is(#tip, #popover) button.reason-chip.flag:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 1px; }
 .tier-item-row .item-controls { min-width: 0; max-width: 100%; margin-top: 0; margin-inline-start: auto; justify-content: flex-end; }
 .tier-item-row .item-controls a { min-width: 0; overflow-wrap: anywhere; }
 #popover .nest, #tip .nest { padding-inline-start: 9px; border-inline-start: 2px solid var(--border); margin: 5px 0 0; }

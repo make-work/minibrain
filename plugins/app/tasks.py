@@ -409,7 +409,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "_lead_days": _lead_days(fields.get("lead")),
         "_priority": priority,
         "priority": priority or "",
-        "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 240),
+        "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 2000),
         "lane": fields.get("lane", "").strip(),
         "lane_link": fields.get("lane-link", "").strip(),
         "kind": fields.get("kind", "").strip(),
