@@ -964,15 +964,16 @@ function restoreTierView(parent, view) {
 const search = $('search');
 export function queryKey() { return app.ui.obfuscate ? 'agents-map.obfuscated-query.v1' : 'agents-map.query.v2'; }
 
-// What the bar count filters to: agents needing Attention, or if none on screen does, those at work.
-// It reads the same on-screen agents the count shows (renderBarTiers).
+// What the bar count filters to: every agent it counts. "N attention · M running" -> 'active' (both kinds),
+// "N attention" -> 'attention', "M running" -> 'running'. It reads the same on-screen agents the count shows (renderBarTiers).
 export function activeQuery() {
   const agents = scopeReady ? scopeAgents : app.model?.agents || [];   // before the first count, the whole map
-  return agents.some(a => a.needs) ? 'attention' : 'active';
+  const needs = agents.some(a => a.needs), running = agents.some(a => a.run === 'running');
+  return needs && running ? 'active' : needs ? 'attention' : 'running';
 }
 
 // The button's own filters: a click sets one or clears whichever is on, and it counts as pressed while one is.
-export function isActiveQuery(q) { return q === 'attention' || q === 'active'; }
+export function isActiveQuery(q) { return q === 'attention' || q === 'running' || q === 'active'; }
 
 // The agents the filter and the table cover: while zoomed in, only those shown.
 function shownAgents() {

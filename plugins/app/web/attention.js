@@ -247,7 +247,10 @@ export function applyCollections(collections, agents, allById, obscure) {
     a.hay += ' ' + a.items.concat(a.ackItems).map(it =>
       [it.title, it.state, it.stateDetail, it.blocked ? 'blocked' : '', it.overdue ? 'overdue' : '', it.kind]
         .filter(Boolean).join(' ')).join(' ').toLowerCase();
-    if (a.needs && !a.hay.includes('attention')) a.hay += ' attention';
+    if (a.needs) {   // the bar count's filters ('attention', or 'active' beside running agents) must find every agent it counts
+      if (!a.hay.includes('attention')) a.hay += ' attention';
+      if (!a.hay.includes('active')) a.hay += ' active';
+    }
   }
 
   // Prune per source: keep marks/snoozes for sources that were not authoritatively loaded.
