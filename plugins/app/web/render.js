@@ -521,15 +521,33 @@ export function zoomWinIds() { return zoomIds; }
 // A View that shows one group and nothing else: its group is already the whole View.
 export function soloView() { return frames.length === 1 && app.model.wins.every(w => groupOf(w.id)); }
 
+// Display > View transition also drives zooming in and out; reduced motion means 'none'.
+export function zoomTransitionMode() {
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : app.ui.transition || 'none';
+}
+
 let zoomFadeTimer = 0;
-// After app.ui.zoom changed: hide or show the neighbours (fading) and redraw the breadcrumb.
+// After app.ui.zoom changed: hide or show the neighbours (fading or gliding, per the View
+// transition setting) and redraw the breadcrumb. Opacity and `scale` only, so nothing re-lays out.
 export function refreshZoom() {
   if (!app.model) return;
-  world.classList.add('zoom-fade');
+  const mode = zoomTransitionMode(), title = $('focus-title'), titleWasHidden = title.hidden;
   clearTimeout(zoomFadeTimer);
-  zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade'), 220);
-  applyZoom();
-  updateViewportScope(true);
+  world.classList.remove('zoom-fade', 'zoom-glide');
+  if (mode === 'fade' || mode === 'glide') {
+    world.classList.add(mode === 'glide' ? 'zoom-glide' : 'zoom-fade');
+    void world.offsetWidth;   // commit the hidden neighbours' start state with the transition rule active
+    applyZoom();
+    updateViewportScope(true);
+    zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade', 'zoom-glide'), 380);
+    if (titleWasHidden && !title.hidden) title.animate([{opacity: 0}, {opacity: 1}], {duration: 240, easing: 'ease-out'});
+  } else {
+    world.classList.add('zoom-snap');   // no frame fade either: everything changes at once
+    applyZoom();
+    updateViewportScope(true);
+    void world.offsetWidth;
+    world.classList.remove('zoom-snap');
+  }
 }
 
 function zoomBounds() {
@@ -637,7 +655,7 @@ function updateViewportScope(force = false) {
 }
 export function applyView(animate) {
   const view = app.ui.view;
-  if (animate) { world.classList.add('anim'); setTimeout(function () { world.classList.remove('anim'); }, 300); }
+  if (animate) { world.classList.add('anim'); setTimeout(function () { world.classList.remove('anim'); }, 340); }
   world.style.transform = 'translate(' + view.tx + 'px,' + view.ty + 'px) scale(' + view.k + ')';
   // Display > Text size (1 to 1.45) enlarges map labels too; world geometry never changes.
   // At 1 every value below is the same as without the setting.

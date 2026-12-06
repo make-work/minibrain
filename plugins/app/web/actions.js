@@ -7,7 +7,7 @@ import { buildModel, heatOf, layoutName, linkActivity, pctOf } from './model.js'
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -198,6 +198,9 @@ function zoomChanged() {
   applyFilter();   // the filter's count and the table cover only what is shown
 }
 
+// Zoom fits glide the camera only under the Glide transition; None snaps and Fade fades in place.
+const fitZoom = () => fit(zoomTransitionMode() === 'glide');
+
 // Shows one group (or one of its subgroups) alone and fits it. In a View that is that one
 // group already, only a subgroup zooms; the group itself just fits.
 export function zoomTo(groupId, subgroupId = null) {
@@ -206,7 +209,7 @@ export function zoomTo(groupId, subgroupId = null) {
   app.ui.zoom = baseSolo && !subgroupId ? null : {groupId, subgroupId, fitK: app.ui.view.k, baseSolo};
   setHover(null);
   zoomChanged();
-  fit(true);
+  fitZoom();
 }
 export function zoomToGroup(groupId) { zoomTo(groupId); }
 export function zoomToSubgroup(groupId, subgroupId) { zoomTo(groupId, subgroupId); }
@@ -215,7 +218,7 @@ export function zoomToSubgroup(groupId, subgroupId) { zoomTo(groupId, subgroupId
 export function zoomOutAll(fitting = true) {
   if (!canEdit()) return;
   if (app.ui.zoom) { app.ui.zoom = null; zoomChanged(); }
-  if (fitting) fit(true);
+  if (fitting) fitZoom();
 }
 
 // One level up: subgroup -> group -> whole View. Without `fitting` the camera stays where the
@@ -225,7 +228,7 @@ export function zoomStepOut(fitting) {
   if (!z || !canEdit()) return false;
   app.ui.zoom = z.subgroupId && !z.baseSolo ? {...z, subgroupId: null} : null;
   zoomChanged();
-  if (fitting) fit(true);
+  if (fitting) fitZoom();
   else if (app.ui.zoom) app.ui.zoom.fitK = zoomFitScale();
   return true;
 }

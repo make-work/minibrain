@@ -167,9 +167,10 @@ window.addEventListener('pointercancel', function () { abortDrag(false); });
 
 stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 
-// Zooming out well past the zoomed group's fit (about 18%) steps out one level, where the
-// camera is. After leaving a subgroup a short pause keeps one flick from passing its group too.
-const STEP_OUT = 0.82, STEP_PAUSE_MS = 350;
+// Zooming out a little past the zoomed group's fit (about 6%, more than a trackpad nudge) steps
+// out one level, where the camera is. After leaving a subgroup a short pause keeps one flick from
+// passing its group too. Later wheel events only move the camera, so the reveal keeps fading.
+const STEP_OUT = 0.94, STEP_PAUSE_MS = 350;
 let stepPauseUntil = 0;
 stage.addEventListener('wheel', function (e) {
   if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
