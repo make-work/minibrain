@@ -50,8 +50,17 @@ function marked(s, mark) {
   return Object.prototype.hasOwnProperty.call(s, mark[0]) && s[mark[0]] === mark[1];
 }
 
+// Date-only keys stay as before; a timed deadline keys on its epoch, so editing the hour resets Seen and Snooze.
+function dueKey(raw) {
+  return Number.isFinite(raw.due_at) ? '@' + raw.due_at : (raw.due || '');
+}
+
+// Only high/low change the signature: unset and medium keep the legacy 5-element form so existing snoozes survive.
+const sigPrio = p => p === 'high' || p === 'low' ? p : '';
 function itemSig(raw) {
-  return JSON.stringify([raw.due, raw.title, raw.state_raw, raw.now_reason, raw.lead]);
+  const base = [Number.isFinite(raw.due_at) ? dueKey(raw) : raw.due, raw.title, raw.state_raw, raw.now_reason, raw.lead];
+  const prio = sigPrio(raw.priority);
+  return JSON.stringify(prio ? [...base, prio] : base);
 }
 
 function itemSeenKey(source, id, due, title, stateRaw) {
@@ -71,10 +80,16 @@ function keySource(k) {
   return '';
 }
 
-const compareNow = (a, b) => Number(!!a.snoozedUntil) - Number(!!b.snoozedUntil) ||
-  a.now_bucket - b.now_bucket || (a.due || '9999').localeCompare(b.due || '9999') || a.id.localeCompare(b.id);
 const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) ||
   (b.recordAt ?? -1) - (a.recordAt ?? -1) || a.id.localeCompare(b.id);
+const PRIO_RANK = { high: 0, medium: 1, '': 1, low: 2 };
+const prioRank = it => PRIO_RANK[it.priority || ''] ?? 1;
+// Mirrors tasks._item_sort_key: undated flags (bucket 2) sort by priority then newest; dated buckets stay chronological.
+const compareNow = (a, b) => Number(!!a.snoozedUntil) - Number(!!b.snoozedUntil) ||
+  a.now_bucket - b.now_bucket || (a.now_bucket === 2
+    ? prioRank(a) - prioRank(b) || byRecordDate(a, b)
+    : (a.due || '9999').localeCompare(b.due || '9999') ||
+      (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id.localeCompare(b.id));
 
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad = n => String(n).padStart(2, '0');
@@ -86,6 +101,12 @@ function parseDay(isoDate) {
   const date = new Date(isoDate + 'T12:00:00');
   return Number.isFinite(date.getTime()) && localDay(date) === isoDate ? date : null;
 }
+// "17:00" in the browser's local time zone for a Unix epoch in seconds; '' when invalid.
+export function formatTimeHHMM(epoch) {
+  const d = new Date(epoch * 1000);
+  return Number.isFinite(epoch) && Number.isFinite(d.getTime()) ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '';
+}
+
 const dayLabel = (date, now) =>
   `${date.getDate()} ${months[date.getMonth()]}${date.getFullYear() === now.getFullYear() ? '' : ' ' + date.getFullYear()}`;
 
@@ -117,7 +138,7 @@ export function formatRecordDate(it, now = new Date()) {
 const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
 const compareLater = (a, b) => laterRank(a) - laterRank(b) || (a.due
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
-  : byRecordDate(a, b));
+  : prioRank(a) - prioRank(b) || byRecordDate(a, b));
 
 export function nestServedItems(items) {
   const keyOf = it => it.source + '/' + it.id;
@@ -192,7 +213,9 @@ export function applyCollections(collections, agents, allById, obscure) {
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
         recordDate: raw.record_date || '',
         recordAt: Number.isFinite(raw.record_at) ? raw.record_at : null,
+        dueAt: Number.isFinite(raw.due_at) ? raw.due_at : null,
         entersNow: raw.enters_now || '',
+        priority: raw.priority || '',
         serves: raw.serves || [],
         agentId: target?.id ?? null,
         agentName: target?.name ?? '',
@@ -209,7 +232,7 @@ export function applyCollections(collections, agents, allById, obscure) {
         const key = ITEM + JSON.stringify([col.id, raw.id]), sig = itemSig(raw);
         const saved = snoozes[key];
         if (Number.isFinite(saved?.until) && saved.until > now) {
-          const legacy = !now_reason && (raw.lead == null || raw.lead === 14) &&
+          const legacy = !now_reason && sigPrio(raw.priority) === '' && (raw.lead == null || raw.lead === 14) && !Number.isFinite(raw.due_at) &&
             saved.sig === JSON.stringify([raw.due || '', title || '', state_raw || '']);
           if (legacy && saved.sig !== sig) {
             saved.sig = sig;
@@ -221,7 +244,7 @@ export function applyCollections(collections, agents, allById, obscure) {
           }
         }
         snoozeKeys.set(it, [key, sig]);
-        const mark = itemSeenKey(col.id, raw.id, raw.due, title, state_raw);
+        const mark = itemSeenKey(col.id, raw.id, dueKey(raw), title, state_raw);
         live.add(mark);
         if (!it.snoozedUntil) target?.needMarks.push([mark, true]);
       }
@@ -341,7 +364,8 @@ export function itemMeta(it) {
     (it.state === 'awaiting-user' || it.state === 'open');
   if (st && !bareAckState) parts.push(st);
   if (it.overdue) parts.push('overdue');
-  if (it.due) parts.push('due ' + formatCalendarDay(it.due));
+  if (it.due) parts.push('due ' + formatCalendarDay(it.due) + (Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : ''));
+  if (it.priority === 'high' || it.priority === 'low') parts.push(it.priority + ' priority');
   if (it.blocked && it.state !== 'blocked') parts.push('blocked');
   if (it.kind) parts.push(it.kind);
   return parts.join(' · ');

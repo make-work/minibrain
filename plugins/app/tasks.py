@@ -39,8 +39,10 @@ MAX_COLLECTIONS = 50
 ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
-SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link", "now", "lead"})
+SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority"})
 DEFAULT_LEAD_DAYS = 14
+_PRIORITY_VALUES = {"high": "high", "medium": "medium", "med": "medium", "low": "low"}
+_PRIORITY_RANK = {"high": 0, "medium": 1, "": 1, "low": 2}
 SOON_WINDOW_DAYS = 7
 STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
@@ -241,6 +243,14 @@ def _lead_days(value):
     return None
 
 
+def _parse_priority(raw):
+    """'' when unset, canonical high/medium/low when recognized, None when invalid."""
+    value = (raw or "").strip().lower()
+    if not value:
+        return ""
+    return _PRIORITY_VALUES.get(value)
+
+
 def _due_epoch(day_obj):
     if not day_obj:
         return None
@@ -384,6 +394,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     serves_local, serves_ext = _parse_refs(fields.get("serves"), cname)
     generic = [[k, v] for k, v in headers if k not in SEMANTIC_FIELDS and v]
     record_day, record_dt = _record_date(fields, fields.get("source", ""))
+    priority = _parse_priority(fields.get("priority"))
     return {
         "id": label,
         "title": title,
@@ -396,6 +407,8 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "_record_day": record_day,
         "_record_dt": record_dt,
         "_lead_days": _lead_days(fields.get("lead")),
+        "_priority": priority,
+        "priority": priority or "",
         "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 240),
         "lane": fields.get("lane", "").strip(),
         "lane_link": fields.get("lane-link", "").strip(),
@@ -425,7 +438,7 @@ _CACHE_LOCK = threading.Lock()
 _FILE_CACHE = {}      # str(path) -> (sig, (title, headers, fields, body, seen_keys, parse_errors, content_hash))
 _ARCHIVE_CACHE = {}   # str(archive path) -> (sig, ((rid, title, headers, fields, body), ...), problems, incomplete)
 _DIR_CACHE = {}       # str(collection dir) -> ((ino, mtime_ns), md file names)
-_SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings)
+_SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings, cacheable, next_flip)
 _FILE_CACHE_MAX = 4096
 _SNAPSHOT_MAX = 8
 
@@ -638,8 +651,10 @@ def _load_all(collection_dir, warn_external=True):
             warnings.append("%s: state '%s' looks like reserved '%s'" % (label, item["state_raw"], near))
         if "lead" in seen_keys and item["_lead_days"] is None:
             warnings.append("%s: lead must be an integer from 1 to 3650 days" % label)
-        if item["due"] and _day(item["due"]) is None:
-            problems.append("%s: due must be YYYY-MM-DD" % label)
+        if "priority" in seen_keys and item["_priority"] is None:
+            warnings.append("%s: priority must be high, medium, or low" % label)
+        if item["due"] and _parse_record_date(item["due"])[0] is None:
+            problems.append("%s: due must be YYYY-MM-DD or YYYY-MM-DDTHH:MMZ" % label)
         if item["tags"]:
             bad_tags = [t for t in item["tags"].split() if not t.startswith("#") or len(t) == 1]
             if bad_tags:
@@ -694,23 +709,38 @@ def load(collection_dir):
 
 # ---------------------------------------------------------------- derivation & graph
 
-def _local_today(now=None):
+def _now_parts(now=None):
+    """(today, tz, epoch) for derive(): tz converts timed values, epoch is None for date-only `now`.
+
+    With `now=None` the tz is None so naive and aware times follow the machine's local zone,
+    including daylight saving changes between today and the deadline.
+    """
     if now is None:
-        return datetime.date.today()
+        now_dt = datetime.datetime.now().astimezone()
+        return now_dt.date(), None, int(now_dt.timestamp())
     if isinstance(now, datetime.datetime):
-        dt = now if now.tzinfo is None else now.astimezone()
-        return dt.date()
-    return now
+        return now.date(), now.tzinfo, int(now.timestamp())
+    return now, None, None
+
+
+def _timed_due(raw, now_tz):
+    """(local due day, due_at epoch or None) for a `due:` value; (None, None) when invalid."""
+    due_day, due_dt = _parse_record_date(raw)
+    if due_dt is None:
+        return due_day, None
+    if due_dt.tzinfo is not None:
+        return due_dt.astimezone(now_tz).date(), int(due_dt.timestamp())
+    return due_dt.date(), int(due_dt.replace(tzinfo=now_tz).timestamp())
 
 
 def derive(items, archived=None, now=None, external_items=None, *, is_ack=False):
     """Compute task tiers and Roadmap flags on every active record in place."""
-    today = _local_today(now)
+    today, now_tz, now_epoch = _now_parts(now)
     ext, archive = external_items or {}, archived or {}
     for item in items.values():
         opened = is_open(item)
         state = item["state"]
-        due = _day(item["due"])
+        due, due_at = _timed_due(item["due"], now_tz)
         days = (due - today).days if due is not None else None
         record_day = item.get("_record_day")
         record_dt = item.get("_record_dt")
@@ -725,7 +755,10 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
                 record_at = int(record_dt.replace(tzinfo=tz).timestamp())
         age = (today - record_day).days if record_day is not None else None
         lead = item.get("_lead_days") or DEFAULT_LEAD_DAYS
-        overdue = opened and days is not None and days < 0
+        if due_at is not None and now_epoch is not None:
+            overdue = opened and now_epoch >= due_at
+        else:
+            overdue = opened and days is not None and days < 0
         blockers, all_needs = [], []
         if opened and not is_ack:
             for ref in item["needs"]:
@@ -757,16 +790,21 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
                 tier = "coming"
             elif overdue or (days is not None and 0 <= days <= lead) or flagged:
                 tier = "now"
-                bucket, kind = ((0, "overdue") if overdue else
-                                (1, "soon") if days is not None and 0 <= days <= SOON_WINDOW_DAYS else
-                                (2, "flag") if flagged else (3, "due"))
+                soon = days is not None and 0 <= days <= SOON_WINDOW_DAYS
+                bucket = (0 if overdue else
+                          1 if soon else
+                          2 if flagged and days is None else 3)
+                kind = ("overdue" if overdue else
+                        "soon" if soon else
+                        "flag" if flagged else "due")
             else:
                 tier = "later"
                 if due is not None and lead < due.toordinal():
                     enters = (due - datetime.timedelta(days=lead)).isoformat()
                 stale = due is None and age is not None and age >= STALE_LATER_DAYS
         item.update(open=opened, overdue=overdue, attention=tier == "now", blocked=blocked,
-                    due_epoch=_due_epoch(due), days_until_due=days, tier=tier, now_bucket=bucket,
+                    due_epoch=due_at if due_at is not None else _due_epoch(due), due_at=due_at,
+                    due_date=due.isoformat() if due else "", days_until_due=days, tier=tier, now_bucket=bucket,
                     now_kind=kind, lead=lead, enters_now=enters, stale=stale, waiting_on=waiting,
                     record_date=record_day.isoformat() if record_day else "", record_at=record_at, record_age_days=age)
 
@@ -888,19 +926,25 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
 
 def _item_sort_key(item):
     tier, rid = item["tier"], item["id"]
+    due_date = item.get("due_date", item["due"])   # serialized nodes carry the normalized day as "due"
     date_rank = (-int(item["record_date"].replace("-", "") or 0),
                  -(item["record_at"] if item.get("record_at") is not None else -1))
+    prio = _PRIORITY_RANK.get(item.get("priority", ""), 1)
     if tier == "now":
+        if item["now_bucket"] == 2:
+            return (0, 2, prio, date_rank, rid)
         days = item["days_until_due"]
-        return (0, item["now_bucket"], days if days is not None else float("inf"), rid)
+        due_at = item.get("due_at")
+        return (0, item["now_bucket"], days if days is not None else float("inf"),
+                due_at if due_at is not None else float("inf"), rid)
     if tier == "ack":
         return (1, date_rank, rid)
     if tier == "later":
-        if item["due"]:
+        if due_date:
             return (2, 0, item["enters_now"], rid)
-        return (2, 2 if item["stale"] else 1, date_rank, rid)
+        return (2, 2 if item["stale"] else 1, prio, date_rank, rid)
     return (3, 0 if item["state"] == "in-progress" else 1 if item["blocked"] else 2,
-            item["due"] or "9999", rid)
+            due_date or "9999", rid)
 
 
 def _is_ack_entry(entry):
@@ -958,7 +1002,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             if it["tier"] in ("now", "later", "coming"):
                 slot[it["tier"]] += 1
         out.append({
-            **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead",
+            **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead", "priority",
                                         "days_until_due", "enters_now", "record_date", "record_at", "stale", "waiting_on")},
             "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
                        if all(SLUG.fullmatch(part) for part in ref.split("/"))],
@@ -972,8 +1016,9 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             "state": _redact_host_paths(it["state"]),
             "state_detail": _redact_host_paths(it["state_detail"]),
             "state_raw": _redact_host_paths(it["state_raw"]),
-            "due": it["due"] if it["due_epoch"] is not None else "",
+            "due": it["due_date"],
             "due_epoch": it["due_epoch"],
+            "due_at": it["due_at"],
             "attention": it["attention"],
             "blocked": it["blocked"],
             "overdue": it["overdue"],
@@ -1062,8 +1107,9 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "state": _redact_host_paths(it["state"]),
             "state_detail": _redact_host_paths(it["state_detail"]),
             "state_raw": _redact_host_paths(it["state_raw"]),
-            "due": it["due"] if it["due_epoch"] is not None else "",
+            "due": it["due_date"],
             "due_epoch": it["due_epoch"],
+            "due_at": it["due_at"],
             "lane": _redact_host_paths(it["lane"]),
             "open": it["open"],
             "attention": it["attention"],
@@ -1076,7 +1122,7 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
             "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
             **{field: it[field] for field in ("tier", "record_date", "record_at", "days_until_due", "now_bucket", "enters_now",
-                                              "stale", "now_reason", "lead")},
+                                              "stale", "now_reason", "lead", "priority")},
             "behind": waiting[key],
             "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],
             "body": _redact_host_paths(it["body"]),
@@ -1365,9 +1411,10 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     entries, open agents, the local day, record files), the last result is reused; callers
     get fresh top-level block dicts and must not change anything nested inside them.
     """
+    today, now_tz, now_epoch = _now_parts(now)
     key = (
-        _local_today(now),
-        now.tzinfo if isinstance(now, datetime.datetime) else None,
+        today,
+        now_tz,
         tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link")) for e in entries),
         tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
         tuple(allowed_schemes),
@@ -1375,19 +1422,27 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     )
     with _CACHE_LOCK:
         hit = _SNAPSHOT_CACHE.get(key)
+    # A cached result expires when a timed deadline it shows as not yet overdue is reached.
+    if hit is not None and not (hit[3] is None or now_epoch is None or now_epoch < hit[3]):
+        hit = None
     if hit is None:
         hit = _load_collections(entries, agents, now, allowed_schemes)
         if hit[2]:
             with _CACHE_LOCK:
-                while len(_SNAPSHOT_CACHE) >= _SNAPSHOT_MAX:
+                while key not in _SNAPSHOT_CACHE and len(_SNAPSHOT_CACHE) >= _SNAPSHOT_MAX:
                     _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
                 _SNAPSHOT_CACHE[key] = hit
-    blocks, warnings, _ = hit
+    blocks, warnings = hit[0], hit[1]
     return [dict(b) for b in blocks], list(warnings)
 
 
 def _load_collections(entries, agents, now, allowed_schemes):
-    """(blocks, warnings, cacheable): not cacheable when any collection was partly unreadable."""
+    """(blocks, warnings, cacheable, next_flip).
+
+    Not cacheable when any collection was partly unreadable. next_flip is the earliest timed
+    deadline (epoch) of an open item not yet overdue, or None when no such item exists.
+    """
+    now_epoch = _now_parts(now)[2]
     records, _, external_items, incoming = _load_registry_graph(entries, now=now)
     blocks, warnings = [], []
     cacheable = not any(rec["incomplete"] or rec["load_errors"] for rec in records)
@@ -1402,7 +1457,10 @@ def _load_collections(entries, agents, now, allowed_schemes):
         )
         blocks.append(block)
         warnings.extend(notes)
-    return blocks, warnings, cacheable
+    flips = [it["due_at"] for block in blocks for it in block["items"]
+             if it.get("due_at") is not None and not it["overdue"]
+             and (now_epoch is None or it["due_at"] > now_epoch)]
+    return blocks, warnings, cacheable, min(flips) if flips else None
 
 
 def document_from_registry(entries, collection_id, now=None):
@@ -1502,6 +1560,8 @@ def summary(collection_dir, title="", lane="", now=None):
             extra.append("overdue")
         if node["due"]:
             extra.append("due " + node["due"])
+        if node.get("priority") in ("high", "low"):
+            extra.append(node["priority"] + " priority")
         if node["blocked"] and node["state"] != "blocked":
             extra.append("blocked")
         if node["behind"]:

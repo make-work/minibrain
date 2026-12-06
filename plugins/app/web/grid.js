@@ -11,6 +11,10 @@ export const CW = 60, CH = 31;
 // width 240c + 16 + 44 = 60(4c + 1), height 62r + 16 + 77 = 31(2r + 3). The 77 px
 // below a box hold the title of whatever sits under it.
 export const GAPX = 44, GAPY = 77;
+// Padding of a drawn frame around its members: FRAME_PAD_X left and right, FRAME_PAD_TOP
+// above them (room for their own titles), FRAME_PAD_BOTTOM below. Right and bottom padding
+// fit inside the members' own gap, so the frame stays within frameRect.
+export const FRAME_PAD_X = 20, FRAME_PAD_TOP = 56, FRAME_PAD_BOTTOM = 16;
 
 export function colsFor(n) { return n <= 4 ? 1 : n <= 13 ? 2 : n <= 27 ? 3 : 4; }
 
@@ -40,19 +44,20 @@ export function bounds(list) {
   return list.length ? { x0, y0, x1, y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
 }
 
-// The space a group claims: its members' bounding rectangle plus room for the frame
-// and, above it, the group's title. No outside box or other group may touch it.
+// The space a group claims: its members' bounding rectangle plus one cell left for the
+// frame and two cells above it for the frame and the group's title. The members' own gap
+// already covers the frame on the right and below. No outside box or other group may touch it.
 export function frameRect(members) {
   const b = bounds(members);
-  return { x: b.x0 - 1, y: b.y0 - 3, w: b.x1 - b.x0 + 2, h: b.y1 - b.y0 + 4 };
+  return { x: b.x0 - 1, y: b.y0 - 2, w: b.x1 - b.x0 + 1, h: b.y1 - b.y0 + 2 };
 }
 
-// The frame as drawn, in pixels: 30 px outside the members left and right, two cells
-// above them (their own titles sit there), 46 px below.
+// The frame as drawn, in pixels: FRAME_PAD_X outside the members left and right,
+// FRAME_PAD_TOP above them (their own titles sit there), FRAME_PAD_BOTTOM below.
 export function framePixels(members) {
   const b = bounds(members);
-  const x = b.x0 * CW - 30, y = (b.y0 - 2) * CH;
-  return { x: x, y: y, w: b.x1 * CW - 14 - x, h: (b.y1 - 1) * CH - y };
+  const x = b.x0 * CW - FRAME_PAD_X, y = b.y0 * CH - FRAME_PAD_TOP;
+  return { x: x, y: y, w: b.x1 * CW - GAPX + FRAME_PAD_X - x, h: b.y1 * CH - GAPY + FRAME_PAD_BOTTOM - y };
 }
 
 // What the moving boxes (one box, or boxes of one group) must not touch.

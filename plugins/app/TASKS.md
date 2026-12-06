@@ -13,9 +13,10 @@ A task is a record in a `collection.<name>/` folder in your own brain. Write onl
   - `awaiting-user [who]`: needs a person; default the user.
   - Anything else, or none: neutral.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Unresolved references show as unresolved, not errors.
-- `due`: `YYYY-MM-DD`.
+- `due`: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` (include the time when a deadline has a cutoff hour; shown in local time).
 - `now`: optional one-line reason the task belongs in Now.
 - `lead`: optional positive integer days (1 to 3650, default 14).
+- `priority`: optional `high`, `medium`, or `low` (`med` accepted; default `medium`) for sorting undated tasks. Use `high` only when actively blocking work or time-sensitive, `medium` for normal decisions, and `low` when it can wait.
 - Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it on updates); otherwise one unambiguous date after ` @ ` in `source`.
 - `lane`, `lane-link`: the owning agent's name and deep link (`repoprompt-ce://...`); default to the collection's.
 - Other headers are shown as written.

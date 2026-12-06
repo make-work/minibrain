@@ -781,6 +781,11 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 .reason-chip.soon { background: var(--alert-bg); color: var(--alert-ink); border-color: var(--warning); }
 .reason-chip.flag { background: var(--rm-chip-bg); color: var(--rm-chip-ink); border-color: var(--rm-chip-border); }
 .reason-chip.stale { color: light-dark(#60288a, #dab0ff); background: light-dark(#f2e9fb, #38244d); }
+.reason-chip.prio-high {
+  color: light-dark(#9a3412, #fdba74); background: light-dark(#fff1e6, #432312);
+  border-color: light-dark(#f2b88b, #7c3f1d); font-weight: 600;
+}
+.reason-chip.prio-low { color: var(--muted); background: transparent; border-color: var(--border); }
 #popover:is([data-kind="fyi"], [data-kind="now"]) {
   width: min(calc(420px * var(--ui-scale, 1)), calc(100vw - 16px)); max-height: 70vh; box-sizing: border-box;
   overscroll-behavior: contain; scrollbar-gutter: stable;
@@ -795,13 +800,13 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 #popover .t-kind svg { width: 10px; height: 10px; }
 #popover .t-item, .tier-item { border: 1px solid var(--border); padding: 5px 7px; border-radius: 7px; }
 .tier-item { min-width: 0; }
-.tier-item-row { display: flex; flex-wrap: wrap; align-items: start; justify-content: space-between; gap: 4px 8px; }
-.tier-item-main { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; }
+.tier-item-row { display: flex; flex-direction: column; gap: 5px; }
+.tier-item-main { min-width: 0; overflow-wrap: anywhere; }
 .tier-detail { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--ink-2); font-size: calc(11px * var(--ui-scale, 1)); }
 .tier-meta { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 0; }
 .reason-chip { max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 6px; padding: 1px 4px; background: var(--chip); font-size: calc(10px * var(--ui-scale, 1)); }
 .reason-chip.lane-badge { font-weight: 650; }
-.tier-item-row .item-controls { min-width: 0; max-width: 100%; margin-inline-start: auto; justify-content: flex-end; }
+.tier-item-row .item-controls { min-width: 0; max-width: 100%; margin-top: 0; margin-inline-start: auto; justify-content: flex-end; }
 .tier-item-row .item-controls a { min-width: 0; overflow-wrap: anywhere; }
 #popover .nest, #tip .nest { padding-inline-start: 9px; border-inline-start: 2px solid var(--border); margin: 5px 0 0; }
 #popover details > summary.t-sec-head, #tip details > summary.t-sec-head { display: list-item; cursor: pointer; }

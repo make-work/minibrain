@@ -3,7 +3,7 @@
 // Automatic placement never shifts an established box.
 
 import { app, compose, currentLayout, groupOf, membership, subgroupOf, visible } from './state.js';
-import { CW, CH, GAPX, GAPY, bounds, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
+import { CW, CH, FRAME_PAD_X, FRAME_PAD_TOP, GAPX, GAPY, bounds, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
 import { discoveryPoint } from './server.js';
 import { forceLayout } from './forces.js';
 import { HUES, groupHue } from './colors.js';
@@ -190,9 +190,9 @@ function forcePositions(wins, boxes, viewW, viewH) {
   nodes.sort(function (a, b) { return Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y) || byName(a, b); });
   const placed = settle(nodes.map(function (node) {
     let x0, y0;
-    if (node.group) {   // the node is the frame plus its title; the block starts 30 px in and two cells down
-      x0 = Math.round((node.x - node.w / 2 + 30) / CW);
-      y0 = Math.round((node.y - node.h / 2 + CH) / CH) + 2;
+    if (node.group) {   // the node is the frame plus its title; the block starts FRAME_PAD_X in and FRAME_PAD_TOP down
+      x0 = Math.round((node.x - node.w / 2 + FRAME_PAD_X) / CW);
+      y0 = Math.round((node.y - node.h / 2 + CH + FRAME_PAD_TOP) / CH);
     } else {
       x0 = Math.round((node.x - node.w / 2) / CW);
       y0 = Math.round((node.y - node.h / 2) / CH);

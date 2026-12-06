@@ -789,9 +789,21 @@ export function fitGroup(g, animate, persist = true) {
   if (f) fitRect({ x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h }, animate, persist, FOCUS_TITLE_TOP);
 }
 
+// The zoom-out floor: about 85% of the fitted View, so the map keeps some breathing room but
+// never shrinks to a speck. Tiny Views cap at 0.85 rather than locking above 1.0.
+function minZoomScale() {
+  if (!app.model?.wins?.length) return 0.12;
+  const fitK = fitGeometry(mapBounds(), soloView() ? FOCUS_TITLE_TOP : 0).k;
+  return clamp(Math.min(1.0, fitK) * 0.85, 0.12, 0.85);
+}
+
 export function zoomAt(px, py, factor) {
+  const view = app.ui.view;
+  // a saved viewport below the floor stays put on zoom out instead of jumping inward
+  const floor = Math.min(view.k, minZoomScale());
+  const k = clamp(view.k * factor, floor, 2.6);
+  if (k === view.k) return;
   cancelCameraAnim();
-  const view = app.ui.view, k = clamp(view.k * factor, 0.12, 2.6);
   view.tx = px - (px - view.tx) * (k / view.k);
   view.ty = py - (py - view.ty) * (k / view.k);
   view.k = k; view.auto = false;

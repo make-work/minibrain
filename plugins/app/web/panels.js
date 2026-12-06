@@ -7,7 +7,7 @@ import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitWindow, frames, viewportScope, workspaceLink, zoomWinIds } from './render.js';
-import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
@@ -610,10 +610,12 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   if (foot.childNodes.length) parent.appendChild(foot);
 }
 
+const dueTime = it => Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : '';
+
 function dueChip(it) {
   const days = it.days_until_due;
-  if (days === 0) return 'due today';
-  const label = 'due ' + formatCalendarDay(it.due);
+  if (days === 0) return 'due today' + dueTime(it);
+  const label = 'due ' + formatCalendarDay(it.due) + dueTime(it);
   if (days === 1) return label + ' · tomorrow';
   return Number.isFinite(days) && days > 1 ? label + ' · ' + days + ' d' : label;
 }
@@ -623,14 +625,18 @@ function taskChips(it) {
   const chip = (cls, text) => chips.appendChild(el('span', 'reason-chip ' + cls, text));
   const lane = it.agentName || it.lane || it.sourceTitle;
   if (lane) chip('lane-badge', lane);
+  if (it.tier === 'now' || it.tier === 'later') {
+    if (it.priority === 'high') chip('prio-high', 'high priority');
+    else if (it.priority === 'low') chip('prio-low', 'low priority');
+  }
   if (it.tier === 'coming' || it.waitingOn.length) {
     chip('blocked', 'blocked' + (it.waitingOn.length ? ' · needs ' + it.waitingOn.join(', ') : ''));
   } else if (it.tier === 'now') {
-    if (it.overdue) chip('over', 'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()));
+    if (it.overdue) chip('over', 'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime(it));
     else if (it.due) chip('soon', dueChip(it));
     if (it.nowReason) chip('flag', (lane ? 'flagged by ' + lane : 'flagged') + ': ' + it.nowReason);
   } else if (it.tier === 'later') {
-    if (it.due) chip('', 'due ' + formatCalendarDay(it.due));
+    if (it.due) chip('', 'due ' + formatCalendarDay(it.due) + dueTime(it));
     if (it.entersNow) chip('', 'moves to Now ' + formatCalendarDay(it.entersNow));
     if (it.stale) chip('stale', formatRecordDay(it.recordDate) + ' · stale');
   } else {

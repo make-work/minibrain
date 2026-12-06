@@ -146,6 +146,44 @@ class PluginTests(unittest.TestCase):
             self.assertGreater(items['late']['record_at'], items['early']['record_at'])
             self.assertTrue(all(item['tier'] == 'ack' and 'ack_old' not in item for item in block['items']))
 
+    def test_timed_due_rollover_cutoff_cache_and_undated_priority(self):
+        script = '''
+import datetime, pathlib, tempfile
+import tasks
+with tempfile.TemporaryDirectory() as d:
+    root = pathlib.Path(d) / 'collection.work'
+    root.mkdir()
+    def record(name, fields):
+        (root / (name + '.md')).write_text('# ' + name + '\\n- state: awaiting-user\\n' +
+                                            ''.join('- ' + k + ': ' + v + '\\n' for k, v in fields.items()))
+    record('cutoff', {'due': '2026-07-01T00:15Z'})
+    record('date-only', {'due': '2026-06-30'})
+    record('low', {'now': 'Review', 'priority': 'low'})
+    record('high', {'now': 'Review', 'priority': 'high'})
+    record('medium', {'now': 'Review', 'priority': 'med'})
+    record('next-day', {'due': '2026-07-01T08:00Z'})
+    entry = {'id': 'work', 'collection': str(root), 'title': 'Work', 'lane': '', 'lane_link': ''}
+    zone = datetime.timezone(datetime.timedelta(hours=-4))
+    before = datetime.datetime(2026, 6, 30, 20, 14, tzinfo=zone)
+    after = before + datetime.timedelta(minutes=1)
+    def snapshot(now):
+        blocks, warnings = tasks.load_collections([entry], [], now=now)
+        assert not warnings, warnings
+        return blocks[0]['items']
+    items = snapshot(before)
+    by_id = {i['id']: i for i in items}
+    assert by_id['cutoff']['due'] == '2026-06-30' and not by_id['cutoff']['overdue']
+    assert by_id['cutoff']['due_at'] == int(after.timestamp())
+    assert by_id['date-only']['due_at'] is None and not by_id['date-only']['overdue']
+    assert by_id['next-day']['due'] == '2026-07-01'
+    assert [i['id'] for i in items if i['now_bucket'] == 2] == ['high', 'medium', 'low']
+    later = {i['id']: i for i in snapshot(after)}
+    assert later['cutoff']['overdue'] and not later['date-only']['overdue']
+'''
+        result = subprocess.run([sys.executable, '-B', '-c', script], cwd=APP,
+                                text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_direct_send_capability_fallback_uses_no_live_cli(self):
         script = '''
 import json, pathlib, subprocess, tempfile, uuid

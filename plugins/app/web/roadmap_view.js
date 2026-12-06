@@ -56,8 +56,22 @@ function saveStore(key, value) {
 }
 
 // Matches web/attention.js key rules so Seen and Snooze stay in sync across Agents Map and Roadmap.
+function dueKey(n) {
+  return Number.isFinite(n.due_at) ? '@' + n.due_at : (n.due || '');
+}
+
+function formatTimeHHMM(epoch) {
+  const d = new Date(epoch * 1000);
+  const pad = v => String(v).padStart(2, '0');
+  return Number.isFinite(epoch) && Number.isFinite(d.getTime()) ? `${pad(d.getHours())}:${pad(d.getMinutes())}` : '';
+}
+
+// Keep in sync with attention.js itemSig: unset and medium priority preserve the legacy 5-element signature.
+const sigPrio = p => p === 'high' || p === 'low' ? p : '';
 function itemSig(n) {
-  return JSON.stringify([n.due, n.title, n.state_raw, n.now_reason, n.lead]);
+  const base = [Number.isFinite(n.due_at) ? dueKey(n) : n.due, n.title, n.state_raw, n.now_reason, n.lead];
+  const prio = sigPrio(n.priority);
+  return JSON.stringify(prio ? [...base, prio] : base);
 }
 
 function seenKey(source, id, due, title, stateRaw) {
@@ -74,13 +88,13 @@ function calmState(source, n) {
   const rid = n.source_id || n.id;
   const s = loadStore(SEEN_KEY);
   const sn = loadStore(SNOOZE_KEY);
-  const sk = seenKey(src, rid, n.due, n.title, n.state_raw);
+  const sk = seenKey(src, rid, dueKey(n), n.title, n.state_raw);
   const seen = s[sk] === true;
   const nk = snoozeKey(src, rid);
   const saved = sn[nk];
   const sig = itemSig(n);
   const active = Number.isFinite(saved?.until) && saved.until > Date.now();
-  if (active && saved.sig !== sig && !n.now_reason && (n.lead == null || n.lead === 14) &&
+  if (active && saved.sig !== sig && !n.now_reason && sigPrio(n.priority) === '' && (n.lead == null || n.lead === 14) && !Number.isFinite(n.due_at) &&
       saved.sig === JSON.stringify([n.due || '', n.title || '', n.state_raw || ''])) {
     saved.sig = sig;
     saveStore(SNOOZE_KEY, sn);
@@ -93,7 +107,7 @@ function setItemSeen(source, n, on) {
   const src = n.source || source;
   const rid = n.source_id || n.id;
   const s = loadStore(SEEN_KEY);
-  const k = seenKey(src, rid, n.due, n.title, n.state_raw);
+  const k = seenKey(src, rid, dueKey(n), n.title, n.state_raw);
   if (on) s[k] = true;
   else delete s[k];
   saveStore(SEEN_KEY, s);
@@ -522,10 +536,15 @@ export function mountRoadmap(container, opts = {}) {
     world.style.setProperty('--rm-inv-k', String(1 / st.T.k));
   }
 
+  function fitScale(r) {
+    if (!r.width || !r.height || !st.size.w || !st.size.h) return 0.24;
+    return Math.min(1.05, Math.max(0.24, Math.min((r.width - 32) / st.size.w, (r.height - 48) / st.size.h)));
+  }
+
   function fit() {
     const r = stage.getBoundingClientRect();
     if (!r.width || !r.height) return;
-    const k = Math.min(1.05, Math.max(0.24, Math.min((r.width - 32) / st.size.w, (r.height - 48) / st.size.h)));
+    const k = fitScale(r);
     st.T = {
       x: Math.max(16, (r.width - st.size.w * k) / 2),
       y: Math.max(36, (r.height - st.size.h * k) / 2),
@@ -749,7 +768,9 @@ export function mountRoadmap(container, opts = {}) {
       const targetLane = effectiveLane(n);
       if (n.external && n.source_title) kv('Collection', mask(n.source_title, 'Collection'));
       kv('Lane', displayLane(targetLane));
-      if (n.due) kv('Due', formatCalendarDay(n.due) + (n.overdue ? ' (overdue)' : ''));
+      if (n.due) kv('Due', formatCalendarDay(n.due) + (Number.isFinite(n.due_at) ? ' · ' + formatTimeHHMM(n.due_at) : '') +
+        (n.overdue ? ' (overdue)' : ''));
+      if (n.priority) kv('Priority', n.priority);
       if (n.behind) kv('Unlocks', `${n.behind} open`);
       (n.headers || []).forEach(([k, v]) =>
         kv(k, mask(ISO_DAY.test(v || '') ? formatCalendarDay(v) : v)));
@@ -1017,7 +1038,10 @@ export function mountRoadmap(container, opts = {}) {
     const r = stage.getBoundingClientRect();
     const cx = e.clientX - r.left, cy = e.clientY - r.top;
     const f = Math.exp(-e.deltaY * (e.ctrlKey ? 0.011 : 0.0017));
-    const nk = Math.min(2.2, Math.max(0.18, st.T.k * f));
+    // zoom-out floor near 85% of the fitted roadmap; a smaller current scale stays put
+    const floor = Math.min(st.T.k, Math.max(0.18, Math.min(1.0, fitScale(r)) * 0.85));
+    const nk = Math.min(2.2, Math.max(floor, st.T.k * f));
+    if (nk === st.T.k) return;
     st.T.x = cx - (cx - st.T.x) * (nk / st.T.k);
     st.T.y = cy - (cy - st.T.y) * (nk / st.T.k);
     st.T.k = nk;
