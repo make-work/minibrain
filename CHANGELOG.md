@@ -4,7 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
-| [0.11.0](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.11.0) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
+| [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.4](https://github.com/crstdr/minibrain/compare/v0.10.3...v0.10.4) | `.agents/skills/reflect/SKILL.md`: Destinations. |
 | [0.10.3](https://github.com/crstdr/minibrain/compare/v0.10.2...v0.10.3) | Nothing. |
 | [0.10.2](https://github.com/crstdr/minibrain/compare/v0.10.1...v0.10.2) | `AGENTS.md`: Resume and Checkpoint. `tools/minibrain.py`: take the helper whole. If you use RepoPrompt CE, update the NAME line in [host guidance](hosts/repoprompt.md). |
@@ -42,12 +42,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
 
-## 0.11.0
+## 0.10.5
 
 - Agents update task records before asking, handing off or pausing. Titles and summaries give you enough context to act without reading the chat. FYI notifications stay separate from requests for your action.
 - Agents Map separates Now, FYI and Backlog. Dependency waits stay separate, and FYI notifications appear in a single list, newest first. Optional notification timestamps show when items became ready and put same-day notices in order. Agents can flag work for Now or choose how far ahead of a due date it appears there. Backlog shows when dated tasks move to Now.
-- Views let you save a selection of windows and switch between working sets. The Now and FYI buttons follow the current view. Groups can be divided into subgroups by folder.
-- Copy an item's ID and title to discuss it with an agent, or send a message directly from the map when RepoPrompt supports direct send. Otherwise, use Copy or Open in RepoPrompt to continue the conversation.
+- Views let you save a selection of windows, reorder the saved views and switch between working sets. Zoom into a group or subgroup, and use the breadcrumb or scroll out to return to the previous view. The Now, FYI and activity counts follow what is on screen. Text size is adjustable.
+- Copy an item's ID and title to discuss it with an agent. Direct messaging from the map requires a RepoPrompt build that supports the direct-send capability. On builds without it, use Copy or Open in RepoPrompt to continue the conversation.
 - Agents Map shows which brains report an older minibrain version. It can also find RepoPrompt workspaces after their files move and use more recent session details when available.
 - Setup and upgrades preserve local collection names and record the adopted version after verification. The app bundle records the same version as the release.
 
