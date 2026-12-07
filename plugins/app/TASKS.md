@@ -23,7 +23,7 @@ A task is a record in a `collection.<name>/` folder in your brain. Once register
 
 ## Derived
 
-One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both.
+One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both. Hold each ask or notification on the card of the agent closest to or accountable for the matter (another agent waiting on the same answer links with `needs` instead of duplicating it, and for short-lived lanes the agent that started them records the ask).
 
 Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide.
 
