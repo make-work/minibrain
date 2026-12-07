@@ -19,4 +19,5 @@ Overseer role only:
 - CREATE — Create authorised lanes with `create_lane`; specify the target `workspace` when different from yours.
 - TRACK — In existing memory: lane/task, last verified state/date, next action/owner and decisions. No duplicate ledger.
 - FLOW — For linked lanes, wait when the result is needed now; otherwise rely on enabled Auto-wake. Idle ≠ complete: verify the outcome.
+- SNOOZE — For noisy linked lanes you aren't actively monitoring, use `snooze_auto_wake` (maximum 24h per snooze). Exact attention requests can bypass it. Clear the snooze when dispatching work or needing updates; renew after expiry only if the lane is still noisy.
 </rpce_tooling_guidance>
