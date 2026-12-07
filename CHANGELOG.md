@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.6](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6) | `AGENTS.md`: Memory rules. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and follow [setup guidance](SETUP.md#2-adapt-the-starter). If you use RepoPrompt CE, replace the old MAP line with LINKS from [host guidance](hosts/repoprompt.md). |
 | [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.4](https://github.com/crstdr/minibrain/compare/v0.10.3...v0.10.4) | `.agents/skills/reflect/SKILL.md`: Destinations. |
 | [0.10.3](https://github.com/crstdr/minibrain/compare/v0.10.2...v0.10.3) | Nothing. |
@@ -41,6 +42,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.6
+
+- Agents keep the registered task and FYI records current as work changes and close resolved items. Setup explains how to find the installed Agents Map, verify that items reach the right agent and report an outdated installation receipt without reinstalling.
+- RepoPrompt agents link named agents in replies and messages so you can open the right session. Map titles and summaries use plain text.
+- The map and Roadmap use a consistent text scale, including badges and controls. Group details remain open during refresh, and opening the View controls no longer dismisses the active details or popover. Empty system workspaces are hidden.
 
 ## 0.10.5
 

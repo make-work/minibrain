@@ -4,14 +4,16 @@ Requires Python 3.9+. Full setup (Agents Map, Roadmap and Tasks) currently runs 
 
 ## Full setup (macOS, RepoPrompt CE)
 
+If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find the installed app folder, follow `TASKS.md` in that folder (not a pinned release copy) and skip to step 6. If the app folder or recorded paths are missing or stale, report the mismatch to the user instead of reinstalling.
+
 1. If a requirement is missing, tell the user which and stop.
 2. Copy `plugins/app/` whole and unchanged to `~/Library/Application Support/minibrain/app/`, or to a folder the user names outside every brain. Copy from a temporary checkout; never clone into the destination.
-3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py` (runs until the process ends; say so). Options: `--help`. If it fails, report the output and stop.
+3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py --no-open` (runs until the process ends; say so). Options: `--help`. If it fails, report the output and stop.
 4. Write `~/Library/Application Support/minibrain/INSTALL.md`, at that path even with another `--state-dir`. Open it with, verbatim:
    "The minibrain app is the user's view of their agents' tasks and priorities. Point them to its address when useful; in Chrome, the install icon in the address bar adds it as an app. Open it yourself only when the user asks."
-   Then record: address, source commit, app folder, exact start command, `collections.json` path (`<state-dir>/collections.json`; do not hardcode individual collections here), how to stop, update and remove, any cleanup commands `--login-item on` printed, and "To raise tasks, alerts or notifications for the user, or check that your collection routes to your card, see `TASKS.md` in the app folder." If the user keeps agent memory, add one line there pointing to `INSTALL.md`.
+   Then record: address, source commit, app folder, exact start command, `collections.json` path (`--collections` if passed, else `<state-dir>/collections.json`; do not hardcode individual collections or designate a single maintainer; agents add their own entries only with user approval, per `TASKS.md`), how to stop, update and remove, any cleanup commands `--login-item on` printed, and "To raise tasks, alerts or notifications for the user, or check that your collection routes to your card, see `TASKS.md` in the app folder." If the user keeps agent memory, add one line there pointing to `INSTALL.md`.
 5. Tell the user what was installed and where, the address, whether it starts at login, how to stop it, and that Chrome's address-bar install icon adds it as an app.
-6. Check the current brain only for `collection.<name>/` folders (do not scan other brains). If any exist, name each folder and its Markdown file count and ask whether to register them in `collections.json` (see [`TASKS.md`](TASKS.md)). If the user approves, register and check their routes per [`TASKS.md`](TASKS.md), then give the Roadmap address (`http://127.0.0.1:<port>/roadmap`) when any uses `needs`/`serves`, otherwise the Agents Map address.
+6. Check the current brain only for `collection.<name>/` folders. If any exist, name each folder and its Markdown file count; ask whether to register them so the user sees open tasks and FYIs on the live Agents Map. On approval, register and verify each destination card/session per `TASKS.md` in the installed app folder. Give the Agents Map address and, if any collection uses `needs`/`serves`, the Roadmap address (`http://127.0.0.1:<port>/roadmap`).
 
 ## Update, stop, remove
 

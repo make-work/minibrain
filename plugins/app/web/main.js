@@ -194,11 +194,11 @@ document.addEventListener('keydown', function (e) {
   const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement;
   if (e.key === 'Escape') {
     if (closeComposer()) { e.preventDefault(); return; }
+    if (!$('view-panel').hidden) { toggleView(false); return; }
     const tipOpen = !$('tip').hidden;
     hideTip();
     if (cancelDrag() || closeMenu()) return;
     if (closeRoadmapDrawer()) return;
-    if (!$('view-panel').hidden) { toggleView(false); return; }
     if (!$('popover').hidden) { closePopover(true); return; }
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
     if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;

@@ -747,11 +747,14 @@ def collect(base, recent=False, known=()):
     """One graph document. Only the fields named here leave the app's files."""
     warnings = []
     windows, seen, primary_paths = [], {}, {}
+    system_ws = set()  # RepoPrompt's own workspaces (e.g. Default): hidden unless they hold a shown agent
     for entry in load_json(os.path.join(base, "windowSessions.json")).get("windows", []):
         wid = upper(entry.get("workspaceID")) if isinstance(entry, dict) else None
         if not wid:
             continue
         primary_paths.setdefault(wid, []).append(entry.get("primaryRepoPath"))
+        if entry.get("isSystemWorkspace") is True:
+            system_ws.add(wid)
         if wid in seen:  # two windows on one workspace share its tabs: one box
             seen[wid]["count"] += 1
             continue
@@ -781,6 +784,8 @@ def collect(base, recent=False, known=()):
                 continue
             workspace = {}
             warnings.append("Tabs unreadable for window '%s'." % seen[wid]["name"])
+        if workspace.get("isSystemWorkspace") is True:
+            system_ws.add(wid)
         if wid not in seen:
             name = names.get(wid) or workspace.get("name")
             if not isinstance(name, str) or not name.strip():
@@ -932,6 +937,9 @@ def collect(base, recent=False, known=()):
     for agent in agents.values():
         if agent["lane_of"] not in agents:
             agent["lane_of"] = None
+
+    populated_ws = {a["ws"] for a in agents.values()}
+    windows = [w for w in windows if w["id"] not in system_ws or w["id"] in populated_ws]
 
     return {
         "schema": 2,

@@ -207,7 +207,7 @@ stage.addEventListener('wheel', function (e) {
 
 /* ---------- click: agent card, chat link, or highlight pin ---------- */
 document.addEventListener('click', function (e) {
-  if (!swallowClick && !e.target.closest('#tip')) dismissTipOutside(e.target.closest('.agent'));
+  if (!swallowClick && !e.target.closest('#tip, #view')) dismissTipOutside(e.target.closest('.agent'));
 }, true);
 
 stage.addEventListener('keydown', function (e) {
@@ -678,5 +678,5 @@ stage.addEventListener('contextmenu', function (e) {
 document.addEventListener('pointerdown', function (e) {
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #bar-fyi, #bar-now, #btn-layouts')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
 }, true);

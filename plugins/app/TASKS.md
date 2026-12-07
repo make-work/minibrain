@@ -1,6 +1,6 @@
 # Tasks
 
-A task is a record in a `collection.<name>/` folder in your own brain. Write only your own tasks. Open the app or another agent's tasks only when the user asks.
+A task is a record in a `collection.<name>/` folder in your brain. Once registered, these collections drive what the user sees on the live Agents Map (`Now`, `FYI` and `Backlog` counts, cards and alerts), not only your private memory. Keep titles and fields current and close resolved items so the user neither sees stale alerts nor misses active work. Write only your own collections. Open the app or another agent's collections only when the user asks.
 
 ## Format
 
@@ -8,10 +8,10 @@ A task is a record in a `collection.<name>/` folder in your own brain. Write onl
 
 - `state`: the first word is the state; the rest is detail shown with it (`awaiting-user Ruth`, `blocked Release editor`).
   - `done`: closed. Every other state is open.
-  - `in-progress`: amber.
-  - `blocked`: red.
+  - `in-progress`: work underway.
+  - `blocked`: work cannot proceed.
   - `awaiting-user [who]`: needs a person; default the user.
-  - Anything else, or none: neutral.
+  - Anything else, or none: open.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Unresolved references show as unresolved, not errors.
 - `due`: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` (include the time when a deadline has a cutoff hour; shown in local time).
 - `now`: optional one-line reason the task belongs in Now.
@@ -32,7 +32,7 @@ Write titles, `summary:` and `now:` for someone who hasn't read the chat: name w
 - Backlog: other open `awaiting-user` tasks with no unmet needs. Undated tasks with a known record age of at least 21 days are stale.
 - Coming once others deliver: an open `awaiting-user` task with unmet or unresolved needs.
 
-Other open work, including `blocked` tasks with `needs`, appears under Team open and does not count toward Now, FYI, or Backlog. Roadmap graphs collections whose tasks use `needs` or `serves`.
+Other open work, including `blocked` tasks with `needs`, appears under Team open and does not count toward Now, FYI, or Backlog. Any non-acknowledgment collection with outgoing or incoming `needs`/`serves` links is also graphed in Roadmap and labelled `(roadmap, ...)` in `--check-collections`. The label reflects graph participation, not whether items reach your agent card.
 
 ## Example: undated approval
 
@@ -47,16 +47,20 @@ When the user approves, set `state: done` and remove `now` in the same file. The
 
 ## Register a collection
 
-Only with the user's approval, add it to `collections.json` (path in `INSTALL.md`); the app rereads it on refresh:
+Only with the user's approval, add your entries to `collections.json` (path in `INSTALL.md`). Reread the file right before merging, preserve existing entries and write via a temp file in the same directory and atomic rename. The app rereads it on refresh.
 
 ```json
 {"version": 1, "collections": [
-  {"id": "studio-roadmap", "collection": "/path/to/brain/collection.roadmap", "title": "Studio roadmap", "lane": "Studio lead"}
+  {"id": "studio-tasks", "collection": "/path/to/brain/collection.tasks", "title": "Studio tasks", "lane": "Studio lead"},
+  {"id": "studio-acknowledgments", "collection": "/path/to/brain/collection.awaiting-acknowledgment", "title": "Studio FYIs", "lane": "Studio lead"}
 ]}
 ```
 
-`id` is a unique slug, not `default`; `title`, `lane` and `lane-link` are optional. Set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card.
-After editing, or anytime you need to verify that your own collection is registered and routing to your card without opening the app, run `python3 -B "<app folder>/agents_map.py" --check-collections` (passing any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`) and report each collection's assigned target (card/session or top-bar Attention).
+`id` is a unique slug, not `default`; `title`, `lane` and `lane-link` are optional. For new entries, prefer `<brain-slug>-tasks` (`"<Brain> tasks"`) and `<brain-slug>-acknowledgments` (`"<Brain> FYIs"`). Do not rename existing entries just to match.
+
+Set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card. Prefer your session's supplied `deep_link`. Otherwise run `python3 -B "<app folder>/agents_map.py" --json` (read-only; pass any `--app-support` from `INSTALL.md`). If multiple sessions share your name, confirm which is yours with the user instead of guessing. Read `ws`, `tab` and `id` from your entry in `agents[]` and build `repoprompt-ce://agent/session?workspace_id=<ws>&tab_id=<tab>&session_id=<id>`.
+
+After editing, or anytime you need to verify routing without opening the app, run `python3 -B "<app folder>/agents_map.py" --check-collections` (passing any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`). Confirm each collection's printed destination matches your card/session; exit status 0 alone is insufficient. Report any mismatch to the user.
 
 ## Check
 

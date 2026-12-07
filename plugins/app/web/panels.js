@@ -831,7 +831,7 @@ export function fillTip(target) {
 // The card sits beside the selected agent's window, not in a corner and not under the pointer:
 // to its right when the whole card fits in the map, else below, above or left; otherwise on the
 // side with the most room, capped and scrolling as before. It never covers that window.
-const TIP_INSET = 12, TIP_GAP = 10, TIP_WIDTH = 380;   // from the map's edges, from the window, and wide at 100% text
+const TIP_INSET = 12, TIP_GAP = 10, TIP_WIDTH = 420;   // from the map's edges, from the window, and wide at 100% text
 const tipMax = () => TIP_WIDTH * uiScale();
 
 function frameOf(target) {
@@ -977,7 +977,9 @@ export function dismissTipOutside(chip) {
 }
 
 export function refreshTip() {
-  if (tipTarget && app.model.byId.has(tipTarget.id)) showTip(tipTarget);
+  if (tipTarget && (tipTarget.kind === 'group'
+    ? app.arr.groups.some(g => g.id === tipTarget.id)
+    : app.model.byId.has(tipTarget.id))) showTip(tipTarget);
   else if (tipTarget) hideTip();
 }
 

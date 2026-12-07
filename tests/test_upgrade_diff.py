@@ -186,10 +186,10 @@ class HostBlockAndPluginTests(unittest.TestCase):
     def test_block_is_compared_only_when_the_brain_has_it(self):
         out = self.run_tool(self.brain(with_block=True))
         self.assertIn("inspect: AGENTS.md (RepoPrompt CE block)", out)
-        self.assertRegex(out, r"\+ - MAP — .*\[missing\]")
+        self.assertRegex(out, r"\+ - LINKS — .*\[missing\]")
         without = self.run_tool(self.brain(with_block=False))
         self.assertIn("not compared; AGENTS.md has no RepoPrompt CE block", without)
-        self.assertRegex(without, r"\+ - MAP — .*\[not compared\]")
+        self.assertRegex(without, r"\+ - LINKS — .*\[not compared\]")
         self.assertIn("--map hosts/repoprompt.md=AGENTS.md#<heading>", without)
 
     def test_block_kept_under_a_heading_is_compared_through_map(self):
@@ -200,7 +200,7 @@ class HostBlockAndPluginTests(unittest.TestCase):
                               "--map", "hosts/repoprompt.md=AGENTS.md#RepoPrompt tooling"],
                              capture_output=True, text=True, check=True).stdout
         self.assertIn("inspect: AGENTS.md#RepoPrompt tooling (RepoPrompt CE block)", out)
-        self.assertRegex(out, r"\+ - MAP — .*\[missing\]")
+        self.assertRegex(out, r"\+ - LINKS — .*\[missing\]")
 
     def test_changed_and_removed_plugins_are_named(self):
         out = self.run_tool(self.brain(with_block=False))
