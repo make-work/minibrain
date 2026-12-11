@@ -48,7 +48,7 @@ Keep the XML blocks together at the start of `AGENTS.md`. Verify the host's actu
 
 Keep `## Open threads` in `MEMORY.md`, even if empty. Link to active collection records to avoid duplicating details. Control filenames (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `CHANGELOG.md` and the configured map filename) are root-only, ignoring case. For example, use `spaces/Agent-notes.md` rather than `spaces/Agents.md`, and register it in `MAP.md`.
 
-For the optional Agents Map, discover the installation via `~/Library/Application Support/minibrain/INSTALL.md`. If present, read `TASKS.md` in the installed app folder and retain this discovery and routing guidance in the local `AGENTS.md`, outside any host-specific block. Without a receipt, the installation is unverified. Report stale receipts or missing files for repair. Reinstallation requires approval. In that local guidance, record the path and expected owner destination for each task and FYI collection. Mark each registered, awaiting approval, or intentionally absent. Ask before registering either collection, even an empty FYI inbox. Respect a recorded choice to omit an inbox until a genuine notification needs a destination.
+For the optional Agents Map, discover the installation via `~/Library/Application Support/minibrain/INSTALL.md`. If present, read `TASKS.md` in the installed app folder and retain this discovery and routing guidance in the local `AGENTS.md`, outside any host-specific block. Without a receipt, the installation is unverified. Report stale receipts or missing files for repair. Reinstallation requires approval. In that local guidance, record the path and expected owner destination for each task and FYI collection. Mark each registered, awaiting approval, or intentionally absent. Ask before registering either collection, even an empty FYI inbox. Respect a recorded choice to omit an inbox until a genuine notification needs a destination. A brain under one of the app's watched folders needs no registration: record that instead, with the agent names its records use in `lane:`.
 
 For RepoPrompt CE, add the block in [hosts/repoprompt.md](hosts/repoprompt.md); keep its overseer clauses only for an assigned overseer role. Omit it if the host already supplies RepoPrompt guidance.
 
@@ -110,7 +110,7 @@ or comparative benefit.
 
 ## Optional plugins (beta)
 
-The core install never requires plugins. Add one only on request: [minibrain app](plugins/app/SETUP.md).
+The core install never requires plugins. Add one only on request: [minibrain app](plugins/app/SETUP.md). It works with any host through [watched folders](plugins/app/SETUP.md#without-repoprompt-watched-folders), and with RepoPrompt CE sessions.
 
 ## Upgrading
 

@@ -38,7 +38,7 @@ You set the purpose of a brain and decide what its agents can do without asking.
 
 ## Minibrain app (alpha)
 
-The optional [minibrain app](plugins/app/SETUP.md) adds a local, read-only view over your brains and their collections: **Agents Map** for live activity, active links, open tasks and what needs you (macOS with RepoPrompt CE, plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
+The optional [minibrain app](plugins/app/SETUP.md) adds a local, read-only view over your brains and their collections: **Agents Map** for open tasks and what needs you across the brains in folders you add, with live activity and links for RepoPrompt CE sessions on macOS (plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
 
 https://github.com/user-attachments/assets/42073b5a-2d26-4132-b1a1-eb0f6cae51bb
 

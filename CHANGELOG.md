@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| Unreleased | `AGENTS.md`: Memory rules (Track work as it changes). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). If you use RepoPrompt CE, add LANE-LINK from [host guidance](hosts/repoprompt.md). |
 | [0.10.7](https://github.com/crstdr/minibrain/compare/v0.10.6...v0.10.7) | `AGENTS.md`: Checkpoint. Follow [setup guidance](SETUP.md#3-save-and-verify) to verify task and FYI coverage; if using Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). RepoPrompt CE overseers can add SNOOZE from [host guidance](hosts/repoprompt.md). |
 | [0.10.6](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6) | `AGENTS.md`: Memory rules. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and follow [setup guidance](SETUP.md#2-adapt-the-starter). If you use RepoPrompt CE, replace the old MAP line with LINKS from [host guidance](hosts/repoprompt.md). |
 | [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -43,6 +44,16 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## Unreleased
+
+- The minibrain app works without RepoPrompt CE. Add a folder in the map's new **Folders** panel, or with `agents_map.py --add-folder`, and the app finds the brains inside it and shows their tasks, FYIs and roadmap. A brain created in a watched folder appears at the next refresh, and one that is removed disappears.
+- A watched brain gets one card per agent name in its records' `lane` fields, plus a card named after the brain for records without one. Its `collection.<name>/` folders show without registration. `collections.json` still works for everything else, and a folder listed in both is shown once, as registered.
+- These cards have no session behind them, so they show open counts and when the brain last changed. **Reveal folder** and **Copy path** take the place of the chat link, and direct send is hidden for them.
+- Brains from watched folders appear on the same map as RepoPrompt CE sessions. A brain already shown as a RepoPrompt workspace is not drawn twice.
+- An empty map offers one **Add folder** button. On macOS it opens the system's folder chooser; on any system you can paste a path. The home folder, folders above it and a disk's top folder are refused.
+- New options: `--add-folder`, `--remove-folder` and `--list-folders` manage the watched folders with or without a running app and are safe to repeat; `--version` prints the app's version. `--check-collections` and `--json` cover collections found in watched brains.
+- The starter instructions, the [task guide](plugins/app/TASKS.md) and the [app setup](plugins/app/SETUP.md) no longer assume RepoPrompt CE. Its `lane-link` guidance moved to the [host guidance](hosts/repoprompt.md), and the app setup has a short path for other hosts.
 
 ## 0.10.7
 
