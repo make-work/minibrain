@@ -170,7 +170,7 @@ def forget():
 def _linked_worktree(git_file):
     """Whether a `.git` file points into another checkout's worktrees (a submodule's does not)."""
     try:
-        fd = os.open(git_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(git_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         with os.fdopen(fd, "rb") as handle:
             text = handle.read(4096).decode("utf-8", "replace")
     except OSError:
