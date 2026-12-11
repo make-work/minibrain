@@ -11,7 +11,8 @@ Add this block to `AGENTS.md`, after the XML blocks at the top, when the brain i
 - REVIEW — Use Review for post-implementation code review when warranted; it complements, not replaces, tests.
 - CONTEXT — Use Context Builder independently when context discovery and curation warrant the overhead. Omitted response type or `clarify` prepares context only; `question`, `plan` and `review` also consult Oracles and follow ORACLES.
 - CAPACITY — Compaction: `self_compact`. Above 40% context load, consider compaction at a useful boundary. Follow agreed user preferences and delegation; otherwise ask first.
-- LINKS — In replies and cross-agent messages, link mentioned agents by name using their supplied `deep_link` URL unchanged. If none is supplied and the map is installed, use its read-only `python3 -B <app-folder>/agents_map.py --json` to find the agent's `ws`, `tab` and `id`. For an exact match with all three, URL-encode the values in `repoprompt-ce://workspace/open?workspace_id=<ws>&tab_id=<tab>&session_id=<id>`. Ask if the match is ambiguous; don't invent links.
+- LANE-LINK — For your own task and FYI records or registry entries, use your exact session URL in `lane-link:`, especially when several sessions share your `lane` name. Resolve it as in LINKS.
+- LINKS — In replies and cross-agent messages, link mentioned agents by name using their supplied `deep_link` URL unchanged. If none is supplied and the map is installed, use its read-only `python3 -B <app-folder>/agents_map.py --json` (with applicable options from `INSTALL.md`) to find the agent's `ws`, `tab` and `id`. For an exact match with all three, URL-encode the values in `repoprompt-ce://workspace/open?workspace_id=<ws>&tab_id=<tab>&session_id=<id>`. Ask if the match is ambiguous; don't invent links.
 
 Overseer role only:
 - HOME — Keep coordination memory separate from lanes' working files. Oversight links grant no file-edit authority.
