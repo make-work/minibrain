@@ -47,8 +47,8 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 ## Unreleased
 
-- Agents Map can find brains in folders you choose, including when you use a host other than RepoPrompt CE. Discovered collections appear without explicit registration, alongside registered collections and live RepoPrompt sessions.
-- Agents can register their own default task and FYI collections when needed, using the installed helper within local permission boundaries. Existing privacy choices and intentional omissions still apply. Custom collections, other brains and new watched folders require your approval.
+- Agents Map can find brains in folders you choose, including when you use a host other than RepoPrompt CE. The default task and FYI collections appear automatically in watched brains, alongside explicitly registered collections and live RepoPrompt sessions.
+- Agents can register their own default task and FYI collections when needed, using the installed helper within local permission boundaries. Existing privacy choices and intentional omissions still apply. Showing other collections requires your approval for explicit registration.
 - Setup and task guidance apply across hosts. RepoPrompt CE session links are described in its separate host guidance.
 
 ## 0.10.7
