@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.7](https://github.com/crstdr/minibrain/compare/v0.10.6...v0.10.7) | `AGENTS.md`: Checkpoint. Follow [setup guidance](SETUP.md#3-save-and-verify) to verify task and FYI coverage; if using Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). RepoPrompt CE overseers can add SNOOZE from [host guidance](hosts/repoprompt.md). |
 | [0.10.6](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6) | `AGENTS.md`: Memory rules. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and follow [setup guidance](SETUP.md#2-adapt-the-starter). If you use RepoPrompt CE, replace the old MAP line with LINKS from [host guidance](hosts/repoprompt.md). |
 | [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.4](https://github.com/crstdr/minibrain/compare/v0.10.3...v0.10.4) | `.agents/skills/reflect/SKILL.md`: Destinations. |
@@ -42,6 +43,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.7
+
+- At setup and checkpoint, agents reconcile unresolved user decisions with their owners' tasks and verify that pending items reach the intended cards. Setup records whether each task and FYI destination is registered, intentionally absent or awaiting approval. Registration still requires your consent.
+- Task guidance explains which fields appear on cards and how to verify the originating collection and destination, including when a quiet brain has no pending items.
+- RepoPrompt CE overseers can temporarily snooze routine auto-wakes from noisy lanes they are not monitoring and clear the snooze when needed.
 
 ## 0.10.6
 

@@ -59,10 +59,10 @@ For app acknowledgments, use `python3 tools/minibrain.py acknowledgments` unless
 
 ## Checkpoint
 
-Durable state: what the user decides, defers, permits, corrects or teaches, even when no action is due. Save it unprompted, and before ending or compacting; no change, no save.
+Durable state: what the user decides, defers, permits, corrects or teaches, even when no action is due. Save it unprompted, and before ending or compacting. Reconcile actual waits before concluding there is no change to save; no change, no save.
 
 1. For a new standing rule, preference, correction or lesson, or a change to these instructions, first read `.agents/skills/reflect/SKILL.md`.
-2. Before locking or editing, check for app acknowledgments as in Resume. Update `MEMORY.md` and its Focus as needed; verify that task records reflect any changed holds, and record each new notable outcome per Awaiting acknowledgment.
+2. Before locking or editing, check for app acknowledgments as in Resume. Update `MEMORY.md` and its Focus as needed; check every unresolved user decision or action in Open threads and current work against its owner's open task record, and record each new notable outcome per Awaiting acknowledgment. Repair missing records you own; link others' tasks with `needs:`. If using Agents Map, verify pending items' originating collections and intended owner routes per local map guidance. Check whether the FYI destination is registered or intentionally absent, even when no FYI is due. Report new registration gaps or misroutes; ask before registering. A quiet brain needs no invented tasks or FYIs.
 3. Stage the files you changed by name and commit in the same call: `git add <files> && python3 tools/minibrain.py commit -m "<outcome>"` (repeat `-m` for more paragraphs; never `git add -A` or `git add .`). It runs the checks; don't run `check` yourself. If it reports changes you didn't make or someone else's lock: see Other writers.
 
 ## Other writers

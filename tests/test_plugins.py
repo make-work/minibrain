@@ -121,6 +121,65 @@ class PluginTests(unittest.TestCase):
             self.assertIn("1 -> top-bar Attention", routed.stdout)
             self.assertIn("warning:", routed.stdout)
 
+    def test_route_checks_need_expected_local_records_and_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            own = root / 'own' / 'collection.tasks'
+            proxy = root / 'proxy' / 'collection.tasks'
+            inbox = root / 'own' / 'collection.awaiting-acknowledgment'
+            own.mkdir(parents=True)
+            proxy.mkdir(parents=True)
+            registry = root / 'collections.json'
+            record = '# Approve budget\n- state: awaiting-user\n- now: Purchase is on hold\n'
+            entries = [{'id': 'own-tasks', 'collection': str(own), 'lane': 'Budget keeper'},
+                       {'id': 'proxy-tasks', 'collection': str(proxy), 'lane': 'Studio lead'}]
+
+            def run(*args):
+                result = subprocess.run([sys.executable, '-B', str(APP / 'agents_map.py'),
+                                         '--demo', '--collections', str(registry), *args],
+                                        env={**os.environ, 'HOME': tmp}, text=True,
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            def blocks():
+                return {c['id']: c for c in json.loads(run('--json')).get('collections', [])}
+
+            # Quiet brain: empty approved collection, no FYI destination by choice.
+            registry.write_text(json.dumps(entries[:1]))
+            quiet = run('--check-collections')
+            self.assertIn('own-tasks (tasks, 0 open): empty; default target -> Budget keeper', quiet)
+            self.assertNotIn('warning:', quiet)
+            self.assertEqual(blocks()['own-tasks']['items'], [])
+            # A real wait recorded only in prose has the same structural result.
+            (own.parent / 'MEMORY.md').write_text('## Open threads\n\n- Approve budget\n')
+            self.assertEqual(run('--check-collections'), quiet)
+            # A proxy record even routed to the intended card does not establish origin.
+            (proxy / 'approve.md').write_text(record + '- lane: Budget keeper\n')
+            registry.write_text(json.dumps(entries))
+            data = blocks()
+            self.assertEqual(data['own-tasks']['items'], [])
+            self.assertEqual(data['proxy-tasks']['items'][0]['agent'], 'DEMO-A13')
+            self.assertNotIn('own-fyis', data)
+            # Local record exists but is missing from the registry.
+            (own / 'approve.md').write_text(record)
+            registry.write_text(json.dumps(entries[1:]))
+            self.assertNotIn('own-tasks', blocks())
+            # Correct origin alone cannot establish correct routing either.
+            registry.write_text(json.dumps([{**entries[0], 'lane': 'Studio lead'}]))
+            self.assertEqual(blocks()['own-tasks']['items'][0]['agent'], 'DEMO-A0')
+            # Simulate approved registration and removal of the duplicate proxy record.
+            (proxy / 'approve.md').unlink()
+            inbox.mkdir()
+            entries.append({'id': 'own-fyis', 'collection': str(inbox), 'lane': 'Budget keeper'})
+            registry.write_text(json.dumps(entries))
+            data = blocks()
+            item = data['own-tasks']['items'][0]
+            self.assertEqual((item['id'], item['agent'], item['tier']), ('approve', 'DEMO-A13', 'now'))
+            self.assertEqual(data['own-fyis']['items'], [])
+            self.assertIn('own-fyis (acknowledgment, 0 pending): empty; default target -> Budget keeper',
+                          run('--check-collections'))
+
     def test_fyi_is_one_newest_first_list_without_age_cutoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

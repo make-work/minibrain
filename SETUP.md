@@ -48,7 +48,7 @@ Keep the XML blocks together at the start of `AGENTS.md`. Verify the host's actu
 
 Keep `## Open threads` in `MEMORY.md`, even if empty. Link to active collection records to avoid duplicating details. Control filenames (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `CHANGELOG.md` and the configured map filename) are root-only, ignoring case. For example, use `spaces/Agent-notes.md` rather than `spaces/Agents.md`, and register it in `MAP.md`.
 
-For the optional Agents Map, discover the installation via `~/Library/Application Support/minibrain/INSTALL.md`. If present, read `TASKS.md` in the installed app folder and retain this discovery and routing guidance in the local `AGENTS.md`, outside any host-specific block. Without a receipt, the installation is unverified. Report stale receipts or missing files for repair. Reinstallation requires approval.
+For the optional Agents Map, discover the installation via `~/Library/Application Support/minibrain/INSTALL.md`. If present, read `TASKS.md` in the installed app folder and retain this discovery and routing guidance in the local `AGENTS.md`, outside any host-specific block. Without a receipt, the installation is unverified. Report stale receipts or missing files for repair. Reinstallation requires approval. In that local guidance, record the path and expected owner destination for each task and FYI collection. Mark each registered, awaiting approval, or intentionally absent. Ask before registering either collection, even an empty FYI inbox. Respect a recorded choice to omit an inbox until a genuine notification needs a destination.
 
 For RepoPrompt CE, add the block in [hosts/repoprompt.md](hosts/repoprompt.md); keep its overseer clauses only for an assigned overseer role. Omit it if the host already supplies RepoPrompt guidance.
 
@@ -68,7 +68,7 @@ For a new Git brain, copy only chosen files (including hidden skills), adapt the
 
 For existing brains, preserve knowledge and local adaptations; see [Upgrading](#upgrading) for legacy paths and names.
 
-Run applicable [acceptance checks](#verify-the-installation). Verify manually that no unresolved adoption placeholders remain. If the brain already uses Agents Map, run `python3 -B <app-folder>/agents_map.py --check-collections` with its usual configuration and verify where the records route. Do not register a collection without approval.
+Run applicable [acceptance checks](#verify-the-installation). Verify manually that no unresolved adoption placeholders remain. Reconcile every actual unresolved user decision or action in Open threads and current work against its owner's open task record or a dependency link to that record. Report missing records or approval gaps. If the brain uses Agents Map, follow `TASKS.md` in the installed app folder to verify originating collections and intended destinations for these records and pending FYIs. Run `python3 -B <app-folder>/agents_map.py --check-collections` with its usual configuration. Check approved empty destinations too. Exit status 0 and global counts cannot establish coverage. Record an intentionally absent FYI destination separately from one still awaiting registration. Do not register a collection without approval.
 
 After successful adoption, copy the release's `VERSION` file verbatim to `<brain-root>/.minibrain-version`. Write this marker last, including for a docs-only adoption. If adoption is incomplete, leave any existing marker unchanged. Report the changes, preserved material, local entrypoint and remaining decisions. No implicit push or new tool/service/data-access permission.
 
@@ -82,7 +82,7 @@ compaction is not a fresh-session test.
   skills; required skills and assets survive saving without the source checkout.
 - Resume: from files alone, recover purpose, current work, every human wait
   and next action within budget. Compare with sources, not just the index.
-  Preserve and report another writer's unfinished work.
+  Preserve and report another writer's unfinished work. Where map use is agreed, compare actual user waits with the owner's task IDs, originating registered paths and intended routes. Verify the FYI destination even if no notification is due. No synthetic items are needed in a quiet brain.
 - Memory: find knowledge without an open thread; trace its evidence and
   supersession. Distinguish current state, history, inference and unknowns.
   Evidence dates, not save dates; sourced focus.
