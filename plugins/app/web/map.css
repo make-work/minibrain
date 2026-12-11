@@ -887,3 +887,25 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 #tip .t-rm-title { font-size: var(--text-body); font-weight: 600; display: block; }
 #tip .t-rm-sub { font-size: var(--text-meta); color: var(--rm-row-sub, var(--ink-2)); display: block; margin-top: 1px; }
 #tip .t-rm-go { font-size: var(--text-title); font-weight: 700; color: var(--rm-chip-ink, #0f524c); flex: none; }
+
+/* Watched folders: cards without a session, the Folders panel and the first-run offer. */
+button.agent-open { border: 0; padding: 0; cursor: pointer; }
+#tip .t-actions { display: flex; flex: none; gap: 6px; }
+#tip button.t-open { cursor: pointer; font-family: inherit; }
+#popover[data-kind="folders"] { width: min(calc(440px * var(--ui-scale, 1)), calc(100vw - 16px)); }
+#popover[data-kind="folders"] .p-row .p-name { white-space: normal; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+#popover .p-found { padding: 0 8px 6px 16px; color: var(--ink-2); font-size: var(--text-meta); overflow-wrap: anywhere; }
+#popover .p-choose { margin: 2px 8px 4px; }
+#popover .p-status { padding: 2px 8px; color: var(--ink-2); font-size: var(--text-meta); }
+#popover .p-status:empty { display: none; }
+#first-run {
+  position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px; padding: 24px; text-align: center; color: var(--ink-2); cursor: default;
+}
+#first-run[hidden] { display: none; }
+#first-run p { margin: 0; max-width: 44ch; }
+#btn-add-folder {
+  padding: 18px 40px; border-radius: 14px; border: 1.5px solid var(--border-strong); background: var(--chip); color: var(--ink);
+  font: 650 22px/1 system-ui, -apple-system, sans-serif; cursor: pointer;
+}
+#btn-add-folder:hover { border-color: var(--muted); }

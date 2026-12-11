@@ -5,7 +5,7 @@ import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js'
 import { applyView, fit, fitWindow, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -168,6 +168,9 @@ $('btn-undo').addEventListener('click', function () { history('undo'); });
 $('btn-redo').addEventListener('click', function () { history('redo'); });
 $('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden) openSaveForm(); else closePopover(); }));
 $('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden) openSaves(); else closePopover(); }));
+// Watched folders work before any map is drawn: the first folder is added from an empty page.
+$('btn-folders').addEventListener('click', function () { if ($('popover').dataset.kind === 'folders') closePopover(); else openFolders(); });
+$('btn-add-folder').addEventListener('click', function () { openFolders($('btn-add-folder'), { choose: true }); });
 $('index-toggle').addEventListener('click', ready(function () {
   app.ui.indexCollapsed = !app.ui.indexCollapsed;
   store('local', 'agents-map.index.v2', app.ui.indexCollapsed);

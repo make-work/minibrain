@@ -6,7 +6,7 @@ import { store } from './util.js';
 import { buildModel, heatOf, layoutName, linkActivity, pctOf } from './model.js';
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
-import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
+import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
@@ -29,6 +29,12 @@ export function flash(text, action = null, duration = null, {sensitive = false} 
   clearTimeout(flashTimer);
   flashTimer = setTimeout(function () { app.flash = null; renderStatus(); }, duration ?? (action === null ? 5000 : 15000));
   renderStatus();
+}
+
+// A card from a watched folder has no chat to open: the server shows its folder instead.
+export async function revealFolder(windowId) {
+  try { await changeFolders('reveal', {id: windowId}); }
+  catch (e) { flash('Folder not revealed: ' + e.message); }
 }
 
 let ackPending = false, ackTurn = 0, appliedAckTurn = 0;

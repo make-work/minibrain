@@ -51,13 +51,20 @@ async function refreshSendToken() {
   return true;
 }
 
-async function send(path, body) {
-  try { return await api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken}); }
+// Requests that act beyond the layout files carry the page's token.
+async function guarded(path, body) {
+  try { return await api('POST', path, body, {'X-Agents-Map-Token': sendToken}); }
   catch (err) {
     if (err.status !== 403 || !await refreshSendToken().catch(() => false)) throw err;
-    return api('POST', '/api/send' + path, body, {'X-Agents-Map-Token': sendToken});
+    return api('POST', path, body, {'X-Agents-Map-Token': sendToken});
   }
 }
+
+function send(path, body) { return guarded('/api/send' + path, body); }
+
+// Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
+export function listFolders() { return api('GET', '/api/folders'); }
+export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
 export function submitSend(request_id, target, text) { return send('', {request_id, target, text}); }

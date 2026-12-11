@@ -15,7 +15,7 @@ import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.j
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
-const CHROME = '#table-panel, #index, #view, #focus-title';
+const CHROME = '#table-panel, #index, #view, #focus-title, #first-run';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -678,5 +678,5 @@ stage.addEventListener('contextmenu', function (e) {
 document.addEventListener('pointerdown', function (e) {
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
 }, true);

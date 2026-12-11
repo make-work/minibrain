@@ -5,12 +5,15 @@ Starts a local server on 127.0.0.1 and opens Agents Map in the browser. The page
 the server for fresh data (Refresh) and stores manual arrangements: positions, groups,
 link settings, View settings, undo history and named saves.
 
-Agent state comes from a source module (sources/repoprompt.py reads RepoPrompt CE's
-saved state, read-only). Registered collections in collections.json provide open items,
-derived Attention/Blocked/Overdue states, and Roadmap dependency graphs. What leaves the
-server never includes transcripts or host filesystem paths.
+Agent state comes from source modules: sources/repoprompt.py reads RepoPrompt CE's saved
+state when it is present, and sources/folders.py finds the brains under the watched folders
+listed in folders.json. Both are read-only and merged into one map. Collections registered
+in collections.json, and those found in watched brains, provide open items, derived
+Attention/Blocked/Overdue states, and Roadmap dependency graphs. The graph never includes
+transcripts or host filesystem paths; only the Watched folders panel shows the folders the
+user added and the brains found in them.
 
-State and the default collections.json registry live in
+State, folders.json and the default collections.json registry live in
 ~/Library/Application Support/minibrain (--state-dir), never in a source or brain folder.
 
 Usage:
@@ -18,6 +21,7 @@ Usage:
   python3 agents_map.py --no-open    start the server only
   python3 agents_map.py --demo       show sample data without RepoPrompt CE
   python3 agents_map.py --json       print one snapshot and exit
+  python3 agents_map.py --add-folder PATH    watch a folder for brains (also --remove-folder, --list-folders)
 """
 import argparse
 import datetime
@@ -42,11 +46,10 @@ import urllib.request
 import webbrowser
 from contextlib import nullcontext
 from copy import deepcopy
-from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import tasks
-from sources import demo, parse_version, read_version_file, repoprompt
+from sources import demo, folders, parse_version, read_version_file, repoprompt
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
 LAUNCH_AGENTS_DIR = os.path.expanduser("~/Library/LaunchAgents")
@@ -974,8 +977,79 @@ def _demo_roadmap_dir():
     return None
 
 
+class Sources:
+    """RepoPrompt CE, when its data is present, merged with the brains found in watched folders."""
+
+    def __init__(self, app_support, folders_file):
+        self.app_support = app_support
+        self.folders_file = folders_file
+
+    def __call__(self, recent=False, known=()):
+        return self.snapshot(recent=recent, known=known)[0]
+
+    def snapshot(self, recent=False, known=()):
+        """(graph document, [(brain, has its own cards), ...]). The second part holds paths
+        and stays in the server."""
+        shown = {}   # real brain path -> RepoPrompt workspace id
+        if repoprompt.available(self.app_support):
+            data = repoprompt.collect(self.app_support, recent=recent, known=known, brain_roots=shown)
+        else:
+            data = {"schema": 2, "generated": int(time.time()), "windows": [], "agents": [], "links": [],
+                    "hidden": {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0, "links": 0},
+                    "warnings": []}
+        listed, notes = folders.read_folders(self.folders_file)
+        found = folders.scan(listed)
+        brains = []
+        for brain in found.brains:
+            own = brain.path not in shown   # a brain RepoPrompt already shows is not drawn twice
+            if own:
+                window, agents = folders.cards(brain)
+                data["windows"].append(window)
+                data["agents"].extend(agents)
+            brains.append((brain, own))
+        data["warnings"] = (notes + found.notes + data["warnings"])[:20]
+        data["watch"] = {"folders": len(listed), "choose": folders.can_choose(), "reveal": folders.can_reveal()}
+        return data, brains
+
+    def watched(self):
+        """The Watched folders panel's document: each folder with the brains found in it."""
+        listed, notes = folders.read_folders(self.folders_file)
+        found = folders.scan(listed)
+        by_path = {brain.path: brain for brain in found.brains}
+        return {
+            "folders": [{"path": path, "note": note,
+                         "brains": [{"id": folders.window_id(by_path[b]), "name": by_path[b].name,
+                                     "path": b, "version": by_path[b].version} for b in inside]}
+                        for path, note, inside in found.folders],
+            "notes": notes, "choose": folders.can_choose(), "reveal": folders.can_reveal(),
+        }
+
+    def brain_path(self, window_id):
+        """The folder of a discovered brain, by its window id; None for anything else."""
+        found = folders.scan(folders.read_folders(self.folders_file)[0])
+        return next((brain.path for brain in found.brains if folders.window_id(brain) == window_id), None)
+
+
+def _snapshot(collect, recent, known=()):
+    """(graph document, discovered brains) from any source; a plain source discovers none."""
+    snapshot = getattr(collect, "snapshot", None)
+    if snapshot is not None:
+        return snapshot(recent=recent, known=known)
+    return collect(recent=recent, known=known), []
+
+
+def all_entries(registered, brains):
+    """Registered collections followed by those found in watched brains. A folder that is both
+    is shown once, as registered."""
+    if not brains:
+        return registered
+    return registered + folders.entries(
+        brains, taken_ids={entry["id"] for entry in registered},
+        taken_paths={tasks._canonical_path(entry["collection"]) for entry in registered})
+
+
 def _workspace_open_link(agent):
-    if not agent or not agent.get("ws"):
+    if not agent or not agent.get("ws") or agent.get("brain"):   # a folder card has no chat to open
         return None
     params = {"workspace_id": agent["ws"]}
     if agent.get("tab"):
@@ -1000,21 +1074,26 @@ def _roadmap_entry_summary(block):
 
 
 def roadmap_document(collections_file, collection_id, collect, known=()):
-    """Full graph document for one registered collection id, enriched with live lane links."""
-    entries, _ = tasks.read_registry(collections_file)
+    """Full graph document for one registered or discovered collection id, enriched with live lane links."""
+    try:
+        graph_data, brains = _snapshot(collect, False, known)
+    except Exception:
+        graph_data, brains = {"agents": []}, []
+    entries = all_entries(tasks.read_registry(collections_file)[0], brains)
     entry = next((e for e in entries if e["id"] == collection_id), None)
     if not entry:
         raise KeyError(collection_id)
     doc, node_routing = tasks.document_from_registry(entries, collection_id)
-    try:
-        graph_data = collect(recent=False, known=known)
-    except Exception:
-        graph_data = {"agents": []}
     agents = graph_data.get("agents", [])
-    open_agents = _open_agents(agents)
+    scope = entry.get("scope")
+
+    def pool(within):   # a watched brain's lanes name its own cards only
+        return [a for a in _open_agents(agents) if not within or a.get("ws") == within]
+
+    open_agents = pool(scope)
     closed_agents = [a for a in agents if a.get("closed")]
     names = {n["lane"] for n in doc["nodes"] if n.get("lane")}
-    for lane_val, _, owner_lane, _ in node_routing.values():
+    for lane_val, _, owner_lane, _, _ in node_routing.values():
         if lane_val:
             names.add(lane_val)
         if owner_lane:
@@ -1029,16 +1108,20 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
     if doc["lane"] and owner_sid:
         lanes[doc["lane"]] = owner_sid
     # Resolve per-node lane-link overrides for both local and cross-collection nodes (never leaking raw URLs).
+    def lane_sid(lane, n_scope):
+        if not lane:
+            return None
+        return lanes.get(lane) if n_scope == scope else tasks.resolve_lanes([lane], pool(n_scope)).get(lane)
+
     node_agents = {}
     for n in doc["nodes"]:
-        n_lane, n_link, o_lane, o_link = node_routing.get(n["id"], (n.get("lane", ""), "", doc["lane"], entry["lane_link"]))
-        n_owner_sid = (
-            tasks.resolve_lane_link(o_link, open_agents)
-            or (lanes.get(o_lane) if o_lane else None)
-        )
+        n_lane, n_link, o_lane, o_link, n_scope = node_routing.get(
+            n["id"], (n.get("lane", ""), "", doc["lane"], entry["lane_link"], scope))
+        n_agents = open_agents if n_scope == scope else pool(n_scope)
+        n_owner_sid = tasks.resolve_lane_link(o_link, n_agents) or lane_sid(o_lane, n_scope)
         sid = (
-            (tasks.resolve_lane_link(n_link, open_agents) if n_link else None)
-            or (lanes.get(n_lane) if n_lane else None)
+            (tasks.resolve_lane_link(n_link, n_agents) if n_link else None)
+            or lane_sid(n_lane, n_scope)
             or n_owner_sid
         )
         if sid:
@@ -1069,8 +1152,8 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
 
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None):
-    """The source's graph document plus registered collections and warnings."""
-    data = collect(recent=recent, known=known)
+    """The source's graph document plus registered and discovered collections and warnings."""
+    data, brains = _snapshot(collect, recent, known)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
     if app_version:
         data["appVersion"] = app_version
@@ -1084,7 +1167,7 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
                 brain["status"] = "known"
             else:
                 brain["status"] = "outdated" if parse_version(version) < target else "current"
-    col_notes = []
+    col_notes, entries = [], []
     if registry is not None or collections_file:
         try:
             entries, reg_notes = registry if registry is not None else tasks.read_registry(collections_file)
@@ -1092,11 +1175,12 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
             print("collections registry failed: %r" % error, file=sys.stderr)
             entries, reg_notes = [], ["Collections registry is unreadable."]
         col_notes.extend(reg_notes)
-        if entries:
-            blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])))
-            col_notes.extend(load_notes)
-            if blocks:
-                data["collections"] = blocks
+    entries = all_entries(entries, brains)
+    if entries:
+        blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])))
+        col_notes.extend(load_notes)
+        if blocks:
+            data["collections"] = blocks
     data["warnings"] = (col_notes + data["warnings"])[:20]
     return data
 
@@ -1125,7 +1209,7 @@ def _saved_recent_setting(state_dir):
 
 
 def format_collection_routes(data, alt_data=None, active_recent=True, from_state=False):
-    """Plain-text routing summary per registered collection (no paths or transcripts)."""
+    """Plain-text routing summary per registered or discovered collection (no paths or transcripts)."""
     cols = data.get("collections") or []
     warnings = list(data.get("warnings") or [])
     if alt_data:
@@ -1135,12 +1219,16 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
     by_id = {a["id"]: (a.get("name") or a["id"]) for a in data.get("agents", []) if a.get("id")}
     alt_by_id = {a["id"]: (a.get("name") or a["id"]) for a in (alt_data or {}).get("agents", []) if a.get("id")}
     alt_cols = {c["id"]: c for c in ((alt_data or {}).get("collections") or []) if c.get("id")}
+    brain_names = {w["id"]: w.get("name") or w["id"] for w in data.get("windows", []) if w.get("brain")}
+    card_brains = {a["id"]: brain_names.get(a.get("ws")) for a in data.get("agents", []) if a.get("brain")}
 
     def dest_label(key, names):
         if key == "__top__":
             return "top-bar Attention"
         if key == "__unattached__":
             return "unattached"
+        if card_brains.get(key):   # a folder card has no session id worth printing
+            return "%s (brain %s)" % (names.get(key, key), card_brains[key])
         return "%s (%s)" % (names.get(key, key), key)
 
     def summarize(col, names):
@@ -1167,7 +1255,7 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
 
     lines = []
     if not cols and not warnings:
-        lines.append("No collections registered.")
+        lines.append("No collections registered or found in watched folders.")
     for col in cols:
         is_ack = col.get("role") == "acknowledgment"
         kind = "acknowledgment" if is_ack else ("roadmap" if col.get("has_graph") else "tasks")
@@ -1256,7 +1344,8 @@ class AckStore:
             raise OSError("invalid acknowledgment store")
         return doc["acks"]
 
-    def update(self, changes, undo, collections_file):
+    def update(self, changes, undo, entries):
+        """`entries` returns the registered and discovered collection entries, read only when needed."""
         with self.lock:
             acks = dict(self.snapshot())
             now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1265,10 +1354,9 @@ class AckStore:
                     acks[key] = {"hash": digest, "acked_at": now}
                 elif ack_hash(acks, key) == digest:
                     del acks[key]
-            if acks and collections_file:
-                entries, _ = tasks.read_registry(collections_file)
+            if acks:
                 sources = {key.partition("/")[0] for key in acks}
-                entries = [e for e in entries if e["id"] in sources and tasks._is_ack_entry(e)]
+                entries = [e for e in entries() if e["id"] in sources and tasks._is_ack_entry(e)]
                 blocks, _ = tasks.load_collections(entries, [])
                 open_ids = {b["id"]: {it["id"] for it in b["items"]} for b in blocks
                             if b.get("role") == "acknowledgment" and not b.get("incomplete")}
@@ -1344,6 +1432,7 @@ class MapServer(ThreadingHTTPServer):
             direct_send if self.custom_send else repoprompt.direct_send)
         self.acks = AckStore(store.dir, self.demo_mode)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
+        self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
         # the only files ever served: names found in the page folder at start
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
         if "index.html" not in self.static:
@@ -1354,6 +1443,14 @@ class MapServer(ThreadingHTTPServer):
     def can_send(self):
         return self.direct_send is not None and (
             self.custom_send or repoprompt.find_direct_send_cli() is not None)
+
+    def entries(self):
+        """Registered and discovered collection entries, for work that needs no agents."""
+        try:
+            brains = _snapshot(self.collect, False, self.store.known_windows())[1]
+        except Exception:
+            brains = []
+        return all_entries(tasks.read_registry(self.collections_file)[0], brains)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1436,6 +1533,8 @@ class Handler(BaseHTTPRequestHandler):
             send_ops = {"/api/send/resolve": "resolve", "/api/send": "submit", "/api/send/receipt": "receipt"}
             if method == "POST" and path in send_ops:
                 return self.send_message(send_ops[path])
+            if method == "POST" and path.startswith("/api/folders/"):
+                return self.folders_change(path[len("/api/folders/"):])
             data = None if method == "GET" else self.body()  # always read: the connection is reused
             if method == "GET" and path == "/":
                 return self.static_file("index.html", inject_send_token=True)
@@ -1445,6 +1544,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.static_file(path[len("/static/"):])
             if method == "GET" and path == "/api/graph":
                 return self.graph(urllib.parse.parse_qs(url.query).get("recent") == ["1"])
+            if method == "GET" and path == "/api/folders" and self.server.sources:
+                return self.reply_json(200, self.server.sources.watched())
             if method == "GET" and path == "/api/roadmaps":
                 return self.roadmaps_list()
             if method == "GET" and path.startswith("/api/roadmap/"):
@@ -1456,7 +1557,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/api/ack":
                 changes, undo = ack_items(data)
                 try:
-                    self.server.acks.update(changes, undo, self.server.collections_file)
+                    self.server.acks.update(changes, undo, self.server.entries)
                 except OSError as error:
                     print("acknowledgment write failed: %r" % error, file=sys.stderr)
                     return self.reply_json(500, {"error": "could not save acknowledgments"})
@@ -1489,11 +1590,48 @@ class Handler(BaseHTTPRequestHandler):
             print("disk error: %r" % error, file=sys.stderr)
             return self.reply_json(500, {"error": "could not read or write the layout files"})
 
-    def send_message(self, op):
+    def page_token(self):
+        """Whether the request carries this page's token: for actions beyond the layout files."""
         tokens = self.headers.get_all("X-Agents-Map-Token", [])
-        if (self.headers.get_all("Origin") != ["http://" + self.headers["Host"]]
-                or len(tokens) != 1
-                or not hmac.compare_digest(tokens[0].encode("latin-1"), self.server.send_token.encode("ascii"))):
+        return (self.headers.get_all("Origin") == ["http://" + self.headers["Host"]]
+                and len(tokens) == 1
+                and hmac.compare_digest(tokens[0].encode("latin-1"), self.server.send_token.encode("ascii")))
+
+    def folders_change(self, op):
+        """Change the watched folders, or reveal a discovered brain. Replies with the panel's document."""
+        sources = self.server.sources
+        if not self.page_token():
+            return self.reply_json(403, {"error": "refused"})
+        if sources is None or op not in ("add", "remove", "rescan", "choose", "reveal"):
+            return self.reply_json(404, {"error": "not found"})
+        data = self.body(strict=True)
+        wanted = {"add": ("path",), "remove": ("path",), "reveal": ("id",)}.get(op, ())
+        _fields(data, wanted, op + " request", wanted)
+        window_id = _id(data["id"], ID_RE, "id") if op == "reveal" else None
+        try:
+            if op == "add":
+                folders.add_folder(sources.folders_file, data["path"])
+            elif op == "remove":
+                folders.remove_folder(sources.folders_file, data["path"])
+            elif op == "rescan":
+                folders.forget()
+            elif op == "choose":
+                picked = folders.choose_folder()
+                if picked is None:
+                    return self.reply_json(200, {"cancelled": True})
+                folders.add_folder(sources.folders_file, picked)
+            else:
+                brain = sources.brain_path(window_id)
+                if brain is None:   # only a brain found under a watched folder can be revealed
+                    return self.reply_json(404, {"error": "not found"})
+                folders.reveal(brain)
+                return self.reply_json(200, {"ok": True})
+        except ValueError as error:   # the reasons are fixed texts without paths
+            return self.reply_json(400, {"error": str(error)})
+        return self.reply_json(200, sources.watched())
+
+    def send_message(self, op):
+        if not self.page_token():
             return self.reply_json(403, {"error": "refused"})
         if self.server.demo_mode or not self.server.can_send():
             return self.reply_json(400, {"error": "direct send unavailable"})
@@ -1565,13 +1703,15 @@ class Handler(BaseHTTPRequestHandler):
             entries, warnings = tasks.read_registry(self.server.collections_file)
         except Exception as error:
             print("collections registry failed: %r" % error, file=sys.stderr)
-            return self.reply_json(200, {"roadmaps": [], "collections": 0, "warnings": ["Collections registry is unreadable."]})
+            entries, warnings = [], ["Collections registry is unreadable."]
+        try:
+            data, brains = _snapshot(self.server.collect, False, self.server.store.known_windows())
+        except Exception:
+            data, brains = {}, []
+        agents = data.get("agents", [])
+        entries = all_entries(entries, brains)
         if not entries:
             return self.reply_json(200, {"roadmaps": [], "collections": 0, "warnings": warnings[:20]})
-        try:
-            agents = self.server.collect(recent=False, known=self.server.store.known_windows()).get("agents", [])
-        except Exception:
-            agents = []
         blocks, notes = tasks.load_collections(entries, _open_agents(agents))
         summaries = [_roadmap_entry_summary(b) for b in blocks if b["has_graph"]]
         return self.reply_json(200, {"roadmaps": summaries, "collections": len(entries), "warnings": (warnings + notes)[:20]})
@@ -1705,7 +1845,7 @@ def login_item_on(
     use_default_check = running_check is None
     running_check = map_server_running if use_default_check else running_check
     effective_app_support = os.path.abspath(os.path.expanduser(app_support or repoprompt.APP_SUPPORT))
-    if not os.path.isdir(effective_app_support):
+    if app_support and not os.path.isdir(effective_app_support):   # only a folder the user named must exist
         raise SystemExit("RepoPrompt CE data folder not found: " + effective_app_support)
     effective_state = _check_state_dir(state_dir or STATE_DIR, forbidden=(effective_app_support, HERE))
     payload = login_item_plist(
@@ -1840,9 +1980,23 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="print one snapshot and exit")
     parser.add_argument("--check-collections", action="store_true", help="print where each registered collection routes and exit")
     parser.add_argument("--login-item", choices=("on", "off"), help="start at login (on) or stop and remove that (off)")
+    parser.add_argument("--add-folder", metavar="PATH", action="append", default=[],
+                        help="watch a folder for minibrain brains and exit (repeatable; the running app sees it at its next refresh)")
+    parser.add_argument("--remove-folder", metavar="PATH", action="append", default=[], help="stop watching a folder and exit")
+    parser.add_argument("--list-folders", action="store_true", help="print the watched folders and the brains found in them, and exit")
+    parser.add_argument("--version", action="store_true", help="print the app's version and exit")
     args = parser.parse_args(argv)
     explicit_registry = args.collections is not None
     args.collections = os.path.expanduser(args.collections) if args.collections else None
+
+    if args.version:
+        print(read_version_file(os.path.join(HERE, "VERSION")) or "unknown")
+        return
+    if args.add_folder or args.remove_folder or args.list_folders:
+        if args.demo or args.json or args.check_collections or args.login_item:
+            raise SystemExit("--add-folder, --remove-folder and --list-folders cannot be used with other modes")
+        manage_folders(args)
+        return
 
     if args.login_item:
         if args.demo or args.json or args.check_collections:
@@ -1859,13 +2013,15 @@ def main(argv=None):
         )
         return
 
+    named_app_support = args.app_support is not None
     args.app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
     if args.port is None:
         args.port = 47614 if args.demo else DEFAULT_PORT
 
-    if not args.demo and not os.path.isdir(args.app_support):
+    # Without RepoPrompt CE the app runs on watched folders alone; only a folder the user named must exist.
+    if not args.demo and named_app_support and not os.path.isdir(args.app_support):
         raise SystemExit("RepoPrompt CE data folder not found: " + args.app_support)
-    collect = demo.collect if args.demo else partial(repoprompt.collect, args.app_support)
+    collect = demo.collect
     forbidden = (args.app_support, HERE)
     with tempfile.TemporaryDirectory(prefix="agents-map-demo-") if args.demo else nullcontext() as temporary:
         if args.demo:
@@ -1886,6 +2042,7 @@ def main(argv=None):
                 args.state_dir = STATE_DIR
             if args.collections is None:
                 args.collections = os.path.join(args.state_dir, "collections.json")
+            collect = Sources(args.app_support, os.path.join(os.path.realpath(os.path.expanduser(args.state_dir)), folders.FILE_NAME))
         if args.json:
             json.dump(graph_document(collect, False, collections_file=args.collections),
                       sys.stdout, ensure_ascii=False, indent=1)
@@ -1908,6 +2065,41 @@ def main(argv=None):
                 signal.signal(signal.SIGTERM, previous)
         else:
             serve(args, collect, forbidden)
+
+
+def manage_folders(args):
+    """--add-folder, --remove-folder and --list-folders: edit or print folders.json, with or without a running app.
+    Adding a folder already watched, or removing one that is not, changes nothing and is not an error."""
+    app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
+    state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(app_support, HERE))
+    path = os.path.join(state_dir, folders.FILE_NAME)
+    for raw, add in [(raw, True) for raw in args.add_folder] + [(raw, False) for raw in args.remove_folder]:
+        given = os.path.abspath(os.path.expanduser(raw))
+        try:
+            if add:
+                real, added = folders.add_folder(path, given)
+                print(("Watching %s" if added else "Already watching %s") % real)
+            else:
+                print(("No longer watching %s" if folders.remove_folder(path, given) else "Not watched: %s") % given)
+        except ValueError as error:
+            raise SystemExit("%s: %s" % (given, error)) from None
+    if args.list_folders:
+        listed, warnings = folders.read_folders(path)
+        if warnings:
+            raise SystemExit("\n".join(warnings))
+        found = folders.scan(listed)
+        names = {brain.path: brain for brain in found.brains}
+        if not listed:
+            print("No watched folders.")
+        for folder, note, inside in found.folders:
+            print(folder)
+            if note:
+                print("  note: %s" % note)
+            for brain in inside:
+                print("  %s (minibrain %s): %s" % (names[brain].name, names[brain].version or "unmarked",
+                                                    os.path.relpath(brain, folder)))
+            if not inside and not note:
+                print("  no brains found")
 
 
 def stop_demo(signum, frame):

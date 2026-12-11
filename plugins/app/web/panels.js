@@ -5,10 +5,10 @@ import { app, currentLayout, groupOf, topLevelIds, visible } from './state.js';
 import { $, el, ago, byName, clamp, cleanName, fmtTokens, plural, store, svg, uiScale } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
-import { addSave, deleteSave, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitWindow, frames, viewportScope, workspaceLink, zoomWinIds } from './render.js';
+import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
+import { CRIT, WARN, centerOn, fit, fitWindow, frames, viewportScope, agentLink, zoomWinIds } from './render.js';
 import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 
 const STALE_MINUTES = 15;
@@ -161,7 +161,7 @@ const pendingSends = new Map();
 let composer = null;
 
 function sendEnabled(agent) {
-  return app.graph?.can_send && !app.ui.obfuscate && canEdit() && agent?.id && agent.ws;
+  return app.graph?.can_send && !app.ui.obfuscate && canEdit() && agent?.id && agent.ws && !agent.brain;
 }
 
 export function closeComposer(restoreFocus = true) {
@@ -324,7 +324,7 @@ function openComposer(agent, item, container, trigger) {
     pendingSends.delete(key);
     const panel = state.panel, ack = item?.role === 'acknowledgment';
     const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
-    const href = workspaceLink(agent.ws, agent.tab, agent.id);
+    const href = agentLink(agent);
     let receipt = null;
     if (composer?.trigger === state.trigger) {
       closeComposer(!ack);   // an acknowledged FYI row is about to vanish
@@ -471,7 +471,7 @@ function itemControls(it, container, hideOpen = false) {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
-  const href = !hideOpen && agent && workspaceLink(agent.ws, agent.tab, agent.id);
+  const href = !hideOpen && agent && agentLink(agent);
   if (href) {
     const link = el('a', '', 'Open ' + agent.name);
     link.href = href;
@@ -737,6 +737,21 @@ function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamI
   }
 }
 
+function brainButton(label, run) {
+  const button = el('button', 't-open', label);
+  button.type = 'button';
+  button.addEventListener('click', run);
+  return button;
+}
+
+// The graph carries no paths; the folders list does, for the brains under watched folders.
+async function copyBrainPath(windowId) {
+  try {
+    const brain = (await listFolders()).folders.flatMap(f => f.brains).find(b => b.id === windowId);
+    flash(brain && await copyText(brain.path) ? 'Path copied' : 'Path not copied');
+  } catch (e) { flash('Path not copied: ' + e.message); }
+}
+
 function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'all') {
   tip.textContent = '';
   const head = el('div', 't-head');
@@ -745,6 +760,12 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   head.appendChild(heading);
   const message = sendButton(agentObj, null, tip);
   if (message) head.appendChild(message);
+  if (agentObj?.brain && !app.ui.obfuscate) {   // in place of Open: the folder, for whichever tool the user works in
+    const actions = el('span', 't-actions');
+    if (app.graph?.watch?.reveal) actions.appendChild(brainButton('Reveal folder', () => revealFolder(agentObj.ws)));
+    actions.appendChild(brainButton('Copy path', () => copyBrainPath(agentObj.ws)));
+    head.appendChild(actions);
+  }
   if (laneHref) {
     const open = el('a', 't-open', 'Open ↗');
     open.href = laneHref;
@@ -784,7 +805,13 @@ export function fillTip(target) {
   if (target.kind === 'agent') {
     const a = m.byId.get(target.id);
     if (target.mode === 'fyi' || target.mode === 'tasks') {
-      tipRows(a.name, '', null, '', null, workspaceLink(a.ws, a.tab, a.id), a, target.mode === 'fyi' ? 'ack' : 'tasks');
+      tipRows(a.name, '', null, '', null, agentLink(a), a, target.mode === 'fyi' ? 'ack' : 'tasks');
+      return;
+    }
+    if (a.brain) {   // no session: only what the folder itself says
+      const facts = [['Changed', ago(a.last)], ['Brain', a.win.name]];
+      if (a.win.minibrain?.length) facts.push(['minibrain', minibrainVersions(a.win)]);
+      tipRows(a.name, a.cliName + ' · ' + a.model, facts, 't-stats', a.roadmaps, null, a);
       return;
     }
     const rows = [
@@ -808,7 +835,7 @@ export function fillTip(target) {
       if (w.all || chosen.length) rows.push(['At most', w.limit ? 'once every ' + duration(w.limit) : 'no delay']);
       rows.push(['Idle wake', w.idle ? 'after ' + duration(w.idle) + ' idle' : 'off']);
     }
-    const href = workspaceLink(a.ws, a.tab, a.id);
+    const href = agentLink(a);
     tipRows(a.name, a.cliName + ' · ' + a.model + (a.effort ? ' · ' + a.effort : ''), rows, 't-stats', a.roadmaps, href, a);
     return;
   }
@@ -1131,7 +1158,7 @@ export function renderTable() {
     const name = el('td', 'agent-cell');
     const inner = el('div', 'agent-cell-inner');
     inner.appendChild(el('span', 'agent-cell-name', a.name));
-    const href = workspaceLink(a.ws, a.tab, a.id);
+    const href = agentLink(a);
     if (href) {
       const open = el('a', 'open', '↗');
       open.href = href;
@@ -1278,6 +1305,9 @@ function renderActiveCount(agents) {
 export function renderPanels() {
   clearObfuscatedAcks();
   $('sample-data').hidden = !app.graph?.demo;
+  const watch = app.graph?.watch;   // absent in the demo, which watches no folders
+  $('btn-folders').hidden = !watch;
+  $('first-run').hidden = !watch || app.graph.windows.length > 0;   // nothing to draw yet: offer the first folder
   const m = app.model;
   if (!m) { renderAge(); return; }
 
@@ -1709,6 +1739,78 @@ export function openSaveForm() {
   });
   popover.appendChild(form);
   input.focus(); input.select();
+}
+
+/* ---------- watched folders ---------- */
+// Each watched folder with the brains found in it, and the controls to add, rescan and remove.
+// A change reloads the map: brains appear and disappear with their folders.
+export function openFolders(anchor = $('btn-folders'), { choose = false } = {}) {
+  openPopover(anchor);
+  popover.dataset.kind = 'folders';
+  const turn = popoverTurn, hide = app.ui.obfuscate;
+  const status = el('div', 'p-status');
+  status.setAttribute('role', 'status');
+
+  function run(op, body, waiting = '') {
+    status.textContent = waiting;
+    return changeFolders(op, body).then(function (doc) {
+      refresh();
+      if (turn !== popoverTurn) return;
+      status.textContent = '';
+      if (!doc.cancelled) draw(doc);
+    }, function (err) { if (turn === popoverTurn) status.textContent = 'Not changed: ' + err.message; });
+  }
+
+  function draw(doc) {
+    if (turn !== popoverTurn) return;
+    popover.replaceChildren(el('div', 'p-title', 'Watched folders'));
+    if (!doc.folders.length) popover.appendChild(el('div', 'p-empty', 'No folders yet. Add one that holds your minibrain brains.'));
+    doc.folders.forEach(function (f, i) {
+      const row = el('div', 'p-row'), rescan = el('button', '', 'Rescan'), remove = el('button', '', 'Remove');
+      rescan.type = 'button'; remove.type = 'button';
+      row.appendChild(el('span', 'p-name', hide ? 'Folder ' + (i + 1) : f.path));
+      row.appendChild(rescan); row.appendChild(remove);
+      rescan.addEventListener('click', function () { run('rescan', {}, 'Searching…'); });
+      remove.addEventListener('click', function () {
+        if (remove.textContent === 'Remove') { remove.textContent = 'Really remove?'; return; }
+        run('remove', { path: f.path });
+      });
+      popover.appendChild(row);
+      const names = f.brains.map(b => b.name + (b.version ? ' ' + b.version : '')).join(', ');
+      popover.appendChild(el('div', 'p-found', hide ? plural(f.brains.length, 'brain', 'brains')
+        : f.note || (f.brains.length ? plural(f.brains.length, 'brain', 'brains') + ': ' + names : 'No brains found yet')));
+    });
+    const form = el('form'), input = el('input'), add = el('button', '', 'Add');
+    input.type = 'text'; input.maxLength = 1024; input.placeholder = 'Paste a folder path'; input.setAttribute('aria-label', 'Folder path');
+    input.spellcheck = false;
+    add.type = 'submit';
+    form.appendChild(input); form.appendChild(add);
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      if (input.value.trim()) run('add', { path: input.value.trim() });
+      else input.focus();
+    });
+    popover.appendChild(form);
+    if (doc.choose) {
+      const pick = el('button', 'p-choose', 'Choose folder…');
+      pick.type = 'button';
+      pick.addEventListener('click', startChooser);
+      popover.appendChild(pick);
+    }
+    popover.appendChild(status);
+    placePopover(anchor);
+    input.focus({ preventScroll: true });
+  }
+
+  function startChooser() { run('choose', {}, 'Choose a folder in the window that opened'); }
+
+  listFolders().then(function (doc) {
+    draw(doc);
+    if (choose && doc.choose && turn === popoverTurn) startChooser();
+  }, function (err) {
+    if (turn !== popoverTurn) return;
+    popover.replaceChildren(el('div', 'p-title', 'Watched folders'), el('div', 'p-empty', 'Could not load: ' + err.message));
+  });
 }
 
 export function openSaves() {
