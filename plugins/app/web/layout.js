@@ -3,7 +3,7 @@
 // Automatic placement never shifts an established box.
 
 import { app, compose, currentLayout, groupOf, membership, subgroupOf, visible } from './state.js';
-import { CW, CH, FRAME_PAD_X, FRAME_PAD_TOP, GAPX, GAPY, bounds, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
+import { CW, CH, FRAME_PAD_X, FRAME_PAD_TOP, GAPX, GAPY, bounds, conflicts, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
 import { discoveryPoint } from './server.js';
 import { forceLayout } from './forces.js';
 import { HUES, groupHue } from './colors.js';
@@ -36,6 +36,17 @@ export function scene(layoutId = currentLayout().id) {
     }
   }
   return boxes;
+}
+
+export function sceneConflicts(boxes = scene()) {
+  const c = conflicts(boxes), subgroups = new Set();
+  for (const g of app.arr.groups) {
+    if (!g.subgroups?.length) continue;
+    const local = conflicts(subgroupBoxes(g, boxes));
+    for (const id of local.boxes) c.boxes.add(id);
+    for (const id of local.groups) subgroups.add(id);
+  }
+  return {...c, subgroups, total: c.boxes.size + c.groups.size + subgroups.size};
 }
 
 function boxesFor(arr, layout) {
@@ -245,7 +256,7 @@ function arrangeSubgroups(parent, arrange) {
   return applyPositions(arrange(subgroupBoxes(parent))) || changed;
 }
 
-export function tidyMembers() {
+export function tidyMembers(only = null) {
   const groups = new Map();
   for (const b of scene().values()) {
     if (!b.g) continue;
@@ -255,6 +266,7 @@ export function tidyMembers() {
   }
   let changed = false;
   for (const g of app.arr.groups) {
+    if (only && g.id !== only) continue;
     if (!groups.has(g.id)) continue;
     if (g.subgroups?.length ? arrangeSubgroups(g, boxes => tidy(boxes, true))
       : applyPositions(tidy(groups.get(g.id), true))) changed = true;

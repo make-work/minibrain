@@ -235,6 +235,8 @@ body.rm-standalone * { box-sizing: border-box; }
 }
 .rm-tag.att { border-color: var(--rm-warn); background: var(--rm-warn-bg); color: var(--rm-warn-ink); }
 .rm-tag.blocked { border-color: var(--rm-blocked); background: var(--rm-blocked-bg); color: var(--rm-ink); }
+/* Shared by the map cards and standalone/drawer roadmap detail text. */
+.inline-link { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .rm-kv { font-size: var(--text-body); color: var(--rm-ink2); margin: 4px 0; overflow-wrap: anywhere; }
 .rm-kv strong { color: var(--rm-ink); }
 .rm-p { font-size: var(--text-body); line-height: 1.5; color: var(--rm-ink); margin: 10px 0; white-space: pre-wrap; overflow-wrap: anywhere; }

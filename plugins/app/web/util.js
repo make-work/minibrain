@@ -12,6 +12,57 @@ export function el(tag, cls, text) {
   return e;
 }
 
+export function validHttpsUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('https://') ||
+      rawUrl.length > 2048 || /[\s\x00-\x1f\x7f-\x9f\\]/.test(rawUrl) ||
+      rawUrl.slice(8).split(/[/?#]/, 1)[0].includes('@')) return '';
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? url.href : '';
+  } catch {
+    return '';
+  }
+}
+
+// Keep prose punctuation outside links without removing balanced URL delimiters.
+function trimUrlEnd(url) {
+  const balance = { ')': 0, ']': 0, '}': 0 };
+  for (const ch of url) {
+    if (ch === '(') balance[')']++;
+    else if (ch === '[') balance[']']++;
+    else if (ch === '{') balance['}']++;
+    else if (Object.hasOwn(balance, ch)) balance[ch]--;
+  }
+  let end = url.length;
+  while (end > 0) {
+    const ch = url[end - 1];
+    if (/[.,;:!?]/.test(ch)) end--;
+    else if (Object.hasOwn(balance, ch) && balance[ch] < 0) { balance[ch]++; end--; }
+    else break;
+  }
+  return url.slice(0, end);
+}
+
+// Append untrusted prose as text and validated external links, never markup.
+export function appendLinkedText(parent, text, linkClass = 'inline-link') {
+  text = String(text ?? '');
+  let offset = 0;
+  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+/g)) {
+    const label = trimUrlEnd(match[0]);
+    const href = validHttpsUrl(label);
+    if (!href) continue;
+    parent.append(document.createTextNode(text.slice(offset, match.index)));
+    const link = el('a', linkClass, label);
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    parent.append(link);
+    offset = match.index + label.length;
+  }
+  parent.append(document.createTextNode(text.slice(offset)));
+  return parent;
+}
+
 export function svg(tag, attrs) {
   const e = document.createElementNS(SVGNS, tag);
   for (const k in attrs) e.setAttribute(k, attrs[k]);

@@ -20,7 +20,6 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import subprocess
 import sys
 import threading
@@ -29,7 +28,7 @@ import urllib.parse
 import uuid
 from collections import namedtuple
 
-from . import read_version_file
+from . import brain_version
 
 APP_SUPPORT = os.path.expanduser("~/Library/Application Support/RepoPrompt CE")
 APPLE_EPOCH = 978307200  # the app stores dates as seconds since 2001-01-01
@@ -716,16 +715,10 @@ def repo_folder(path):
     return parent
 
 
-def minibrain_roots(paths):
-    """Expose marker versions and root basenames, never repository paths."""
+def minibrain_roots(paths, found=None):
+    """Expose marker versions and root basenames, never repository paths. `found`, when given,
+    collects each brain's real path for the caller's own use; it never joins the document."""
     entries, seen = [], set()
-
-    def regular(path):
-        try:
-            return stat.S_ISREG(os.lstat(path).st_mode)
-        except OSError:
-            return False
-
     for root in paths:
         if not isinstance(root, str) or not os.path.isabs(root) or not os.path.isdir(root):
             continue
@@ -736,17 +729,27 @@ def minibrain_roots(paths):
         if root in seen:
             continue
         seen.add(root)
-        version = read_version_file(os.path.join(root, ".minibrain-version"))
-        if version is not None or all(regular(os.path.join(root, file))
-                                      for file in ("AGENTS.md", "MEMORY.md", "MAP.md")):
+        is_brain, version = brain_version(root)
+        if is_brain:
             entries.append({"name": name, "version": version})
+            if found is not None:
+                found.append(root)
     return entries
 
 
-def collect(base, recent=False, known=()):
-    """One graph document. Only the fields named here leave the app's files."""
+def available(base):
+    """Whether RepoPrompt CE has saved state to read here."""
+    return os.path.isfile(os.path.join(base, "windowSessions.json"))
+
+
+def collect(base, recent=False, known=(), brain_roots=None):
+    """One graph document. Only the fields named here leave the app's files.
+
+    `brain_roots`, when given, is filled with {real brain path: workspace id} so the server
+    can tell which watched-folder brains this source already shows. It is not part of the document."""
     warnings = []
     windows, seen, primary_paths = [], {}, {}
+    ws_brains = {}  # workspace id -> real paths of its brains
     system_ws = set()  # RepoPrompt's own workspaces (e.g. Default): hidden unless they hold a shown agent
     for entry in load_json(os.path.join(base, "windowSessions.json")).get("windows", []):
         wid = upper(entry.get("workspaceID")) if isinstance(entry, dict) else None
@@ -799,9 +802,11 @@ def collect(base, recent=False, known=()):
             if folder is not None:
                 seen[wid]["folder"] = folder
         roots = [*(paths if isinstance(paths, list) else []), *primary_paths.get(wid, [])]
-        minibrains = minibrain_roots(roots)
+        found = []
+        minibrains = minibrain_roots(roots, found)
         if minibrains:
             seen[wid]["minibrain"] = minibrains
+            ws_brains[wid] = found
         color = workspace.get("color")
         if isinstance(color, str):
             color = color.strip().lower()
@@ -940,6 +945,10 @@ def collect(base, recent=False, known=()):
 
     populated_ws = {a["ws"] for a in agents.values()}
     windows = [w for w in windows if w["id"] not in system_ws or w["id"] in populated_ws]
+    if brain_roots is not None:
+        for window in windows:
+            for root in ws_brains.get(window["id"], ()):
+                brain_roots.setdefault(root, window["id"])
 
     return {
         "schema": 2,

@@ -1,4 +1,4 @@
-import { canEdit, persistViewport } from './actions.js';
+import { canEdit, persistViewport, revealFolder } from './actions.js';
 // Everything drawn on the map: boxes, chips, group frames, links, the view transform
 // and the highlight. The only module that creates map DOM.
 
@@ -7,8 +7,8 @@ import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
 import { bellIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
-import { CHIP_W, CHIP_H, CW, CH, conflicts, framePixels } from './grid.js';
-import { boxOf, openMembers, scene, subgroupBoxes } from './layout.js';
+import { CHIP_W, CHIP_H, CW, CH, framePixels } from './grid.js';
+import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
 import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
 
 export const WARN = 60, CRIT = 80;   // context-ring thresholds, percent
@@ -26,26 +26,29 @@ function buildChip(a) {
   node.dataset.id = a.id;
   node.style.left = a.cx + 'px'; node.style.top = a.cy + 'px';
   if (a.out.length) node.classList.add('overseer');
-  if (!a.linked) node.classList.add('unlinked');
+  if (a.brain) node.classList.add('brain');
+  else if (!a.linked) node.classList.add('unlinked');
   if (a.pinned) node.classList.add('pinned');
   if (a.run) node.classList.add(a.run);
   if (a.needs && !a.seen) node.classList.add('glow');
   if (a.pct != null && a.pct >= CRIT) node.classList.add('crit');
   else if (a.pct != null && a.pct >= WARN) node.classList.add('warn');
 
-  const disc = el('span', 'disc');
-  const s = svg('svg', { viewBox: '0 0 32 32', 'aria-hidden': 'true' });
-  s.appendChild(svg('circle', { 'class': 'track', cx: 16, cy: 16, r: 14 }));
-  if (a.pct != null) {
-    const C = 2 * Math.PI * 14;
-    s.appendChild(svg('circle', { 'class': 'arc', cx: 16, cy: 16, r: 14, transform: 'rotate(-90 16 16)',
-      'stroke-dasharray': (a.pct / 100 * C).toFixed(2) + ' ' + C.toFixed(2) }));
+  if (!a.brain) {
+    const disc = el('span', 'disc');
+    const s = svg('svg', { viewBox: '0 0 32 32', 'aria-hidden': 'true' });
+    s.appendChild(svg('circle', { 'class': 'track', cx: 16, cy: 16, r: 14 }));
+    if (a.pct != null) {
+      const C = 2 * Math.PI * 14;
+      s.appendChild(svg('circle', { 'class': 'arc', cx: 16, cy: 16, r: 14, transform: 'rotate(-90 16 16)',
+        'stroke-dasharray': (a.pct / 100 * C).toFixed(2) + ' ' + C.toFixed(2) }));
+    }
+    s.appendChild(svg('circle', { 'class': 'core', cx: 16, cy: 16, r: 10 }));
+    disc.appendChild(s);
+    disc.appendChild(el('span', 'abbr', a.abbr));
+    disc.appendChild(el('span', 'run'));
+    node.appendChild(disc);
   }
-  s.appendChild(svg('circle', { 'class': 'core', cx: 16, cy: 16, r: 10 }));
-  disc.appendChild(s);
-  disc.appendChild(el('span', 'abbr', a.abbr));
-  disc.appendChild(el('span', 'run'));
-  node.appendChild(disc);
 
   const txt = el('span', 'txt'), top = el('span', 'top');
   top.appendChild(el('span', 'name', a.name));
@@ -53,19 +56,29 @@ function buildChip(a) {
   const deg = (a.out.length ? '→' + a.out.length : '') + (a.out.length && a.inn.length > 1 ? ' ' : '') + (a.inn.length > 1 ? '←' + a.inn.length : '');
   if (deg) top.appendChild(el('span', 'deg', deg));
   txt.appendChild(top);
-  const meta = el('span', 'meta');
-  meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
-  if (a.wakeText) { meta.appendChild(el('span', 'wake', a.wakeText)); node.classList.add('has-wake'); }
-  meta.appendChild(el('span', 'pct', a.pct != null ? Math.round(a.pct) + '%' : '–'));
-  txt.appendChild(meta);
+  if (!a.brain) {
+    const meta = el('span', 'meta');
+    meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
+    if (a.wakeText) { meta.appendChild(el('span', 'wake', a.wakeText)); node.classList.add('has-wake'); }
+    meta.appendChild(el('span', 'pct', a.pct != null ? Math.round(a.pct) + '%' : '–'));
+    txt.appendChild(meta);
+  }
   node.appendChild(txt);
 
-  const href = workspaceLink(a.ws, a.tab, a.id);
+  const href = agentLink(a);
   if (href) {
     const open = el('a', 'agent-open', '↗');
     open.href = href;
     open.draggable = false;
     open.setAttribute('aria-label', 'Open in RepoPrompt');
+    node.appendChild(open);
+  } else if (a.brain && app.graph?.watch?.reveal && !app.ui.obfuscate) {
+    // No chat to open: the same corner reveals the brain's folder instead.
+    const open = el('button', 'agent-open', '↗');
+    open.type = 'button';
+    open.setAttribute('aria-label', 'Reveal folder');
+    open.title = 'Reveal folder';
+    open.addEventListener('click', () => revealFolder(a.ws));
     node.appendChild(open);
   }
 
@@ -117,10 +130,11 @@ function buildChip(a) {
   }
   if (right.childElementCount) node.appendChild(right);
 
-  node.setAttribute('aria-label', a.name + ', ' + a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
+  node.setAttribute('aria-label', a.name + ', ' + (a.brain ? a.model + ' in watched folder brain ' + a.win.name
+    : a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
     ', context ' + (a.pct != null ? Math.round(a.pct) + ' percent' : 'unknown') + (a.pinned ? ', pinned' : '') +
     (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
-    ', window ' + a.win.name + ', ' + stateText(a, true) +
+    ', window ' + a.win.name + ', ' + stateText(a, true)) +
     (a.ackItems.length ? ', ' + plural(a.ackItems.length, 'acknowledgment', 'acknowledgments') : '') +
     (counts.length ? ', ' + counts.join(', ') : ''));
   a.el = node;
@@ -152,6 +166,9 @@ export function workspaceLink(ws, tab, session) {
   }
   return 'repoprompt-ce://workspace/open?' + params;
 }
+
+// The link that opens an agent's chat; a card from a watched folder has none.
+export function agentLink(a) { return a.brain ? null : workspaceLink(a.ws, a.tab, a.id); }
 
 export function pinMark() {
   const s = svg('svg', { 'class': 'pin', viewBox: '0 0 12 12', 'aria-hidden': 'true' });
@@ -307,7 +324,7 @@ export function renderAll(focused = document.activeElement) {
     w.fg.dataset.id = w.id;
     if (w.closed) { w.bg.classList.add('closed'); w.fg.classList.add('closed'); }
     const title = el('a', 'win-title');
-    const href = workspaceLink(w.id, w.tab, w.session);
+    const href = w.brain ? null : workspaceLink(w.id, w.tab, w.session);
     if (href) title.href = href;
     title.draggable = false;
     if (w.workspaceColor) {
@@ -403,14 +420,11 @@ export function sync() {
     const hue = subgroupHue(g, sg);
     applyFill(node, hue && fillId(hue, 1), mode, true);
   }
-  const boxes = scene(), c = conflicts(boxes), subgroupConflicts = new Set();
+  const c = sceneConflicts(scene());
   for (const g of app.arr.groups) {
     const members = openMembers(g).filter(w => app.arr.windows[w.id]);
     drawFrame(g, null, members);
     if (!g.subgroups?.length) continue;
-    const local = conflicts(subgroupBoxes(g, boxes));
-    for (const id of local.boxes) c.boxes.add(id);
-    for (const id of local.groups) subgroupConflicts.add(id);
     for (const sg of g.subgroups) drawFrame(g, sg, openMembers(sg).filter(w => app.arr.windows[w.id]));
   }
   m.wins.forEach(function (w) {
@@ -419,10 +433,10 @@ export function sync() {
   // An agent's colour: its group's hue at its activity's intensity. Fills set earlier on a
   // window or an agent stay in the arrangement but are not used.
   for (const a of m.agents) a.el.dataset.heat = a.heat;
-  for (const f of subframes) f.el.classList.toggle('overlap', subgroupConflicts.has(f.sg.id));
+  for (const f of subframes) f.el.classList.toggle('overlap', c.subgroups.has(f.sg.id));
   frames.forEach(function (f) { f.el.classList.toggle('overlap', c.groups.has(f.g.id)); });
   app.externalConflicts = c.external.size;
-  app.tooClose = c.boxes.size + c.groups.size + subgroupConflicts.size;
+  app.tooClose = c.total;
   m.links.forEach(function (l) {
     const s = linkStyle(l);
     l.path.classList.toggle('off', s.off);

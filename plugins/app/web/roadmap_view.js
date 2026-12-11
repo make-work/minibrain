@@ -1,6 +1,8 @@
 // Shared Roadmap graph renderer: mounts into Agents Map's split drawer or standalone roadmap.html.
-// Zero external imports so the same file works standalone and inside Agents Map.
-// Every record string is untrusted text: rendered via textContent, never innerHTML.
+// Shared state-free helpers work standalone and inside Agents Map.
+// Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
+
+import { appendLinkedText } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -15,7 +17,7 @@ function h(tag, cls, text) {
   return e;
 }
 
-// Local copy of attention.js formatCalendarDay (this file stays import-free for standalone serve).
+// Local copy of attention.js formatCalendarDay (avoid importing map state for standalone serve).
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 function formatCalendarDay(isoDate, now = new Date()) {
@@ -762,7 +764,8 @@ export function mountRoadmap(container, opts = {}) {
       const kv = (label, value) => {
         if (!value) return;
         const d = h('div', 'rm-kv');
-        d.append(h('strong', '', label + ': '), document.createTextNode(value));
+        d.append(h('strong', '', label + ': '));
+        appendLinkedText(d, value);
         aside.append(d);
       };
       const targetLane = effectiveLane(n);
@@ -772,6 +775,7 @@ export function mountRoadmap(container, opts = {}) {
         (n.overdue ? ' (overdue)' : ''));
       if (n.priority) kv('Priority', n.priority);
       if (n.behind) kv('Unlocks', `${n.behind} open`);
+      kv('Now', mask(n.now_reason));
       (n.headers || []).forEach(([k, v]) =>
         kv(k, mask(ISO_DAY.test(v || '') ? formatCalendarDay(v) : v)));
 
@@ -838,7 +842,7 @@ export function mountRoadmap(container, opts = {}) {
         }
       }
       if (acts.childNodes.length) aside.append(acts);
-      if (n.body) aside.append(h('p', 'rm-p', mask(n.body)));
+      if (n.body) aside.append(appendLinkedText(h('p', 'rm-p'), mask(n.body)));
 
       mkList('Needs', n.needs || []);
       mkList('Needed by', st.neededBy.get(n.id) || []);

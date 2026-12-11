@@ -3,12 +3,12 @@
 
 import { app, currentLayout, membership, topLevelIds, visible } from './state.js';
 import { store } from './util.js';
-import { buildModel, heatOf, layoutName, linkActivity, pctOf } from './model.js';
+import { buildModel, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
 import { conflicts } from './grid.js';
-import { packAll, packMembers, placeMissing, scene, tidyAll, tidyMembers } from './layout.js';
-import { ackItems, catalogue, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
+import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
+import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale, zoomTransitionMode } from './render.js';
-import { applyFilter, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
+import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
@@ -29,6 +29,12 @@ export function flash(text, action = null, duration = null, {sensitive = false} 
   clearTimeout(flashTimer);
   flashTimer = setTimeout(function () { app.flash = null; renderStatus(); }, duration ?? (action === null ? 5000 : 15000));
   renderStatus();
+}
+
+// A card from a watched folder has no chat to open: the server shows its folder instead.
+export async function revealFolder(windowId) {
+  try { await changeFolders('reveal', {id: windowId}); }
+  catch (e) { flash('Folder not revealed: ' + e.message); }
 }
 
 let ackPending = false, ackTurn = 0, appliedAckTurn = 0;
@@ -73,8 +79,7 @@ export function rebuild(focused) {
   const {saveChanged, seeds, patch} = placeMissing(area.w, area.h);
   let membersTidied = false;
   if (canEdit() && !app.unsaved) {
-    const c = conflicts(scene());
-    if (c.boxes.size || c.groups.size) {
+    if (sceneConflicts().total) {
       membersTidied = tidyMembers();
       const tidyPatch = tidyAll();
       Object.assign(patch.windows, tidyPatch.windows);
@@ -144,6 +149,7 @@ export function refitChangedMap() {
 export function redraw() {
   if (expireSnoozes()) return;
   sync();
+  refreshSearchNames(app.model, app.arr);
   let handled = false;
   if (app.tooClose && canEdit() && !app.unsaved && !tidying) {
     handled = doTidy();
@@ -151,6 +157,7 @@ export function redraw() {
   if (app.ui.autopack && canEdit() && !app.unsaved && !dragging && !packing) {
     if (doPack(true)) handled = true;
   }
+  if (hasFilterQuery()) applyFilter();
   refitChangedMap();
   if (!handled) renderPanels();
 }
@@ -580,19 +587,20 @@ export async function history(kind) {
   } finally { historyPending--; }
 }
 
-export function doTidy() {
+export function doTidy(only = null) {
   if (!canEdit() || !app.tooClose || tidying) return false;
   tidying = true;
   try {
     // Capture shared offsets before moving any layout anchors. Both writes use the
     // same queue; Retry sees the complete optimistic arrangement if either fails.
-    const membersTidied = tidyMembers();
+    const membersTidied = tidyMembers(only);
     const saved = membersTidied ? commit('Tidy', false) : null;
-    const patch = tidyAll();
+    const patch = !only || (membersTidied && conflicts(scene()).external.size) ? tidyAll() : {groups: {}, windows: {}};
     const hasMoves = Object.keys(patch.groups).length || Object.keys(patch.windows).length;
     if (!membersTidied && !hasMoves) return false;
     const moved = hasMoves ? commitLayout(patch) : null;
     sync();
+    if (hasFilterQuery()) applyFilter();
     renderPanels();
     if (saved) showResult(saved);
     if (moved) showResult(moved);
@@ -600,6 +608,11 @@ export function doTidy() {
   } finally {
     tidying = false;
   }
+}
+
+export function doFit() {
+  if (app.tooClose && canEdit() && !app.unsaved) doTidy(app.ui.zoom?.groupId || null);
+  fit(true);
 }
 
 export function doPack(auto = false) {
@@ -612,12 +625,12 @@ export function doPack(auto = false) {
       Object.assign(patch.windows, p.windows);
     };
     let membersMoved = false;
-    if (app.tooClose) {
-      if (tidyMembers()) membersMoved = true;
-      merge(tidyAll());
-    }
     // Zoomed in: pack only the group shown, never the hidden neighbours around it.
     const zoomed = app.ui.zoom?.groupId;
+    if (app.tooClose) {
+      if (tidyMembers(zoomed)) membersMoved = true;
+      if (!zoomed || (membersMoved && conflicts(scene()).external.size)) merge(tidyAll());
+    }
     if (packMembers(zoomed)) {
       membersMoved = true;
       if (conflicts(scene()).external.size) merge(tidyAll());
@@ -630,6 +643,7 @@ export function doPack(auto = false) {
     }
     const saved = commit(auto ? 'Auto-pack' : 'Pack', false, { layoutPatch: hasLayoutMoves ? patch : null });
     sync();
+    if (hasFilterQuery()) applyFilter();
     if (!auto) fit(true);
     else refitChangedMap();
     renderPanels();
@@ -713,7 +727,7 @@ export function setAutofit(on) {
   Object.assign(currentLayout().switches, switches);
   applyView();
   showResult(commitLayout({switches}));
-  if (on) fit(true);
+  if (on) doFit();
   renderView();
 }
 export function setDark(on) { setView('theme', on ? 'dark' : 'light'); }

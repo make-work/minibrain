@@ -43,3 +43,29 @@ def _read_version(path, mtime, size):
         if _VERSION.fullmatch(value):
             return value
     return None
+
+VERSION_MARKER = ".minibrain-version"
+CONTROL_FILES = ("AGENTS.md", "MEMORY.md", "MAP.md")
+
+
+def _regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def brain_version(root):
+    """(is a brain, version or None) for one folder. The one rule every source shares:
+    a valid version marker, or the three control files together."""
+    # The distributed starter template has all three control files too, but is
+    # not an adopted brain when it is still inside the minibrain source checkout.
+    parent = os.path.dirname(root)
+    if (os.path.basename(root) == "starter"
+            and read_version_file(os.path.join(parent, "VERSION")) is not None
+            and _regular(os.path.join(parent, "plugins", "app", "agents_map.py"))):
+        return False, None
+    version = read_version_file(os.path.join(root, VERSION_MARKER))
+    if version is not None:
+        return True, version
+    return all(_regular(os.path.join(root, name)) for name in CONTROL_FILES), None

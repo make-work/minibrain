@@ -10,7 +10,8 @@ const CLI = {
   codexExec: ['Codex', 'CX'], claudeCode: ['Claude Code', 'CC'], antigravity: ['Antigravity', 'AG'],
   openCode: ['OpenCode', 'OC'], cursor: ['Cursor', 'CU'], grokBuild: ['Grok Build', 'GB'],
   devin: ['Devin', 'DV'], claudeCodeGLM: ['Claude Code (GLM)', 'GL'], kimiCode: ['Kimi Code', 'KM'],
-  customClaudeCompatible: ['Custom (Claude-compatible)', 'CM']
+  customClaudeCompatible: ['Custom (Claude-compatible)', 'CM'],
+  minibrain: ['Watched folder', 'MB']   // a brain found in a watched folder: a card without a session
 };
 
 export const cliOrder = new Map(Object.keys(CLI).map((cli, i) => [cli, i]));
@@ -54,7 +55,7 @@ export function sizeBox(w, arr, shared) {
   const n = w.agents.length;
   const kept = stored && stored.cols ? stored.cols : 0;
   const fixed = !!(kept && stored.fixed);
-  const linked = w.agents.filter(function (a) { return a.linked || a.pinned; }).length;   // always drawn
+  const linked = w.agents.filter(function (a) { return a.linked || a.pinned || a.brain; }).length;   // always drawn
   const cols = fixed ? kept : colsFor(n);
   // What the arrangement should remember. Agents without links are a view option, so
   // they may widen the box while shown but never change what is remembered.
@@ -73,6 +74,7 @@ const WAITING = { waitingForUser: 'waiting for your reply', waitingForQuestion: 
 
 // The run state in words; `short` for a table cell.
 export function stateText(a, short) {
+  if (a.brain) return short ? '–' : 'no session (watched folder)';
   if (a.closed) return short ? 'closed' : 'workspace closed';
   if (a.stale) return short ? 'not confirmed' : 'not confirmed: saved as ' + (WAITING[a.state] || a.state) + ' before the app last started';
   if (a.run === 'waiting') return WAITING[a.state] || 'waiting';
@@ -122,16 +124,16 @@ export function layoutName(layout) {
   return app.ui.obfuscate ? 'View ' + (app.layouts.indexOf(layout) + 1) : layout.name;
 }
 
-export function subgroupName(sg) {
+export function subgroupName(sg, groups = app.arr.groups) {
   if (!app.ui.obfuscate) return sg.name;
-  for (const g of app.arr.groups) {
+  for (const g of groups) {
     const index = g.subgroups?.findIndex(s => s.id === sg.id) ?? -1;
     if (index >= 0) return 'Subgroup ' + (index + 1);
   }
   return 'Subgroup';
 }
 
-export function groupName(group) { return app.ui.obfuscate ? app.model.groupNames.get(group.id) ?? 'Group' : group.name; }
+export function groupName(group, names = app.model?.groupNames) { return app.ui.obfuscate ? names?.get(group.id) ?? 'Group' : group.name; }
 
 export function minibrainVersions(win) {
   const multiple = win.minibrain.length > 1;
@@ -142,17 +144,32 @@ export function minibrainVersions(win) {
   }).join(', ');
 }
 
+function windowHay(w, g, groupNames, groups) {
+  const sg = g?.subgroups?.find(s => s.members.includes(w.id));
+  return [w.name, !app.ui.obfuscate && w.folder ? w.folder : '', g ? groupName(g, groupNames) : '', sg ? subgroupName(sg, groups) : ''].join(' ').toLowerCase();
+}
+
+export function refreshSearchNames(model, arr) {
+  const groups = new Map(arr.groups.map(g => [g.id, g]));
+  const members = membership(arr.groups);
+  for (const w of model.allWins) {
+    w.hay = windowHay(w, groups.get(members.get(w.id)), model.groupNames, arr.groups);
+  }
+}
+
 export function buildModel(graph, arr, layout, shared) {
   const obscure = app.ui.obfuscate;
   const windowNames = obscure && aliases(graph.windows, i => 'window ' + String(i + 1).padStart(2, '0'));
   const agentNames = obscure && aliases(graph.agents, i => 'agent ' + (i + 1));
   const groupNames = obscure && aliases(arr.groups, i => 'Group ' + groupLetters(i));
+  const members = membership(arr.groups);
+  const groups = new Map(arr.groups.map(g => [g.id, g]));
   const allById = new Map(), allWinById = new Map();
   const allWins = graph.windows.map(function (w) {
     const count = w.count || 1;
     const sourceName = String(w.name), name = windowNames ? windowNames.get(w.id) : sourceName;
     const o = { id: w.id, name, sourceName, count, title: windowTitle(name, count),
-      folder: app.ui.obfuscate ? null : (w.folder || null), workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true,
+      folder: app.ui.obfuscate ? null : (w.folder || null), workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true, brain: w.brain === true,
       agents: [], peers: new Map(), px: 0, py: 0 };
     if (w.minibrain?.length) {
       o.appVersion = graph.appVersion;
@@ -160,6 +177,7 @@ export function buildModel(graph, arr, layout, shared) {
         name: obscure ? 'Brain ' + (i + 1) : name, version, status
       }));
     }
+    o.hay = windowHay(o, groups.get(members.get(o.id)), groupNames, arr.groups);
     allWinById.set(o.id, o);
     return o;
   });
@@ -172,6 +190,7 @@ export function buildModel(graph, arr, layout, shared) {
     a.sourceName = String(a.name); a.name = agentNames ? agentNames.get(a.id) : a.sourceName; a.model = String(a.model); a.state = String(a.state); a.cli = String(a.cli);
     // What the app last saved, shown only while it can still be true (the server marks the rest stale).
     a.stale = a.stale === true;
+    a.brain = raw.brain === true;   // no session behind it: no run state, context, links or send
     a.run = a.stale ? null : a.state === 'running' ? 'running' : a.state.indexOf('waitingFor') === 0 ? 'waiting' : (a.state === 'failed' || a.state === 'error') ? 'failed' : null;
     a.needs = a.run === 'waiting' || a.run === 'failed';   // needs Attention: bar count and filter read this flag
     a.heat = heatOf(raw, graph.generated);
@@ -179,12 +198,11 @@ export function buildModel(graph, arr, layout, shared) {
     const c = Object.prototype.hasOwnProperty.call(CLI, a.cli) ? CLI[a.cli] : [a.cli, a.cli.slice(0, 2).toUpperCase()];
     a.cliName = c[0]; a.abbr = c[1];
     a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';
-    a.hay = (a.name + ' ' + a.model + ' ' + (a.effort || '') + ' ' + a.cliName + ' ' + win.name + ' ' + (a.stale ? 'unconfirmed' : a.state) + (a.run ? ' active ' + a.run : '') + (a.needs ? ' attention' : '') + (a.pinned ? ' pinned' : '')).toLowerCase();
+    a.hay = (a.name + ' ' + a.model + ' ' + (a.effort || '') + ' ' + a.cliName + ' ' + (a.brain ? '' : a.stale ? 'unconfirmed' : a.state) + (a.run ? ' active ' + a.run : '') + (a.needs ? ' attention' : '') + (a.pinned ? ' pinned' : '')).toLowerCase();
     allById.set(a.id, a);
     win.agents.push(a);
     allAgents.push(a);
   });
-  const members = membership(arr.groups);
   const wins = allWins.filter(w => (!w.closed || arr.windows[w.id]) && visible(layout, w.id, members.get(w.id)));
   const winById = new Map(wins.map(w => [w.id, w]));
   const agents = allAgents.filter(a => winById.has(a.win.id));
@@ -237,6 +255,7 @@ export function buildModel(graph, arr, layout, shared) {
     w.agents.sort(function (a, b) {
       const ra = a.linked ? 0 : a.pinned ? 1 : 2, rb = b.linked ? 0 : b.pinned ? 1 : 2;   // linked, pinned, the rest
       if (ra !== rb) return ra - rb;
+      if (a.brain && b.brain && a.model !== b.model) return a.model === 'brain' ? -1 : 1;   // the brain's own card first
       const ao = a.out.length > 0, bo = b.out.length > 0;
       if (ao !== bo) return ao ? -1 : 1;
       const bySource = a.sourceName.localeCompare(b.sourceName) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);

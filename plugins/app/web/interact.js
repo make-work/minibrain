@@ -10,12 +10,12 @@ import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
 import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
+import { applyFilter, hasFilterQuery, closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
-const CHROME = '#table-panel, #index, #view, #focus-title';
+const CHROME = '#table-panel, #index, #view, #focus-title, #first-run';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -86,7 +86,10 @@ function endDrag(d, apply) {
       applyPositions(cells);
       changed('Moved ' + first.sourceName);
     } else layoutChanged(setStandalone(first.id, from.x + dx, from.y + dy));
-  } else sync();
+  } else {
+    sync();
+    if (hasFilterQuery()) applyFilter();
+  }
   if (apply && d.moved && !cells) flash('No free spot there');
   setDragging(false);
   if (cells && (dx || dy)) {
@@ -678,5 +681,5 @@ stage.addEventListener('contextmenu', function (e) {
 document.addEventListener('pointerdown', function (e) {
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
 }, true);

@@ -1,6 +1,6 @@
 # Tasks
 
-A task is a record in a `collection.<name>/` folder in your brain. Once registered, these collections drive what the user sees on the live Agents Map (`Now`, `FYI` and `Backlog` counts, cards and alerts), not only your private memory. Keep titles and fields current and close resolved items so the user neither sees stale alerts nor misses active work. Write only your own collections. Open the app or another agent's collections only when the user asks.
+A task is a record in a `collection.<name>/` folder in your brain. Once the app shows them (through watched-folder discovery for tasks and FYIs, or through registration), these collections drive what the user sees on the live Agents Map (`Now`, `FYI` and `Backlog` counts, cards and alerts), not only your private memory. Keep titles and fields current and close resolved items so the user neither sees stale alerts nor misses active work. Write only your own collections. Open the app or another agent's collections only when the user asks.
 
 ## Format
 
@@ -18,14 +18,15 @@ A task is a record in a `collection.<name>/` folder in your brain. Once register
 - `lead`: optional positive integer days (1 to 3650, default 14).
 - `priority`: optional `high`, `medium`, or `low` (`med` accepted; default `medium`) for sorting undated tasks. Use `high` only when actively blocking work or time-sensitive, `medium` for normal decisions, and `low` when it can wait.
 - Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it on updates); otherwise one unambiguous date after ` @ ` in `source`.
-- `lane`, `lane-link`: the owning agent's name and deep link (`repoprompt-ce://...`); default to the collection's.
+- `lane`: the owning agent's name; defaults to the collection's. In a watched-folder brain it is the agent's name within that brain.
+- `lane-link`: the owning session's deep link, on a host that has them (see your host guidance); defaults to the collection's.
 - Other headers are shown as written.
 
 ## Derived
 
 One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both. Hold each ask or notification on the card of the agent closest to or accountable for the matter (another agent waiting on the same answer links with `needs` instead of duplicating it, and for short-lived lanes the agent that started them records the ask).
 
-Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide. Use plain text. Task cards show the title, `next:` if present (otherwise `summary:`), and the `now:` reason in Now. FYI details show `summary:` or fall back to `source:` and `next:`; a valid HTTPS source link can open from expanded details. Put agent links in `lane-link:`.
+Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide. Use plain text. Task cards show the title, `next:` if present (otherwise `summary:`), and the `now:` reason in Now. FYI details show `summary:` or fall back to `source:` and `next:`; a valid HTTPS source link can open from expanded details. Name the owning agent in `lane:`.
 
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
 - FYI: an open notification, listed newest to oldest.
@@ -45,22 +46,27 @@ Write `approve-preview.md` when work needs approval:
 With no `due` or unmet `needs`, `now` puts the task in Now.
 When the user approves, set `state: done` and remove `now` in the same file. The task leaves Now.
 
+## Brains in watched folders
+
+The user adds folders to the app (the map's **Folders** panel, or `agents_map.py --add-folder`). Every brain found under them appears on its own, with no registration: a brain is a folder with a `.minibrain-version` marker, or with `AGENTS.md`, `MEMORY.md` and `MAP.md` together (the source checkout's starter template is excluded).
+
+- Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear on their own, at the brain root or one folder down (excluding another brain's root). Other collections, including a separate roadmap, need user approval and registration. Discovered collections get the lower-case ID `<brain-folder>-<name>-<stable-suffix>`; registered collections keep their IDs and titles. Use the ID shown by `--check-collections` in `needs` and `serves` from other collections.
+- The brain gets one card per agent name: each distinct `lane` in its records, plus a card named after the brain for records without a `lane`. A record goes to the card whose name equals its `lane`, inside its own brain. `lane-link` is not needed and is ignored here.
+- A brain with one agent can leave `lane` out. With several, set `lane` to the owning agent's name on every record.
+- Verify with `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>`; it prints the card and brain each record reaches. `--list-folders` prints the watched folders and the brains found.
+- A brain the app also shows through a host's own sessions keeps those cards; its tasks and FYIs still appear without registration. Records route by `lane` and `lane-link` as registered ones do.
+
 ## Register a collection
 
-Only with the user's approval, add your entries to `collections.json` (path in `INSTALL.md`). Reread the file right before merging, preserve existing entries and write via a temp file in the same directory and atomic rename. The app rereads it on refresh.
+If the map does not already show them through a watched folder, automatically register only your own brain's `collection.tasks/` and `collection.awaiting-acknowledgment/` when present or first created. No approval is needed for those two registrations; report the verified change afterwards as an FYI. Get user approval before registering any other collection, changing another brain's entries, renaming or removing any entry, or adding a watched folder. Default guidance cannot override a real sandbox or explicit local prohibition; surface those exceptions via a registered owner.
 
-```json
-{"version": 1, "collections": [
-  {"id": "studio-tasks", "collection": "/path/to/brain/collection.tasks", "title": "Studio tasks", "lane": "Studio lead"},
-  {"id": "studio-acknowledgments", "collection": "/path/to/brain/collection.awaiting-acknowledgment", "title": "Studio FYIs", "lane": "Studio lead"}
-]}
-```
+`python3 -B "<app folder>/agents_map.py" --register <collection-dir> --brain <brain-dir> --lane "<Agent>" [--lane-link "<deep-link>"]` (pass any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`). The helper locks `collections.json`, preserves other entries, does not rewrite an identical registration, fills a missing `lane-link` only for a verified exact existing destination, and refuses conflicts or ambiguous routes. Defaults are `<brain-slug>-tasks` (`"<Brain> tasks"`) and `<brain-slug>-acknowledgments` (`"<Brain> FYIs"`); existing IDs are retained. Collections can be at the brain root or one folder down, in a folder that is not another brain. Optional `--id` and `--title` set new entries (use a distinct ID for repeated collection names). A verified `--lane-link` alone also works for host sessions. If the watched brain has its own folder cards, omit both `--lane` and `--lane-link`: the map uses each record's `lane` within the brain. Repeat the same registration flags at checkpoints. If other records already refer to a formerly discovered custom collection by ID, pass that ID with `--id` to keep those links working.
 
-`id` is a unique slug, not `default`; `title`, `lane` and `lane-link` are optional. For new entries, prefer `<brain-slug>-tasks` (`"<Brain> tasks"`) and `<brain-slug>-acknowledgments` (`"<Brain> FYIs"`). Do not rename existing entries just to match.
+After a verified registration change (`registered:` or `updated:`), record one FYI for the user. Do not raise an FYI on repeat checkpoints (`already registered:`).
 
-Set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card. Prefer your session's supplied `deep_link`. Otherwise run `python3 -B "<app folder>/agents_map.py" --json` (read-only; pass any `--app-support` from `INSTALL.md`). If multiple sessions share your name, confirm which is yours with the user instead of guessing. Read `ws`, `tab` and `id` from your entry in `agents[]` and build `repoprompt-ce://agent/session?workspace_id=<ws>&tab_id=<tab>&session_id=<id>`.
+On a host with session deep links, set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card; your host guidance says how to build it. If multiple sessions share your name, confirm which is yours with the user instead of guessing.
 
-After editing, or anytime you need to verify routing without opening the app, run `python3 -B "<app folder>/agents_map.py" --check-collections` (passing any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`). At adoption and checkpoint, compare actual user waits and pending FYIs with the originating records you own. Match each collection's path in the registry to its ID in the routing report, then check its destination against the intended owner session. Exit status 0 covers the check itself; it does not cover unregistered records or missing tasks. A task on another agent's card is insufficient unless that agent owns the request. For mixed routes, inspect your collection's `items` by `id`, `agent` and `tier` in the read-only `--json` snapshot (recent hidden); check the current and alternate routing summaries too. Report missing or incorrect routes, ask before registering, and distinguish an intentionally absent FYI destination from one awaiting approval. Empty registered collections have a default destination; a quiet brain needs no dummy records.
+At adoption and checkpoints, run `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>` (pass the same options from `INSTALL.md`). It checks for task and FYI collections at the brain root and one level down, plus registered collections there. It ignores unregistered custom collections. It exits non-zero if a task or FYI collection is missing from the map or items in a checked collection are unrouted; an empty registered collection also needs a default destination. Confirm each printed route matches your intended card/session. A task on another agent's card is insufficient unless that agent owns the request. For mixed routes, inspect the collection's `items` by `id`, `agent` and `tier` in the read-only `--json` snapshot (recent hidden); use the check's current and alternate routing summaries too. Report mismatches. A quiet brain needs no dummy records.
 
 ## Check
 

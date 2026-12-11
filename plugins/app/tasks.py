@@ -46,6 +46,7 @@ _PRIORITY_RANK = {"high": 0, "medium": 1, "": 1, "low": 2}
 SOON_WINDOW_DAYS = 7
 STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
+TASK_COLLECTION_FOLDER = "collection.tasks"
 ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
 
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -958,39 +959,50 @@ def _is_ack_entry(entry):
 def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, external_items=None, has_incoming=False):
     """Build one unified Agents Map collection block from already-loaded items."""
     is_ack = _is_ack_entry(entry)
+    scope = entry.get("scope")
+    if scope:
+        # A brain found in a watched folder routes among its own cards, by name alone:
+        # a deep link written for another host names no card there.
+        agents = [a for a in agents if a.get("ws") == scope]
+    else:
+        agents = [a for a in agents if not a.get("brain")]
+
+    def linked(raw_link):
+        return None if scope else resolve_lane_link(raw_link, agents, allowed_schemes=allowed_schemes)
+
     derive(items, archived=archived, now=now, external_items=external_items, is_ack=is_ack)
     is_graph = False if is_ack else has_graph_links(items, has_incoming=has_incoming)
     lanes_needed = {it["lane"] for it in items.values() if it["open"] and it["lane"]}
     if entry["lane"]:
         lanes_needed.add(entry["lane"])
-    resolved = resolve_lanes(lanes_needed, agents, exact_only=is_ack)
+    resolved = resolve_lanes(lanes_needed, agents, exact_only=is_ack or bool(scope))
     if is_ack:
         if entry["lane_link"]:
-            owner_id = resolve_lane_link(entry["lane_link"], agents, allowed_schemes=allowed_schemes)
+            owner_id = linked(entry["lane_link"])
         elif entry["lane"]:
             owner_id = resolved.get(entry["lane"])
         else:
             owner_id = None
     else:
         owner_id = (
-            resolve_lane_link(entry["lane_link"], agents, allowed_schemes=allowed_schemes)
+            linked(entry["lane_link"])
             or (resolved.get(entry["lane"]) if entry["lane"] else None)
         )
     open_items = sorted((it for it in items.values() if it["open"]), key=_item_sort_key)
     out, lane_counts = [], {}
     for it in open_items:
-        if is_ack:
+        if is_ack and not scope:
             if it["lane_link"]:
-                agent_id = resolve_lane_link(it["lane_link"], agents, allowed_schemes=allowed_schemes)
+                agent_id = linked(it["lane_link"])
             elif it["lane"]:
                 agent_id = resolved.get(it["lane"])
             else:
                 agent_id = owner_id
         else:
             agent_id = (
-                resolve_lane_link(it["lane_link"], agents, allowed_schemes=allowed_schemes)
+                linked(it["lane_link"])
                 or (resolved.get(it["lane"]) if it["lane"] else None)
-                or owner_id
+                or (owner_id if not scope or not it["lane"] else None)
             )
         eff_lane = it["lane"] or entry["lane"]
         if agent_id:
@@ -1179,19 +1191,23 @@ def read_registry(path):
     return entries or [], warnings
 
 
-def read_registry_result(path, *, missing_ok=True):
+_REGISTRY_UNREAD = object()
+
+
+def read_registry_result(path, *, missing_ok=True, raw=_REGISTRY_UNREAD):
     """Return (entries, warnings); None entries means the registry itself is unusable."""
     if not path:
         return [], []
     reg_path = Path(os.path.expanduser(path))
-    try:
-        if reg_path.stat().st_size > MAX_REGISTRY_BYTES:
-            return None, ["Collections registry is too large."]
-        raw = json.loads(reg_path.read_bytes()[:MAX_REGISTRY_BYTES + 1].decode("utf-8"))
-    except FileNotFoundError:
-        return ([], []) if missing_ok else (None, ["Collections registry not found."])
-    except (OSError, ValueError, RecursionError):
-        return None, ["Collections registry is unreadable."]
+    if raw is _REGISTRY_UNREAD:
+        try:
+            if reg_path.stat().st_size > MAX_REGISTRY_BYTES:
+                return None, ["Collections registry is too large."]
+            raw = json.loads(reg_path.read_bytes()[:MAX_REGISTRY_BYTES + 1].decode("utf-8"))
+        except FileNotFoundError:
+            return ([], []) if missing_ok else (None, ["Collections registry not found."])
+        except (OSError, ValueError, RecursionError):
+            return None, ["Collections registry is unreadable."]
 
     if isinstance(raw, list):
         raw_list = raw
@@ -1415,7 +1431,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     key = (
         today,
         now_tz,
-        tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link")) for e in entries),
+        tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link", "scope")) for e in entries),
         tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
         tuple(allowed_schemes),
         tuple(_collection_sigs(e.get("collection")) for e in entries),
@@ -1466,8 +1482,8 @@ def _load_collections(entries, agents, now, allowed_schemes):
 def document_from_registry(entries, collection_id, now=None):
     """Build a schema-2 Roadmap document for one registered collection with cross-collection nodes and edges.
 
-    Returns (doc, node_routing) where node_routing maps node_id -> (lane, lane_link, owner_lane, owner_lane_link)
-    for internal agent resolution without exposing raw lane-link URLs.
+    Returns (doc, node_routing) where node_routing maps node_id -> (lane, lane_link, owner_lane, owner_lane_link,
+    scope) for internal agent resolution without exposing raw lane-link URLs.
     """
     _, by_id, _, incoming = _load_registry_graph(entries, now=now)
     rec = by_id.get(collection_id)
@@ -1486,7 +1502,7 @@ def document_from_registry(entries, collection_id, now=None):
         copy["source_id"] = rid
         copy["source_title"] = entry["title"]
         doc_items[rid] = copy
-        node_routing[rid] = (item["lane"], item["lane_link"], entry["lane"], entry["lane_link"])
+        node_routing[rid] = (item["lane"], item["lane_link"], entry["lane"], entry["lane_link"], entry.get("scope"))
 
     neighbour_pairs = set(incoming.get(cid, ()))
     for item in rec["items"].values():
@@ -1527,7 +1543,8 @@ def document_from_registry(entries, collection_id, now=None):
         copy["unresolved_needs"] = []
         copy["unresolved_serves"] = []
         doc_items[qid] = copy
-        node_routing[qid] = (o_item["lane"], o_item["lane_link"], o_entry["lane"], o_entry["lane_link"])
+        node_routing[qid] = (o_item["lane"], o_item["lane_link"], o_entry["lane"], o_entry["lane_link"],
+                             o_entry.get("scope"))
 
     problems = list(rec["problems"])
     cycle = _cycle(_graph_edges(doc_items, rec["archived"]))

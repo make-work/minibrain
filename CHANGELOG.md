@@ -4,7 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
-| Unreleased | `AGENTS.md`: Memory rules and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the registration guidance. RepoPrompt CE users move the session-link recipe to [host guidance](hosts/repoprompt.md). |
+| [0.10.8](https://github.com/make-work/minibrain/compare/v0.10.7...v0.10.8) | `AGENTS.md`: Memory rules and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the registration guidance. RepoPrompt CE users move the session-link recipe to [host guidance](hosts/repoprompt.md). |
 | [0.10.7](https://github.com/crstdr/minibrain/compare/v0.10.6...v0.10.7) | `AGENTS.md`: Checkpoint. Follow [setup guidance](SETUP.md#3-save-and-verify) to verify task and FYI coverage; if using Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). RepoPrompt CE overseers can add SNOOZE from [host guidance](hosts/repoprompt.md). |
 | [0.10.6](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6) | `AGENTS.md`: Memory rules. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and follow [setup guidance](SETUP.md#2-adapt-the-starter). If you use RepoPrompt CE, replace the old MAP line with LINKS from [host guidance](hosts/repoprompt.md). |
 | [0.10.5](https://github.com/crstdr/minibrain/compare/v0.10.4...v0.10.5) | `AGENTS.md`: Memory rules, Resume and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -45,7 +45,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
 
-## Unreleased
+## 0.10.8
 
 - Agents Map can find brains in folders you choose, including when you use a host other than RepoPrompt CE. The default task and FYI collections appear automatically in watched brains, alongside explicitly registered collections and live RepoPrompt sessions.
 - Agents can register their own default task and FYI collections when needed, using the installed helper within local permission boundaries. Existing privacy choices and intentional omissions still apply. Showing other collections requires your approval for explicit registration.

@@ -1,6 +1,6 @@
 // Tier routing, sorting and browser-local Seen and Snooze state.
 
-import { svg, store } from './util.js';
+import { svg, store, validHttpsUrl } from './util.js';
 import { groupOf } from './state.js';
 
 const KEY = 'agents-map.seen.v1';
@@ -10,16 +10,6 @@ const ACK_SEEN_KEY = 'agents-map.ack-seen.v1';
 const snoozeKeys = new WeakMap();
 const ackKeys = new WeakMap();
 
-function validHttpsUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.startsWith('https://') ||
-      rawUrl.length > 2048 || /[\s\x00-\x1f\x7f-\x9f\\]/.test(rawUrl)) return '';
-  try {
-    const url = new URL(rawUrl);
-    return url.protocol === 'https:' && url.hostname && !url.username && !url.password ? url.href : '';
-  } catch {
-    return '';
-  }
-}
 export const GLOW_PERIOD = 600;    // ms, one dash-and-gap step of the outline (matches map.css)
 
 function load(key = KEY) {
@@ -219,6 +209,11 @@ export function applyCollections(collections, agents, allById, obscure) {
         serves: raw.serves || [],
         agentId: target?.id ?? null,
         agentName: target?.name ?? '',
+        agentCliName: target?.brain ? '' : (target?.cliName ?? ''),
+        agentAbbr: target?.brain ? '' : (target?.abbr ?? ''),
+        agentCliClass: target?.brain ? '' : (target?.cliClass ?? ''),
+        agentModel: target?.brain ? '' : (target?.model ?? ''),
+        agentEffort: target?.brain ? '' : (target?.effort ?? ''),
         groupId: target?.win ? groupOf(target.win.id)?.id ?? null : null,
         snoozedUntil: null,
       };
