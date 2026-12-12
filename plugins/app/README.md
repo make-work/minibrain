@@ -13,4 +13,6 @@ python3 -B tasks.py --collection sample/collection.roadmap serve
 
 The app runs locally on `http://127.0.0.1:47613/` and reads your agents' files read-only. In Chrome, the install icon in the address bar adds it as an app.
 
+**Message privacy.** Agents Map uses local storage in this browser to keep up to 100 of the most recent messages accepted as sent or queued. Anyone using the same browser profile can open **Sent** to see the text you typed, agent names and links, timestamps, status and reply type. Queued does not mean delivered. Obfuscation hides this history without erasing it. Choose **Sent → Clear history** to delete the stored copies. Close any open Sent dialogs in other tabs, as they may still show the messages.
+
 For the task format, registry and CLI commands, see [`TASKS.md`](TASKS.md). To support another agent tool, add a module under `sources/` that returns the same graph document as `sources/repoprompt.py`.

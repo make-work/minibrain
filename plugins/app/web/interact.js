@@ -8,7 +8,7 @@ import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
-import { applyView, cancelCameraAnim, cancelViewTransition, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
+import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
 import { canEdit, changed, createBoxView, doPack, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { applyFilter, hasFilterQuery, closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
@@ -116,6 +116,7 @@ stage.addEventListener('pointerdown', function (e) {
     cancelCameraAnim();
   }
   settleUntil = 0; absorbTail = false;
+  finishWheelZoom();
   cancelViewTransition();
   drag.sx = e.clientX; drag.sy = e.clientY; drag.moved = false;
   drag.start = drag.wins.map(function (w) { return [w.px, w.py]; });
@@ -168,7 +169,10 @@ function abortDrag(held) {
   return true;
 }
 
-export function cancelDrag() { return abortDrag(true); }
+export function cancelDrag() {
+  finishWheelZoom();
+  return abortDrag(true);
+}
 
 window.addEventListener('pointercancel', function () { abortDrag(false); });
 
@@ -177,7 +181,7 @@ stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 // While zoomed in, the first wheel tick out of the zoomed group's fit steps out one level and
 // puts back the camera from before zooming in. The rest of that flick (and a trackpad's momentum
 // tail) is absorbed so it lands on the restored view; a pause or a stronger new flick goes on.
-const WHEEL_GAP_MS = 140;
+const WHEEL_GAP_MS = 140, WHEEL_SMOOTH_GAP_MS = 68;
 let settleUntil = 0, absorbTail = false, lastWheelAt = 0, lastWheelDelta = 0;
 stage.addEventListener('wheel', function (e) {
   if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
@@ -205,10 +209,12 @@ stage.addEventListener('wheel', function (e) {
     absorbTail = true;
     return;
   }
-  zoomAt(e.clientX - box.left, e.clientY - box.top, factor);
+  zoomAt(e.clientX - box.left, e.clientY - box.top, factor, !e.ctrlKey && gap < WHEEL_SMOOTH_GAP_MS);
 }, { passive: false });
 
 /* ---------- click: agent card, chat link, or highlight pin ---------- */
+// Resolve the latest viewport scope before the top bar opens a scoped popover.
+$('bar-live').addEventListener('click', finishWheelZoom, true);
 document.addEventListener('click', function (e) {
   if (!swallowClick && !e.target.closest('#tip, #view')) dismissTipOutside(e.target.closest('.agent'));
 }, true);

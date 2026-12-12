@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.9](https://github.com/make-work/minibrain/compare/v0.10.8...v0.10.9) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.8](https://github.com/make-work/minibrain/compare/v0.10.7...v0.10.8) | `AGENTS.md`: Memory rules and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the registration guidance. RepoPrompt CE users move the session-link recipe to [host guidance](hosts/repoprompt.md). |
 | [0.10.7](https://github.com/crstdr/minibrain/compare/v0.10.6...v0.10.7) | `AGENTS.md`: Checkpoint. Follow [setup guidance](SETUP.md#3-save-and-verify) to verify task and FYI coverage; if using Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). RepoPrompt CE overseers can add SNOOZE from [host guidance](hosts/repoprompt.md). |
 | [0.10.6](https://github.com/crstdr/minibrain/compare/v0.10.5...v0.10.6) | `AGENTS.md`: Memory rules. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and follow [setup guidance](SETUP.md#2-adapt-the-starter). If you use RepoPrompt CE, replace the old MAP line with LINKS from [host guidance](hosts/repoprompt.md). |
@@ -44,6 +45,11 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.9
+
+- Agents Map zooms continuously with the mouse wheel. Labels return to their usual size when zooming stops. Live mode redraws less often, numbered views refit to the window, and links look softer on hover.
+- **Sent** stores message text and agent links locally in this browser for up to 100 recent messages accepted as sent or queued. Queued does not mean delivered. Choose **Sent → Clear history** to remove the local copies.
 
 ## 0.10.8
 

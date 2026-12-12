@@ -7,7 +7,7 @@ import { buildModel, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, visibleArea, zoomFitScale, zoomTransitionMode } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -370,6 +370,17 @@ export async function refreshFromServer() {
   if (!recovering && currentLayout()) { applyView(); return refresh(); }
 }
 
+export function selectNumberedView(layout) {
+  if (layout.id !== app.settings.current) return changeLayout('select', {layout_id: layout.id});
+  if (!canEdit() || app.unsaved) return;
+  cancelViewTransition();
+  cancelDrag();
+  if (app.ui.zoom) {
+    app.ui.zoom = null;
+    zoomChanged(() => fitZoom(true));
+  } else fitZoom(true);
+}
+
 export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = {}) {
   if (!canEdit() || app.unsaved) return 'dropped';
   cancelViewTransition();
@@ -442,8 +453,8 @@ export async function restoreNamedSave(id, name) {
 }
 
 // What a redraw depends on. Timestamps and token counts move on every Live poll; they count
-// only where the drawing shows them: rounded context %, its ring colour, heat, whether or
-// which way a link moves, and the save time of a waiting or failed agent (its attention mark).
+// only where they change the drawing's structure or tiers: context ring presence and colour,
+// heat, whether or which way a link moves, and a waiting or failed agent's attention mark.
 function computeGraphKey(graph) {
   const generated = graph.generated, heat = new Map();
   const agents = graph.agents.map(function (raw) {
@@ -451,7 +462,7 @@ function computeGraphKey(graph) {
     const pct = pctOf(raw), h = heatOf(raw, generated);
     const marked = raw.stale !== true && (String(raw.state).indexOf('waitingFor') === 0 || raw.state === 'failed' || raw.state === 'error');
     heat.set(raw.id, h);
-    return Object.assign(agent, { _pct: pct != null ? Math.round(pct) : null, _pctTier: pct == null ? 0 : pct >= 80 ? 2 : pct >= 60 ? 1 : 0,
+    return Object.assign(agent, { _hasPct: pct != null, _pctTier: pct == null ? 0 : pct >= CRIT ? 2 : pct >= WARN ? 1 : 0,
       _heat: h, _mark: marked ? state_at ?? null : null });
   });
   const links = graph.links.map(({ wake, watch, attn, msg, ...link }) =>
@@ -477,7 +488,9 @@ function showVolatile(graph) {
     for (const raw of graph.agents) {
       const a = m.allById.get(raw.id);
       if (!a) continue;
+      const before = a.pct;
       a.last = raw.last; a.state_at = raw.state_at; a.used = raw.used; a.pct = pctOf(raw);
+      updateChipContext(a, before);
     }
   }
   m.generated = app.graph.generated;

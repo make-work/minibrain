@@ -21,8 +21,8 @@
   --cli-claude-bg: #fdece4; --cli-claude-fg: #9f360d; --cli-claude-border: rgba(235,104,52,0.36);
   --cli-other-bg: #e4f6ee; --cli-other-fg: #0c6546; --cli-other-border: rgba(27,175,122,0.36);
   --link-c1: #2a78d6; --link-c2: #eb6834; --link-c3: #1baf7a;
-  --good: #0ca30c; --warning: #fab219; --critical: #d03b3b;
-  --edge: #898781; --edge-hl: #525252; --edge-opacity: 0.38; --frame: rgba(11,11,11,0.035); --dot: rgba(11,11,11,0.16); --stage-dot: rgba(11,11,11,0.045);
+  --good: #0ca30c; --warning: #fab219; --danger-ink: #d03b3b;
+  --edge: #898781; --edge-hl: #85837d; --edge-opacity: 0.38; --frame: rgba(11,11,11,0.035); --dot: rgba(11,11,11,0.16); --stage-dot: rgba(11,11,11,0.045);
   --win-bg: rgba(252,252,251,0.88); --alert-bg: #fab219; --alert-ink: #1a1a19;
   --ack-soft-bg: #e6f1fd; --ack-soft-fg: #18569c; --ack-soft-border: rgba(42,120,214,0.52); --ack-glow: rgba(42,120,214,0.50);
   --play-bg: #0ca30c; --play-fg: #ffffff; --play-border: #088208;
@@ -41,7 +41,7 @@
     --cli-claude-bg: #3b2016; --cli-claude-fg: #ffad87; --cli-claude-border: rgba(235,104,52,0.46);
     --cli-other-bg: #123328; --cli-other-fg: #72e5b8; --cli-other-border: rgba(45,198,143,0.44);
     --link-c1: #3987e5; --link-c2: #d95926; --link-c3: #199e70;
-    --critical: #ff7777;
+    --danger-ink: #ff7777;
     --edge: #898781; --edge-hl: #acaba9; --edge-opacity: 0.4; --frame: rgba(255,255,255,0.03); --dot: rgba(255,255,255,0.16); --stage-dot: rgba(255,255,255,0.045);
     --win-bg: rgba(26,26,28,0.82); --alert-bg: #3b2d10; --alert-ink: #ffd479;
     --ack-soft-bg: #1a2c44; --ack-soft-fg: #8ec5ff; --ack-soft-border: rgba(90,169,255,0.55); --ack-glow: rgba(90,169,255,0.58);
@@ -61,7 +61,7 @@
   --cli-claude-bg: #3b2016; --cli-claude-fg: #ffad87; --cli-claude-border: rgba(235,104,52,0.46);
   --cli-other-bg: #123328; --cli-other-fg: #72e5b8; --cli-other-border: rgba(45,198,143,0.44);
   --link-c1: #3987e5; --link-c2: #d95926; --link-c3: #199e70;
-  --critical: #ff7777;
+  --danger-ink: #ff7777;
   --edge: #898781; --edge-hl: #acaba9; --edge-opacity: 0.4; --frame: rgba(255,255,255,0.03); --dot: rgba(255,255,255,0.16); --stage-dot: rgba(255,255,255,0.045);
   --win-bg: rgba(26,26,28,0.82); --alert-bg: #3b2d10; --alert-ink: #ffd479;
   --ack-soft-bg: #1a2c44; --ack-soft-fg: #8ec5ff; --ack-soft-border: rgba(90,169,255,0.55); --ack-glow: rgba(90,169,255,0.58);
@@ -81,6 +81,30 @@ body {
 #world, #view-ghost { font-size: 13px; }
 button, input { font: inherit; color: inherit; }
 [hidden] { display: none !important; }
+
+/* ---- Sent history ---- */
+body button#btn-sent, #sent-log button {
+  flex: none; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--chip); color: var(--ink-2); padding: 4px 8px; cursor: pointer;
+}
+body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted); color: var(--ink); }
+#sent-log {
+  position: fixed; inset: 12px 12px auto auto; margin: 0; padding: 0;
+  width: min(420px, calc(100vw - 24px)); max-width: none; max-height: none;
+  overflow: visible; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow);
+}
+#sent-log::backdrop { background: transparent; }
+#sent-log > div { display: flex; flex-direction: column; gap: 8px; padding: 12px; max-height: min(540px, calc(100dvh - 24px)); }
+#sent-log header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#sent-log h2 { font-size: 1em; margin: 0; }
+#sent-log .sent-log-body { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+#sent-log ol { list-style: none; margin: 0; padding: 0 3px; }
+#sent-log li { border-top: 1px solid var(--border); padding: 8px 0; }
+#sent-log a { color: inherit; font-weight: 650; }
+#sent-log p { margin: 4px 0 0; white-space: pre-wrap; }
+#sent-log .sent-log-meta { color: var(--ink-2); font-size: var(--text-meta); }
+#sent-log > div > button { align-self: flex-start; }
 
 /* ---- top bar ---- */
 /* Three zones: search on the left, the on-screen Live capsule in the centre, tools on the right.
@@ -158,6 +182,9 @@ input:focus-visible, button:focus-visible, .agent:focus-visible, th:focus-visibl
 #workspace { position: relative; flex: 1; display: flex; min-height: 0; overflow: hidden; }
 #stage {
   position: relative; flex: 1; min-width: 0; overflow: hidden; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+#stage-grid {
+  position: absolute; inset: 0; pointer-events: none;
   background-image: radial-gradient(circle, var(--stage-dot) 1.1px, transparent 1.5px);
   background-size: 30px 31px;
 }
@@ -188,7 +215,14 @@ input:focus-visible, button:focus-visible, .agent:focus-visible, th:focus-visibl
 }
 body.dragging #stage { cursor: grabbing; }
 #world { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; --inv-k: 1; }
+#world.far :is(.win-header, .frame-title) { will-change: transform; }
 #world.anim { transition: transform 260ms ease; }
+@media (prefers-reduced-motion: no-preference) {
+  #world.wheel-zoom:not(.anim) { transition: transform 62ms ease-out -12ms; }
+  #stage-grid { transition: opacity 80ms ease-out; }
+  #stage-grid.wheel-grid-muted { opacity: 0; }
+  #world.wheel-title-settle :is(.win-header, .frame-title) { transition: transform 140ms ease-out; }
+}
 /* A redraw replaces nodes and re-applies classes: show the final state at once, no fades.
    #world itself is left out so an animated camera refit still glides. Animations keep running. */
 #world.rebuilding *, #world.rebuilding *::before, #world.rebuilding *::after { transition: none !important; }
@@ -327,7 +361,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .disc .track { fill: none; stroke: var(--fill-track, var(--track)); stroke-width: 3; }
 .disc .arc { fill: none; stroke: var(--fill-text2, var(--ink-2)); stroke-width: 3; }
 .agent.warn .disc .arc { stroke: var(--warning); }
-.agent.crit .disc .arc { stroke: var(--critical); }
+.agent.crit .disc .arc { stroke: var(--danger-ink); }
 .codex .core, .sw.codex { fill: var(--cli-codex); background: var(--cli-codex); }
 .claude .core, .sw.claude { fill: var(--cli-claude); background: var(--cli-claude); }
 .other .core, .sw.other { fill: var(--cli-other); background: var(--cli-other); }
@@ -343,7 +377,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .agent.running, .agent.waiting, .agent.failed { border-style: solid; border-width: 1.5px; }
 .agent.running { border-color: var(--good); }
 .agent.waiting { border-color: var(--warning); }
-.agent.failed { border-color: var(--critical); }
+.agent.failed { border-color: var(--danger-ink); }
 #btn-active.waiting { border-color: var(--warning); }
 #bar-tiers { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .bar-pill {
@@ -375,13 +409,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   transform: scale(min(var(--att-scale, 1), var(--pill-cap, 1.15))); transform-origin: 0% 100%;
 }
 .ack-pill:hover { border-color: var(--cli-codex); }
-@media (prefers-reduced-motion: no-preference) {
-  .ack-pill.unseen { animation: ack-glow 1.8s ease-in-out infinite; }
-  @keyframes ack-glow {
-    0%, 100% { box-shadow: 0 0 0 0 var(--ack-glow); }
-    50% { box-shadow: 0 0 0 4px var(--ack-glow), 0 0 10px var(--ack-glow); }
-  }
-}
 .host-pill {
   position: absolute; top: -10px; left: 41%; z-index: 5;
   width: 18px; height: 18px; border-radius: 50%; box-sizing: border-box;
@@ -399,10 +426,18 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .host-pill.error { color: var(--err-fg); }
 .host-pill.error .hp-bg { fill: var(--err-bg); stroke: var(--err-border); }
 @media (prefers-reduced-motion: no-preference) {
-  .host-pill.error { animation: err-glow 1.6s ease-in-out infinite; }
-  @keyframes err-glow {
-    0%, 100% { box-shadow: 0 0 0 0 var(--err-glow); }
-    50% { box-shadow: 0 0 0 4px var(--err-glow), 0 0 10px var(--err-glow); }
+  /* Fade a static shadow instead of repainting its blur and spread each frame. */
+  :is(.ack-pill.unseen, .host-pill.error)::before {
+    content: ''; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
+    box-shadow: 0 0 0 4px var(--pill-glow), 0 0 10px var(--pill-glow);
+    animation: pill-glow var(--glow-period) ease-in-out infinite;
+    animation-delay: inherit;   /* render.js sets the clock-based phase on the pill */
+  }
+  .ack-pill.unseen::before { inset: -1px; --pill-glow: var(--ack-glow); --glow-period: 1.8s; }
+  .host-pill.error::before { --pill-glow: var(--err-glow); --glow-period: 1.6s; }
+  @keyframes pill-glow {
+    0%, 100% { opacity: 0; }
+    50% { opacity: 1; }
   }
 }
 .att-ic { flex: none; display: block; width: 10px; height: 10px; fill: currentColor; }   /* one drawing per kind, in the badge's colour */
@@ -450,8 +485,8 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .edge.off { display: none; }
 #world.nolinks .edge:not(.active) { display: none; }
 #world.nolinks .edge.force { display: inline; }   /* an item set to always show its links */
-.edge.on, #world.nolinks .edge.on { display: inline; stroke: var(--link-stroke, var(--edge-hl)); stroke-width: 1.7; opacity: 1; marker-end: var(--link-marker, url(#arr-hl)); }
-.edge.active.on, #world.nolinks .edge.active.on { stroke-width: 2.1; }
+.edge.on, #world.nolinks .edge.on { display: inline; stroke: var(--link-stroke, var(--edge-hl)); stroke-width: 1.4; opacity: 0.85; marker-end: var(--link-marker, url(#arr-hl)); }
+.edge.active.on, #world.nolinks .edge.active.on { stroke-width: 1.8; }
 .edge.on.in:not(.active) { stroke-dasharray: 6 4; }
 
 /* highlight and filter dimming */
@@ -490,7 +525,7 @@ body.dragging .agent { pointer-events: none; }
 .sw { display: inline-block; width: calc(10px * var(--ui-scale, 1)); height: calc(10px * var(--ui-scale, 1)); border-radius: 50%; }
 .sw.run { background: var(--good); }
 .sw.wait { background: var(--warning); border-radius: 1px; transform: rotate(45deg) scale(0.8); }
-.sw.fail { background: var(--critical); border-radius: 2px; }
+.sw.fail { background: var(--danger-ink); border-radius: 2px; }
 .sw.dash { background: none; border: 1.5px dashed var(--muted); border-radius: 3px; }
 .ln { display: inline-block; width: 22px; height: 0; border-top: 1.7px solid var(--ink); }
 .ln.in { border-top-style: dashed; }
@@ -499,7 +534,7 @@ body.dragging .agent { pointer-events: none; }
 .ringk { display: inline-block; width: calc(12px * var(--ui-scale, 1)); height: calc(12px * var(--ui-scale, 1)); border-radius: 50%; border: 3px solid var(--ink-2); }
 #legend .pin { width: calc(11px * var(--ui-scale, 1)); height: calc(11px * var(--ui-scale, 1)); margin-top: 0; }
 .ringk.warn { border-color: var(--warning); }
-.ringk.crit { border-color: var(--critical); }
+.ringk.crit { border-color: var(--danger-ink); }
 #legend b { color: var(--ink); font-weight: 600; }
 
 #tip { position: fixed; z-index: 30; max-width: min(calc(420px * var(--ui-scale, 1)), calc(100vw - 24px)); padding: 9px 11px; font-size: var(--text-body); overflow: auto; }
@@ -580,7 +615,7 @@ body.dragging .agent { pointer-events: none; }
 #tip .t-item .att-ic, #popover .t-kind svg, #bar .bar-pill .att-ic { width: calc(11px * var(--ui-scale, 1)); height: calc(11px * var(--ui-scale, 1)); }
 .st-dot { display: inline-block; width: calc(7px * var(--ui-scale, 1)); height: calc(7px * var(--ui-scale, 1)); border-radius: 2px; background: var(--muted); }
 .st-dot.st-wip { background: var(--warning); }
-.st-dot.st-blocked { background: var(--critical); }
+.st-dot.st-blocked { background: var(--danger-ink); }
 .st-dot.st-neutral { background: var(--muted); opacity: 0.55; }
 #tip .t-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 #tip .t-item.ack .t-body { flex: 1; }
@@ -683,7 +718,7 @@ body.dragging .agent { pointer-events: none; }
 #popover .p-row button { padding: 2px 8px; }
 #menu button.m-item.confirm { border: 1px solid; padding: 4px 7px; }
 #menu button.m-item.confirm, #popover button.confirm {
-  color: var(--critical); border-color: var(--critical);
+  color: var(--danger-ink); border-color: var(--danger-ink);
 }
 
 #map-corner {

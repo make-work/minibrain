@@ -10,6 +10,10 @@ import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope,
 import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
+import { attachSent, recordSent } from './sent.js';
+
+const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
+export const refreshSentAvailability = attachSent($('btn-sent'), sentAvailable);
 
 const STALE_MINUTES = 15;
 
@@ -303,6 +307,11 @@ function openComposer(agent, item, container, trigger) {
   }
 
   async function accept(result) {
+    const request = state.request;
+    if (request && sentAvailable()) {
+      void recordSent({id: request.id, name: request.name, target: request.target, text: request.text,
+        status: result.status, context: request.context});
+    }
     pendingSends.delete(key);
     const panel = state.panel, ack = item?.role === 'acknowledgment';
     const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
@@ -346,7 +355,8 @@ function openComposer(agent, item, container, trigger) {
   });
   form.addEventListener('submit', async e => {
     e.preventDefault();
-    const text = prefix + input.value;
+    const words = input.value;
+    const text = prefix + words;
     if (!sendEnabled(agent) || state.busy || state.request || !input.value.trim() ||
         new TextEncoder().encode(text).length > 8192) return;
     state.busy = true;
@@ -357,8 +367,10 @@ function openComposer(agent, item, container, trigger) {
       state.render();
       return;
     }
-    state.request = {id: requestId(), epoch: state.target.app_epoch};
-    state.draft = input.value;
+    state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target,
+      name: agent.name, text: words,
+      context: item ? (item.role === 'acknowledgment' ? 'Agents Map · FYI reply' : 'Agents Map · Task reply') : 'Agents Map'};
+    state.draft = words;
     pendingSends.set(key, state);
     state.notice = 'Sending...';
     state.render();
@@ -1277,6 +1289,7 @@ export function toggleTable(show) {
 /* ---------- bar: stats, status, history, snapshot age ---------- */
 let lastStatus;
 export function renderStatus() {
+  refreshSentAvailability();
   const s = $('status');
   let text = null, action = null;
   const flashed = app.flash?.sensitive && app.ui.obfuscate ? null : app.flash;

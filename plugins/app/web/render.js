@@ -13,11 +13,35 @@ import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } fro
 
 export const WARN = 60, CRIT = 80;   // context-ring thresholds, percent
 const VIEW_KEY = 'agents-map.view.v2';
-const stage = $('stage'), world = $('world');
+const stage = $('stage'), stageGrid = $('stage-grid') || stage, world = $('world');
 const layerFrames = $('layer-frames'), layerBg = $('layer-bg'), layerFg = $('layer-fg'), edgeG = $('edge-g');
 
 export let subframes = [];
 export let frames = [];   // drawn group frames: {g, el, x, y, w, h, members}
+
+const ringLength = 2 * Math.PI * 14;
+function contextArc(pct) { return (pct / 100 * ringLength).toFixed(2) + ' ' + ringLength.toFixed(2); }
+function contextText(pct, suffix, unknown) { return pct != null ? Math.round(pct) + suffix : unknown; }
+
+function chipLabel(a, counts) {
+  return a.name + ', ' + (a.brain ? a.model + ' in watched folder brain ' + a.win.name
+    : a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
+    ', context ' + contextText(a.pct, ' percent', 'unknown') + (a.pinned ? ', pinned' : '') +
+    (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
+    ', window ' + a.win.name + ', ' + stateText(a, true)) +
+    (a.ackItems.length ? ', ' + plural(a.ackItems.length, 'acknowledgment', 'acknowledgments') : '') +
+    (counts.length ? ', ' + counts.join(', ') : '');
+}
+
+export function updateChipContext(a, before) {
+  const node = a.el;
+  if (!node || a.brain || before === a.pct || a.pct == null) return;
+  node.querySelector('.disc .arc')?.setAttribute('stroke-dasharray', contextArc(a.pct));
+  if (Math.round(before) === Math.round(a.pct)) return;
+  const text = node.querySelector('.meta .pct');
+  if (text) text.textContent = contextText(a.pct, '%', '–');
+  node.setAttribute('aria-label', chipLabel(a, a.chipCounts));
+}
 
 function buildChip(a) {
   const node = el('div', 'agent ' + a.cliClass);
@@ -39,9 +63,8 @@ function buildChip(a) {
     const s = svg('svg', { viewBox: '0 0 32 32', 'aria-hidden': 'true' });
     s.appendChild(svg('circle', { 'class': 'track', cx: 16, cy: 16, r: 14 }));
     if (a.pct != null) {
-      const C = 2 * Math.PI * 14;
       s.appendChild(svg('circle', { 'class': 'arc', cx: 16, cy: 16, r: 14, transform: 'rotate(-90 16 16)',
-        'stroke-dasharray': (a.pct / 100 * C).toFixed(2) + ' ' + C.toFixed(2) }));
+        'stroke-dasharray': contextArc(a.pct) }));
     }
     s.appendChild(svg('circle', { 'class': 'core', cx: 16, cy: 16, r: 10 }));
     disc.appendChild(s);
@@ -60,7 +83,7 @@ function buildChip(a) {
     const meta = el('span', 'meta');
     meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
     if (a.wakeText) { meta.appendChild(el('span', 'wake', a.wakeText)); node.classList.add('has-wake'); }
-    meta.appendChild(el('span', 'pct', a.pct != null ? Math.round(a.pct) + '%' : '–'));
+    meta.appendChild(el('span', 'pct', contextText(a.pct, '%', '–')));
     txt.appendChild(meta);
   }
   node.appendChild(txt);
@@ -130,13 +153,8 @@ function buildChip(a) {
   }
   if (right.childElementCount) node.appendChild(right);
 
-  node.setAttribute('aria-label', a.name + ', ' + (a.brain ? a.model + ' in watched folder brain ' + a.win.name
-    : a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
-    ', context ' + (a.pct != null ? Math.round(a.pct) + ' percent' : 'unknown') + (a.pinned ? ', pinned' : '') +
-    (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
-    ', window ' + a.win.name + ', ' + stateText(a, true)) +
-    (a.ackItems.length ? ', ' + plural(a.ackItems.length, 'acknowledgment', 'acknowledgments') : '') +
-    (counts.length ? ', ' + counts.join(', ') : ''));
+  node.setAttribute('aria-label', chipLabel(a, counts));
+  a.chipCounts = counts;
   a.el = node;
   return node;
 }
@@ -562,6 +580,7 @@ export function refreshZoom(moveCamera) {
     void world.offsetWidth;   // commit the hidden neighbours' start state with the transition rule active
     applyZoom();
     moveCamera?.();
+    finishWheelZoom();
     updateViewportScope(true);
     zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade', 'zoom-glide'), 380);
     if (titleWasHidden && !title.hidden) title.animate([{opacity: 0}, {opacity: 1}], {duration: 240, easing: 'ease-out'});
@@ -569,6 +588,7 @@ export function refreshZoom(moveCamera) {
     world.classList.add('zoom-snap');   // no frame fade either: everything changes at once
     applyZoom();
     moveCamera?.();
+    finishWheelZoom();
     updateViewportScope(true);
     void world.offsetWidth;
     world.classList.remove('zoom-snap');
@@ -646,10 +666,11 @@ function applyFocusState() {
   }
 }
 
-function updateViewportScope(force = false) {
+function updateViewportScope(force = false, width, height) {
   if (!app.model) return;
   const {tx, ty, k} = app.ui.view;
-  const width = stage.clientWidth, height = stage.clientHeight;
+  width ??= stage.clientWidth;
+  height ??= stage.clientHeight;
   const empty = width <= 0 || height <= 0;
   const wx0 = -tx / k, wy0 = -ty / k, wx1 = (width - tx) / k, wy1 = (height - ty) / k;
   const intersects = (x, y, w, h, margin = 0) => x <= wx1 + margin && x + w >= wx0 - margin
@@ -679,6 +700,69 @@ function updateViewportScope(force = false) {
   if (focusChanged || idsChanged) scopeListener?.();
 }
 let animTimer = 0;
+const reduceWheelMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+let wheelPaint = null, titleSettleTimer = 0, paintedTitleScale = 1;
+
+function stopWheelPaint() {
+  if (!wheelPaint) return;
+  cancelAnimationFrame(wheelPaint.frame);
+  clearTimeout(wheelPaint.timer);
+  wheelPaint = null;
+  world.classList.remove('wheel-zoom');
+  stageGrid.classList.remove('wheel-grid-muted');
+}
+
+function stopTitleSettle() {
+  if (!titleSettleTimer) return;
+  clearTimeout(titleSettleTimer);
+  titleSettleTimer = 0;
+  world.classList.remove('wheel-title-settle');
+}
+
+export function finishWheelZoom() {
+  stopTitleSettle();
+  if (!wheelPaint) return;
+  stopWheelPaint();
+  paintCamera();
+}
+
+function scheduleWheelSettle(paint) {
+  clearTimeout(paint.timer);
+  // Outlast the world transform transition before correcting label sizes.
+  paint.timer = setTimeout(() => {
+    if (wheelPaint !== paint) return;
+    const ratio = titleScale(app.ui.view.k, uiScale()) / paintedTitleScale;
+    const easeTitles = paint.gridMuted && !reduceWheelMotion.matches && !document.hidden
+      && (ratio > 1.08 || ratio < 1 / 1.08);
+    stopWheelPaint();
+    if (easeTitles) {
+      world.classList.add('wheel-title-settle');
+      titleSettleTimer = setTimeout(stopTitleSettle, 180);
+    }
+    paintCamera();
+  }, 90);
+}
+
+function paintWheel(paint) {
+  if (wheelPaint !== paint) return;
+  paint.frame = 0;
+  // Don't flash the grid for a quick burst of ticks.
+  if (!paint.gridMuted && performance.now() - paint.startedAt >= 65) {
+    paint.gridMuted = true;
+    stageGrid.classList.add('wheel-grid-muted');
+  }
+  const view = app.ui.view;
+  paintWorldTransform(view);
+  if (!paint.gridMuted) paintStageGrid(view);
+  scheduleWheelSettle(paint);
+}
+
+reduceWheelMotion.addEventListener('change', () => {
+  if (reduceWheelMotion.matches) finishWheelZoom();
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) finishWheelZoom();
+});
 export function cancelCameraAnim() {
   clearTimeout(animTimer);
   animTimer = 0;
@@ -686,37 +770,60 @@ export function cancelCameraAnim() {
 }
 
 export function applyView(animate) {
-  const view = app.ui.view;
+  stopTitleSettle();
+  stopWheelPaint();
   if (animate) {
     clearTimeout(animTimer);
     world.classList.add('anim');
     animTimer = setTimeout(function () { animTimer = 0; world.classList.remove('anim'); }, 340);
   }
-  world.style.transform = 'translate(' + view.tx + 'px,' + view.ty + 'px) scale(' + view.k + ')';
+  paintCamera();
+}
+
+function paintCamera() {
+  const view = app.ui.view;
+  // Measure before writing the transform and label styles, which do not size the stage.
+  const width = app.model ? stage.clientWidth : 0, height = app.model ? stage.clientHeight : 0;
+  paintWorldTransform(view);
+  paintStageGrid(view);
+  paintViewLabels(view.k);
+  updateViewportScope(false, width, height);
+}
+
+function titleScale(k, s) { return clamp((0.95 * s) / k, s, 3.4 * s); }
+
+function paintViewLabels(k) {
   // Display > Text size (1 to 1.45) enlarges map labels too; world geometry never changes.
   // At 1 every value below is the same as without the setting.
   const s = uiScale(), more = (s - 1) / 0.45;              // 0 at 100%, 1 at 145%
-  world.style.setProperty('--title-scale', clamp((0.95 * s) / view.k, s, 3.4 * s).toFixed(3));
+  paintedTitleScale = titleScale(k, s);
+  world.style.setProperty('--title-scale', paintedTitleScale.toFixed(3));
   // world px; about 9 px on screen when far out (more with larger text), capped so two lines fit the 54 px box
-  const nameSize = clamp((9.4 * s) / view.k, 12.5 * Math.min(s, 1.3), s === 1 ? 20 : Math.min(23, 20 * s));
+  const nameSize = clamp((9.4 * s) / k, 12.5 * Math.min(s, 1.3), s === 1 ? 20 : Math.min(23, 20 * s));
   world.style.setProperty('--name-fs', nameSize.toFixed(2) + 'px');
   world.style.setProperty('--far-name-lh', s > 1 ? '1.1' : '1.18');
   world.style.setProperty('--map-meta-scale', Math.min(s, 1.18).toFixed(3));
   world.style.setProperty('--pill-cap', (1.15 + 0.15 * more).toFixed(3));
   world.style.setProperty('--host-cap', (1.2 + 0.12 * more).toFixed(3));
-  world.style.setProperty('--inv-k', (1 / view.k).toFixed(4));   // world px per screen px, so marching dashes keep their size on screen
-  world.style.setProperty('--att-scale', Math.max(s, s / view.k).toFixed(3));   // badges never read smaller than at zoom 1
+  world.style.setProperty('--inv-k', (1 / k).toFixed(4));   // world px per screen px, so marching dashes keep their size on screen
+  world.style.setProperty('--att-scale', Math.max(s, s / k).toFixed(3));   // badges never read smaller than at zoom 1
   world.classList.toggle('far', nameSize > 16.5 || (s > 1 && nameSize > 15));   // no room left for the model line
+}
+
+function paintWorldTransform(view) {
+  world.style.transform = 'translate(' + view.tx + 'px,' + view.ty + 'px) scale(' + view.k + ')';
+}
+
+function paintStageGrid(view) {
   let gw = (CW / 2) * view.k, gh = CH * view.k;
   if (gw < 14) { gw = CW * view.k; gh = 2 * CH * view.k; }
   if (gw < 12) {
-    stage.style.backgroundImage = 'none';
+    stageGrid.style.backgroundImage = 'none';
   } else {
-    stage.style.backgroundImage = '';
-    stage.style.backgroundSize = gw.toFixed(2) + 'px ' + gh.toFixed(2) + 'px';
-    stage.style.backgroundPosition = view.tx.toFixed(2) + 'px ' + view.ty.toFixed(2) + 'px';
+    stageGrid.style.backgroundImage = '';
+    stageGrid.style.backgroundSize = gw.toFixed(2) + 'px ' + gh.toFixed(2) + 'px';
+    stageGrid.style.backgroundPosition = view.tx.toFixed(2) + 'px ' + view.ty.toFixed(2) + 'px';
   }
-  updateViewportScope();
 }
 
 export function restoreView() {
@@ -811,17 +918,31 @@ function minZoomScale() {
   return clamp(Math.min(1.0, fitK) * 0.85, 0.12, 0.85);
 }
 
-export function zoomAt(px, py, factor) {
+export function zoomAt(px, py, factor, smooth = false) {
+  smooth = smooth && !reduceWheelMotion.matches;
   const view = app.ui.view;
   // a saved viewport below the floor stays put on zoom out instead of jumping inward
-  const floor = Math.min(view.k, minZoomScale());
+  const floor = factor >= 1 ? view.k : Math.min(view.k, minZoomScale());
   const k = clamp(view.k * factor, floor, 2.6);
-  if (k === view.k) return;
-  cancelCameraAnim();
+  if (k === view.k) {
+    if (!smooth) finishWheelZoom();
+    return;
+  }
+  if (animTimer) cancelCameraAnim();
   view.tx = px - (px - view.tx) * (k / view.k);
   view.ty = py - (py - view.ty) * (k / view.k);
   view.k = k; view.auto = false;
-  applyView(false);
+  if (!smooth) applyView(false);
+  else {
+    if (!wheelPaint) {
+      // The leading direct tick painted the labels and grid. Freeze them until settle.
+      stopTitleSettle();
+      wheelPaint = {frame: 0, timer: 0, startedAt: performance.now(), gridMuted: false};
+      world.classList.add('wheel-zoom');
+    }
+    const paint = wheelPaint;
+    if (!paint.frame) paint.frame = requestAnimationFrame(() => paintWheel(paint));
+  }
   persistViewport(true);
 }
 

@@ -1,0 +1,171 @@
+// Browser-local history of accepted sends in Agents Map. Never part of delivery.
+export const obfuscationKey = 'agents-map.obfuscate.v1';
+const uuid = value => typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
+const sentDateTime = new Intl.DateTimeFormat(undefined, {
+  day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+function unobfuscated() {
+  try { return localStorage.getItem(obfuscationKey) !== 'true'; }
+  catch { return false; }
+}
+
+let database;
+function openDatabase() {
+  if (!database) {
+    database = new Promise((resolve, reject) => {
+      const request = indexedDB.open('agents-map.sent.v1', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('history');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    }).catch(error => { database = null; throw error; });
+  }
+  return database;
+}
+
+async function history(update) {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('history', update ? 'readwrite' : 'readonly');
+    const store = tx.objectStore('history');
+    const read = store.get('entries');
+    let entries;
+    read.onsuccess = () => {
+      entries = read.result || [];
+      if (update) {
+        const next = update(entries);
+        if (next) {
+          store.put(next, 'entries');
+          entries = next;
+        }
+      }
+    };
+    tx.oncomplete = () => resolve(entries);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function linkTarget(target) {
+  const {session_id, workspace_id, tab_id} = target || {};
+  if (!uuid(session_id) || !uuid(workspace_id)) return null;
+  return uuid(tab_id) ? {session_id, workspace_id, tab_id} : {session_id, workspace_id};
+}
+
+export async function recordSent({id, name, target, text, status, context} = {}) {
+  try {
+    if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
+    const recipient = linkTarget(target);
+    if (!recipient) return;
+    const entry = {id: id.toLowerCase(), name, target: recipient, text,
+      status: status === 'queued' ? 'queued' : 'sent',
+      context: typeof context === 'string' ? context.slice(0, 120) : '', at: Date.now()};
+    // A read/modify/write in one transaction serializes concurrent tabs.
+    await history(entries => unobfuscated() && !entries.some(row => row.id === entry.id)
+      ? [entry, ...entries].sort((a, b) => b.at - a.at).slice(0, 100) : null);
+  } catch { /* Storage must not affect delivery or acknowledgment. */ }
+}
+
+function node(tag, text) {
+  const element = document.createElement(tag);
+  if (text !== undefined) element.textContent = text;
+  return element;
+}
+
+export function attachSent(button, isAvailable) {
+  if (!button) return () => {};
+  const dialog = node('dialog');
+  dialog.id = 'sent-log';
+  dialog.setAttribute('aria-labelledby', 'sent-log-title');
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-controls', dialog.id);
+  button.setAttribute('aria-expanded', 'false');
+  const card = node('div');
+  const head = node('header');
+  const title = node('h2', 'Sent');
+  title.id = 'sent-log-title';
+  const close = node('button', '×');
+  close.type = 'button';
+  close.autofocus = true;
+  close.setAttribute('aria-label', 'Close Sent');
+  const body = node('div');
+  body.className = 'sent-log-body';
+  body.tabIndex = 0;
+  body.setAttribute('role', 'region');
+  body.setAttribute('aria-label', 'Sent messages');
+  const clear = node('button', 'Clear history');
+  clear.type = 'button';
+  clear.hidden = true;
+  head.append(title, close);
+  card.append(head, body, clear);
+  dialog.append(card);
+  document.body.append(dialog);
+
+  let generation = 0;
+  function reset() {
+    generation++;
+    body.replaceChildren();
+    clear.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+  }
+  function dismiss() {
+    reset();
+    if (dialog.open) dialog.close();
+  }
+  function refreshAvailability() {
+    const available = unobfuscated() && !!isAvailable();
+    const hidden = !available;
+    if (button.hidden !== hidden) button.hidden = hidden;
+    if (!available && dialog.open) dismiss();
+    return available;
+  }
+  async function load(update) {
+    const turn = ++generation;
+    let entries;
+    try { entries = await history(update); } catch { /* Render a local-only error. */ }
+    if (turn !== generation || !dialog.open || !refreshAvailability()) return;
+    clear.hidden = !entries?.length;
+    if (!entries?.length) {
+      body.replaceChildren(node('p', entries ? 'Nothing sent yet.' : 'Sent history is unavailable.'));
+      return;
+    }
+    const list = node('ol');
+    for (const entry of entries) {
+      const row = node('li');
+      const target = linkTarget(entry.target);
+      const recipient = node(target ? 'a' : 'strong', entry.name);
+      if (target) recipient.href = 'repoprompt-ce://agent/session?' + new URLSearchParams(target);
+      const at = new Date(entry.at);
+      const meta = node('div', [sentDateTime.format(at), entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
+      meta.className = 'sent-log-meta';
+      row.append(recipient, meta, node('p', entry.text));
+      list.append(row);
+    }
+    body.replaceChildren(list);
+  }
+  button.addEventListener('click', () => {
+    if (!refreshAvailability() || dialog.open) return;
+    dialog.showModal();
+    button.setAttribute('aria-expanded', 'true');
+    load();
+  });
+  close.addEventListener('click', dismiss);
+  dialog.addEventListener('click', event => { if (event.target === dialog) dismiss(); });
+  dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
+  // Modal keyboard handling belongs to the dialog, not the page's shortcuts.
+  dialog.addEventListener('keydown', event => event.stopPropagation());
+  clear.addEventListener('click', () => {
+    if (!refreshAvailability() || !window.confirm('Clear Sent history for this browser?')) return;
+    if (!refreshAvailability()) return;
+    close.focus();
+    reset();
+    button.setAttribute('aria-expanded', 'true');
+    load(() => unobfuscated() && isAvailable() ? [] : null);
+  });
+  window.addEventListener('storage', event => {
+    if (event.key === obfuscationKey && event.newValue === 'true' && dialog.open) dismiss();
+    if (event.key === obfuscationKey || event.key === null) refreshAvailability();
+  });
+  window.addEventListener('pageshow', refreshAvailability);
+  refreshAvailability();
+  return refreshAvailability;
+}

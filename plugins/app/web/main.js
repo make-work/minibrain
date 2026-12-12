@@ -3,14 +3,14 @@
 import { app } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
 import { applyView, fit, fitWindow, onViewportScopeChange } from './render.js';
-import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { obfuscationKey } from './sent.js';
+import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
 const search = $('search');
-const obfuscationKey = 'agents-map.obfuscate.v1';
 app.ui.obfuscate = store('local', obfuscationKey) === true;
 
 /* ---------- remembered preferences ---------- */
@@ -63,6 +63,7 @@ $('opt-obfuscate').addEventListener('change', function () {
   app.ui.obfuscate = $('opt-obfuscate').checked;
   closeComposer();
   store('local', obfuscationKey, app.ui.obfuscate);
+  refreshSentAvailability();
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
   closePopover();
@@ -105,14 +106,14 @@ async function liveTick() {
   if (!liveTimer) scheduleLive(liveErrors ? Math.min(MAX_BACKOFF_MS, LIVE_MS * 2 ** liveErrors) : LIVE_MS);
 }
 // Follows the switch, however it changed, and the page's visibility.
-function syncLive() {
-  if (!app.ui.live) liveCtrl?.abort();
+function syncLive(delay = 0) {
+  if (!liveWanted()) liveCtrl?.abort();
   if (!liveWanted()) { clearTimeout(liveTimer); liveTimer = 0; return; }
   liveErrors = 0;
-  if (!liveCtrl) scheduleLive(0);
+  if (!liveCtrl) scheduleLive(delay);
 }
-onLiveChange(syncLive);
-window.setInterval(function () { if (!app.ui.live) expireSnoozes(); }, 60000);
+onLiveChange(() => syncLive());
+window.setInterval(function () { if (!document.hidden && !app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
   // Clears its own filter even when the counts have moved on to the other one.
   search.value = isActiveQuery(search.value.trim().toLowerCase()) ? '' : activeQuery();
@@ -223,7 +224,7 @@ document.addEventListener('keydown', function (e) {
   if (/^[1-9]$/.test(e.key) && !e.altKey && !e.shiftKey) {
     e.preventDefault();
     const layout = app.layouts[+e.key - 1];
-    if (layout && layout.id !== app.settings.current) changeLayout('select', {layout_id: layout.id});
+    if (layout) selectNumberedView(layout);
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -247,7 +248,7 @@ window.addEventListener('resize', function () {
 });
 
 async function syncOnFocus() {
-  if (!app.model) return;
+  if (document.hidden || !app.model) return;
   flushViewport();
   await idle();
   return syncArrangement();
@@ -255,18 +256,23 @@ async function syncOnFocus() {
 window.addEventListener('focus', syncOnFocus);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushViewport();
-  else syncOnFocus();
+  else {
+    syncOnFocus();
+    if (!app.ui.live) expireSnoozes();
+  }
   syncLive();   // paused while hidden; on return, poll at once
 });
 
 /* ---------- go ---------- */
 initLegend();
 boot().then(function () {
-  syncLive();
+  syncLive(LIVE_MS);   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
-  const wanted = new URLSearchParams(location.search).get('agent');
+  const url = new URL(location.href);
+  const wanted = url.searchParams.get('agent');
   if (wanted && app.model?.byId.has(wanted)) {
-    window.history.replaceState(null, '', location.pathname);
+    url.searchParams.delete('agent');
+    window.history.replaceState(null, '', url);
     setPin({ kind: 'agent', id: wanted });
     syncTableSelection();
   }

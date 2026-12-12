@@ -29,6 +29,7 @@ The home folder itself, the folders above it and a disk's top folder cannot be w
 
 - Update: stop the app, replace the app folder with a fresh whole copy, rerun the start command from `INSTALL.md` and update its source commit. `--login-item on` replaces saved options; pass all of them.
 - Stop: `python3 -B agents_map.py --login-item off` (also ends login starts), or end the process.
+- Removing the app folder leaves [Sent history](README.md) in the browser. To erase it before stopping the app, open the non-demo map with obfuscation off and choose **Sent → Clear history** in each browser profile you used.
 - Remove: stop it, then delete the app folder and `INSTALL.md`; keep saved layouts unless the user asks. App folder already gone (login install)? Run the cleanup commands in `INSTALL.md`.
 
 ## Roadmap only (any OS)
