@@ -260,7 +260,8 @@ function openComposer(agent, item, container, trigger) {
   cancel.type = 'button';
   cancel.addEventListener('click', () => closeComposer());
   const open = el('a', '', 'Open ' + agent.name);
-  open.href = 'repoprompt-ce://agent/session?' + new URLSearchParams({workspace_id: agent.ws, session_id: agent.id});
+  const openHref = agentLink(agent);
+  if (openHref) open.href = openHref;
   const notice = el('span', 'send-notice');
   notice.setAttribute('role', 'status');
   controls.append(send, check, cancel, open, notice);
@@ -280,7 +281,7 @@ function openComposer(agent, item, container, trigger) {
     check.hidden = !state.uncertain;
     check.disabled = busy;
     cancel.disabled = busy;
-    open.hidden = !state.failed && !state.uncertain;
+    open.hidden = !openHref || (!state.failed && !state.uncertain);
     notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
     if (composer === current && panel === tip && tipTarget) placeTip(tipTarget);
   }

@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.10](https://github.com/make-work/minibrain/compare/v0.10.9...v0.10.10) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.9](https://github.com/make-work/minibrain/compare/v0.10.8...v0.10.9) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.8](https://github.com/make-work/minibrain/compare/v0.10.7...v0.10.8) | `AGENTS.md`: Memory rules and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the registration guidance. RepoPrompt CE users move the session-link recipe to [host guidance](hosts/repoprompt.md). |
 | [0.10.7](https://github.com/crstdr/minibrain/compare/v0.10.6...v0.10.7) | `AGENTS.md`: Checkpoint. Follow [setup guidance](SETUP.md#3-save-and-verify) to verify task and FYI coverage; if using Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). RepoPrompt CE overseers can add SNOOZE from [host guidance](hosts/repoprompt.md). |
@@ -45,6 +46,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.10
+
+- Chat links in the Agents Map composer and **Sent** now work with upstream RepoPrompt. Without a tab ID, they open the workspace instead of the chat.
+- HTTP preview links on `localhost` and `127.0.0.1` are now clickable.
+- **Auto-pack** packs the layout when you turn it on. After that, it preserves manual spacing unless the fitted layout grows wider or taller.
 
 ## 0.10.9
 

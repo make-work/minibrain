@@ -51,6 +51,17 @@ function linkTarget(target) {
   return uuid(tab_id) ? {session_id, workspace_id, tab_id} : {session_id, workspace_id};
 }
 
+function recipientHref(target) {
+  const normalized = linkTarget(target);
+  if (!normalized) return null;
+  const params = new URLSearchParams({workspace_id: normalized.workspace_id});
+  if (normalized.tab_id) {
+    params.set('tab_id', normalized.tab_id);
+    params.set('session_id', normalized.session_id);
+  }
+  return 'repoprompt-ce://workspace/open?' + params;
+}
+
 export async function recordSent({id, name, target, text, status, context} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
@@ -131,9 +142,9 @@ export function attachSent(button, isAvailable) {
     const list = node('ol');
     for (const entry of entries) {
       const row = node('li');
-      const target = linkTarget(entry.target);
-      const recipient = node(target ? 'a' : 'strong', entry.name);
-      if (target) recipient.href = 'repoprompt-ce://agent/session?' + new URLSearchParams(target);
+      const href = recipientHref(entry.target);
+      const recipient = node(href ? 'a' : 'strong', entry.name);
+      if (href) recipient.href = href;
       const at = new Date(entry.at);
       const meta = node('div', [sentDateTime.format(at), entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';

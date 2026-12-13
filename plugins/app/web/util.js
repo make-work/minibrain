@@ -43,13 +43,27 @@ function trimUrlEnd(url) {
   return url.slice(0, end);
 }
 
-// Append untrusted prose as text and validated external links, never markup.
+function validLoopbackUrl(label, raw) {
+  if (raw.length > 2048 || /[\x00-\x1f\x7f-\x9f\\]/.test(raw) ||
+      /^http:\/\/(?:localhost|127\.0\.0\.1):[.,;:!?)\]}]*$/.test(raw) ||
+      !/^http:\/\/(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:[/?#]|$)/.test(label)) return '';
+  try {
+    return new URL(label).href;
+  } catch {
+    return '';
+  }
+}
+
+// Append untrusted prose as text and validated links, never markup.
 export function appendLinkedText(parent, text, linkClass = 'inline-link') {
   text = String(text ?? '');
   let offset = 0;
-  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+/g)) {
-    const label = trimUrlEnd(match[0]);
-    const href = validHttpsUrl(label);
+  // Probe HTTP only at the start of a token, leaving rejected text intact.
+  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+|(?=http:\/\/)(?<=(?:^|[\s<>"'`])[([{]*)(?=(http:\/\/[^\s<>"'`]+))/g)) {
+    if (match.index < offset) continue;
+    const raw = match[1] ?? match[0];
+    const label = trimUrlEnd(raw);
+    const href = match[1] ? validLoopbackUrl(label, raw) : validHttpsUrl(label);
     if (!href) continue;
     parent.append(document.createTextNode(text.slice(offset, match.index)));
     const link = el('a', linkClass, label);

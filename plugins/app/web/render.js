@@ -600,7 +600,7 @@ function zoomBounds() {
   if (!z) return null;
   const f = z.subgroupId ? subframes.find(f => f.g.id === z.groupId && f.sg.id === z.subgroupId)
     : frames.find(f => f.g.id === z.groupId);
-  return f ? {x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h} : null;
+  return f ? frameBounds(f) : null;
 }
 
 /* ---------- view: pan, zoom, fit ---------- */
@@ -846,6 +846,17 @@ export function visibleArea() {
   return { left: left, w: Math.max(200, stage.clientWidth - left - right), h: Math.max(200, stage.clientHeight) };
 }
 
+function frameBounds(f) {
+  return {x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h};
+}
+
+// Capture committed geometry after sync, not the transient positions during a drag.
+export function packingFootprint() {
+  const groups = new Map(frames.map(f => [f.g.id, frameBounds(f)]));
+  const subgroups = new Map(subframes.map(f => [f.sg.id, frameBounds(f)]));
+  return {layout: currentLayout().id, map: mapBounds(), groups, subgroups};
+}
+
 function mapBounds() {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   function add(x, y, w, h) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x + w); y1 = Math.max(y1, y + h); }
@@ -853,7 +864,10 @@ function mapBounds() {
     const title = groupOf(w.id) ? 0 : 28;
     add(w.px, w.py - title, w.w, w.h + title);
   });
-  frames.forEach(function (f) { add(f.x, f.y - CH, f.w, f.h + CH); });
+  frames.forEach(function (f) {
+    const {x0, y0, x1, y1} = frameBounds(f);
+    add(x0, y0, x1 - x0, y1 - y0);
+  });
   return isFinite(x0) ? { x0: x0, y0: y0, x1: x1, y1: y1 } : { x0: 0, y0: 0, x1: 0, y1: 0 };
 }
 

@@ -246,14 +246,15 @@ function tidyGroupSubgroups(parent) {
   return applyPositions(tidy(subgroupBoxes(parent), true));
 }
 
-function arrangeSubgroups(parent, arrange) {
+function arrangeSubgroups(parent, arrange, inner = () => true, outer = true) {
   let changed = false;
   const boxes = subgroupBoxes(parent);
   for (const sg of parent.subgroups) {
+    if (!inner(sg.id)) continue;
     const members = new Map(sg.members.flatMap(id => boxes.has(id) ? [[id, {...boxes.get(id), g: null}]] : []));
     if (members.size > 1 && applyPositions(arrange(members))) changed = true;
   }
-  return applyPositions(arrange(subgroupBoxes(parent))) || changed;
+  return (outer && applyPositions(arrange(subgroupBoxes(parent)))) || changed;
 }
 
 export function tidyMembers(only = null) {
@@ -276,16 +277,18 @@ export function tidyMembers(only = null) {
 
 export function tidyAll() { return moveBlocks(tidy(scene())); }
 
-// Packs each group's members (only group `only`'s when given).
-export function packMembers(only = null) {
+// Explicit packing tightens all interiors in scope. Automatic packing can limit
+// each pass to frames whose dimensions grew, keeping other interiors intact.
+export function packMembers(only = null, {group = () => true, subgroup = () => true} = {}) {
   const boxes = scene();
   let changed = false;
   for (const g of app.arr.groups) {
     if (only && g.id !== only) continue;
     if (g.subgroups?.length) {
-      if (arrangeSubgroups(g, members => pack(members, {anchor: 'top-left'}))) changed = true;
+      if (arrangeSubgroups(g, members => pack(members, {anchor: 'top-left'}), subgroup, group(g.id))) changed = true;
       continue;
     }
+    if (!group(g.id)) continue;
     const members = new Map(), fixed = [];
     for (const id of g.members) {
       const b = boxes.get(id);

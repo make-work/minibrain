@@ -7,7 +7,7 @@ import { buildModel, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, packingFootprint, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -68,7 +68,7 @@ export async function changeAcks(items, undo = false, {silent = false} = {}) {
 
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
-export function rebuild(focused) {
+export function rebuild(focused, {graphChanged = false, adopted = false} = {}) {
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   const note = document.getElementById('empty');   // left by a start that could not load
   if (note) note.remove();
@@ -92,22 +92,6 @@ export function rebuild(focused) {
   if (saveChanged) writes.push(discover(seeds));
   if (membersTidied) writes.push(commit('Tidy', false));
   if (Object.keys(patch.windows).length || (patch.groups && Object.keys(patch.groups).length)) writes.push(commitLayout(patch));
-  if (app.ui.autopack && canEdit() && !app.unsaved) {
-    const packPatch = { groups: {}, windows: {} };
-    const pm = packMembers();
-    if (pm && conflicts(scene()).external.size) {
-      const tp = tidyAll();
-      Object.assign(packPatch.groups, tp.groups);
-      Object.assign(packPatch.windows, tp.windows);
-    }
-    const pp = packAll();
-    Object.assign(packPatch.groups, pp.groups);
-    Object.assign(packPatch.windows, pp.windows);
-    const hasLayoutMoves = !!(Object.keys(packPatch.groups).length || Object.keys(packPatch.windows).length);
-    if (pm || hasLayoutMoves) {
-      writes.push(commit('Auto-pack', false, { layoutPatch: hasLayoutMoves ? packPatch : null }));
-    }
-  }
   const pin = app.ui.pin;
   if (pin && !targetAgents(pin).length && !(pin.kind === 'window' && app.model.winById.get(pin.id))) {
     app.ui.pin = null;   // not setPin: the new model is not drawn yet
@@ -119,6 +103,9 @@ export function rebuild(focused) {
   world.classList.add('rebuilding');
   try {
     renderAll(focused);
+    if (adopted) lastFootprint = undefined;
+    const packed = packGrowth(graphChanged);
+    if (packed) writes.push(packed);
     applyFilter();
     refitChangedMap();
     reconcilePointer();
@@ -142,7 +129,40 @@ export function expireSnoozes() {
 }
 
 // The arrangement changed in place (a move, a group, a link setting): redraw cheaply.
-let tidying = false, packing = false;
+let tidying = false, lastFootprint, pendingGraphGrowth = false;
+
+function grew(before, after) {
+  if (!after) return false;
+  return !before || after.x1 - after.x0 > before.x1 - before.x0 || after.y1 - after.y0 > before.y1 - before.y0;
+}
+
+function packGrowth(graphChanged = false) {
+  const before = lastFootprint, next = packingFootprint();
+  // Loading a layout (including at boot) or applying history sets a fresh baseline.
+  if (!app.ui.autopack || !canEdit() || before?.layout !== next.layout) {
+    lastFootprint = next;
+    pendingGraphGrowth = false;
+    return null;
+  }
+  if (app.unsaved) {
+    pendingGraphGrowth ||= graphChanged;
+    return null;
+  }
+  lastFootprint = next;
+  // A graph rebuild can grow the whole map even while the user is focused inside it.
+  const mapGrew = grew(before.map, next.map);
+  const packMap = (graphChanged || pendingGraphGrowth) && mapGrew;
+  pendingGraphGrowth = false;
+  const {groupId, subgroupId} = (packMap ? null : app.ui.zoom) || {};
+  const group = id => grew(before.groups.get(id), next.groups.get(id));
+  const subgroup = id => grew(before.subgroups.get(id), next.subgroups.get(id));
+  const growing = subgroupId ? subgroup(subgroupId) : groupId ? group(groupId) : mapGrew;
+  if (!growing) return null;
+  return packPlacement(true, {
+    group: id => !subgroupId && group(id),
+    subgroup: id => (!subgroupId || id === subgroupId) && subgroup(id),
+  }, groupId || null);
+}
 export function refitChangedMap() {
   if (app.ui.autofit && !dragging && !transition) fitChangedBounds();
 }
@@ -154,19 +174,18 @@ export function redraw() {
   if (app.tooClose && canEdit() && !app.unsaved && !tidying) {
     handled = doTidy();
   }
-  if (app.ui.autopack && canEdit() && !app.unsaved && !dragging && !packing) {
-    if (doPack(true)) handled = true;
-  }
+  const packed = packGrowth();
+  if (packed) showResult(packed);
   if (hasFilterQuery()) applyFilter();
   refitChangedMap();
-  if (!handled) renderPanels();
+  if (!handled || packed) renderPanels();
 }
 
 async function showResult(done) {
   const result = await done;
   if (result === 'conflict') {
     resetViewportTimer();
-    rebuild();
+    rebuild(undefined, {adopted: true});
     restoreView();
     flash('Layout changed in another tab; reloaded');
   }
@@ -174,7 +193,11 @@ async function showResult(done) {
   return result;
 }
 
-export function retry() { return showResult(retryUnsaved()); }
+export async function retry() {
+  const result = await showResult(retryUnsaved());
+  if (result === 'ok') redraw();
+  return result;
+}
 
 export function changed(label, full, seeds) {
   const done = showResult(commit(label, false, {seeds}));
@@ -347,7 +370,7 @@ export async function syncArrangement() {
     const changed = await loadArrangement(() => !transition && !dragging && !historyPending && !viewTimer && made === dragTurn);
     if (changed && app.graph) {
       if (outgoing !== currentLayout().id) { layoutTurn++; closePopover(); app.ui.zoom = null; }
-      rebuild();
+      rebuild(undefined, {adopted: true});
       restoreView();
     }
     const recovered = recovering;
@@ -545,7 +568,7 @@ export async function refresh({ live = false, signal = null } = {}) {
       app.graph = graph;
       if (first || key !== graphKey) {
         graphKey = key;
-        rebuild();
+        rebuild(undefined, {graphChanged: !first});
         if (first) restoreView();
         drawn = true;
       } else showVolatile(graph);
@@ -624,47 +647,51 @@ export function doTidy(only = null) {
 }
 
 export function doFit() {
-  if (app.tooClose && canEdit() && !app.unsaved) doTidy(app.ui.zoom?.groupId || null);
+  if (app.tooClose && canEdit() && !app.unsaved && doTidy(app.ui.zoom?.groupId || null)) {
+    const packed = packGrowth();
+    if (packed) {
+      if (hasFilterQuery()) applyFilter();
+      showResult(packed);
+    }
+  }
   fit(true);
 }
 
 export function doPack(auto = false) {
-  if (!canEdit() || packing || (auto && app.unsaved)) return false;
-  packing = true;
-  try {
-    const patch = { groups: {}, windows: {} };
-    const merge = p => {
-      Object.assign(patch.groups, p.groups);
-      Object.assign(patch.windows, p.windows);
-    };
-    let membersMoved = false;
-    // Zoomed in: pack only the group shown, never the hidden neighbours around it.
-    const zoomed = app.ui.zoom?.groupId;
-    if (app.tooClose) {
-      if (tidyMembers(zoomed)) membersMoved = true;
-      if (!zoomed || (membersMoved && conflicts(scene()).external.size)) merge(tidyAll());
-    }
-    if (packMembers(zoomed)) {
-      membersMoved = true;
-      if (conflicts(scene()).external.size) merge(tidyAll());
-    }
-    if (!zoomed) merge(packAll());
-    const hasLayoutMoves = !!(Object.keys(patch.groups).length || Object.keys(patch.windows).length);
-    if (!membersMoved && !hasLayoutMoves) {
-      if (!auto) fit(true);
-      return false;
-    }
-    const saved = commit(auto ? 'Auto-pack' : 'Pack', false, { layoutPatch: hasLayoutMoves ? patch : null });
-    sync();
-    if (hasFilterQuery()) applyFilter();
-    if (!auto) fit(true);
-    else refitChangedMap();
-    renderPanels();
-    showResult(saved);
-    return true;
-  } finally {
-    packing = false;
+  if (!canEdit() || (auto && app.unsaved)) return false;
+  const saved = packPlacement(auto);
+  if (saved && hasFilterQuery()) applyFilter();
+  if (!auto) fit(true);
+  else if (saved) refitChangedMap();
+  if (!saved) return false;
+  renderPanels();
+  showResult(saved);
+  return true;
+}
+
+function packPlacement(auto, selection, zoomed = app.ui.zoom?.groupId) {
+  const patch = { groups: {}, windows: {} };
+  const merge = p => {
+    Object.assign(patch.groups, p.groups);
+    Object.assign(patch.windows, p.windows);
+  };
+  let membersMoved = false;
+  // Zoomed in: pack only within the group shown; tidy neighbours only for collisions.
+  if (app.tooClose) {
+    if (tidyMembers(zoomed)) membersMoved = true;
+    if (!zoomed || (membersMoved && conflicts(scene()).external.size)) merge(tidyAll());
   }
+  if (packMembers(zoomed, selection)) {
+    membersMoved = true;
+    if (conflicts(scene()).external.size) merge(tidyAll());
+  }
+  if (!zoomed) merge(packAll());
+  const hasLayoutMoves = !!(Object.keys(patch.groups).length || Object.keys(patch.windows).length);
+  if (!membersMoved && !hasLayoutMoves) return null;
+  const saved = commit(auto ? 'Auto-pack' : 'Pack', false, { layoutPatch: hasLayoutMoves ? patch : null });
+  sync();
+  lastFootprint = packingFootprint();
+  return saved;
 }
 
 export function setPin(pin) {
@@ -729,9 +756,7 @@ export function setRecent(on) { setView('recent', on); }
 export function setAutopack(on) {
   if (!canEdit()) { renderView(); return; }
   if (!on) { setView('autopack', false); return; }
-  packing = true;
-  try { setView('autopack', true); }
-  finally { packing = false; }
+  setView('autopack', true);
   doPack(true);
 }
 export function setAutofit(on) {
