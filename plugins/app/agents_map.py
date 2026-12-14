@@ -1194,7 +1194,22 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
     return doc
 
 
-def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None):
+def _journeys_enabled(state_dir):
+    """Whether the optional Journeys module is configured in state_dir and importable."""
+    if not state_dir:
+        return False
+    base = os.path.realpath(os.path.expanduser(state_dir))
+    if not os.path.isfile(os.path.join(base, "journeys.json")):
+        return False
+    try:
+        import journeys
+    except ImportError:
+        return False
+    return callable(getattr(journeys, "mount", None))
+
+
+def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
+                   include_journey=False):
     """The source's graph document plus registered and discovered collections and warnings."""
     data, brains = _snapshot(collect, recent, known)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
@@ -1222,7 +1237,8 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
     if entries_out is not None:
         entries_out.extend(entries)
     if entries:
-        blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])))
+        blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])),
+                                                    include_journey=include_journey)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
@@ -1482,6 +1498,16 @@ class MapServer(ThreadingHTTPServer):
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
         if "index.html" not in self.static:
             raise SystemExit("page files not found in " + web_dir)
+        self.journeys = None
+        if os.path.isfile(os.path.join(store.dir, "journeys.json")):
+            try:
+                import journeys
+            except ImportError:
+                pass  # optional module
+            else:
+                mount = getattr(journeys, "mount", None)
+                if callable(mount):
+                    self.journeys = mount(self)
         super().__init__(("127.0.0.1", port), Handler)  # loopback only
 
 
@@ -1508,7 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def reply(self, code, body=b"", content_type="application/json; charset=utf-8", headers=()):
         self.send_response(code)
-        for name, value in (*RESPONSE_HEADERS, *headers):
+        for name, value in {**dict(RESPONSE_HEADERS), **dict(headers)}.items():
             self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -1575,6 +1601,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(status, {"error": "refused"})
         store = self.server.store
         try:
+            if self.server.journeys and self.server.journeys.handles(path):
+                return self.server.journeys.route(self, method, url)
             send_ops = {"/api/send/resolve": "resolve", "/api/send": "submit", "/api/send/receipt": "receipt"}
             if method == "POST" and path in send_ops:
                 return self.send_message(send_ops[path])
@@ -1582,6 +1610,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.folders_change(path[len("/api/folders/"):])
             data = None if method == "GET" else self.body()  # always read: the connection is reused
             if method == "GET" and path == "/":
+                if self.server.journeys:
+                    return self.server.journeys.shell(self)
                 return self.static_file("index.html", inject_send_token=True)
             if method == "GET" and (path in ("/roadmap", "/roadmap/") or path.startswith("/roadmap/")):
                 return self.static_file("roadmap.html")
@@ -1686,6 +1716,9 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body(strict=True)
         if data.keys() & {"version", "op"}:
             raise Invalid("send fields")
+        return self.reply_json(200, self.deliver_message(op, data))
+
+    def deliver_message(self, op, data):
         payload = {**data, "version": 1, "op": op}
         try:
             repoprompt.encode_direct_send(payload)
@@ -1696,9 +1729,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             print("RepoPrompt direct send failed", file=sys.stderr)
             response = repoprompt.direct_send_error(payload)
-        return self.reply_json(200, repoprompt.sanitize_direct_send(payload, response))
+        return repoprompt.sanitize_direct_send(payload, response)
 
-    def static_file(self, name, *, inject_send_token=False):
+    def static_file(self, name, *, inject_send_token=False, transform=None, headers=()):
         path = self.server.static.get(name)
         if not path:
             return self.reply_json(404, {"error": "not found"})
@@ -1707,14 +1740,21 @@ class Handler(BaseHTTPRequestHandler):
         if inject_send_token:
             meta = '<meta name="agents-map-token" content="%s">' % self.server.send_token
             body = body.replace(b"</head>", meta.encode("ascii") + b"</head>", 1)
-        self.reply(200, body, CONTENT_TYPES[os.path.splitext(name)[1]])
+        if transform:
+            body = transform(body)
+        self.reply(200, body, CONTENT_TYPES[os.path.splitext(name)[1]], headers)
+
+    def page_policy(self, *, frame_directive):
+        policy = dict(RESPONSE_HEADERS)["Content-Security-Policy"]
+        return (("Content-Security-Policy", policy.replace("frame-ancestors 'none'", frame_directive)),)
 
     def graph(self, recent):
         # Errors can disclose file paths; log them only to the terminal.
         try:
             data = graph_document(self.server.collect, recent,
                                   known=self.server.store.known_windows(),
-                                  collections_file=self.server.collections_file)
+                                  collections_file=self.server.collections_file,
+                                  include_journey=bool(self.server.journeys))
         except ValueError as error:
             print("collection failed: %r" % error, file=sys.stderr)
             return self.reply_json(503, {"error": "app data is being written; try again"})
@@ -1727,6 +1767,8 @@ class Handler(BaseHTTPRequestHandler):
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
         data["can_send"] = bool(self.server.can_send() and not data.get("demo"))
+        if self.server.journeys:
+            data["journeys"] = True
         # The tag covers everything but the snapshot time, so Live polls of an unchanged
         # map get an empty 304 (with the new time in X-Generated).
         generated = data.pop("generated", None)
@@ -2322,7 +2364,8 @@ def main(argv=None):
             collect = Sources(args.app_support, os.path.join(os.path.realpath(os.path.expanduser(args.state_dir)), folders.FILE_NAME),
                               args.collections)
         if args.json:
-            json.dump(graph_document(collect, False, collections_file=args.collections),
+            json.dump(graph_document(collect, False, collections_file=args.collections,
+                                     include_journey=_journeys_enabled(args.state_dir)),
                       sys.stdout, ensure_ascii=False, indent=1)
             print()
             return

@@ -17,6 +17,7 @@ if they are linked, pinned or (optionally) active in the last 24 hours. Archived
 are counted, not drawn.
 """
 import json
+import math
 import os
 import re
 import sqlite3
@@ -350,7 +351,7 @@ def upper(value):
 
 
 def unix_time(apple_seconds):
-    if isinstance(apple_seconds, (int, float)) and apple_seconds > 0:
+    if not isinstance(apple_seconds, bool) and isinstance(apple_seconds, (int, float)) and math.isfinite(apple_seconds) and apple_seconds > 0:
         return int(apple_seconds + APPLE_EPOCH)
     return None
 
@@ -678,8 +679,38 @@ def sent_times(session):
     return sent
 
 
+def reply_times(session):
+    """Sorted unix seconds of completed assistant replies (up to 100 newest): numbers only, no text or names."""
+    turns = (session.get("transcript") or {}).get("turns") if isinstance(session.get("transcript"), dict) else None
+    replies = []
+    for turn in turns if isinstance(turns, list) else []:
+        if not isinstance(turn, dict):
+            continue
+        spans = turn.get("responseSpans")
+        latest = None
+        for span in spans if isinstance(spans, list) else []:
+            if not isinstance(span, dict):
+                continue
+            acts = span.get("activities")
+            for act in acts if isinstance(acts, list) else []:
+                if not isinstance(act, dict) or act.get("role") != "assistant":
+                    continue
+                if act.get("isStreaming") is True or act.get("isSubstantiveAssistant") is False:
+                    continue
+                if act.get("quietCheckInWakeID"):
+                    continue
+                at = unix_time(act.get("timestamp"))
+                if at and (latest is None or at > latest):
+                    latest = at
+        if latest is not None:
+            replies.append(int(latest))
+    if not replies:
+        return ()
+    return tuple(sorted(set(replies))[-100:])
+
+
 def session_facts(path):
-    """Usage, run state, message times, display metadata and save time from one session file."""
+    """Usage, run state, message times, reply times, display metadata and save time from one session file."""
     info = os.stat(path)
     key = (info.st_ino, info.st_mtime_ns)
     with _cache_lock:
@@ -691,7 +722,7 @@ def session_facts(path):
         state = session.get("lastRunState")
         metadata = tuple((value.strip() or None) if isinstance(value, str) else None
                          for value in (session.get(key) for key in ("name", "agentKind", "agentModel", "agentReasoningEffort")))
-        facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session)) + metadata
+        facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session), reply_times(session)) + metadata
         hit = (key, info.st_size, facts)
         with _cache_lock:
             _session_cache[path] = hit
@@ -877,10 +908,11 @@ def collect(base, recent=False, known=(), brain_roots=None):
         name = entry.get("name")
         used = window = saved = None
         sent = {}
+        replies = ()
         state = entry.get("lastRunStateRaw")
         filename = os.path.basename(str(entry.get("filename") or ("AgentSession-%s.json" % sid)))
         try:
-            (used, window, file_state, sent, file_name, file_kind, file_model, file_effort, saved) = session_facts(
+            (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort, saved) = session_facts(
                 os.path.join(ws_dir, "AgentSessions", filename))
             state = file_state or state
             name = file_name or name
@@ -919,6 +951,8 @@ def collect(base, recent=False, known=(), brain_roots=None):
             "linked": is_linked,
             "pinned": sid in pinned,
         }
+        if replies:
+            agents[sid]["replies"] = list(replies)
         if seen[wid].get("closed"):
             agents[sid].update(closed=True, stale=True)
         received[sid] = sent

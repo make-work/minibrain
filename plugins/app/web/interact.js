@@ -96,7 +96,7 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-open, .rm-chip, .open-chip, .ack-pill')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
@@ -213,7 +213,7 @@ stage.addEventListener('wheel', function (e) {
 // Resolve the latest viewport scope before the top bar opens a scoped popover.
 $('bar-live').addEventListener('click', finishWheelZoom, true);
 document.addEventListener('click', function (e) {
-  if (!swallowClick && !e.target.closest('#tip, #view')) dismissTipOutside(e.target.closest('.agent'));
+  if (!swallowClick && !e.target.closest('#tip, #view, .view-switch')) dismissTipOutside(e.target.closest('.agent'));
 }, true);
 
 stage.addEventListener('keydown', function (e) {
@@ -247,7 +247,13 @@ stage.addEventListener('click', function (e) {
     toggleTip(chip.dataset.id, 'fyi');
     return;
   }
-  if (e.target.closest('.agent-open')) return;
+  const agentChat = e.target.closest('.agent-chat');
+  if (agentChat && chip) {
+    e.preventDefault(); e.stopPropagation();
+    toggleTip(chip.dataset.id, 'chat');
+    return;
+  }
+  if (e.target.closest('.agent-open, .agent-actions')) return;
   if (chip && !e.shiftKey) {
     if (e.metaKey || e.ctrlKey) chip.querySelector('.agent-open')?.click();
     else if (isDrawerOpen() && syncDrawerWithAgent(app.model.byId.get(chip.dataset.id))) {
@@ -682,6 +688,7 @@ stage.addEventListener('contextmenu', function (e) {
 });
 
 document.addEventListener('pointerdown', function (e) {
+  if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
   if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();

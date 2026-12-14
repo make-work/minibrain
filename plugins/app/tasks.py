@@ -629,6 +629,10 @@ def _load_all(collection_dir, warn_external=True):
             problems.append("%s: archived ID reused by an active record" % label)
         items[label] = _build_item(label, title, headers, fields, body, cname, archived=False)
         items[label]["content_hash"] = content_hash
+        journey = fields.get("journey", "")
+        if ("duplicate header field journey" not in parse_errors and journey.count("/") == 1
+                and all(SLUG.fullmatch(part) for part in journey.split("/"))):
+            items[label]["_journey_ref"] = journey
         seen_keys_by_id[label] = seen_keys
 
     # Resolve archived internal needs/serves so multi-hop archived chains work cleanly.
@@ -956,7 +960,8 @@ def _is_ack_entry(entry):
     )
 
 
-def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, external_items=None, has_incoming=False):
+def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES,
+                      external_items=None, has_incoming=False, include_journey=False):
     """Build one unified Agents Map collection block from already-loaded items."""
     is_ack = _is_ack_entry(entry)
     scope = entry.get("scope")
@@ -1038,6 +1043,8 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             "kind": _redact_host_paths(it["kind"]),
             "agent": agent_id,
         })
+        if include_journey and "_journey_ref" in it:
+            out[-1]["journey"] = it["_journey_ref"]
         if is_ack:
             out[-1].update({
                 "content_hash": it["content_hash"],
@@ -1074,6 +1081,8 @@ def collection_summary(
     lane_link="",
     now=None,
     allowed_schemes=ALLOWED_LINK_SCHEMES,
+    *,
+    include_journey=False,
 ):
     """Build one unified Agents Map collection block (open items + graph flag) without writing files.
 
@@ -1084,7 +1093,8 @@ def collection_summary(
     if not items and incomplete:
         return None, ["Collection '%s' is unreadable." % _redact_host_paths(label)]
     entry = {"id": source_id, "collection": str(collection_dir), "title": label, "lane": lane, "lane_link": lane_link}
-    return _summarize_loaded(entry, items, archived, incomplete, agents, now=now, allowed_schemes=allowed_schemes)
+    return _summarize_loaded(entry, items, archived, incomplete, agents, now=now,
+                             allowed_schemes=allowed_schemes, include_journey=include_journey)
 
 
 # ---------------------------------------------------------------- validation, document & registry
@@ -1420,13 +1430,14 @@ def _collection_sigs(collection_dir):
     return (str(collection_dir), dir_sig, names is None, archive_sig, files)
 
 
-def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES):
+def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
     entries, open agents, the local day, record files), the last result is reused; callers
     get fresh top-level block dicts and must not change anything nested inside them.
     """
+    include_journey = bool(include_journey)
     today, now_tz, now_epoch = _now_parts(now)
     key = (
         today,
@@ -1434,6 +1445,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
         tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link", "scope")) for e in entries),
         tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
         tuple(allowed_schemes),
+        include_journey,
         tuple(_collection_sigs(e.get("collection")) for e in entries),
     )
     with _CACHE_LOCK:
@@ -1442,7 +1454,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     if hit is not None and not (hit[3] is None or now_epoch is None or now_epoch < hit[3]):
         hit = None
     if hit is None:
-        hit = _load_collections(entries, agents, now, allowed_schemes)
+        hit = _load_collections(entries, agents, now, allowed_schemes, include_journey=include_journey)
         if hit[2]:
             with _CACHE_LOCK:
                 while key not in _SNAPSHOT_CACHE and len(_SNAPSHOT_CACHE) >= _SNAPSHOT_MAX:
@@ -1452,7 +1464,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     return [dict(b) for b in blocks], list(warnings)
 
 
-def _load_collections(entries, agents, now, allowed_schemes):
+def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=False):
     """(blocks, warnings, cacheable, next_flip).
 
     Not cacheable when any collection was partly unreadable. next_flip is the earliest timed
@@ -1470,6 +1482,7 @@ def _load_collections(entries, agents, now, allowed_schemes):
             rec["entry"], rec["items"], rec["archived"], rec["incomplete"], agents,
             now=now, allowed_schemes=allowed_schemes, external_items=external_items,
             has_incoming=bool(incoming.get(rec["entry"]["id"])),
+            include_journey=include_journey,
         )
         blocks.append(block)
         warnings.extend(notes)

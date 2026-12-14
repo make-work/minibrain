@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Journeys</title>
+  <link rel="stylesheet" href="/static/map.css">
+  <link rel="stylesheet" href="/journeys/journeys.css">
+  <script type="module" src="/journeys/journeys.js"></script>
+</head>
+<body class="journeys-page">
+  <header class="j-app-bar">
+    <nav class="view-switch" aria-label="Workspace view">
+      <a id="show-agents" href="/">Agents</a><a id="show-journeys" href="/journeys" aria-current="page">Journeys</a>
+    </nav>
+    <button type="button" id="btn-sent" hidden>Sent</button>
+  </header>
+  <main id="board">
+    <header class="j-top"><h1 id="title">Journeys</h1><div id="j-legend" aria-label="QA status legend"></div></header>
+    <div class="j-toolbar">
+      <div id="views" class="j-toggle" role="group" aria-label="Map view"><button type="button" aria-pressed="true">Pages &amp; states</button><button type="button" aria-pressed="false">Original</button></div>
+      <div id="devices" class="j-toggle" role="group" aria-label="Screenshot device"><button type="button" data-width="390" aria-pressed="true">Phone</button><button type="button" data-width="768" aria-pressed="false">Tablet</button><button type="button" data-width="1366" aria-pressed="false">Desktop</button></div>
+      <div id="row-alignment" class="j-toggle" role="group" aria-label="Row alignment"><button type="button" data-align="left" aria-pressed="true">Left</button><button type="button" data-align="center" aria-pressed="false">Center</button></div>
+      <nav id="filters" aria-label="Audiences"></nav>
+    </div>
+    <div id="rows"></div>
+    <p id="warnings" role="status"></p>
+  </main>
+  <div id="preview" aria-hidden="true" hidden></div>
+  <div id="j-overlay" hidden>
+    <div id="j-dismiss" aria-hidden="true"></div>
+    <section id="detail" role="dialog" aria-modal="true" aria-label="Journey details" tabindex="-1"></section>
+  </div>
+  <dialog id="viewer" aria-label="Image viewer"><div id="viewer-content"></div></dialog>
+</body>
+</html>

@@ -4,13 +4,13 @@
 // including the free gap kept right of and below it, and its group id (or null).
 // Sizes and gaps are whole cells, so "is this spot free" is integer arithmetic.
 
-export const CHIP_W = 232, CHIP_H = 54, GAP = 8, PAD = 12;
-// One cell is a quarter of a chip column (240 px) and half a chip row (62 px).
-export const CW = 60, CH = 31;
+export const CHIP_W = 232, CHIP_H = 54, GAP = 8, GAP_Y = 16, PAD = 12, PAD_Y = 16;
+// One cell is a quarter of a chip column (240 px) and half a chip row (70 px).
+export const CW = 60, CH = 35;
 // Free space kept between boxes, chosen so that box plus gap is whole cells:
-// width 240c + 16 + 44 = 60(4c + 1), height 62r + 16 + 77 = 31(2r + 3). The 77 px
+// width 240c + 16 + 44 = 60(4c + 1), height 70r + 16 + 89 = 35(2r + 3). The 89 px
 // below a box hold the title of whatever sits under it.
-export const GAPX = 44, GAPY = 77;
+export const GAPX = 44, GAPY = 89;
 // Padding of a drawn frame around its members: FRAME_PAD_X left and right, FRAME_PAD_TOP
 // above them (room for their own titles), FRAME_PAD_BOTTOM below. Right and bottom padding
 // fit inside the members' own gap, so the frame stays within frameRect.
@@ -23,7 +23,7 @@ export function colsFor(n) { return n <= 4 ? 1 : n <= 13 ? 2 : n <= 27 ? 3 : 4; 
 export function boxSize(n, cols, emptyCells) {
   if (!n) return { w: emptyCells * CW - GAPX, h: 4 * CH - GAPY, wc: emptyCells, hc: 4, cols: 1 };
   const rows = Math.ceil(n / cols);
-  return { w: 240 * cols + 16, h: 62 * rows + 16, wc: 4 * cols + 1, hc: 2 * rows + 3, cols: cols };
+  return { w: 240 * cols + 16, h: 70 * rows + 16, wc: 4 * cols + 1, hc: 2 * rows + 3, cols: cols };
 }
 
 export function hit(a, b) {

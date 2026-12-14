@@ -481,7 +481,7 @@ export async function restoreNamedSave(id, name) {
 function computeGraphKey(graph) {
   const generated = graph.generated, heat = new Map();
   const agents = graph.agents.map(function (raw) {
-    const { last, state_at, used, ...agent } = raw;
+    const { last, state_at, used, replies, ...agent } = raw;
     const pct = pctOf(raw), h = heatOf(raw, generated);
     const marked = raw.stale !== true && (String(raw.state).indexOf('waitingFor') === 0 || raw.state === 'failed' || raw.state === 'error');
     heat.set(raw.id, h);
@@ -513,6 +513,7 @@ function showVolatile(graph) {
       if (!a) continue;
       const before = a.pct;
       a.last = raw.last; a.state_at = raw.state_at; a.used = raw.used; a.pct = pctOf(raw);
+      a.replies = !app.ui.obfuscate && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
       updateChipContext(a, before);
     }
   }

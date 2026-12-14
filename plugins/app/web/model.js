@@ -2,7 +2,7 @@ import { app, membership, visible } from './state.js';
 // Turns a graph document into linked objects: windows with their agents, agents with
 // their links, and each box's size. No DOM apart from one canvas to measure text.
 
-import { CHIP_W, CHIP_H, GAP, PAD, CW, GAPX, boxSize, colsFor } from './grid.js';
+import { CHIP_W, CHIP_H, GAP, GAP_Y, PAD, PAD_Y, CW, GAPX, boxSize, colsFor } from './grid.js';
 import { clamp } from './util.js';
 import { applyCollections } from './attention.js';
 
@@ -66,7 +66,7 @@ export function sizeBox(w, arr, shared) {
   w.agents.forEach(function (a, i) {
     a.col = i % cols;
     a.cx = PAD + a.col * (CHIP_W + GAP);
-    a.cy = PAD + Math.floor(i / cols) * (CHIP_H + GAP);
+    a.cy = PAD_Y + Math.floor(i / cols) * (CHIP_H + GAP_Y);
   });
 }
 
@@ -195,6 +195,7 @@ export function buildModel(graph, arr, layout, shared) {
     a.needs = a.run === 'waiting' || a.run === 'failed';   // needs Attention: bar count and filter read this flag
     a.heat = heatOf(raw, graph.generated);
     a.pct = pctOf(a);
+    a.replies = !obscure && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
     const c = Object.prototype.hasOwnProperty.call(CLI, a.cli) ? CLI[a.cli] : [a.cli, a.cli.slice(0, 2).toUpperCase()];
     a.cliName = c[0]; a.abbr = c[1];
     a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';

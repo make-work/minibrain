@@ -166,6 +166,15 @@ const comparators = { now: compareNow, ack: byRecordDate, later: compareLater };
 const itemField = tier => tier + 'Items';
 
 export function applyCollections(collections, agents, allById, obscure) {
+  return normalizeCollections(collections, agents, allById, obscure, false);
+}
+
+export function projectCollections(collections, agents) {
+  const stubs = (Array.isArray(agents) ? agents : []).filter(a => a?.id).map(a => ({...a, win: a.ws ? {id: a.ws} : null}));
+  return normalizeCollections(collections, stubs, new Map(stubs.map(a => [a.id, a])), false, true);
+}
+
+function normalizeCollections(collections, agents, allById, obscure, readOnly) {
   const s = load(), live = new Set(), snoozes = load(SNOOZE), activeSnoozes = new Set(), now = Date.now();
   const ackSeenMap = load(ACK_SEEN_KEY), liveAck = new Set(), authoritative = new Set();
   let migratedSnooze = false;
@@ -180,15 +189,16 @@ export function applyCollections(collections, agents, allById, obscure) {
     if (!col?.id || !Array.isArray(col.items)) continue;
     if (!col.incomplete) authoritative.add(col.id);
     for (const raw of col.items) {
-      const tier = raw.tier;
+      const tier = raw?.tier;
       if (!tiers.includes(tier)) continue;
       const target = allById.get(raw.agent);
       const {
         title, state_detail, state_raw, lane, kind, now_reason, summary, next,
-        record_source, source_url, waiting_on, source_title, ...item
+        record_source, source_url, waiting_on, source_title, journey, ...item
       } = raw;
       const it = {
         ...item, source: col.id, tier, attention: tier === 'now',
+        ...(!obscure && journey ? {journey} : {}),
         role: tier === 'ack' ? 'acknowledgment' : '',
         sourceTitle: obscure ? 'Collection' : (source_title || col.title || col.id),
         title: obscure ? '•••' : title,
@@ -229,11 +239,11 @@ export function applyCollections(collections, agents, allById, obscure) {
         if (Number.isFinite(saved?.until) && saved.until > now) {
           const legacy = !now_reason && sigPrio(raw.priority) === '' && (raw.lead == null || raw.lead === 14) && !Number.isFinite(raw.due_at) &&
             saved.sig === JSON.stringify([raw.due || '', title || '', state_raw || '']);
-          if (legacy && saved.sig !== sig) {
+          if (!readOnly && legacy && saved.sig !== sig) {
             saved.sig = sig;
             migratedSnooze = true;
           }
-          if (saved.sig === sig) {
+          if (legacy || saved.sig === sig) {
             it.snoozedUntil = saved.until;
             activeSnoozes.add(key);
           }
@@ -249,8 +259,11 @@ export function applyCollections(collections, agents, allById, obscure) {
 
   for (const tier of tiers) {
     if (comparators[tier]) buckets[tier].sort(comparators[tier]);
-    for (const it of buckets[tier]) allById.get(it.agentId)?.[itemField(tier)].push(it);
+    if (!readOnly) for (const it of buckets[tier]) allById.get(it.agentId)?.[itemField(tier)].push(it);
   }
+  const all = { allNow: buckets.now, allAck: buckets.ack, allLater: buckets.later,
+    allComing: buckets.coming, allTeam: buckets.team };
+  if (readOnly) return all;
   const general = [...buckets.now, ...buckets.ack, ...buckets.later, ...buckets.coming].filter(it => !it.agentId);
   const activeGeneral = general.filter(it => it.tier === 'now' ? !it.snoozedUntil : it.tier === 'ack' && !it.ackSeen);
 
@@ -305,8 +318,7 @@ export function applyCollections(collections, agents, allById, obscure) {
   });
   if (ackPruned) store('local', ACK_SEEN_KEY, Object.keys(ackSeenMap).length ? ackSeenMap : null);
 
-  return { general, activeGeneral, allNow: buckets.now, allAck: buckets.ack,
-    allLater: buckets.later, allComing: buckets.coming, allTeam: buckets.team };
+  return { general, activeGeneral, ...all };
 }
 
 export function markSeen(a) {
@@ -336,14 +348,33 @@ export function markAckSeen(a) {
 // Crisp diamond mark for Attention badges and items.
 export function attentionIcon() {
   const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', 'aria-hidden': 'true' });
-  s.appendChild(svg('path', { d: 'M6 1L11 6L6 11L1 6Z' }));
+  s.appendChild(svg('path', { d: 'M6 1L11 6L6 11L1 6Z', fill: 'currentColor' }));
   return s;
 }
 
-// Crisp monochrome bell mark for acknowledgment pills and items.
+// Crisp monochrome bell mark for urgent Now pills and bar badge.
 export function bellIcon() {
   const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', 'aria-hidden': 'true' });
-  s.appendChild(svg('path', { d: 'M6 1.2a3.2 3.2 0 0 0-3.2 3.2v2.1L1.7 8.1a.5.5 0 0 0 .4.8h7.8a.5.5 0 0 0 .4-.8L9.2 6.5V4.4A3.2 3.2 0 0 0 6 1.2Zm-1.3 8.4a1.3 1.3 0 0 0 2.6 0H4.7Z' }));
+  s.appendChild(svg('path', { d: 'M6 1.2a3.2 3.2 0 0 0-3.2 3.2v2.1L1.7 8.1a.5.5 0 0 0 .4.8h7.8a.5.5 0 0 0 .4-.8L9.2 6.5V4.4A3.2 3.2 0 0 0 6 1.2Zm-1.3 8.4a1.3 1.3 0 0 0 2.6 0H4.7Z', fill: 'currentColor' }));
+  return s;
+}
+
+// Crisp info-circle mark for FYI pills, bar badge and items.
+export function infoIcon() {
+  const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
+  s.appendChild(svg('circle', { cx: 6, cy: 6, r: 5, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.3 }));
+  s.appendChild(svg('circle', { cx: 6, cy: 3.7, r: 0.8, fill: 'currentColor' }));
+  s.appendChild(svg('path', { d: 'M6 5.5v3', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35, 'stroke-linecap': 'round' }));
+  return s;
+}
+
+// Crisp stacked-list mark for Backlog pills.
+export function backlogIcon() {
+  const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
+  s.appendChild(svg('path', { d: 'M4.2 3h6M4.2 6h6M4.2 9h6', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round' }));
+  s.appendChild(svg('circle', { cx: 2, cy: 3, r: 0.75, fill: 'currentColor' }));
+  s.appendChild(svg('circle', { cx: 2, cy: 6, r: 0.75, fill: 'currentColor' }));
+  s.appendChild(svg('circle', { cx: 2, cy: 9, r: 0.75, fill: 'currentColor' }));
   return s;
 }
 

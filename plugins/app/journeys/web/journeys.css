@@ -1,0 +1,159 @@
+.journeys-page { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
+.j-app-bar {
+  position: relative; z-index: 9; display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface);
+}
+/* Only the shared controls follow Display size; keep the board and panels at their original scale. */
+#board, #detail, #viewer { font-size: 13px; }
+#board, #detail { overflow: auto; min-width: 0; }
+.j-top { padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+[hidden]:is(#btn-sent, #needs-me, .j-work-badge, .j-row, .j-audience) { display: none; }
+.j-work-badge { font-size: 11px; white-space: nowrap; }
+#rows.j-center .j-rowhead .j-work-badge { grid-area: 2 / 2; justify-self: center; }
+.j-work-item textarea { display: block; width: 100%; margin-block: 6px; }
+.j-work-extra { margin-block: 8px; }
+.j-work-extra summary { cursor: pointer; }
+.j-top h1, #detail h2 { margin: 0; letter-spacing: -.025em; }
+.j-top h1 { font-size: 30px; }
+#j-legend, #filters, .j-chain, .j-inline, .j-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; }
+#j-legend { margin: 14px 0; }
+.journeys-page button, .j-pill { border: 1px solid var(--border); border-radius: 8px; background: var(--chip); padding: 5px 9px; color: var(--ink); }
+.journeys-page button { cursor: pointer; }
+.journeys-page button:hover:not(:disabled), .journeys-page button[aria-pressed=true] { border-color: var(--border-strong); }
+.journeys-page button:disabled { cursor: default; opacity: .48; }
+.j-pill, #filters button, .j-people button { border-radius: 999px; }
+.j-pill { font-size: 11px; padding: 2px 7px; }
+.j-pill[data-state] { color: var(--status-ink, var(--status, var(--ink))); }
+.journeys-page [data-state=differs] { --status: light-dark(#8756bb, #ba8ae9); }
+.journeys-page [data-state] { border-color: var(--status, var(--border-strong)); background: color-mix(in srgb, var(--status, var(--chip)) 12%, var(--chip)); }
+.journeys-page [data-state='not known'] { border-style: dotted; }
+.journeys-page [data-state='not built'] { border-style: dashed; opacity: .6; }
+.j-audience h2 { margin: 22px 0 8px; font-size: 18px; }
+.j-row { padding: 12px 0 16px; border-bottom: 1px solid var(--border); }
+.j-row .j-name { margin-bottom: 9px; font-weight: 650; }
+.j-chain { gap: 8px; }
+.j-unit { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; }
+.j-original-tile { display: flex; align-items: center; gap: 4px; padding: 3px 5px; border: 1px solid var(--border); border-radius: 8px; min-width: 0; }
+.journeys-page .j-step { display: flex; flex-wrap: wrap; align-items: center; text-align: left; overflow-wrap: anywhere; min-width: 0; gap: 6px; padding: 4px; background: transparent; border-color: transparent; }
+.journeys-page button[aria-expanded=true] { outline: 2px solid var(--j-accent); outline-offset: 1px; }
+.j-tile-status { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
+.j-initial { display: grid; place-items: center; border-radius: 50%; flex: 0 0 24px; height: 24px; color: var(--ink); background: color-mix(in srgb, var(--actor) 28%, var(--chip)); }
+.j-arrow, .j-meta, #warnings { color: var(--ink-2); }
+.j-count { white-space: nowrap; font-size: 11px; }
+.j-panel-head { display: flex; justify-content: space-between; gap: 8px; align-items: start; }
+.j-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.j-entry { border: 1px solid var(--border); border-radius: 10px; padding: 11px; margin: 9px 0; background: var(--chip); }
+.j-entry h4 { margin: 0; }
+.j-shots { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.journeys-page .j-thumb, .j-placeholder { display: block; width: 100%; height: 78px; padding: 0; overflow: hidden; border-radius: 6px; background: var(--track); }
+.j-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.j-composer { padding: 8px; margin: 6px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
+.j-composer textarea { display: block; width: 100%; margin: 7px 0; padding: 6px; resize: vertical; font: inherit; color: var(--ink); background: var(--chip); border: 1px solid var(--border); border-radius: 6px; }
+#viewer { width: min(96vw, 1000px); max-height: 94vh; overflow: auto; background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
+#viewer::backdrop { background: #000b; }
+#viewer img { display: block; width: 100%; max-height: 65vh; object-fit: contain; margin: 8px 0; }
+/* Pages & states layout, scoped to the standalone Journeys page. */
+.journeys-page {
+  --page: light-dark(#f4f6f9, #111720);
+  --surface: light-dark(#fff, #1a2330);
+  --chip: light-dark(#f8fafc, #202b3b);
+  --ink: light-dark(#182333, #ecf1f8);
+  --ink-2: light-dark(#4f5e70, #b2bfd0);
+  --border: light-dark(#d4dce6, #354358);
+  --border-strong: light-dark(#718095, #91a0b7);
+  --j-accent: light-dark(#2854a0, #a9c5ff);
+  --j-active: light-dark(#eaf0fd, #253956);
+  --j-danger: light-dark(#b13d43, #f1898c);
+  background: var(--page); color: var(--ink);
+}
+#board { padding: 0; container-type: inline-size; --j-gutter: clamp(12px, 2.3vw, 36px); }
+.j-top, #rows, #warnings { padding-inline: var(--j-gutter); }
+.j-top { padding-block: 18px 0; border: 0; }
+.j-top h1 { font-size: clamp(23px, 2.8vw, 34px); }
+.j-kicker { font-size: 11px; font-weight: 750; text-transform: uppercase; letter-spacing: .08em; color: var(--j-accent); }
+#j-legend { gap: 4px; margin: 8px 0; }
+.j-toolbar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; padding: 6px var(--j-gutter); background: var(--page); border-block: 1px solid var(--border); }
+.j-toggle, .j-routes, .j-rowhead { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.j-toggle { flex-wrap: nowrap; }
+.j-toolbar button, .j-routes button { font-size: 12px; padding: 4px 8px; }
+.journeys-page button[aria-pressed=true] { background: var(--j-active); border-color: var(--j-accent); color: var(--ink); }
+.journeys-page button:focus-visible { outline: 2px solid var(--j-accent); outline-offset: 2px; }
+.j-audience h2 { font-size: 14px; margin: 14px 0 6px; color: var(--ink-2); }
+.j-row { border: 1px solid var(--border); background: var(--surface); border-radius: 13px; margin-bottom: 8px; padding: 10px 12px 12px; }
+.j-rowhead { gap: 6px; margin: 0 0 6px; }
+.j-row .j-name { margin: 0; padding: 2px 4px; background: transparent; border-color: transparent; text-align: left; font-size: 15px; }
+.j-routes { margin-bottom: 8px; }
+.journeys-page .j-problem:not([aria-pressed=true]) { color: var(--j-accent); }
+.j-flow { display: flex; align-items: stretch; overflow-x: auto; padding: 3px 3px 5px; }
+#rows.j-center .j-row { text-align: center; }
+#rows.j-center .j-rowhead { display: grid; grid-template-columns: minmax(0, 1fr) fit-content(68%) minmax(0, 1fr); }
+#rows.j-center .j-rowhead .j-name { grid-area: 1 / 2; min-width: 0; overflow-wrap: anywhere; }
+#rows.j-center .j-rowhead .j-bubble { grid-area: 1 / 3; justify-self: start; }
+#rows.j-center .j-rowhead .j-meta { grid-area: 1 / 1; justify-self: end; min-width: 0; overflow-wrap: anywhere; }
+#rows.j-center :is(.j-routes, .j-chain, .j-flow, .j-state-actions, .j-step, .j-tile-status) { justify-content: safe center; }
+.journeys-page .j-pill[data-state=needs-work] { --status: light-dark(#3c568f, #b6ccff); }
+#rows.j-center :is(.j-name, .j-state-title, .j-step) { text-align: center; }
+#rows.j-center .j-state-title { justify-items: center; }
+.j-state { flex: 1 0 92px; max-width: 175px; min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--chip); padding: 4px 6px; display: flex; flex-direction: column; }
+.journeys-page .j-state-title { flex: 1; border-color: transparent; background: transparent; display: grid; align-content: center; text-align: left; gap: 3px; padding: 4px 3px; line-height: 1.2; overflow-wrap: anywhere; }
+.j-meta { font-size: 12px; color: var(--ink-2); }
+.j-state-actions { display: flex; gap: 3px; flex-wrap: wrap; }
+.journeys-page .j-bubble { font-size: 12px; padding: 2px 6px; min-width: 29px; min-height: 27px; }
+.journeys-page [data-state=pass] { --status: light-dark(#16734e, #96e3bb); }
+.journeys-page .j-pill[data-state=pass] { background: light-dark(#d7f4e4, #1d4739); }
+.journeys-page [data-state=polished] { --status: light-dark(#14513b, #5ea88a); }
+.journeys-page .j-pill[data-state=polished] { --status-ink: #f0fff6; background: #14513b; }
+.journeys-page [data-state=fail] { --status: var(--j-danger); }
+.journeys-page [data-state=dead-end] { --status: light-dark(#4e4890, #c3b8ff); }
+.journeys-page :is([data-state=blocked], [data-state='built, not walked']) { --status: light-dark(#8b5a19, #e0b16b); }
+.journeys-page [data-state=walked] { --status: light-dark(#286bb5, #8bbcff); }
+.journeys-page [data-state='not built'] { --status: light-dark(#875794, #d3a1e3); opacity: 1; }
+.journeys-page .j-state { border-color: color-mix(in srgb, var(--status, var(--border)) 50%, var(--border)); }
+.j-edge { flex: 1 0 60px; max-width: 122px; display: flex; flex-direction: column; justify-content: end; gap: 4px; text-align: center; color: var(--ink-2); font-size: 12px; line-height: 1.2; overflow-wrap: anywhere; padding: 5px 5px 24px; }
+.j-edge:has(span:empty) { flex: 0 0 24px; justify-content: center; padding: 0 4px; }
+.j-edge i { position: relative; height: 1px; background: var(--border-strong); margin-inline: 3px; }
+.j-edge i::after { content: ''; position: absolute; right: -2px; top: -3px; border-block: 3.5px solid transparent; border-left: 6px solid var(--border-strong); }
+.j-unmapped { margin: 9px 0 5px; }
+#preview { position: fixed; z-index: 6; pointer-events: none; overflow: hidden; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: 0 8px 30px #090f1c38; }
+#preview img { display: block; width: 100%; height: auto; }
+#j-overlay, #j-dismiss { position: fixed; inset: 0; }
+#j-overlay { z-index: 8; }
+#detail { position: fixed; overscroll-behavior: contain; padding: 0 11px 9px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 12px; box-shadow: 0 8px 30px #090f1c50; overflow-wrap: anywhere; }
+#detail h2 { font-size: 15px; }
+#detail h3 { margin: 9px 0 4px; font-size: 13px; }
+#detail p { margin: 6px 0; }
+.j-panel-head { position: sticky; top: 0; z-index: 1; align-items: center; padding: 8px 0 6px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.j-panel-head .j-inline { justify-content: end; }
+.j-panel-head button { white-space: nowrap; }
+.j-qa-summary { margin: 8px 0; }
+.j-evidence { margin-top: 8px; font-size: 12px; }
+.j-evidence summary { cursor: pointer; color: var(--ink-2); }
+.j-composer [role=status]:empty { display: none; }
+.j-shots:empty { display: none; }
+#viewer { width: min(96vw, 1400px); padding: 0 10px; }
+.j-viewer-tools { position: sticky; top: 0; z-index: 1; background: var(--surface); padding: 8px 0; border-bottom: 1px solid var(--border); }
+.j-viewer-frame { overflow-x: auto; }
+#viewer .j-viewer-frame img { width: auto; height: auto; max-height: none; max-width: none; margin-inline: auto; }
+#viewer .j-viewer-frame.j-fit img { max-width: 100%; }
+@container (width > 540px) {
+  /* Compact only long routes; keep scroll when labels need more room. */
+  .j-flow:has(> .j-state:nth-child(17)) > .j-state { box-sizing: border-box; flex-basis: 79px; padding-inline: 3px; }
+  .j-flow:has(> .j-state:nth-child(17)) .j-state-actions > .j-bubble { padding-inline: 4px; }
+  .j-flow:has(> .j-state:nth-child(17)) > .j-edge:not(:has(span:empty)) {
+    box-sizing: border-box; flex-basis: 60px; padding-inline: 1px; overflow-wrap: normal;
+  }
+}
+@container (max-width: 540px) {
+  .j-flow { flex-direction: column; }
+  .j-state { min-height: 50px; flex: none; max-width: none; flex-direction: row; }
+  .j-edge, .j-edge:has(span:empty) { position: relative; min-height: 26px; flex: none; max-width: none; justify-content: center; text-align: left; padding: 4px 4px 4px calc(50% + 10px); }
+  .j-edge i { position: absolute; left: 50%; top: 2px; bottom: 4px; width: 1px; height: auto; margin: 0; }
+  .j-edge i::after { top: auto; bottom: -2px; right: -3px; border: 3.5px solid transparent; border-bottom: 0; border-top: 6px solid var(--border-strong); }
+  #rows.j-center .j-state { flex-direction: column; }
+  #rows.j-center .j-edge:not(:has(span:empty)) { text-align: center; padding: 3px 4px 18px; }
+  #rows.j-center .j-edge:not(:has(span:empty)) i { top: auto; height: 12px; }
+}
+@media (pointer: coarse) {
+  .journeys-page .j-bubble { min-width: 36px; min-height: 36px; }
+  .j-composer textarea { font-size: 16px; }
+}

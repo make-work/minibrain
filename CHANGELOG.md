@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.11](https://github.com/make-work/minibrain/compare/v0.10.10...v0.10.11) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.10](https://github.com/make-work/minibrain/compare/v0.10.9...v0.10.10) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.9](https://github.com/make-work/minibrain/compare/v0.10.8...v0.10.9) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.8](https://github.com/make-work/minibrain/compare/v0.10.7...v0.10.8) | `AGENTS.md`: Memory rules and Checkpoint. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the registration guidance. RepoPrompt CE users move the session-link recipe to [host guidance](hosts/repoprompt.md). |
@@ -46,6 +47,11 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.11
+
+- Agents Map cards have more room, symbol-only indicators and borders that show live status. Hover over a card to reveal **Chat** and **Open**.
+- Choose **Chat** to send messages from **Mini Chat** beside the card. Mini Chat shows your outgoing messages and reply times. Open replies in RepoPrompt to read them.
 
 ## 0.10.10
 

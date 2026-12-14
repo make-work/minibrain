@@ -5,7 +5,7 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { bellIcon, phaseDelay, topUserItems } from './attention.js';
+import { backlogIcon, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
 import { CHIP_W, CHIP_H, CW, CH, framePixels } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
@@ -41,6 +41,18 @@ export function updateChipContext(a, before) {
   const text = node.querySelector('.meta .pct');
   if (text) text.textContent = contextText(a.pct, '%', '–');
   node.setAttribute('aria-label', chipLabel(a, a.chipCounts));
+}
+
+const SYNCED_ANIMATIONS = new Set(['pill-glow', 'live-march', 'live-snap-wait', 'live-snap-err']);
+
+// A Journeys pause freezes elapsed time. Rejoin the redraw clock before painting again.
+export function resyncPillGlows() {
+  const now = Date.now();
+  for (const animation of stage.getAnimations({subtree: true})) {
+    if (!SYNCED_ANIMATIONS.has(animation.animationName)) continue;
+    const {duration, delay} = animation.effect.getTiming();
+    animation.currentTime = (now % duration + delay + duration) % duration;
+  }
 }
 
 function buildChip(a) {
@@ -88,53 +100,37 @@ function buildChip(a) {
   }
   node.appendChild(txt);
 
+  const actions = el('div', 'agent-actions');
+  if (app.graph?.can_send && !app.ui.obfuscate && !a.brain && a.id && a.ws) {
+    const chat = el('button', 'agent-chat');
+    chat.type = 'button';
+    chat.setAttribute('aria-label', 'Message ' + a.name);
+    chat.appendChild(chatIcon());
+    actions.appendChild(chat);
+  }
   const href = agentLink(a);
   if (href) {
-    const open = el('a', 'agent-open', '↗');
+    const open = el('a', 'agent-open');
     open.href = href;
     open.draggable = false;
     open.setAttribute('aria-label', 'Open in RepoPrompt');
-    node.appendChild(open);
+    open.appendChild(openIcon());
+    actions.appendChild(open);
   } else if (a.brain && app.graph?.watch?.reveal && !app.ui.obfuscate) {
-    // No chat to open: the same corner reveals the brain's folder instead.
-    const open = el('button', 'agent-open', '↗');
+    // No chat to open: the same action reveals the brain's folder instead.
+    const open = el('button', 'agent-open');
     open.type = 'button';
     open.setAttribute('aria-label', 'Reveal folder');
     open.title = 'Reveal folder';
+    open.appendChild(openIcon());
     open.addEventListener('click', () => revealFolder(a.ws));
-    node.appendChild(open);
+    actions.appendChild(open);
   }
+  if (actions.childElementCount) node.appendChild(actions);
 
-  // Top-edge 3-slot grammar: left = acknowledgments, center = live host state, right = unified tasks / roadmap.
-  if (a.ackItems && a.ackItems.length) {
-    const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
-    ack.type = 'button';
-    if (a.unseenAcks) ack.style.animationDelay = phaseDelay(1800);   // a redraw keeps the glow's phase (map.css)
-    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
-    ack.appendChild(bellIcon());
-    ack.appendChild(el('span', 'ack-n', String(a.ackItems.length)));
-    ack.appendChild(el('span', 'ack-word', ' fyi'));
-    node.appendChild(ack);
-  }
-  if (a.run === 'running' || a.run === 'waiting' || a.run === 'failed') {
-    const kind = a.run === 'running' ? 'play' : a.run === 'waiting' ? 'pause' : 'error';
-    const hp = el('span', 'host-pill ' + kind);
-    hp.setAttribute('aria-hidden', 'true');
-    if (kind === 'error') hp.style.animationDelay = phaseDelay(1600);
-    hp.appendChild(hostIcon(kind));
-    node.appendChild(hp);
-  }
+  // Calm -> Urgent top-edge grammar: left = roadmap, backlog, FYI; right = Now alone.
   const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
-  const right = el('div', 'tier-slot'), counts = [];
-  for (const [label, items] of [['now', topNow], ['backlog', topLater]]) {
-    if (!items.length) continue;
-    const active = label === 'now' && items.some(it => !it.snoozedUntil);
-    const text = items.length + ' ' + label;
-    counts.push(text);
-    const chip = el('button', 'open-chip ' + label + '-chip' + (active ? ' alert' : ''), text);
-    chip.type = 'button';
-    right.appendChild(chip);
-  }
+  const left = el('div', 'calm-slot'), right = el('div', 'tier-slot'), counts = [];
   if (a.roadmaps?.length) {
     const first = a.roadmaps.find(r => r.mode === 'owner') || a.roadmaps[0];
     const chip = el('button', 'rm-chip');
@@ -142,16 +138,48 @@ function buildChip(a) {
     chip.setAttribute('aria-label', 'Roadmap');
     chip.dataset.roadmap = first.id;
     if (first.lane) chip.dataset.lane = first.lane;
-    const ic = svg('svg', { viewBox: '0 0 12 12', 'aria-hidden': 'true' });
-    ic.appendChild(svg('circle', { cx: 2.2, cy: 6, r: 1.6, fill: 'currentColor' }));
-    ic.appendChild(svg('circle', { cx: 9.8, cy: 3, r: 1.6, fill: 'currentColor' }));
-    ic.appendChild(svg('circle', { cx: 9.8, cy: 9, r: 1.6, fill: 'currentColor' }));
-    ic.appendChild(svg('path', { d: 'M3.8 6 C6 6 6.5 3 8.2 3 M3.8 6 C6 6 6.5 9 8.2 9', stroke: 'currentColor', 'stroke-width': 1.3, fill: 'none' }));
+    const ic = svg('svg', { viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
+    ic.appendChild(svg('circle', { cx: 2.5, cy: 6, r: 1.4, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35 }));
+    ic.appendChild(svg('circle', { cx: 9.2, cy: 2.8, r: 1.4, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35 }));
+    ic.appendChild(svg('circle', { cx: 9.2, cy: 9.2, r: 1.4, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35 }));
+    ic.appendChild(svg('path', { d: 'M3.8 5.3 7.9 3.4M3.8 6.7 7.9 8.6', stroke: 'currentColor', 'stroke-width': 1.35, fill: 'none' }));
     chip.appendChild(ic);
-    if (!right.childElementCount) chip.appendChild(el('span', 'u-word', 'roadmap'));
+    left.appendChild(chip);
+  }
+  if (topLater.length) {
+    const text = topLater.length + ' backlog';
+    counts.push(text);
+    const chip = el('button', 'open-chip backlog-chip');
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(backlogIcon(), el('span', 'pill-n', String(topLater.length)));
+    left.appendChild(chip);
+  }
+  if (a.ackItems && a.ackItems.length) {
+    const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
+    ack.type = 'button';
+    if (a.unseenAcks) ack.style.animationDelay = phaseDelay(1800);   // a redraw keeps the glow's phase (map.css)
+    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
+    ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
+    left.appendChild(ack);
+  }
+  if (left.childElementCount) node.appendChild(left);
+
+  if (topNow.length) {
+    const active = topNow.some(it => !it.snoozedUntil);
+    const text = topNow.length + ' now';
+    counts.push(text);
+    const chip = el('button', 'open-chip now-chip' + (active ? ' alert' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(bellIcon(), el('span', 'pill-n', String(topNow.length)));
     right.appendChild(chip);
   }
   if (right.childElementCount) node.appendChild(right);
+
+  if (a.run === 'running' || a.run === 'waiting' || a.run === 'failed') {
+    node.appendChild(liveBorder(a.run));
+  }
 
   node.setAttribute('aria-label', chipLabel(a, counts));
   a.chipCounts = counts;
@@ -159,19 +187,33 @@ function buildChip(a) {
   return node;
 }
 
-function hostIcon(kind) {
-  const s = svg('svg', { viewBox: '0 0 18 18', 'aria-hidden': 'true' });
-  s.appendChild(svg('circle', { 'class': 'hp-bg', cx: 9, cy: 9, r: 8.25 }));
-  const g = svg('g', { 'class': 'hp-glyph' });
-  if (kind === 'play') {
-    g.appendChild(svg('path', { d: 'M6.5 5.2L12.7 9L6.5 12.8Z' }));
-  } else if (kind === 'pause') {
-    g.appendChild(svg('rect', { x: 5.8, y: 5.4, width: 2.3, height: 7.2, rx: 0.6 }));
-    g.appendChild(svg('rect', { x: 9.9, y: 5.4, width: 2.3, height: 7.2, rx: 0.6 }));
-  } else {
-    g.appendChild(svg('path', { d: 'M6 6L12 12M12 6L6 12', stroke: 'currentColor', 'stroke-width': 1.9, 'stroke-linecap': 'round', fill: 'none' }));
+function chatIcon() {
+  const s = svg('svg', { viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' });
+  s.appendChild(svg('path', {
+    d: 'M2 5A2.5 2.5 0 0 1 4.5 2.5H13.5A2.5 2.5 0 0 1 16 5V10A2.5 2.5 0 0 1 13.5 12.5H8L4.5 15.5V12.5A2.5 2.5 0 0 1 2 10Z',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.75, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+  }));
+  return s;
+}
+
+function openIcon() {
+  const s = svg('svg', { viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' });
+  s.appendChild(svg('path', {
+    d: 'M5.5 12.5 12.5 5.5M7 5.5h5.5V11',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+  }));
+  return s;
+}
+
+function liveBorder(run) {
+  const s = svg('svg', { 'class': 'live-border ' + run, viewBox: '0 0 240 62', 'aria-hidden': 'true' });
+  const attrs = { x: 4.5, y: 4.5, width: 231, height: 53, rx: 8.5, ry: 8.5, pathLength: 560 };
+  if (run === 'running' || run === 'waiting') {
+    s.appendChild(svg('rect', { 'class': 'lb-track', ...attrs }));
   }
-  s.appendChild(g);
+  const stroke = svg('rect', { 'class': 'lb-stroke', ...attrs });
+  stroke.style.animationDelay = phaseDelay(run === 'running' ? 1350 : 1000);
+  s.appendChild(stroke);
   return s;
 }
 
@@ -243,7 +285,7 @@ export function captureViewTransition() {
   ghost.id = 'view-ghost';
   ghost.inert = true;
   ghost.setAttribute('aria-hidden', 'true');
-  for (const name of ['--title-scale', '--name-fs', '--far-name-lh', '--map-meta-scale', '--pill-cap', '--host-cap', '--inv-k', '--att-scale']) {
+  for (const name of ['--title-scale', '--name-fs', '--far-name-lh', '--map-meta-scale', '--pill-cap', '--inv-k', '--att-scale']) {
     ghost.style.setProperty(name, world.style.getPropertyValue(name));
   }
   const {tx, ty, k} = oldView;
@@ -373,7 +415,8 @@ export function renderAll(focused = document.activeElement) {
   const nextChip = focusedChip && m.byId.get(focusedChip.dataset.id)?.el;
   if (nextChip) {
     const next = focused === focusedChip ? nextChip : nextChip.querySelector(
-      focused.matches('.agent-open') ? '.agent-open'
+      focused.matches('.agent-chat') ? '.agent-chat'
+        : focused.matches('.agent-open') ? '.agent-open'
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
         : focused.matches('.backlog-chip') ? '.backlog-chip'
@@ -763,6 +806,9 @@ reduceWheelMotion.addEventListener('change', () => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) finishWheelZoom();
 });
+window.addEventListener('agents-view-change', () => {
+  if (document.documentElement.classList.contains('show-journeys')) finishWheelZoom();
+});
 export function cancelCameraAnim() {
   clearTimeout(animTimer);
   animTimer = 0;
@@ -804,7 +850,6 @@ function paintViewLabels(k) {
   world.style.setProperty('--far-name-lh', s > 1 ? '1.1' : '1.18');
   world.style.setProperty('--map-meta-scale', Math.min(s, 1.18).toFixed(3));
   world.style.setProperty('--pill-cap', (1.15 + 0.15 * more).toFixed(3));
-  world.style.setProperty('--host-cap', (1.2 + 0.12 * more).toFixed(3));
   world.style.setProperty('--inv-k', (1 / k).toFixed(4));   // world px per screen px, so marching dashes keep their size on screen
   world.style.setProperty('--att-scale', Math.max(s, s / k).toFixed(3));   // badges never read smaller than at zoom 1
   world.classList.toggle('far', nameSize > 16.5 || (s > 1 && nameSize > 15));   // no room left for the model line

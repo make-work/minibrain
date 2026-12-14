@@ -2,15 +2,15 @@
 
 import { app } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
-import { applyView, fit, fitWindow, onViewportScopeChange } from './render.js';
+import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { obfuscationKey } from './sent.js';
 import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
 const search = $('search');
+const obfuscationKey = 'agents-map.obfuscate.v1';
 app.ui.obfuscate = store('local', obfuscationKey) === true;
 
 /* ---------- remembered preferences ---------- */
@@ -85,7 +85,8 @@ $('opt-transition').addEventListener('change', function () { setTransition($('op
 // empty 304; errors back off (2, 4, 8, 10 s) until the first success.
 const LIVE_MS = 1000, MAX_BACKOFF_MS = 10000, LIVE_TIMEOUT_MS = 5000;
 let liveTimer = 0, liveErrors = 0, liveCtrl = null;
-function liveWanted() { return !!app.ui.live && !document.hidden; }
+function agentsVisible() { return !document.hidden && !document.documentElement.classList.contains('show-journeys'); }
+function liveWanted() { return !!app.ui.live && agentsVisible(); }
 function scheduleLive(delay) {
   clearTimeout(liveTimer);
   liveTimer = liveWanted() ? setTimeout(liveTick, delay) : 0;
@@ -113,7 +114,7 @@ function syncLive(delay = 0) {
   if (!liveCtrl) scheduleLive(delay);
 }
 onLiveChange(() => syncLive());
-window.setInterval(function () { if (!document.hidden && !app.ui.live) expireSnoozes(); }, 60000);
+window.setInterval(function () { if (agentsVisible() && !app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
   // Clears its own filter even when the counts have moved on to the other one.
   search.value = isActiveQuery(search.value.trim().toLowerCase()) ? '' : activeQuery();
@@ -248,31 +249,38 @@ window.addEventListener('resize', function () {
 });
 
 async function syncOnFocus() {
-  if (document.hidden || !app.model) return;
+  if (!agentsVisible() || !app.model) return;
   flushViewport();
   await idle();
   return syncArrangement();
 }
 window.addEventListener('focus', syncOnFocus);
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) flushViewport();
-  else {
+function syncAgentsVisibility() {
+  if (agentsVisible()) {
     syncOnFocus();
     if (!app.ui.live) expireSnoozes();
-  }
+  } else flushViewport();
   syncLive();   // paused while hidden; on return, poll at once
+}
+document.addEventListener('visibilitychange', syncAgentsVisibility);
+window.addEventListener('agents-view-change', function () {
+  if (!document.documentElement.classList.contains('show-journeys')) resyncPillGlows();
+  syncAgentsVisibility();
 });
 
 /* ---------- go ---------- */
+const entryURL = new URL(location.href);
+const wanted = entryURL.searchParams.get('agent');
 initLegend();
 boot().then(function () {
   syncLive(LIVE_MS);   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
-  const url = new URL(location.href);
-  const wanted = url.searchParams.get('agent');
   if (wanted && app.model?.byId.has(wanted)) {
-    url.searchParams.delete('agent');
-    window.history.replaceState(null, '', url);
+    if (location.href === entryURL.href) {
+      entryURL.searchParams.delete('agent');
+      window.history.replaceState(null, '', entryURL);
+      window.dispatchEvent(new Event('agents-url-change'));
+    }
     setPin({ kind: 'agent', id: wanted });
     syncTableSelection();
   }

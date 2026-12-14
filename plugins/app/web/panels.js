@@ -7,10 +7,10 @@ import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, zoomWinIds } from './render.js';
-import { ackPayload, bellIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { ackPayload, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { attachSent, recordSent } from './sent.js';
+import { attachSent, loadSentForAgent, onSentChange, recordSent } from './sent.js';
 
 const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
 export const refreshSentAvailability = attachSent($('btn-sent'), sentAvailable);
@@ -22,9 +22,16 @@ const tip = $('tip');
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
 // Long `now:` notes the user expanded, per surface, keyed by item.
 const tipExpandedFlags = new Set(), popExpandedFlags = new Set();
+const miniChatDrafts = new Map();
 // The last accepted direct send, shown as a one-line receipt where it was sent from:
 // {panel, agentId, agentName, href, text, itemKey, ackIndex}.
 let sentReceipt = null;
+let miniChat = null;
+onSentChange(sessionId => {
+  if (miniChat && !tip.hidden && (!sessionId || sessionId.toLowerCase() === miniChat.agentId.toLowerCase())) {
+    miniChat.refreshThread(true);
+  }
+});
 
 function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
@@ -32,6 +39,10 @@ function clearObfuscatedAcks() {
   popExpandedAcks.clear();
   tipExpandedFlags.clear();
   popExpandedFlags.clear();
+  miniChatDrafts.clear();
+  for (const [k, s] of pendingSends) {
+    if (!s.request && !s.busy) pendingSends.delete(k);
+  }
   clearSentReceipt();
   // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
   if (app.flash?.sensitive) {
@@ -165,7 +176,7 @@ const pendingSends = new Map();
 let composer = null;
 
 function sendEnabled(agent) {
-  return app.graph?.can_send && !app.ui.obfuscate && canEdit() && agent?.id && agent.ws && !agent.brain;
+  return !!(app.model && app.graph?.can_send && !app.ui.obfuscate && agent?.id && agent.ws && !agent.brain);
 }
 
 export function closeComposer(restoreFocus = true) {
@@ -620,7 +631,7 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   for (const it of items) {
     const li = el('li', 't-item ack');
     const mark = el('span', 't-kind');
-    mark.appendChild(bellIcon());
+    mark.appendChild(infoIcon());
     const body = el('div', 't-body');
     renderAckRow(body, it, inTip);
     li.append(mark, body);
@@ -810,14 +821,437 @@ async function copyBrainPath(windowId) {
   } catch (e) { flash('Path not copied: ' + e.message); }
 }
 
+function detailsTabLabel(agentObj) {
+  const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
+  const count = topNow.length + topLater.length + (agentObj.ackItems?.length || 0);
+  return count ? 'Tasks & FYI (' + count + ')' : 'Details';
+}
+
+function tipTabs(agentObj, activeMode) {
+  if (!sendEnabled(agentObj)) return null;
+  const bar = el('div', 'tip-tabs');
+  bar.setAttribute('role', 'tablist');
+  const chatBtn = el('button', 'tip-tab', 'Chat');
+  chatBtn.type = 'button';
+  chatBtn.setAttribute('role', 'tab');
+  chatBtn.dataset.tipTab = 'chat';
+  chatBtn.setAttribute('aria-selected', String(activeMode === 'chat'));
+  chatBtn.classList.toggle('active', activeMode === 'chat');
+  chatBtn.addEventListener('click', () => {
+    if (tipTarget?.kind === 'agent' && tipTarget.mode === 'chat') return;
+    keptId = agentObj.id;
+    showTip({ kind: 'agent', id: agentObj.id, mode: 'chat' });
+  });
+  const detailsBtn = el('button', 'tip-tab', detailsTabLabel(agentObj));
+  detailsBtn.type = 'button';
+  detailsBtn.setAttribute('role', 'tab');
+  detailsBtn.dataset.tipTab = 'details';
+  detailsBtn.setAttribute('aria-selected', String(activeMode !== 'chat'));
+  detailsBtn.classList.toggle('active', activeMode !== 'chat');
+  detailsBtn.addEventListener('click', () => {
+    if (tipTarget?.kind === 'agent' && tipTarget.mode !== 'chat') return;
+    keptId = agentObj.id;
+    showTip({ kind: 'agent', id: agentObj.id, mode: 'all' });
+  });
+  bar.append(chatBtn, detailsBtn);
+  return bar;
+}
+
+function formatChatTime(ms) {
+  const d = new Date(ms);
+  if (!Number.isFinite(d.getTime())) return '';
+  const hhmm = formatTimeHHMM(ms / 1000);
+  const pad2 = n => String(n).padStart(2, '0');
+  const iso = `${String(d.getFullYear()).padStart(4, '0')}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const day = formatRecordDay(iso);
+  return day === 'Today' ? hhmm : day + ' · ' + hhmm;
+}
+
+function buildChatTimeline(sentEntries, replyTimestamps, runState) {
+  const replies = Array.isArray(replyTimestamps) ? replyTimestamps : [];
+  const items = [];
+  if (sentEntries.length) {
+    let lastUsed = -Infinity;
+    for (let i = 0; i < sentEntries.length; i++) {
+      const entry = sentEntries[i];
+      items.push({ type: 'out', entry });
+      const sentSec = Math.floor(entry.at / 1000);
+      const nextSec = i + 1 < sentEntries.length ? Math.floor(sentEntries[i + 1].at / 1000) : Infinity;
+      let latest = null;
+      for (const r of replies) {
+        if (r > lastUsed && r >= sentSec && r < nextSec) latest = r;
+      }
+      if (latest != null) {
+        lastUsed = latest;
+        items.push({ type: 'in', at: latest * 1000 });
+      }
+    }
+  } else if (replies.length) {
+    items.push({ type: 'in', at: replies[replies.length - 1] * 1000 });
+  }
+  if (runState === 'running') items.push({ type: 'typing' });
+  return items;
+}
+
+function renderMiniChat(agent) {
+  miniChat?.detach?.();
+  tip.textContent = '';
+  tip.classList.add('mini-chat');
+  let cur = agent;
+  const key = JSON.stringify([agent.ws, agent.id, undefined, undefined]);
+  const state = pendingSends.get(key) || { draft: miniChatDrafts.get(agent.id) || '' };
+
+  const head = el('div', 't-head');
+  const nameWrap = el('div', 't-name mini-chat-title');
+  nameWrap.id = 'tip-name';
+  const stateDot = el('span', 'chat-state-dot');
+  stateDot.setAttribute('aria-hidden', 'true');
+  const nameSpan = el('span', '', agent.name);
+  nameWrap.append(stateDot, nameSpan);
+  head.appendChild(nameWrap);
+  const openBtn = el('a', 't-open', 'Open ↗');
+  openBtn.draggable = false;
+  head.appendChild(openBtn);
+  tip.appendChild(head);
+
+  let subEl = agentSubEl(agent);
+  tip.appendChild(subEl);
+
+  const tabs = tipTabs(agent, 'chat');
+  const detailsTab = tabs?.querySelector('[data-tip-tab="details"]');
+  if (tabs) tip.appendChild(tabs);
+
+  const waitBanner = el('div', 'mini-chat-wait');
+  const waitText = el('span', 'mini-chat-wait-text');
+  const waitOpen = el('a', 'mini-chat-wait-open', 'Open ↗');
+  waitOpen.draggable = false;
+  waitBanner.append(waitText, waitOpen);
+  waitBanner.hidden = true;
+  tip.appendChild(waitBanner);
+
+  const body = el('div', 'mini-chat-body');
+  body.setAttribute('role', 'log');
+  body.setAttribute('aria-live', 'polite');
+  body.setAttribute('aria-label', 'Sent messages');
+  tip.appendChild(body);
+
+  const form = el('form', 'mini-chat-foot');
+  const inputRow = el('div', 'mini-chat-input-row');
+  const input = el('textarea');
+  input.rows = 1;
+  input.value = state.draft || '';
+  const sendBtn = el('button', 'mini-chat-send', 'Send');
+  sendBtn.type = 'submit';
+  inputRow.append(input, sendBtn);
+
+  const statusRow = el('div', 'mini-chat-status');
+  const notice = el('span', 'send-notice');
+  notice.setAttribute('role', 'status');
+  const checkBtn = el('button', 'mini-chat-check', 'Check status');
+  checkBtn.type = 'button';
+  const failOpen = el('a', 'mini-chat-open');
+  failOpen.draggable = false;
+  statusRow.append(notice, checkBtn, failOpen);
+  form.append(inputRow, statusRow);
+  tip.appendChild(form);
+
+  let generation = 0, lastSignature = '';
+  function syncView() {
+    if (miniChat === current && !tip.hidden) renderControls();
+  }
+  function onAccepted() {
+    if (miniChat !== current || tip.hidden) return;
+    input.value = '';
+    autosize();
+    renderControls();
+    void refreshThread(true);
+    input.focus({ preventScroll: true });
+  }
+  function detach() {
+    if (state.syncView === syncView) state.syncView = null;
+    if (state.onAccepted === onAccepted) state.onAccepted = null;
+  }
+  state.syncView = syncView;
+  state.onAccepted = onAccepted;
+  const current = { agentId: agent.id, form, input, sync, refreshThread, detach };
+  miniChat = current;
+
+  function placeIfLive() {
+    if (miniChat === current && !tip.hidden && tipTarget) placeTip(tipTarget);
+  }
+
+  function autosize() {
+    const before = input.style.height;
+    input.style.height = 'auto';
+    const next = Math.min(input.scrollHeight, 96) + 'px';
+    input.style.height = next;
+    if (before && before !== next) placeIfLive();
+  }
+
+  function applyAgentHeader(a) {
+    cur = a;
+    nameSpan.textContent = a.name;
+    stateDot.className = 'chat-state-dot ' + (a.run || 'idle');
+    const href = agentLink(a);
+    openBtn.hidden = !href;
+    if (href) openBtn.href = href;
+    const nextSub = agentSubEl(a);
+    subEl.replaceWith(nextSub);
+    subEl = nextSub;
+    if (detailsTab) detailsTab.textContent = detailsTabLabel(a);
+    const waiting = a.run === 'waiting';
+    waitBanner.hidden = !waiting;
+    if (waiting) {
+      const msg = stateText(a);
+      waitText.textContent = msg ? msg[0].toUpperCase() + msg.slice(1) : 'Waiting in RepoPrompt';
+      waitOpen.hidden = !href;
+      if (href) waitOpen.href = href;
+    }
+    input.placeholder = 'Message ' + a.name + '…';
+    input.setAttribute('aria-label', 'Message ' + a.name);
+    failOpen.textContent = 'Open ' + a.name + ' ↗';
+    if (href) failOpen.href = href;
+  }
+
+  function renderControls() {
+    const tooLong = new TextEncoder().encode(input.value).length > 8192;
+    const busy = !!state.busy;
+    const href = agentLink(cur);
+    const wasHidden = statusRow.hidden;
+    input.readOnly = busy || !!state.request;
+    sendBtn.hidden = !!state.uncertain;
+    sendBtn.disabled = busy || !!state.request || tooLong || !input.value.trim();
+    checkBtn.hidden = !state.uncertain;
+    checkBtn.disabled = busy;
+    failOpen.hidden = !href || (!state.failed && !state.uncertain);
+    notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
+    statusRow.hidden = !notice.textContent && checkBtn.hidden && failOpen.hidden;
+    if (wasHidden !== statusRow.hidden) placeIfLive();
+  }
+
+  function fail(result) {
+    state.notice = sendNotices.get(result?.reason?.code) || sendNotices.get(result?.status) || 'Not sent';
+    state.failed = true;
+    state.target = null;
+  }
+
+  async function resolve(silent = false) {
+    if (!silent) {
+      state.notice = 'Checking...';
+      state.failed = false;
+      state.syncView?.();
+    }
+    const lookup = { session_id: cur.id, workspace_id: cur.ws };
+    if (cur.tab) lookup.tab_id = cur.tab;
+    try {
+      const result = await resolveSend(lookup);
+      if (result?.target) {
+        state.target = result.target;
+        if (!silent) { state.notice = ''; state.failed = false; }
+      } else if (!silent) {
+        fail(result);
+      }
+    } catch (error) {
+      if (!silent) {
+        if (error?.status === 0 || error?.data?.error === 'direct send unavailable') fail({ status: 'app_unavailable' });
+        else fail({ reason: { code: 'refused' } });
+      }
+    }
+  }
+
+  async function accept(result) {
+    const request = state.request;
+    // Clear pending state synchronously before awaiting storage so concurrent clicks cannot re-enter.
+    pendingSends.delete(key);
+    miniChatDrafts.delete(cur.id);
+    state.request = null;
+    state.target = null;
+    state.failed = false;
+    state.uncertain = false;
+    state.notice = '';
+    state.draft = '';
+    try {
+      if (request && sentAvailable()) {
+        await recordSent({
+          id: request.id, name: request.name, target: request.target,
+          text: request.text, status: result.status, context: request.context,
+          at: request.at,
+        });
+      }
+    } finally {
+      state.busy = false;
+    }
+    state.onAccepted?.();
+    setTimeout(refresh, 400);
+  }
+
+  async function refreshThread(scrollToBottom = false) {
+    const turn = ++generation;
+    const entries = await loadSentForAgent(cur.id);
+    if (turn !== generation || miniChat !== current || tip.hidden || !sendEnabled(cur)) return;
+    const timeline = buildChatTimeline(entries, cur.replies, cur.run);
+    const href = agentLink(cur);
+    const sig = JSON.stringify([href, cur.run, timeline.map(item =>
+      item.type === 'out' ? ['o', item.entry.id, item.entry.at, item.entry.status]
+        : item.type === 'in' ? ['i', item.at] : ['t'])]);
+    if (sig === lastSignature) {
+      if (scrollToBottom) body.scrollTop = body.scrollHeight;
+      return;
+    }
+    const nearBottom = scrollToBottom || !lastSignature || (body.scrollHeight - body.scrollTop - body.clientHeight < 28);
+    lastSignature = sig;
+    body.textContent = '';
+    if (!timeline.length) {
+      body.appendChild(el('p', 'chat-empty', 'Nothing sent yet.'));
+    } else {
+      for (const item of timeline) {
+        const group = el('div', 'chat-msg ' + (item.type === 'out' ? 'out' : 'in'));
+        if (item.type === 'out') {
+          const entry = item.entry;
+          const bubble = el(href ? 'a' : 'div', 'chat-bubble out');
+          if (href) { bubble.href = href; bubble.draggable = false; }
+          const ctx = entry.context && entry.context !== 'Agents Map'
+            ? entry.context.replace(/^Agents Map\s*·\s*/, '') : '';
+          if (ctx) bubble.appendChild(el('span', 'chat-ctx', ctx));
+          bubble.appendChild(el('span', 'chat-text', entry.text));
+          group.appendChild(bubble);
+          const meta = [formatChatTime(entry.at), entry.status === 'queued' ? 'Queued' : 'Sent'].filter(Boolean).join(' · ');
+          group.appendChild(el('div', 'chat-meta', meta));
+        } else {
+          const typing = item.type === 'typing';
+          const bubble = el(href ? 'a' : 'div', 'chat-bubble in-redacted' + (typing ? ' typing' : ''));
+          if (href) {
+            bubble.href = href;
+            bubble.draggable = false;
+            bubble.setAttribute('aria-label', typing ? 'Running in RepoPrompt' : 'Open reply in RepoPrompt');
+          }
+          const dots = el('span', 'chat-dots');
+          dots.setAttribute('aria-hidden', 'true');
+          dots.append(el('i'), el('i'), el('i'));
+          bubble.append(dots, el('span', 'chat-jump', '↗'));
+          group.appendChild(bubble);
+          group.appendChild(el('div', 'chat-meta', typing ? 'Running' : formatChatTime(item.at)));
+        }
+        body.appendChild(group);
+      }
+    }
+    placeIfLive();
+    if (nearBottom) body.scrollTop = body.scrollHeight;
+  }
+
+  function sync(nextAgent) {
+    applyAgentHeader(nextAgent);
+    autosize();
+    renderControls();
+    void refreshThread(false);
+  }
+
+  input.addEventListener('input', () => {
+    state.draft = input.value;
+    if (input.value) miniChatDrafts.set(cur.id, input.value);
+    else miniChatDrafts.delete(cur.id);
+    if (state.failed) {
+      state.failed = false;
+      state.notice = '';
+      if (!state.request && !state.busy) pendingSends.delete(key);
+    }
+    autosize();
+    renderControls();
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    if (state.uncertain) return;
+    form.requestSubmit();
+  });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const words = input.value;
+    if (!sendEnabled(cur) || state.busy || state.request || !words.trim() ||
+        new TextEncoder().encode(words).length > 8192) return;
+    state.busy = true;
+    state.syncView?.();
+    if (!state.target) {
+      if (state.resolving) await state.resolving;
+      if (!state.target && miniChat === current && sendEnabled(cur)) await resolve(false);
+    }
+    if (miniChat !== current || !state.target || !sendEnabled(cur)) {
+      state.busy = false;
+      state.syncView?.();
+      return;
+    }
+    state.request = {
+      id: requestId(), epoch: state.target.app_epoch, target: state.target,
+      name: cur.name, text: words, context: 'Agents Map', at: Date.now(),
+    };
+    state.draft = words;
+    pendingSends.set(key, state);
+    state.notice = 'Sending...';
+    state.syncView?.();
+    let result;
+    try { result = await submitSend(state.request.id, state.target, words); }
+    catch (error) {
+      if ([400, 403, 415].includes(error.status)) {
+        result = { accepted: false, reason: { code: error.data?.error === 'direct send unavailable'
+          ? 'app_unavailable' : 'refused' } };
+      }
+    }
+    if (result?.accepted === true) { await accept(result); return; }
+    state.busy = false;
+    if (!result || result.reason?.acceptance_unknown === true) {
+      state.uncertain = true;
+      state.notice = 'Delivery uncertain';
+    } else {
+      state.request = null;
+      fail(result);
+      if (state.syncView) pendingSends.delete(key);
+    }
+    state.syncView?.();
+  });
+  checkBtn.addEventListener('click', async () => {
+    if (state.busy || !state.uncertain || !state.request || !sendEnabled(cur)) return;
+    state.busy = true;
+    state.notice = 'Checking...';
+    state.syncView?.();
+    let result;
+    try { result = await receiptSend(state.request.id, state.request.epoch); }
+    catch { /* A failed lookup does not settle delivery. */ }
+    if (result?.accepted === true) { await accept(result); return; }
+    state.busy = false;
+    if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
+      state.uncertain = false;
+      state.request = null;
+      fail(result);
+      if (state.syncView) pendingSends.delete(key);
+    } else if (result?.reason?.code === 'in_progress') {
+      state.notice = 'Still delivering...';
+    } else {
+      state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
+        ? 'Delivery uncertain; check RepoPrompt' : 'Delivery uncertain';
+    }
+    state.syncView?.();
+  });
+
+  applyAgentHeader(agent);
+  renderControls();
+  if (!state.request && !state.target) state.resolving = resolve(true).finally(() => { state.resolving = null; });
+  void refreshThread(true);
+  requestAnimationFrame(() => {
+    if (miniChat !== current || tip.hidden) return;
+    autosize();
+    input.focus({ preventScroll: true });
+  });
+}
+
 function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'all') {
+  miniChat?.detach?.();
+  miniChat = null;
+  tip.classList.remove('mini-chat');
   tip.textContent = '';
   const head = el('div', 't-head');
   const heading = el('div', 't-name', title);
   heading.id = 'tip-name';
   head.appendChild(heading);
-  const message = sendButton(agentObj, null, tip);
-  if (message) head.appendChild(message);
   if (agentObj?.brain && !app.ui.obfuscate) {   // in place of Open: the folder, for whichever tool the user works in
     const actions = el('span', 't-actions');
     if (app.graph?.watch?.reveal) actions.appendChild(brainButton('Reveal folder', () => revealFolder(agentObj.ws)));
@@ -832,6 +1266,8 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   }
   tip.appendChild(head);
   if (sub) tip.appendChild(typeof sub === 'string' ? el('div', 't-sub', sub) : sub);
+  const tabs = agentObj ? tipTabs(agentObj, mode) : null;
+  if (tabs) tip.appendChild(tabs);
   const receipt = shownReceipt(tip);
   if (receipt && !receipt.itemKey && receipt.agentId === agentObj?.id) tip.appendChild(sentReceiptEl(receipt, false));
   if (roadmaps && roadmaps.length) {
@@ -862,6 +1298,10 @@ export function fillTip(target) {
   const m = app.model;
   if (target.kind === 'agent') {
     const a = m.byId.get(target.id);
+    if (target.mode === 'chat' && sendEnabled(a)) {
+      renderMiniChat(a);
+      return;
+    }
     if (target.mode === 'fyi' || target.mode === 'tasks') {
       tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, target.mode === 'fyi' ? 'ack' : 'tasks');
       return;
@@ -966,19 +1406,20 @@ function placeTip(target) {
     return r.left >= bounds.left - 0.5 && r.right <= bounds.right + 0.5 &&
            r.top >= bounds.top - 0.5 && r.bottom <= bounds.bottom + 0.5;
   };
-  // Aligned with the window's top (right/left) or left edge (below/above), clamped into the map.
-  const put = function (side, w, h) {
-    const y = clamp(box.top, bounds.top, Math.max(bounds.top, bounds.bottom - h));
-    const x = clamp(box.left, bounds.left, Math.max(bounds.left, bounds.right - w));
-    if (side === 'right') return { side: side, left: box.right + TIP_GAP, top: y, w: w, h: h };
-    if (side === 'left') return { side: side, left: box.left - TIP_GAP - w, top: y, w: w, h: h };
-    if (side === 'below') return { side: side, left: x, top: box.bottom + TIP_GAP, w: w, h: h };
-    return { side: side, left: x, top: box.top - TIP_GAP - h, w: w, h: h };
+  // Aligned with the anchor's top (right/left) or left edge (below/above), clamped into the map.
+  const putFrom = function (anchor, side, w, h) {
+    const y = clamp(anchor.top, bounds.top, Math.max(bounds.top, bounds.bottom - h));
+    const x = clamp(anchor.left, bounds.left, Math.max(bounds.left, bounds.right - w));
+    if (side === 'right') return { side: side, left: anchor.right + TIP_GAP, top: y, w: w, h: h };
+    if (side === 'left') return { side: side, left: anchor.left - TIP_GAP - w, top: y, w: w, h: h };
+    if (side === 'below') return { side: side, left: x, top: anchor.bottom + TIP_GAP, w: w, h: h };
+    return { side: side, left: x, top: anchor.top - TIP_GAP - h, w: w, h: h };
   };
+  const put = function (side, w, h) { return putFrom(box, side, w, h); };
   // Clear the left index panel when the card would cover it, if a shift right still fits.
   const clearIndex = function (c) {
     if (!covers(rect(c), index)) return c;
-    if (c.side === 'left') return null;   // shifting right would cover the window
+    if (c.side === 'left') return null;   // shifting right would cover the anchor
     const left = index.right + TIP_GAP;
     if (left + c.w > bounds.right) return null;
     return { side: c.side, left: left, top: c.top, w: c.w, h: c.h };
@@ -992,10 +1433,34 @@ function placeTip(target) {
   });
   if (pick) { tip.style.left = pick.left + 'px'; tip.style.top = pick.top + 'px'; return; }
 
+  // When a large window leaves no full-size side for Mini Chat, anchor beside the agent's chip instead of crushing the composer.
+  if (target.kind === 'agent' && target.mode === 'chat') {
+    const chipBox = app.model?.byId.get(target.id)?.el?.getBoundingClientRect();
+    if (chipBox) {
+      ['right', 'left', 'below', 'above'].some(function (side) {
+        const c = clearIndex(putFrom(chipBox, side, size.w, size.h));
+        if (c && inside(rect(c))) { pick = c; return true; }
+        return false;
+      });
+      if (pick) { tip.style.left = pick.left + 'px'; tip.style.top = pick.top + 'px'; return; }
+    }
+    const indexClear = index.width > 0 ? index.right + TIP_GAP : bounds.left;
+    const minLeft = bounds.right - indexClear >= Math.min(280 * uiScale(), bw) ? indexClear : bounds.left;
+    const fitted = measure(bounds.right - minLeft, bh);
+    const anchor = chipBox || box;
+    const left = clamp(anchor.right + TIP_GAP <= bounds.right - fitted.w ? anchor.right + TIP_GAP : anchor.left - TIP_GAP - fitted.w,
+                       minLeft, Math.max(minLeft, bounds.right - fitted.w));
+    const top = clamp(anchor.top, bounds.top, Math.max(bounds.top, bounds.bottom - fitted.h));
+    tip.style.left = left + 'px'; tip.style.top = top + 'px';
+    return;
+  }
+
   // No side holds the whole card: take the roomiest, capped so it stays clear of the window.
+  const leftEdge = index.width > 0 && box.top < index.bottom && box.bottom > index.top
+    ? Math.max(bounds.left, index.right + TIP_GAP) : bounds.left;
   const room = {
     right: bounds.right - (box.right + TIP_GAP), below: bounds.bottom - (box.bottom + TIP_GAP),
-    above: (box.top - TIP_GAP) - bounds.top, left: (box.left - TIP_GAP) - bounds.left
+    above: (box.top - TIP_GAP) - bounds.top, left: (box.left - TIP_GAP) - leftEdge
   };
   let side = 'right';
   ['below', 'above', 'left'].forEach(function (s) { if (room[s] > room[side]) side = s; });
@@ -1022,7 +1487,17 @@ function placeTip(target) {
 let tipTarget = null, keptId = null;
 
 export function showTip(target) {
+  const agent = target.kind === 'agent' ? app.model?.byId.get(target.id) : null;
+  if (target.kind === 'agent' && target.mode === 'chat' && !sendEnabled(agent)) {
+    target = { ...target, mode: 'all' };
+  }
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
+  if (target.kind === 'agent' && target.mode === 'chat' && sameTarget && miniChat?.agentId === target.id && tip.contains(miniChat.form)) {
+    // Keep the focused Mini Chat textarea intact during live refreshes.
+    miniChat.sync(agent);
+    placeTip(target);
+    return;
+  }
   if (composer?.panel === tip) {
     // Do not detach a focused textarea during live refresh.
     if (sameTarget && app.graph?.can_send && !app.ui.obfuscate) { placeTip(target); return; }
@@ -1037,7 +1512,7 @@ export function showTip(target) {
   }
   clearObfuscatedAcks();
   tipTarget = target;
-  if (!sameTarget && target.kind === 'agent' && target.mode !== 'tasks') {
+  if (!sameTarget && target.kind === 'agent' && target.mode !== 'tasks' && target.mode !== 'chat') {
     const a = app.model?.byId.get(target.id);
     if (a && a.unseenAcks) {
       markAckSeen(a);
@@ -1070,6 +1545,9 @@ export function refreshTip() {
 
 export function hideTip() {
   if (composer?.panel === tip) closeComposer(false);
+  miniChat?.detach?.();
+  miniChat = null;
+  tip.classList.remove('mini-chat');
   tipExpandedAcks.clear();
   tipExpandedFlags.clear();
   if (sentReceipt?.panel === tip) sentReceipt = null;
@@ -1543,9 +2021,17 @@ export function renderBarTiers() {
   scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
   const {fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
-  const fyiLabel = scopeAck.length + ' fyi', nowLabel = scopeNow.length + ' now';
-  if (fyi.textContent !== fyiLabel) fyi.replaceChildren(bellIcon(), fyiLabel);
-  if (now.textContent !== nowLabel) now.textContent = nowLabel;
+  const fyiCount = String(scopeAck.length), nowCount = String(scopeNow.length);
+  if (fyi.dataset.count !== fyiCount) {
+    fyi.dataset.count = fyiCount;
+    fyi.replaceChildren(infoIcon(), el('span', 'pill-n', fyiCount));
+  }
+  if (now.dataset.count !== nowCount) {
+    now.dataset.count = nowCount;
+    now.replaceChildren(bellIcon(), el('span', 'pill-n', nowCount));
+  }
+  fyi.setAttribute('aria-label', scopeAck.length + ' FYI');
+  now.setAttribute('aria-label', scopeNow.length + ' now');
   fyi.classList.toggle('unseen', scopeAck.some(it => !it.ackSeen));
   now.classList.toggle('alert', scopeNow.some(it => !it.snoozedUntil));
   fyi.hidden = !scopeAck.length;

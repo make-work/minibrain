@@ -1,9 +1,21 @@
-// Browser-local history of accepted sends in Agents Map. Never part of delivery.
+// Shared, browser-local history of accepted sends. Never part of delivery.
 export const obfuscationKey = 'agents-map.obfuscate.v1';
 const uuid = value => typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
 const sentDateTime = new Intl.DateTimeFormat(undefined, {
   day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
 });
+const listeners = new Set();
+
+function notifySentChange(sessionId = null) {
+  for (const fn of listeners) {
+    try { fn(sessionId); } catch { /* A listener error must not break storage. */ }
+  }
+}
+
+export function onSentChange(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
 
 function unobfuscated() {
   try { return localStorage.getItem(obfuscationKey) !== 'true'; }
@@ -62,17 +74,37 @@ function recipientHref(target) {
   return 'repoprompt-ce://workspace/open?' + params;
 }
 
-export async function recordSent({id, name, target, text, status, context} = {}) {
+export async function loadSentForAgent(sessionId) {
+  if (!unobfuscated() || !uuid(sessionId)) return [];
+  const want = sessionId.toLowerCase();
+  try {
+    const entries = await history();
+    return (entries || [])
+      .filter(row => typeof row?.target?.session_id === 'string' && row.target.session_id.toLowerCase() === want)
+      .slice()
+      .sort((a, b) => a.at - b.at);
+  } catch {
+    return [];
+  }
+}
+
+export async function recordSent({id, name, target, text, status, context, at} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
     const recipient = linkTarget(target);
     if (!recipient) return;
+    const stamp = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : Date.now();
     const entry = {id: id.toLowerCase(), name, target: recipient, text,
       status: status === 'queued' ? 'queued' : 'sent',
-      context: typeof context === 'string' ? context.slice(0, 120) : '', at: Date.now()};
+      context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
     // A read/modify/write in one transaction serializes concurrent tabs.
-    await history(entries => unobfuscated() && !entries.some(row => row.id === entry.id)
-      ? [entry, ...entries].sort((a, b) => b.at - a.at).slice(0, 100) : null);
+    let wrote = false;
+    await history(entries => {
+      if (!unobfuscated() || entries.some(row => row.id === entry.id)) return null;
+      wrote = true;
+      return [entry, ...entries].sort((a, b) => b.at - a.at).slice(0, 100);
+    });
+    if (wrote) notifySentChange(recipient.session_id);
   } catch { /* Storage must not affect delivery or acknowledgment. */ }
 }
 
@@ -145,8 +177,9 @@ export function attachSent(button, isAvailable) {
       const href = recipientHref(entry.target);
       const recipient = node(href ? 'a' : 'strong', entry.name);
       if (href) recipient.href = href;
-      const at = new Date(entry.at);
-      const meta = node('div', [sentDateTime.format(at), entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
+      const at = typeof entry.at === 'number' && Number.isFinite(entry.at) && entry.at > 0 ? new Date(entry.at) : null;
+      const when = at && Number.isFinite(at.getTime()) ? sentDateTime.format(at) : '';
+      const meta = node('div', [when, entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
       row.append(recipient, meta, node('p', entry.text));
       list.append(row);
@@ -170,7 +203,12 @@ export function attachSent(button, isAvailable) {
     close.focus();
     reset();
     button.setAttribute('aria-expanded', 'true');
-    load(() => unobfuscated() && isAvailable() ? [] : null);
+    let cleared = false;
+    load(() => {
+      if (!unobfuscated() || !isAvailable()) return null;
+      cleared = true;
+      return [];
+    }).then(() => { if (cleared) notifySentChange(null); });
   });
   window.addEventListener('storage', event => {
     if (event.key === obfuscationKey && event.newValue === 'true' && dialog.open) dismiss();
