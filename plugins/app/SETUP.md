@@ -27,8 +27,22 @@ The home folder itself, the folders above it and a disk's top folder cannot be w
 
 ## Update, stop, remove
 
-- Update: stop the app, replace the app folder with a fresh whole copy, rerun the start command from `INSTALL.md` and update its source commit. `--login-item on` replaces saved options; pass all of them.
-- Stop: `python3 -B agents_map.py --login-item off` (also ends login starts), or end the process.
+### Update
+
+1. **Before stopping.** Check the login item and running process against the latest startup choice and `INSTALL.md`. The recorded command may be stale after `--login-item off` and never authorizes startup. Record the startup mode and running state. Save the exact command, interpreter and any custom `--port`, `--state-dir`, `--collections` and `--app-support` values.
+   - **Unclear or conflicting intent or settings.** Ask before proceeding.
+   - **Login enabled, app stopped.** Restoring login startup launches the app immediately. Ask whether to launch now or defer the upgrade. Wait for an answer before changing anything.
+2. Check the replacement app's `VERSION` against the intended release and verify the whole bundle against that release's `MANIFEST.sha256`. Halt on any mismatch.
+3. Stop the app if running. For an enabled login item, use `--login-item off` for the temporary stop. Replace the app folder with the verified whole copy.
+4. Reuse the saved interpreter and all options for any restart.
+   - **Login enabled.** Run `--login-item on` only if login startup is still wanted and either the app was running or an immediate launch was approved. This command replaces saved options.
+   - **Running manually.** Replay the saved manual command without `--login-item on` only if the app was running manually.
+   - **Intentionally stopped.** Leave the app stopped.
+5. Verify the installed version, startup mode and settings. Check the address if running. Then refresh `INSTALL.md` with the source commit, current mode, exact command and options, address and applicable cleanup commands.
+
+### Stop and remove
+
+- Stop a manual run by ending the process. To disable login startup, run `python3 -B agents_map.py --login-item off`, verify removal and record the choice in `INSTALL.md`.
 - Removing the app folder leaves [Sent history](README.md) in the browser. To erase it before stopping the app, open the non-demo map with obfuscation off and choose **Sent → Clear history** in each browser profile you used.
 - Remove: stop it, then delete the app folder and `INSTALL.md`; keep saved layouts unless the user asks. App folder already gone (login install)? Run the cleanup commands in `INSTALL.md`.
 
