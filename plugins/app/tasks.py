@@ -1430,7 +1430,8 @@ def _collection_sigs(collection_dir):
     return (str(collection_dir), dir_sig, names is None, archive_sig, files)
 
 
-def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False):
+def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *,
+                     include_journey=False, warning_ids=None):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
@@ -1461,11 +1462,13 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
                     _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
                 _SNAPSHOT_CACHE[key] = hit
     blocks, warnings = hit[0], hit[1]
-    return [dict(b) for b in blocks], list(warnings)
+    # Scope diagnostics only, never the dependency graph or its cache key.
+    notes = [note for cid, note in warnings if warning_ids is None or cid in warning_ids]
+    return [dict(b) for b in blocks], notes
 
 
 def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=False):
-    """(blocks, warnings, cacheable, next_flip).
+    """(blocks, [(collection id, warning), ...], cacheable, next_flip).
 
     Not cacheable when any collection was partly unreadable. next_flip is the earliest timed
     deadline (epoch) of an open item not yet overdue, or None when no such item exists.
@@ -1476,7 +1479,7 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
     cacheable = not any(rec["incomplete"] or rec["load_errors"] for rec in records)
     for rec in records:
         if rec["items"] is None:
-            warnings.extend(rec["load_errors"])
+            warnings.extend((rec["entry"]["id"], note) for note in rec["load_errors"])
             continue
         block, notes = _summarize_loaded(
             rec["entry"], rec["items"], rec["archived"], rec["incomplete"], agents,
@@ -1485,7 +1488,7 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
             include_journey=include_journey,
         )
         blocks.append(block)
-        warnings.extend(notes)
+        warnings.extend((rec["entry"]["id"], note) for note in notes)
     flips = [it["due_at"] for block in blocks for it in block["items"]
              if it.get("due_at") is not None and not it["overdue"]
              and (now_epoch is None or it["due_at"] > now_epoch)]

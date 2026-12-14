@@ -298,7 +298,7 @@ def _collection_facts(path):
     return lanes, unnamed, newest
 
 
-def _collection_locations(path, budget, root, *, all_collections=False):
+def _collection_locations(path, budget, root, *, all_collections=False, holders_out=None):
     """The brain's root and the non-brain folders directly inside it; never descend into another brain."""
     collections, invalid, changed = [], [], [_mtime(path)]
     if root is None:
@@ -316,6 +316,8 @@ def _collection_locations(path, budget, root, *, all_collections=False):
             continue
         if holder != path and (listing.worktree or _brain_marker(holder, listing)[0]):
             continue
+        if holders_out is not None:
+            holders_out.add(holder)
         changed.extend(_mtime(os.path.join(holder, mark)) for mark in listing.marks)
         for child in listing.dirs:
             if child.startswith(COLLECTION_PREFIX) and len(child) > len(COLLECTION_PREFIX):
@@ -333,9 +335,13 @@ def inspect_collections(path, registered_paths=(), *, all_collections=False):
     """Owned collection paths, invalid symlinks, and whether the search was cut short."""
     with _scan_lock:
         budget = _Budget(registered_paths)
+        holders = set()
         collections, invalid, _, cut = _collection_locations(
-            path, budget, budget.listing(path), all_collections=all_collections)
-        return [folder for _, folder in collections], invalid, cut
+            path, budget, budget.listing(path), all_collections=all_collections, holders_out=holders)
+        paths = [folder for _, folder in collections]
+        # A missing registered folder still belongs to a holder we actually inspected.
+        missing = {p for p in budget.registered_paths if os.path.dirname(p) in holders} - set(paths)
+        return paths + sorted(missing), invalid, cut
 
 
 def _brain(path, version, budget, root):

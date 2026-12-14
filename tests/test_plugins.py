@@ -121,6 +121,77 @@ class PluginTests(unittest.TestCase):
             self.assertIn("1 -> top-bar Attention", routed.stdout)
             self.assertIn("warning:", routed.stdout)
 
+    def scoped_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        state = root / 'state'
+        state.mkdir()
+        (root / 'support').mkdir()
+        (root / 'support/windowSessions.json').write_text('{"windows":[]}')
+        for name in ('Good', 'Bad'):
+            brain = root / name
+            brain.mkdir()
+            (brain / '.minibrain-version').write_text('0.10.11\n')
+        (state / 'folders.json').write_text(json.dumps({
+            'version': 1, 'folders': [str(root / name) for name in ('Good', 'Bad')]}))
+
+        def check(entries, brain=None, status=0):
+            registry = state / 'collections.json'
+            registry.write_text(json.dumps(entries))
+            args = ['--brain', str(root / brain)] if brain else []
+            result = subprocess.run(
+                [sys.executable, '-B', str(APP / 'agents_map.py'), '--check-collections',
+                 '--state-dir', str(state), '--app-support', str(root / 'support'),
+                 '--collections', str(registry), *args],
+                env={**os.environ, 'HOME': tmp.name}, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+            return result.stdout
+
+        return root, check
+
+    def test_scoped_missing_registered_collection(self):
+        root, check = self.scoped_fixture()
+        (root / 'Bad/sub').mkdir()
+        for prefix in ('', 'sub/'):
+            with self.subTest(prefix=prefix):
+                entry = {'id': 'missing', 'collection': '../Bad/' + prefix + 'collection.missing'}
+                self.assertIn("Collection 'Missing' is unreadable", check([entry], 'Bad', 1))
+
+    def test_scoped_excluded_holders(self):
+        root, check = self.scoped_fixture()
+        brain = root / 'Bad'
+        holders = ('nested', 'linked', 'alias', 'sub/deep', '.hidden')
+        for name in holders:
+            if name != 'alias':
+                (brain / name).mkdir(parents=True)
+        (brain / 'nested/.minibrain-version').write_text('0.10.11\n')
+        (brain / 'linked/.git').write_text('gitdir: ../repo/.git/worktrees/example\n')
+        (brain / 'alias').symlink_to(root / 'Good', target_is_directory=True)
+        entries = [{'id': 'excluded-%d' % i, 'collection': '../Bad/%s/collection.missing' % name}
+                   for i, name in enumerate(holders)]
+        self.assertIn('No collections found in brain.', check(entries, 'Bad'))
+
+    def test_scoped_warnings_before_cap(self):
+        root, check = self.scoped_fixture()
+        (root / 'Good/collection.tasks').mkdir()
+        entries = [{'id': 'bad-%d' % i, 'title': 'Shared',
+                    'collection': '../Bad/collection.bad-%d' % i} for i in range(20)]
+        entries.append({'id': 'good', 'title': 'Shared', 'collection': '../Good/collection.tasks'})
+        self.assertEqual(check(entries).count("Collection 'Shared' is unreadable"), 20)
+        with self.subTest(healthy=True):
+            self.assertNotIn('warning:', check(entries, 'Good'))
+        folders = root / 'state/folders.json'
+        watched = json.loads(folders.read_text())
+        watched['folders'].append(str(root / 'Absent'))
+        folders.write_text(json.dumps(watched))
+        entries.append({'id': 'local', 'collection': '../Good/collection.local'})
+        out = check(entries + [{}], 'Good', 1)
+        self.assertIn("Watched folder 'Absent' was skipped", out)
+        self.assertIn('Collections registry: skipped', out)
+        self.assertIn("Collection 'Local' is unreadable", out)
+        self.assertNotIn("Collection 'Shared' is unreadable", out)
+
     def test_route_checks_need_expected_local_records_and_destinations(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
