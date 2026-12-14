@@ -1209,7 +1209,7 @@ def _journeys_enabled(state_dir):
 
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
-                   include_journey=False):
+                   include_journey=False, warning_scope=None):
     """The source's graph document plus registered and discovered collections and warnings."""
     data, brains = _snapshot(collect, recent, known)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
@@ -1238,7 +1238,8 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
         entries_out.extend(entries)
     if entries:
         blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])),
-                                                    include_journey=include_journey)
+                                                    include_journey=include_journey,
+                                                    warning_ids=warning_scope(entries) if warning_scope else None)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
@@ -2235,10 +2236,7 @@ def register_collection(args, collect):
     print(routes)
 
 
-def check_brain_collections(brain, entries, cur_data, alt_data, active_recent, from_state):
-    registered_paths = {tasks._canonical_path(entry["collection"]) for entry in entries
-                        if not entry.get("auto_discovered")}
-    owned, invalid, cut = folders.inspect_collections(brain, registered_paths)
+def _brain_paths(brain, entries, owned):
     owned = set(owned)
     paths = {}
     for entry in entries:
@@ -2246,10 +2244,16 @@ def check_brain_collections(brain, entries, cur_data, alt_data, active_recent, f
         owner = entry.get("brain_path")
         if owner == brain or (owner is None and (path in owned or os.path.dirname(path) == brain)):
             paths[path] = entry["id"]
+    return paths
+
+
+def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state):
+    owned, invalid, cut = inspection
+    paths = _brain_paths(brain, entries, owned)
     missing = list(invalid)
     for path in sorted(invalid):
         print("INVALID: %s (symlink)" % os.path.relpath(path, brain))
-    for path in sorted(owned - paths.keys()):
+    for path in sorted(set(owned) - paths.keys()):
         missing.append(path)
         print("UNREGISTERED: " + os.path.relpath(path, brain))
     if cut:
@@ -2378,11 +2382,20 @@ def main(argv=None):
             registry = tasks.read_registry_result(args.collections, missing_ok=brain is not None or not explicit_registry)
             if registry[0] is None:
                 raise SystemExit("\n".join(registry[1]))
-            entries = []
-            cur_data = graph_document(collect, active_recent, registry=registry, entries_out=entries)
-            alt_data = graph_document(collect, not active_recent, registry=registry)
+            warning_scope = None
             if brain is not None:
-                check_brain_collections(brain, entries, cur_data, alt_data, active_recent, from_state)
+                registered = {tasks._canonical_path(e["collection"]) for e in registry[0]}
+                inspection = folders.inspect_collections(brain, registered)
+
+                def warning_scope(entries):
+                    return set(_brain_paths(brain, entries, inspection[0]).values())
+
+            entries = []
+            cur_data = graph_document(collect, active_recent, registry=registry, entries_out=entries,
+                                      warning_scope=warning_scope)
+            alt_data = graph_document(collect, not active_recent, registry=registry, warning_scope=warning_scope)
+            if brain is not None:
+                check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state)
             else:
                 print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
             return
