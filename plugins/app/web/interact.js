@@ -238,7 +238,7 @@ stage.addEventListener('click', function (e) {
   const openChip = e.target.closest('.open-chip');
   if (openChip && chip) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id, 'tasks');
+    toggleTip(chip.dataset.id, openChip.classList.contains('now-chip') ? 'now' : 'later');
     return;
   }
   const ackPill = e.target.closest('.ack-pill');

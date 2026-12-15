@@ -843,7 +843,7 @@ function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamI
   for (const [tier, label, items] of [['now', 'Now', topNow], ['ack', 'FYI', ackItems], ['later', 'Backlog', topLater]]) {
     if (mode !== 'all' && mode !== tier && !(mode === 'tasks' && tier !== 'ack')) continue;
     if (tier === 'ack') renderAckSection(parent, items, inTip, hideEmpty && mode !== 'ack');
-    else if (!hideEmpty || items.length) {
+    else if (!hideEmpty || mode === tier || items.length) {
       parent.appendChild(tierHeading(label, tier === 'now' ? activeNowCount(items) : items.length, inTip ? '' : 'tier-' + tier));
       renderTaskList(parent, items, panel);
     }
@@ -903,9 +903,11 @@ function tipTabs(agentObj, activeMode) {
   detailsBtn.setAttribute('aria-selected', String(activeMode !== 'chat'));
   detailsBtn.classList.toggle('active', activeMode !== 'chat');
   detailsBtn.addEventListener('click', () => {
-    if (tipTarget?.kind === 'agent' && tipTarget.mode !== 'chat') return;
+    if (tipTarget?.kind === 'agent' && tipTarget.mode === 'all') return;
+    const restoreFocus = document.activeElement === detailsBtn;
     keptId = agentObj.id;
     showTip({ kind: 'agent', id: agentObj.id, mode: 'all' });
+    if (restoreFocus) tip.querySelector('[data-tip-tab="details"]')?.focus({ preventScroll: true });
   });
   bar.append(chatBtn, detailsBtn);
   return bar;
@@ -1363,7 +1365,7 @@ export function updateTipVolatile() {
     if (miniChat?.agentId === a.id && tip.contains(miniChat.form)) miniChat.sync(a);
     return;
   }
-  if (tipTarget.mode === 'fyi' || tipTarget.mode === 'tasks') return;
+  if (tipTarget.mode !== 'all') return;
   for (const [dd, format] of tipVolatile) {
     const text = format(a);
     if (dd.textContent !== text) dd.textContent = text;
@@ -1378,8 +1380,8 @@ export function fillTip(target) {
       renderMiniChat(a);
       return;
     }
-    if (target.mode === 'fyi' || target.mode === 'tasks') {
-      tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, target.mode === 'fyi' ? 'ack' : 'tasks');
+    if (['fyi', 'now', 'later', 'tasks'].includes(target.mode)) {
+      tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, target.mode === 'fyi' ? 'ack' : target.mode);
       return;
     }
     if (a.brain) {   // no session: only what the folder itself says
@@ -1590,7 +1592,7 @@ export function showTip(target) {
   }
   clearObfuscatedAcks();
   tipTarget = target;
-  if (!sameTarget && target.kind === 'agent' && target.mode !== 'tasks' && target.mode !== 'chat') {
+  if (!sameTarget && target.kind === 'agent' && (target.mode === 'all' || target.mode === 'fyi')) {
     const a = app.model?.byId.get(target.id);
     if (a && a.unseenAcks) {
       markAckSeen(a);
