@@ -14,11 +14,29 @@ document.getElementById('bar-right').append(document.getElementById('btn-sent'))
 
 const map = new URLSearchParams(location.search).get('map');
 let agentsURL = '/', journeysURL = '/journeys' + (map ? '?' + new URLSearchParams({map}) : '');
-let frame, startedAgents;
-let showingJourneys;
+let frame, startedAgents, agentsModule;
+let showingJourneys, viewSwitchTurn = 0;
 function go(url) {
   history.pushState(null, '', url);
   showView(true);
+}
+async function switchToAgentsView(index) {
+  const turn = ++viewSwitchTurn;
+  const available = agentsModule?.hasViewIndex(index) ?? null;
+  if (available === false) return false;
+  if (available === null) {
+    try {
+      const response = await fetch('/api/arrangement', {cache: 'no-store'});
+      if (!response.ok) return false;
+      const doc = await response.json();
+      if (turn !== viewSwitchTurn || !showingJourneys || !Array.isArray(doc?.layouts) || !doc.layouts[index]) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (showingJourneys) go(agentsURL);
+  startedAgents?.then(mod => mod?.selectViewIndex(index));
+  return true;
 }
 function showView(moveFocus = false) {
   const next = isJourneys();
@@ -29,6 +47,7 @@ function showView(moveFocus = false) {
   journeys.href = journeysURL;
   if (next === showingJourneys) return;
   showingJourneys = next;
+  viewSwitchTurn++;
   document.documentElement.classList.toggle('show-journeys', next);
   document.title = next ? 'Journeys' : 'Agents Map';
   const sent = document.getElementById('sent-log');
@@ -44,7 +63,11 @@ function showView(moveFocus = false) {
     frame.title = 'Journeys';
     frame.dataset.active = 'true';
     frame.src = '/journeys/embedded' + location.search;
-    frame.addEventListener('show-agents', () => { if (showingJourneys) go(agentsURL); });
+    frame.addEventListener('show-agents', e => {
+      if (Number.isInteger(e.detail?.viewIndex)) {
+        void switchToAgentsView(e.detail.viewIndex);
+      } else if (showingJourneys) go(agentsURL);
+    });
     frame.addEventListener('load', () => {
       if (showingJourneys) focusJourneys();
     });
@@ -58,7 +81,10 @@ function showView(moveFocus = false) {
     frame.dispatchEvent(new Event('journeys-view-change'));
   }
   if (!next) {
-    startedAgents ??= import('/static/main.js').catch(error => {
+    startedAgents ??= import('/static/main.js').then(mod => {
+      agentsModule = mod;
+      return mod;
+    }).catch(error => {
       const note = document.createElement('div');
       note.id = 'empty';
       note.textContent = 'Agents Map did not load. Try reloading the page.';
@@ -78,6 +104,12 @@ nav.addEventListener('click', e => {
     agentsURL = location.pathname + location.search + location.hash;
     go(journeysURL);
   }
+});
+document.addEventListener('keydown', e => {
+  if (!showingJourneys) return;
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.isComposing || !/^[1-9]$/.test(e.key)) return;
+  e.preventDefault();
+  if (!e.repeat) void switchToAgentsView(+e.key - 1);
 });
 window.addEventListener('agents-url-change', () => showView());
 window.addEventListener('popstate', () => showView(true));

@@ -1,6 +1,6 @@
 // Tier routing, sorting and browser-local Seen and Snooze state.
 
-import { svg, store, validHttpsUrl } from './util.js';
+import { matchesLegacyNowSnooze, svg, store, validHttpsUrl } from './util.js';
 import { groupOf } from './state.js';
 
 const KEY = 'agents-map.seen.v1';
@@ -48,7 +48,8 @@ function dueKey(raw) {
 // Only high/low change the signature: unset and medium keep the legacy 5-element form so existing snoozes survive.
 const sigPrio = p => p === 'high' || p === 'low' ? p : '';
 function itemSig(raw) {
-  const base = [Number.isFinite(raw.due_at) ? dueKey(raw) : raw.due, raw.title, raw.state_raw, raw.now_reason, raw.lead];
+  const nowSig = raw.now_reason || (raw.now_flag ? true : '');
+  const base = [Number.isFinite(raw.due_at) ? dueKey(raw) : raw.due, raw.title, raw.state_raw, nowSig, raw.lead];
   const prio = sigPrio(raw.priority);
   return JSON.stringify(prio ? [...base, prio] : base);
 }
@@ -205,6 +206,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         stateDetail: obscure && state_detail ? '•••' : (state_detail || ''),
         lane: obscure && lane ? 'Agent' : (lane || ''),
         kind: obscure && kind ? '•••' : (kind || ''),
+        nowFlag: Boolean(raw.now_flag),
         nowReason: obscure && now_reason ? '•••' : (now_reason || ''),
         summary: obscure ? '' : (summary || ''),
         next: obscure ? '' : (next || ''),
@@ -237,13 +239,14 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         const key = ITEM + JSON.stringify([col.id, raw.id]), sig = itemSig(raw);
         const saved = snoozes[key];
         if (Number.isFinite(saved?.until) && saved.until > now) {
-          const legacy = !now_reason && sigPrio(raw.priority) === '' && (raw.lead == null || raw.lead === 14) && !Number.isFinite(raw.due_at) &&
+          const legacy = !now_reason && !raw.now_flag && sigPrio(raw.priority) === '' && (raw.lead == null || raw.lead === 14) && !Number.isFinite(raw.due_at) &&
             saved.sig === JSON.stringify([raw.due || '', title || '', state_raw || '']);
-          if (!readOnly && legacy && saved.sig !== sig) {
+          const legacyNow = raw.now_flag && !now_reason && matchesLegacyNowSnooze(saved.sig, sig);
+          if (!readOnly && (legacy || legacyNow) && saved.sig !== sig) {
             saved.sig = sig;
             migratedSnooze = true;
           }
-          if (legacy || saved.sig === sig) {
+          if (legacy || legacyNow || saved.sig === sig) {
             it.snoozedUntil = saved.until;
             activeSnoozes.add(key);
           }

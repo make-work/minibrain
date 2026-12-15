@@ -54,6 +54,12 @@ for (const link of [agentsLink, journeysLink]) link.addEventListener('click', e 
   e.preventDefault();
   if (link === agentsLink) host.dispatchEvent(new Event('show-agents'));
 });
+if (host) document.addEventListener('keydown', e => {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.isComposing || !/^[1-9]$/.test(e.key)) return;
+  e.preventDefault();
+  if (e.repeat) return;
+  host.dispatchEvent(new CustomEvent('show-agents', {detail: {viewIndex: +e.key - 1}}));
+});
 const drafts = new Map();
 let doc, raw, journeyTag, audience, selected, imageKey, notice = '', refreshing = false, refreshAgain = false;
 let panelMode = 'detail', panelAnchor, evidenceOpen = false;
@@ -713,7 +719,7 @@ $('viewer').addEventListener('close', () => {
   if (!$('viewer').open) {
     imageKey = exactImage = null;
     positionPanel();
-    if (panelAnchor && !$('detail').contains(document.activeElement)) $('detail').focus({preventScroll: true});
+    if (visible() && panelAnchor && !$('detail').contains(document.activeElement)) $('detail').focus({preventScroll: true});
   }
 });
 function render() {
@@ -925,7 +931,7 @@ function renderWorkPanel(panel, id, title) {
 }
 
 const workRevision = (it, owner) => keyFor(ownerIdentity(owner), it.agentId, it.journey, it.tier,
-  it.content_hash, it.title, it.nowReason, it.summary, it.next, it.due, it.dueAt);
+  it.content_hash, it.title, it.nowFlag, it.nowReason, it.summary, it.next, it.due, it.dueAt);
 function workActions(entry, canonical, id, it, owner, title) {
   const itemKey = workKey(it), key = keyFor(canonical, itemKey, ownerIdentity(owner));
   if (!workDrafts.has(key)) workDrafts.set(key, {text: ''});
@@ -1100,6 +1106,11 @@ function syncPolling() {
 }
 document.addEventListener('visibilitychange', syncPolling);
 host?.addEventListener('journeys-view-change', () => {
+  if (host.dataset.active !== 'true') {
+    const viewer = $('viewer'), sent = $('sent-log');
+    if (viewer.open) viewer.close();
+    if (sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
+  }
   syncAppBar();
   syncPolling();
 });

@@ -20,8 +20,8 @@ const STALE_MINUTES = 15;
 /* ---------- tooltip ---------- */
 const tip = $('tip');
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
-// Long `now:` notes the user expanded, per surface, keyed by item.
-const tipExpandedFlags = new Set(), popExpandedFlags = new Set();
+// Task bodies the user expanded, per surface, keyed by item.
+const tipExpandedBodies = new Set(), popExpandedBodies = new Set();
 const miniChatDrafts = new Map();
 // The last accepted direct send, shown as a one-line receipt where it was sent from:
 // {panel, agentId, agentName, href, text, itemKey, ackIndex}.
@@ -37,8 +37,8 @@ function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   tipExpandedAcks.clear();
   popExpandedAcks.clear();
-  tipExpandedFlags.clear();
-  popExpandedFlags.clear();
+  tipExpandedBodies.clear();
+  popExpandedBodies.clear();
   miniChatDrafts.clear();
   for (const [k, s] of pendingSends) {
     if (!s.request && !s.busy) pendingSends.delete(k);
@@ -206,7 +206,7 @@ function sendButton(agent, item, container) {
   trigger.setAttribute('aria-expanded', 'false');
   trigger.setAttribute('aria-label', item ? 'Reply' : 'Message ' + agent.name);
   const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
-  icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-linejoin': 'round'}));
+  icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linejoin': 'round'}));
   trigger.appendChild(icon);
   trigger.addEventListener('click', () => {
     const open = composer?.trigger === trigger;
@@ -230,18 +230,30 @@ function rerenderPanel(panel) {
   else if (tierButtons[popover.dataset.kind]) fillTierPopover();
 }
 
-function sentReceiptEl(receipt, asListItem) {
-  const box = el(asListItem ? 'li' : 'div', asListItem ? 't-item sent-receipt' : 'sent-receipt');
+function openRef(href, name) {
+  const link = el('a', 'open-ref');
+  link.href = href;
+  link.draggable = false;
+  link.setAttribute('aria-label', 'Open ' + name);
+  const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
+  icon.appendChild(svg('path', {d: 'M3.5 8.5L8.5 3.5M4.5 3.5h4v4', fill: 'none',
+    stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'}));
+  link.appendChild(icon);
+  return link;
+}
+
+function sentReceiptEl(receipt, asListItem = false) {
+  const box = el(asListItem ? 'li' : 'div', asListItem ? 't-item sent-receipt sent-fyi' : 'sent-receipt');
   box.appendChild(el('span', 'sent-receipt-text', receipt.text));
-  const controls = el('span', 'item-controls');
+  box.setAttribute('role', 'status');
   if (receipt.href) {
-    const open = el('a', 'sent-receipt-open', 'Open ' + receipt.agentName + ' ↗');
-    open.href = receipt.href;
-    open.draggable = false;
+    const controls = el('span', 'item-controls');
+    const open = openRef(receipt.href, receipt.agentName);
+    open.classList.add('sent-receipt-open');
     open.dataset.tierControl = 'receipt-open';
     controls.appendChild(open);
+    box.appendChild(controls);
   }
-  if (controls.hasChildNodes()) box.appendChild(controls);
   return box;
 }
 
@@ -452,8 +464,7 @@ function appendAckControl(parent, items, bulkLabel = '') {
   parent.appendChild(button);
 }
 
-// hideOpen: the row sits in its own agent's #tip, whose header already links to the agent.
-function itemControls(it, container, hideOpen = false) {
+function itemControls(it, container) {
   const controls = el('span', 'item-controls');
   function button(label, duration) {
     const b = el('button', '', label);
@@ -469,17 +480,18 @@ function itemControls(it, container, hideOpen = false) {
   const agent = app.model.allById.get(it.agentId);
   const reply = sendButton(agent, it, container);
   if (reply) controls.appendChild(reply);
+  const href = agent && agentLink(agent);
+  if (href) {
+    const key = ackItemKey(it);
+    const link = openRef(href, agent.name);
+    if (it.role === 'acknowledgment') tagAckControl(link, key, 'open');
+    else link.dataset.tierControl = 'lane:' + key;
+    controls.appendChild(link);
+  }
   appendCopyControl(controls, it);
   if (it.role === 'acknowledgment') {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
-  }
-  const href = !hideOpen && agent && agentLink(agent);
-  if (href) {
-    const link = el('a', '', 'Open ' + agent.name);
-    link.href = href;
-    link.dataset.tierControl = 'lane:' + ackItemKey(it);
-    controls.appendChild(link);
   }
   if (it.attention && canEdit()) {
     if (it.snoozedUntil) {
@@ -656,26 +668,36 @@ function dueChip(it) {
 }
 
 function tagTierLinks(parent, key) {
-  parent.querySelectorAll('.inline-link').forEach((link, i) => {
-    link.dataset.tierControl = key + ':' + i + ':' + link.href;
-  });
+  const occurrences = new Map();
+  for (const link of parent.querySelectorAll('.inline-link')) {
+    const count = (occurrences.get(link.href) || 0) + 1;
+    occurrences.set(link.href, count);
+    link.dataset.tierControl = key + ':' + count + ':' + link.href;
+  }
 }
 
-// A `now:` note: clamped to three lines, click to expand when it overflows (see syncFlagExpanders).
-function flagNote(it, panel) {
+function taskBody(it, panel) {
+  const prose = [it.tier === 'now' ? it.nowReason : '', it.summary, it.next];
+  const parts = [...new Set(prose.map(part => (part || '').trim()).filter(Boolean))];
+  if (!parts.length) return null;
   const key = ackItemKey(it);
-  const expandedFlags = panel === tip ? tipExpandedFlags : popExpandedFlags;
-  const box = el('div', 'reason-chip flag');
-  box.dataset.tierControl = 'flag:' + key;
-  box.appendChild(appendLinkedText(el('span', 'flag-text'), it.nowReason));
-  tagTierLinks(box, 'flag-link:' + key);
-  if (expandedFlags.has(key)) box.classList.add('expanded');
+  const expandedBodies = panel === tip ? tipExpandedBodies : popExpandedBodies;
+  const box = el('div', 'tier-body');
+  box.dataset.tierControl = 'body:' + key;
+  const text = el('div', 'tier-body-text');
+  if (parts.length === 1) appendLinkedText(text, parts[0]);
+  else parts.forEach((part, i) => {
+    text.appendChild(appendLinkedText(el('span', i === 0 ? 'tier-body-lead' : 'tier-body-sub'), part));
+  });
+  box.appendChild(text);
+  tagTierLinks(box, 'body-link:' + key);
+  if (expandedBodies.has(key)) box.classList.add('expanded');
   const toggle = () => {
     const scrollTop = panel.scrollTop;
-    if (!expandedFlags.delete(key)) expandedFlags.add(key);
-    box.classList.toggle('expanded', expandedFlags.has(key));
+    if (!expandedBodies.delete(key)) expandedBodies.add(key);
+    box.classList.toggle('expanded', expandedBodies.has(key));
     if (panel === tip && tipTarget) placeTip(tipTarget);
-    syncFlagExpanders(panel);
+    syncBodyExpanders(panel);
     panel.scrollTop = scrollTop;
   };
   box.addEventListener('click', e => {
@@ -690,12 +712,11 @@ function flagNote(it, panel) {
   return box;
 }
 
-// Only notes that overflow their clamp (or are expanded) are clickable; needs laid-out panels.
-function syncFlagExpanders(panel) {
+// Only bodies that overflow their clamp (or are expanded) are clickable; needs laid-out panels.
+function syncBodyExpanders(panel) {
   if (panel.hidden) return;
-  for (const box of panel.querySelectorAll('.reason-chip.flag')) {
-    const text = box.querySelector('.flag-text');
-    if (!text) continue;
+  for (const box of panel.querySelectorAll('.tier-body')) {
+    const text = box.querySelector('.tier-body-text');
     const expanded = box.classList.contains('expanded');
     const overflows = !expanded && text.scrollHeight > text.clientHeight + 1;
     const interactive = expanded || overflows;
@@ -719,7 +740,7 @@ function syncFlagExpanders(panel) {
 }
 
 // sameAgent: the row is in its own agent's #tip, so the lane badge would only repeat the header.
-function taskChips(it, panel, sameAgent = false) {
+function taskChips(it, sameAgent) {
   const chips = el('div', 'tier-meta');
   const chip = (cls, text) => chips.appendChild(el('span', 'reason-chip ' + cls, text));
   const lane = it.agentName || it.lane || it.sourceTitle;
@@ -741,7 +762,6 @@ function taskChips(it, panel, sameAgent = false) {
   } else if (it.tier === 'now') {
     if (it.overdue) chip('over', 'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime(it));
     else if (it.due) chip('soon', dueChip(it));
-    if (it.nowReason) chips.appendChild(flagNote(it, panel));
   } else if (it.tier === 'later') {
     if (it.due) chip('', 'due ' + formatCalendarDay(it.due) + dueTime(it));
     if (it.entersNow) chip('', 'moves to Now ' + formatCalendarDay(it.entersNow));
@@ -766,18 +786,25 @@ function renderTaskList(parent, items, panel, nested = false) {
     const row = el('div', 'tier-item-row');
     const main = el('div', 'tier-item-main');
     main.appendChild(el('div', 't-reason', it.title));
-    if (it.next || it.summary) {
-      const detail = appendLinkedText(el('div', 'tier-detail'), it.next || it.summary);
-      tagTierLinks(detail, 'detail-link:' + ackItemKey(it));
-      main.appendChild(detail);
-    }
-    const chips = taskChips(it, panel, sameAgent);
+    const body = taskBody(it, panel);
+    if (body) main.appendChild(body);
+    const chips = taskChips(it, sameAgent);
     if (chips.hasChildNodes()) main.appendChild(chips);
     row.appendChild(main);
-    const controls = itemControls(it, li, sameAgent);
-    if (controls) row.appendChild(controls);
+    const controls = itemControls(it, li);
+    const hasReceipt = receipt?.itemKey === li.dataset.itemKey;
+    if (hasReceipt || controls) {
+      const foot = el('div', 'tier-item-foot');
+      if (hasReceipt) {
+        const status = el('span', 'sent-receipt sent-inline');
+        status.setAttribute('role', 'status');
+        status.appendChild(el('span', 'sent-receipt-text', receipt.text));
+        foot.appendChild(status);
+      }
+      if (controls) foot.appendChild(controls);
+      row.appendChild(foot);
+    }
     li.appendChild(row);
-    if (receipt?.itemKey === li.dataset.itemKey) li.appendChild(sentReceiptEl(receipt, false));
     if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, panel, true);
     list.appendChild(li);
   }
@@ -798,9 +825,10 @@ function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamI
   if (mode !== 'all' && mode !== 'tasks' && mode !== 'later') return;
   for (const [items, cls, label] of [[comingItems, 'coming-sec', 'Coming once others deliver'], [teamItems, 'team-sec', 'Team open']]) {
     if (!items?.length) continue;
-    const section = tierDetails(cls, label, items.length);
-    renderTaskList(section, items, panel);
-    parent.appendChild(section);
+    const details = tierDetails(cls, label, items.length);
+    details.addEventListener('toggle', () => { if (details.open) syncBodyExpanders(panel); });
+    renderTaskList(details, items, panel);
+    parent.appendChild(details);
   }
 }
 
@@ -1269,7 +1297,7 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   const tabs = agentObj ? tipTabs(agentObj, mode) : null;
   if (tabs) tip.appendChild(tabs);
   const receipt = shownReceipt(tip);
-  if (receipt && !receipt.itemKey && receipt.agentId === agentObj?.id) tip.appendChild(sentReceiptEl(receipt, false));
+  if (receipt && !receipt.itemKey && receipt.agentId === agentObj?.id) tip.appendChild(sentReceiptEl(receipt));
   if (roadmaps && roadmaps.length) {
     const box = el('div', 't-roadmaps');
     roadmaps.forEach(function (r) {
@@ -1507,7 +1535,7 @@ export function showTip(target) {
   const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) {
     tipExpandedAcks.clear();
-    tipExpandedFlags.clear();
+    tipExpandedBodies.clear();
     if (sentReceipt?.panel === tip) sentReceipt = null;
   }
   clearObfuscatedAcks();
@@ -1521,7 +1549,7 @@ export function showTip(target) {
     }
   }
   fillTip(target); tip.hidden = false; placeTip(target);
-  syncFlagExpanders(tip);
+  syncBodyExpanders(tip);
   tip.scrollTop = scrollTop;
   restoreTierView(tip, snapshot);
 }
@@ -1549,7 +1577,7 @@ export function hideTip() {
   miniChat = null;
   tip.classList.remove('mini-chat');
   tipExpandedAcks.clear();
-  tipExpandedFlags.clear();
+  tipExpandedBodies.clear();
   if (sentReceipt?.panel === tip) sentReceipt = null;
   tip.hidden = true; tipTarget = null; keptId = null;
 }
@@ -1569,15 +1597,17 @@ function captureTierView(parent) {
 function restoreTierView(parent, view) {
   if (!view) return;
   for (const node of parent.querySelectorAll('details')) node.open = view.open.includes(node.className);
+  if (view.open.length) syncBodyExpanders(parent);
   if (view.ack) restoreAckFocus(parent, view.ack);
   else if (view.key || view.heading || view.rowKey) {
     let candidate = view.key
       ? [...parent.querySelectorAll('[data-tier-control]')].find(node => node.dataset.tierControl === view.key)
       : view.heading ? $(view.heading) : null;
-    // A formerly visible link can move below the note's clamp after a refresh.
+    // A formerly visible link can move below the body's clamp after a refresh.
     if (candidate?.matches('.inline-link') && candidate.tabIndex < 0) {
-      candidate = candidate.closest('.reason-chip.flag.expandable');
+      candidate = candidate.closest('.tier-body.expandable');
     }
+    if (candidate?.matches('.tier-body') && candidate.tabIndex < 0) candidate = null;
     const row = view.rowKey && [...parent.querySelectorAll('[data-item-key]')]
       .find(node => node.dataset.itemKey === view.rowKey);
     const fallback = parent === popover ? tierFocusTarget() : app.model.byId.get(tipTarget?.id)?.el;
@@ -2047,7 +2077,7 @@ export function closePopover(restoreFocus = false) {
   if (composer?.panel === popover) closeComposer(false);
   const kind = popover.dataset.kind;
   popExpandedAcks.clear();
-  popExpandedFlags.clear();
+  popExpandedBodies.clear();
   if (sentReceipt?.panel === popover) sentReceipt = null;
   popoverTurn++;
   popover.hidden = true;
@@ -2072,10 +2102,14 @@ function placePopover(anchor) {
   popover.style.top = (rect.bottom + 6) + 'px';
 }
 
-// After the text size changes: the popover and its button have new sizes.
+// Text-size and viewport changes can affect panel position and body clamping.
 export function replacePopover() {
   if (!popover.hidden && popoverAnchor?.isConnected && !popoverAnchor.hidden) placePopover(popoverAnchor);
-  syncFlagExpanders(popover);
+  syncBodyExpanders(popover);
+  if (!tip.hidden && tipTarget) {
+    placeTip(tipTarget);
+    syncBodyExpanders(tip);
+  }
 }
 
 function openPopover(anchor) {
@@ -2104,7 +2138,7 @@ function fillTierPopover() {
   }
   // A hidden pill has no box; keep the popover where it is.
   if (!tierButtons[kind].hidden) placePopover(tierButtons[kind]);
-  syncFlagExpanders(popover);
+  syncBodyExpanders(popover);
   restoreTierView(popover, saved);
   popover.scrollTop = scrollTop;
 }
@@ -2117,7 +2151,7 @@ export function openTierPopover(kind, anchor) {
   if (tierButtons[popover.dataset.kind]) {
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
-    popExpandedFlags.clear();
+    popExpandedBodies.clear();
     if (sentReceipt?.panel === popover) sentReceipt = null;
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();

@@ -2,7 +2,8 @@
 
 - kind: decision
 - state: awaiting-user
-- now: Cover stock samples ready
+- now: true
+- summary: Cover stock samples ready
 - serves: catalogue
 - lane: Release editor
 - source: spaces/Catalogue.md#Cover @ 2026-11-24

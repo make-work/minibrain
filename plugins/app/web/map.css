@@ -374,25 +374,27 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .agent:hover, .agent:focus-within { z-index: 6; }
 .agent-actions {
   visibility: hidden; opacity: 0; pointer-events: none;
-  position: absolute; right: -6px; bottom: -3px; z-index: 8;
-  display: inline-flex; align-items: center; gap: 3px; padding: 2px;
+  position: absolute; right: -8px; bottom: -5px; z-index: 8;
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px;
   border-radius: 999px;
   background: var(--surface); border: 1px solid var(--border-strong);
   box-shadow: var(--shadow);
-  transform: translateY(2px);
+  transform-origin: 100% 100%;
+  transform: translateY(2px) scale(min(var(--att-scale, 1), 1.1));
   transition: opacity 110ms ease, transform 110ms ease, visibility 0s linear 110ms;
 }
+.agent:has(.tier-slot) .agent-actions { translate: 0 2px; }
 .agent:is(:hover, :focus-visible, :has(:focus-visible)):not(:has(.calm-slot:hover, .tier-slot:hover)) .agent-actions {
-  visibility: visible; opacity: 1; pointer-events: auto; transform: translateY(0);
+  visibility: visible; opacity: 1; pointer-events: auto; transform: translateY(0) scale(min(var(--att-scale, 1), 1.1));
   transition: opacity 110ms ease, transform 110ms ease, visibility 0s linear 0s;
 }
 .agent-chat, .agent-open {
-  width: 32px; height: 26px; padding: 0; border: 0; border-radius: 999px;
+  width: 60px; height: 32px; padding: 0; border: 0; border-radius: 999px;
   display: inline-flex; align-items: center; justify-content: center;
   background: transparent; color: var(--ink); text-decoration: none; cursor: pointer;
   transition: background-color 100ms ease, filter 100ms ease;
 }
-.agent-chat svg, .agent-open svg { width: 15px; height: 15px; display: block; flex: none; }
+.agent-chat svg, .agent-open svg { width: 18px; height: 18px; display: block; flex: none; }
 .agent-chat { background: var(--cli-codex); color: #fff; }
 .agent-chat:hover { filter: brightness(1.08); }
 .agent-open:hover { background: var(--open-hover); }
@@ -611,18 +613,19 @@ body.dragging .agent { pointer-events: none; }
 }
 #tip .t-open:hover { border-color: var(--muted); }
 :is(#tip, #popover) .item-controls svg { width: calc(13px * var(--ui-scale, 1)); height: calc(13px * var(--ui-scale, 1)); }
-/* The receipt of an accepted direct send, in place of or below what was answered.
-   The element type outranks the later #popover .t-item and #tip .t-item rules. */
+.sent-receipt {
+  color: var(--cli-other-fg); font-size: var(--text-meta); font-weight: 550;
+}
 :is(#tip, #popover) .sent-receipt:is(div, li) {
   display: flex; align-items: center; gap: 6px; min-width: 0; box-sizing: border-box;
-  margin: 4px 0 0; padding: 2px 3px 2px 7px; font-size: var(--text-meta); color: var(--ink-2);
-  border: 1px solid color-mix(in srgb, var(--good) 35%, var(--border)); border-radius: 5px;
-  background: color-mix(in srgb, var(--good) 8%, transparent);
+  margin: 0; padding: 3px 6px; border: 0; background: transparent;
 }
-:is(#tip, #popover) .t-items > li.sent-receipt { margin: 0; }
 .sent-receipt-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-:is(#tip, #popover) .sent-receipt .item-controls { flex: none; flex-wrap: nowrap; margin: 0; }
-:is(#tip, #popover) .sent-receipt .item-controls :is(a, button) { white-space: nowrap; }
+.sent-inline {
+  display: inline-flex; align-items: center; white-space: nowrap;
+  flex: 1 1 8ch; margin-inline-end: auto; min-width: 0; overflow: hidden;
+}
+:is(#tip, #popover) .sent-receipt .item-controls { flex: none; margin: 0; }
 #popover form.send-composer, .send-composer { display: grid; gap: 4px; margin: 5px 0; padding: 0; min-width: 0; }
 .send-label { display: grid; gap: 3px; color: var(--ink-2); font-size: var(--text-meta); }
 .send-composer textarea {
@@ -784,7 +787,7 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
 .st-dot.st-neutral { background: var(--muted); opacity: 0.55; }
 #tip .t-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 #tip .t-item.ack .t-body { flex: 1; }
-#tip .t-reason, #popover .t-reason { color: var(--ink); font-size: var(--text-body); font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+#tip .t-reason, #popover .t-reason { color: var(--ink); font-size: var(--text-body); font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 #tip .t-meta { color: var(--ink-2); font-size: var(--text-meta); }
 :is(#tip, #popover) .snoozed .t-reason, #tip .snoozed .t-kind, #popover .snoozed .p-name { color: var(--muted); }
 .ack-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
@@ -1017,7 +1020,6 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
   background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border);
 }
 .reason-chip.soon { background: var(--alert-bg); color: var(--alert-ink); border-color: var(--warning); }
-.reason-chip.flag { background: var(--rm-chip-bg); color: var(--rm-chip-ink); border-color: var(--rm-chip-border); }
 .reason-chip.stale { color: light-dark(#60288a, #dab0ff); background: light-dark(#f2e9fb, #38244d); }
 .reason-chip.prio-high {
   color: light-dark(#9a3412, #fdba74); background: light-dark(#fff1e6, #432312);
@@ -1045,31 +1047,25 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 .tier-item { min-width: 0; }
 .tier-item-row { display: flex; flex-direction: column; gap: 5px; }
 .tier-item-main { min-width: 0; overflow-wrap: anywhere; }
-.tier-detail { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--ink-2); font-size: var(--text-ui); }
-.tier-detail:has(.inline-link) { white-space: normal; overflow: visible; text-overflow: clip; }
 .tier-meta { display: flex; flex-wrap: wrap; gap: 3px; margin: 3px 0 0; }
 .reason-chip { max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 6px; padding: calc(1px * var(--ui-scale, 1)) calc(5px * var(--ui-scale, 1)); background: var(--chip); font-size: var(--text-meta); }
 .reason-chip.lane-badge { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; font-weight: 400; }
 .lane-badge .lane-name { min-width: 0; font-weight: 650; color: var(--ink); }
 .lane-badge .lane-model { min-width: 0; color: var(--ink-2); font-weight: 400; }
-/* A `now:` note: a full-width green callout, clamped to three lines until expanded. */
-:is(#tip, #popover) .reason-chip.flag {
-  display: block; width: 100%; margin: 0; padding: calc(4px * var(--ui-scale, 1)) calc(7px * var(--ui-scale, 1)); border-radius: 6px;
-  border: 1px solid var(--rm-chip-border); background: var(--rm-chip-bg); color: var(--rm-chip-ink);
-  text-align: left; white-space: normal; font: inherit; font-size: var(--text-ui); line-height: 1.38;
-  appearance: none; cursor: default; user-select: text;
+.tier-body {
+  margin: 2px 0 0; color: var(--ink-2); font-size: var(--text-ui); line-height: 1.4; user-select: text;
 }
-.reason-chip.flag .flag-text {
+.tier-body-text {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
 }
-.reason-chip.flag.expanded .flag-text { display: block; -webkit-line-clamp: unset; overflow: visible; }
-:is(#tip, #popover) .reason-chip.flag.expandable { cursor: pointer; }
-:is(#tip, #popover) .reason-chip.flag.expandable:hover {
-  border-color: color-mix(in srgb, var(--rm-chip-border), var(--rm-chip-ink) 45%);
-}
-:is(#tip, #popover) .reason-chip.flag:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 1px; }
-.tier-item-row .item-controls { min-width: 0; max-width: 100%; margin-top: 0; margin-inline-start: auto; justify-content: flex-end; }
-.tier-item-row .item-controls a { min-width: 0; overflow-wrap: anywhere; }
+.tier-body.expanded .tier-body-text { display: block; -webkit-line-clamp: unset; overflow: visible; }
+.tier-body-lead, .tier-body-sub { display: block; }
+.tier-body-sub { margin-top: 4px; }
+.tier-body.expandable { cursor: pointer; }
+.tier-body.expandable:hover { color: var(--ink); }
+.tier-body:focus-visible { outline: 1.5px solid var(--accent); outline-offset: 1px; }
+.tier-item-foot { display: flex; align-items: center; justify-content: flex-end; gap: 4px 8px; flex-wrap: wrap; }
+.tier-item-foot .item-controls { min-width: 0; max-width: 100%; margin: 0; justify-content: flex-end; }
 #popover .nest, #tip .nest { padding-inline-start: 9px; border-inline-start: 2px solid var(--border); margin: 5px 0 0; }
 #popover details > summary.t-sec-head, #tip details > summary.t-sec-head { display: list-item; cursor: pointer; }
 

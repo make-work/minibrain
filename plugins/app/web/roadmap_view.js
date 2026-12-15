@@ -2,7 +2,7 @@
 // Shared state-free helpers work standalone and inside Agents Map.
 // Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
 
-import { appendLinkedText } from './util.js';
+import { appendLinkedText, matchesLegacyNowSnooze } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -71,7 +71,8 @@ function formatTimeHHMM(epoch) {
 // Keep in sync with attention.js itemSig: unset and medium priority preserve the legacy 5-element signature.
 const sigPrio = p => p === 'high' || p === 'low' ? p : '';
 function itemSig(n) {
-  const base = [Number.isFinite(n.due_at) ? dueKey(n) : n.due, n.title, n.state_raw, n.now_reason, n.lead];
+  const nowSig = n.now_reason || (n.now_flag ? true : '');
+  const base = [Number.isFinite(n.due_at) ? dueKey(n) : n.due, n.title, n.state_raw, nowSig, n.lead];
   const prio = sigPrio(n.priority);
   return JSON.stringify(prio ? [...base, prio] : base);
 }
@@ -96,10 +97,14 @@ function calmState(source, n) {
   const saved = sn[nk];
   const sig = itemSig(n);
   const active = Number.isFinite(saved?.until) && saved.until > Date.now();
-  if (active && saved.sig !== sig && !n.now_reason && sigPrio(n.priority) === '' && (n.lead == null || n.lead === 14) && !Number.isFinite(n.due_at) &&
-      saved.sig === JSON.stringify([n.due || '', n.title || '', n.state_raw || ''])) {
-    saved.sig = sig;
-    saveStore(SNOOZE_KEY, sn);
+  if (active && saved.sig !== sig) {
+    const legacy = !n.now_reason && !n.now_flag && sigPrio(n.priority) === '' && (n.lead == null || n.lead === 14) && !Number.isFinite(n.due_at) &&
+      saved.sig === JSON.stringify([n.due || '', n.title || '', n.state_raw || '']);
+    const legacyNow = n.now_flag && !n.now_reason && matchesLegacyNowSnooze(saved.sig, sig);
+    if (legacy || legacyNow) {
+      saved.sig = sig;
+      saveStore(SNOOZE_KEY, sn);
+    }
   }
   const until = active && saved.sig === sig ? saved.until : null;
   return { seen, until };

@@ -195,7 +195,37 @@ $('btn-group-prefix').addEventListener('click', ready(groupByName));
 search.addEventListener('input', applyFilter);
 
 /* ---------- keyboard ---------- */
+const viewDigit = e => !e.altKey && !e.shiftKey && !e.isComposing && /^[1-9]$/.test(e.key);
+const modifiedViewDigit = e => (e.metaKey || e.ctrlKey) && viewDigit(e);
+const showingJourneys = () => document.documentElement.classList.contains('show-journeys');
+
+function selectView(index) {
+  const layout = app.layouts[index];
+  if (!layout) return;
+  const sent = $('sent-log');
+  if (sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
+  return selectNumberedView(layout);
+}
+
+export function hasViewIndex(index) {
+  return app.model ? Boolean(app.layouts[index]) : null;
+}
+
+let viewRequest = 0;
+export async function selectViewIndex(index) {
+  const request = ++viewRequest;
+  if (initialBoot) await initialBoot;
+  if (request === viewRequest && !showingJourneys()) return selectView(index);
+}
+
 document.addEventListener('keydown', function (e) {
+  if (showingJourneys()) return;
+  if (modifiedViewDigit(e)) {
+    if (e.defaultPrevented) return;
+    e.preventDefault();
+    if (!e.repeat) selectViewIndex(+e.key - 1);
+    return;
+  }
   const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement;
   if (e.key === 'Escape') {
     if (closeComposer()) { e.preventDefault(); return; }
@@ -221,9 +251,9 @@ document.addEventListener('keydown', function (e) {
     if (e.shiftKey ? canRedo : canUndo) history(e.shiftKey ? 'redo' : 'undo');
     return;
   }
-  // 1-9 pick the 1st-9th layout, with or without ⌘/Ctrl (Chrome keeps ⌘1-8 for its tabs).
-  if (/^[1-9]$/.test(e.key) && !e.altKey && !e.shiftKey) {
+  if (!e.metaKey && !e.ctrlKey && viewDigit(e)) {
     e.preventDefault();
+    if (e.repeat) return;
     const layout = app.layouts[+e.key - 1];
     if (layout) selectNumberedView(layout);
     return;
@@ -246,6 +276,7 @@ window.addEventListener('resize', function () {
   if (!app.model) return;
   if (app.ui.autofit || app.ui.view.auto) fit(false, false);
   else applyView(false);
+  replacePopover();
 });
 
 async function syncOnFocus() {
@@ -272,7 +303,7 @@ window.addEventListener('agents-view-change', function () {
 const entryURL = new URL(location.href);
 const wanted = entryURL.searchParams.get('agent');
 initLegend();
-boot().then(function () {
+let initialBoot = boot().then(function () {
   syncLive(LIVE_MS);   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
   if (wanted && app.model?.byId.has(wanted)) {
@@ -288,6 +319,6 @@ boot().then(function () {
   const note = el('div', '', app.ui.obfuscate ? 'The map could not load' : 'The map could not load: ' + error.message);
   note.id = 'empty';
   $('stage').appendChild(note);
-});
+}).finally(() => { initialBoot = null; });
 
 window.agents_map = { app: app, rebuild: rebuild, refresh, idle: idle, history: history, changed: changed, changeLayout, fitWindow: fitWindow, openRoadmapDrawer, closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, setDrawerPreset };   // for the page checks and the console

@@ -14,7 +14,8 @@ A task is a record in a `collection.<name>/` folder in your brain. Once the app 
   - Anything else, or none: open.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Unresolved references show as unresolved, not errors.
 - `due`: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` (include the time when a deadline has a cutoff hour; shown in local time).
-- `now`: optional one-line reason the task belongs in Now.
+- `summary`: optional plain-text context under the title.
+- `now`: use `- now: true` (or `yes`) to promote an undated `awaiting-user` task to Now when its needs are met. Omit or remove `now` when the flag is off. Existing prose in `now:` still works.
 - `lead`: optional positive integer days (1 to 3650, default 14).
 - `priority`: optional `high`, `medium`, or `low` (`med` accepted; default `medium`) for sorting undated tasks. Use `high` only when actively blocking work or time-sensitive, `medium` for normal decisions, and `low` when it can wait.
 - Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it on updates); otherwise one unambiguous date after ` @ ` in `source`.
@@ -26,7 +27,7 @@ A task is a record in a `collection.<name>/` folder in your brain. Once the app 
 
 One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both. Hold each ask or notification on the card of the agent closest to or accountable for the matter (another agent waiting on the same answer links with `needs` instead of duplicating it, and for short-lived lanes the agent that started them records the ask).
 
-Write titles, `summary:` and `now:` for someone who hasn't read the chat: name what changed, why it matters or what they need to decide. Use plain text. Task cards show the title, `next:` if present (otherwise `summary:`), and the `now:` reason in Now. FYI details show `summary:` or fall back to `source:` and `next:`; a valid HTTPS source link can open from expanded details. Name the owning agent in `lane:`.
+Put the request in `# Title`. In a plain-text `summary:`, explain why it matters or what it unlocks, and include any recommendation. Use `now: true` only to signal urgency. Task cards show the title and an expandable body with `summary:` and any distinct `next:`. Legacy prose in `now:` appears first in the same body on Now cards. FYI details show `summary:` or fall back to `source:` and `next:`; a valid HTTPS source link can open from expanded details. Name the owning agent in `lane:`.
 
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
 - FYI: an open notification, listed newest to oldest.
@@ -41,9 +42,10 @@ Write `approve-preview.md` when work needs approval:
 ```markdown
 # Approve the preview
 - state: awaiting-user
-- now: Approval is needed before publishing
+- now: true
+- summary: Approval is needed before publishing.
 ```
-With no `due` or unmet `needs`, `now` puts the task in Now.
+With no `due` or unmet `needs`, `now: true` puts the task in Now.
 When the user approves, set `state: done` and remove `now` in the same file. The task leaves Now.
 
 ## Brains in watched folders

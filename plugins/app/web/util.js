@@ -93,6 +93,18 @@ export function store(kind, key, value) {
   return null;
 }
 
+// Older clients stored an explicit urgency switch as prose in the fourth slot.
+export function matchesLegacyNowSnooze(saved, sig) {
+  try {
+    const parts = JSON.parse(saved);
+    if (!Array.isArray(parts) || typeof parts[3] !== 'string' || !/^(true|yes)$/i.test(parts[3])) return false;
+    parts[3] = true;
+    return JSON.stringify(parts) === sig;
+  } catch {
+    return false;
+  }
+}
+
 export function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
 // Display > Text size, kept per browser. roadmap_page.js keeps its own copy (it stays import-free).

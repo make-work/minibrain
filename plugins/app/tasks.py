@@ -388,6 +388,20 @@ def _https_url(value):
     return url
 
 
+_NOW_TRUE = frozenset({"true", "yes"})
+_NOW_FALSE = frozenset({"false", "no"})
+
+
+def _parse_now(raw):
+    text = _clean_text(_redact_host_paths(raw), 2000)
+    value = text.lower()
+    if not text or value in _NOW_FALSE:
+        return False, ""
+    if value in _NOW_TRUE:
+        return True, ""
+    return True, text
+
+
 def _build_item(label, title, headers, fields, body, cname, archived=False):
     state_raw = fields.get("state", "").strip()
     state, state_detail = parse_state(state_raw)
@@ -396,6 +410,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     generic = [[k, v] for k, v in headers if k not in SEMANTIC_FIELDS and v]
     record_day, record_dt = _record_date(fields, fields.get("source", ""))
     priority = _parse_priority(fields.get("priority"))
+    now_flag, now_reason = _parse_now(fields.get("now", ""))
     return {
         "id": label,
         "title": title,
@@ -410,7 +425,8 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "_lead_days": _lead_days(fields.get("lead")),
         "_priority": priority,
         "priority": priority or "",
-        "now_reason": _clean_text(_redact_host_paths(fields.get("now", "")), 2000),
+        "now_flag": now_flag,
+        "now_reason": now_reason,
         "lane": fields.get("lane", "").strip(),
         "lane_link": fields.get("lane-link", "").strip(),
         "kind": fields.get("kind", "").strip(),
@@ -781,7 +797,7 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
             all_needs.extend(item["unresolved_needs"])
         blocked = bool(opened and not is_ack and (state == "blocked" or blockers))
         tier, bucket, kind, enters, stale, waiting = "", None, "", "", False, []
-        flagged = bool(item.get("now_reason"))
+        flagged = bool(item.get("now_flag") or item.get("now_reason"))
         if opened and is_ack:
             tier = "ack"
         elif opened:
@@ -1019,7 +1035,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             if it["tier"] in ("now", "later", "coming"):
                 slot[it["tier"]] += 1
         out.append({
-            **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_reason", "lead", "priority",
+            **{key: it[key] for key in ("tier", "now_bucket", "now_kind", "now_flag", "now_reason", "lead", "priority",
                                         "days_until_due", "enters_now", "record_date", "record_at", "stale", "waiting_on")},
             "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
                        if all(SLUG.fullmatch(part) for part in ref.split("/"))],
@@ -1144,7 +1160,7 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
             "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
             **{field: it[field] for field in ("tier", "record_date", "record_at", "days_until_due", "now_bucket", "enters_now",
-                                              "stale", "now_reason", "lead", "priority")},
+                                              "stale", "now_flag", "now_reason", "lead", "priority")},
             "behind": waiting[key],
             "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],
             "body": _redact_host_paths(it["body"]),
@@ -1430,8 +1446,7 @@ def _collection_sigs(collection_dir):
     return (str(collection_dir), dir_sig, names is None, archive_sig, files)
 
 
-def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *,
-                     include_journey=False, warning_ids=None):
+def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False, warning_ids=None):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
@@ -1462,13 +1477,12 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
                     _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
                 _SNAPSHOT_CACHE[key] = hit
     blocks, warnings = hit[0], hit[1]
-    # Scope diagnostics only, never the dependency graph or its cache key.
     notes = [note for cid, note in warnings if warning_ids is None or cid in warning_ids]
     return [dict(b) for b in blocks], notes
 
 
 def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=False):
-    """(blocks, [(collection id, warning), ...], cacheable, next_flip).
+    """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip).
 
     Not cacheable when any collection was partly unreadable. next_flip is the earliest timed
     deadline (epoch) of an open item not yet overdue, or None when no such item exists.

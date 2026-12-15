@@ -276,6 +276,62 @@ class PluginTests(unittest.TestCase):
             self.assertGreater(items['late']['record_at'], items['early']['record_at'])
             self.assertTrue(all(item['tier'] == 'ack' and 'ack_old' not in item for item in block['items']))
 
+    def test_now_switches_and_precedence_in_map_and_roadmap(self):
+        script = '''
+import datetime, json, sys, tasks
+now = datetime.datetime(2026, 6, 1, 12, tzinfo=datetime.timezone.utc)
+block, warnings = tasks.collection_summary(sys.argv[1], [], 'work', now=now)
+assert not warnings, warnings
+doc = tasks.document(sys.argv[1], now=now)
+print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
+'''
+        switches = {'on': ('  TrUe  ', True), 'yes': (' YeS ', True),
+                    'off': (' FaLsE ', False), 'no': (' nO ', False), 'blank': ('   ', False)}
+        reasons = {'legacy': 'Printing is on hold', 'prefix': 'No more delays', 'suffix': 'Not true'}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'collection.work'
+            root.mkdir()
+
+            def record(name, value, state='awaiting-user', **fields):
+                text = f'# {name}\n- state: {state}\n- now: {value}\n'
+                (root / f'{name}.md').write_text(text + ''.join(f'- {k}: {v}\n' for k, v in fields.items()))
+
+            for name, (value, _) in switches.items():
+                record(name, value)
+            for name, reason in reasons.items():
+                record(name, reason)
+            record('late', 'true', due='2026-05-31')
+            record('soon', 'yes', due='2026-06-02', lead=2)
+            record('lead', 'false', due='2026-06-11', lead=10)
+            record('future', 'no', due='2026-06-11', lead=9)
+            record('supplier', 'true', state='in-progress')
+            record('waiting', 'true', needs='supplier')
+            result = subprocess.run([sys.executable, '-B', '-c', script, str(root)], cwd=APP,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for view, rows in json.loads(result.stdout).items():
+            items = {row['id']: row for row in rows}
+            for name, (_, enabled) in switches.items():
+                with self.subTest(view=view, switch=name):
+                    item = items[name]
+                    self.assertEqual(item['tier'], 'now' if enabled else 'later')
+                    self.assertEqual(item['now_reason'], '')
+                    self.assertIs(item.get('now_flag'), enabled)
+                    self.assertEqual(item['now_bucket'], 2 if enabled else None)
+                    if view == 'map' and enabled:
+                        self.assertEqual(item['now_kind'], 'flag')
+            for name, reason in reasons.items():
+                with self.subTest(view=view, prose=name):
+                    self.assertEqual(items[name]['now_reason'], reason)
+                    self.assertEqual(items[name]['tier'], 'now')
+                    self.assertIs(items[name].get('now_flag'), True)
+            for name, tier, bucket in [('late', 'now', 0), ('soon', 'now', 1), ('lead', 'now', 3),
+                                       ('future', 'later', None), ('supplier', 'team', None),
+                                       ('waiting', 'coming', None)]:
+                with self.subTest(view=view, precedence=name):
+                    self.assertEqual((items[name]['tier'], items[name]['now_bucket']), (tier, bucket))
+
     def test_timed_due_rollover_cutoff_cache_and_undated_priority(self):
         script = '''
 import datetime, pathlib, tempfile

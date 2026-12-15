@@ -58,9 +58,12 @@ class TaskTrialTest(unittest.TestCase):
             task, ack = 'collection.tasks', 'collection.awaiting-acknowledgment'
             rule = (brain / 'AGENTS.md').read_text().split('**Track work as it changes:**', 1)[1]
             example = textwrap.dedent(rule.split('```markdown\n', 1)[1].split('  ```', 1)[0])
-            self.assertEqual(example.splitlines()[:3], ['# Approve the cover', '', '- state: awaiting-user'])
-            self.assertEqual(len(example.splitlines()), 4)
-            self.assertTrue(example.splitlines()[3].startswith('- now: '))
+            title = next(line[2:].strip() for line in example.splitlines() if line.startswith('# '))
+            fields = dict(line[2:].split(': ', 1) for line in example.splitlines() if line.startswith('- '))
+            self.assertTrue(title)
+            self.assertTrue(fields['summary'].strip())
+            self.assertEqual(fields['state'], 'awaiting-user')
+            self.assertEqual(fields['now'], 'true')
             hold = f'{task}/approve-cover.md'
             (brain / task).mkdir()
             (brain / hold).write_text(example)
@@ -68,7 +71,7 @@ class TaskTrialTest(unittest.TestCase):
             deferred = record(task, 'deferred', 'awaiting-user', due=due, lead=7)
             teammate = record(task, 'teammate', 'blocked', needs='supplier')
             supplier = record(task, 'supplier', 'in-progress')
-            fyi = record(ack, 'unexpected-proof', 'awaiting-user')
+            fyi = record(ack, 'unexpected-proof', 'awaiting-user', now='true')
             git('add', '--', hold, deferred, teammate, supplier, fyi)
             self.assertEqual(set(git('diff', '--cached', '--name-only').splitlines()),
                              {hold, deferred, teammate, supplier, fyi})
@@ -77,7 +80,13 @@ class TaskTrialTest(unittest.TestCase):
                 'approve-cover': 'now', 'deferred': 'later', 'teammate': 'team',
                 'supplier': 'team', 'unexpected-proof': 'ack',
             })
-            self.assertIn('Approve the blue cover', before['approve-cover']['now_reason'])
+            approval = before['approve-cover']
+            self.assertEqual(approval['title'], title)
+            self.assertEqual(approval['summary'], fields['summary'])
+            self.assertEqual((approval['now_kind'], approval['now_bucket']), ('flag', 2))
+            with self.subTest('Map treats now as a switch, not prose'):
+                self.assertEqual(approval['now_reason'], '')
+                self.assertIs(approval['now_flag'], True)
             self.assertEqual(before['teammate']['waiting_on'], ['supplier'])
             self.assertIn('top-bar Attention', run(sys.executable, '-B', str(APP), '--demo',
                                                     '--check-collections', '--collections', str(registry)))

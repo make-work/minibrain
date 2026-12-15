@@ -195,8 +195,11 @@ export function attachSent(button, isAvailable) {
   close.addEventListener('click', dismiss);
   dialog.addEventListener('click', event => { if (event.target === dialog) dismiss(); });
   dialog.addEventListener('cancel', event => { event.preventDefault(); dismiss(); });
-  // Modal keyboard handling belongs to the dialog, not the page's shortcuts.
-  dialog.addEventListener('keydown', event => event.stopPropagation());
+  dialog.addEventListener('keydown', event => {
+    const viewShortcut = (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey &&
+      !event.isComposing && /^[1-9]$/.test(event.key);
+    if (!viewShortcut) event.stopPropagation();
+  });
   clear.addEventListener('click', () => {
     if (!refreshAvailability() || !window.confirm('Clear Sent history for this browser?')) return;
     if (!refreshAvailability()) return;
