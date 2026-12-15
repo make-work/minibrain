@@ -487,13 +487,15 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
       const {to, text} = d, target = selected;
       const {journey, step, node} = getSelection();
       const sentContext = sentTitle(node?.title || step?.title || journey?.title);
+      const subject = note?.title || note?.body;
       d.busy = true; d.error = ''; sync();
       try {
         const result = await post(op, op === 'close' ? {note: note.id, hash: note.hash} :
           {...context, to, text, ...(close ? {close: true, hash: note.hash} : {})});
         if (result.accepted === true) {
           if (op === 'send' && privateWork()) saveSent({id: result.request_id, name: to,
-            target: result.recipient, text, status: result.status, context: sentContext});
+            target: result.recipient, text, status: result.status, context: sentContext,
+            ...(subject ? {subject} : {})});
           d.sent = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + to;
           d.sentHash = note?.hash;
           if (result.close_failed) d.sent += ' · Note could not be closed';
@@ -1011,7 +1013,7 @@ function workActions(entry, canonical, id, it, owner, title) {
   async function accept(result) {
     const {request} = state;
     saveSent({id: result.request_id || request.id, name: request.name, target: request.target,
-      text: request.words, status: result.status, context: request.context});
+      text: request.words, status: result.status, context: request.context, subject: request.subject});
     clearRequest(); state.open = false; state.text = '';
     let outcome = result.status === 'queued' ? 'Queued' : 'Sent';
     if (request.ack.length) {
@@ -1035,7 +1037,8 @@ function workActions(entry, canonical, id, it, owner, title) {
       if (!await refreshWork(true)) return 'Shared work unavailable';
       if (!exactItem() || !eligible(owner) || panelAnchor !== anchor) return 'Work changed';
       if (pendingWork.has(itemKey)) return 'A reply still needs a delivery check';
-      const request = state.request = {id: workRequestId(), target, words, context, ack, name: ownerOf(exactItem()).name};
+      const request = state.request = {id: workRequestId(), target, words, context, ack,
+        name: ownerOf(exactItem()).name, subject: it.title || it.id || ''};
       pendingWork.set(itemKey, request);
       let result;
       try { result = await submitSend(request.id, target, prefix + words); }

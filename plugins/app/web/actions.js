@@ -8,7 +8,7 @@ import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, packingFootprint, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
-import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, updateTableVolatile } from './panels.js';
+import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, syncPendingAcks, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
@@ -37,12 +37,58 @@ export async function revealFolder(windowId) {
   catch (e) { flash('Folder not revealed: ' + e.message); }
 }
 
-let ackPending = false, ackTurn = 0, appliedAckTurn = 0;
+let ackQueue = Promise.resolve(), ackQueued = 0, ackNeedsRefresh = false;
+let ackTurn = 0, appliedAckTurn = 0;
+const pendingAckTurns = new Map();
+const ackKey = ({source, id}) => source + '/' + id;
+
+
+export function isAckPending(key) { return pendingAckTurns.has(key); }
+
+function clearAppliedAcks(turn) {
+  let changed = false;
+  for (const [key, pendingTurn] of pendingAckTurns) {
+    if (Number.isFinite(pendingTurn) && pendingTurn <= turn) {
+      pendingAckTurns.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) syncPendingAcks();
+}
 // Resolves {saved, failed}: whether any item was saved, and whether saving failed (and said so).
 // Both are false when the change was skipped. Silent skips the success notice (errors still show).
 export async function changeAcks(items, undo = false, {silent = false} = {}) {
-  if (!canEdit() || ackPending || !items.length) return {saved: false, failed: false};
-  ackPending = true;
+  if (!canEdit() || !items.length) return {saved: false, failed: false};
+  if (!undo) {
+    items = items.filter(item => {
+      const key = ackKey(item);
+      if (isAckPending(key)) return false;
+      pendingAckTurns.set(key, Infinity);
+      return true;
+    });
+    if (!items.length) return {saved: false, failed: false};
+    syncPendingAcks();
+  }
+  ackQueued++;
+  const result = ackQueue.then(() => saveAcks(items, undo, silent));
+  ackQueue = result.then(() => {}, () => {});
+  return result;
+}
+
+function finishAck() {
+  syncPendingAcks();
+  if (--ackQueued === 0 && ackNeedsRefresh) {
+    ackNeedsRefresh = false;
+    refresh();
+  }
+}
+
+async function saveAcks(items, undo, silent) {
+  if (!canEdit()) {
+    if (!undo) for (const item of items) pendingAckTurns.delete(ackKey(item));
+    finishAck();
+    return {saved: false, failed: false};
+  }
   clearTimeout(flashTimer);
   const saved = [];
   let failed = false;
@@ -55,8 +101,20 @@ export async function changeAcks(items, undo = false, {silent = false} = {}) {
   } catch (e) {
     failed = true;
   } finally {
-    ackPending = false;
-    if (saved.length) { ackTurn++; refresh(); }
+    if (saved.length) {
+      ackTurn++;
+      ackNeedsRefresh = true;
+      for (const item of saved) {
+        const key = ackKey(item);
+        if (!undo) pendingAckTurns.set(key, ackTurn);
+        // An in-flight marker here belongs to an Ack queued after this Undo.
+        else if (pendingAckTurns.get(key) !== Infinity) pendingAckTurns.delete(key);
+      }
+    }
+    if (failed && !undo) {
+      for (const item of items.slice(saved.length)) pendingAckTurns.delete(ackKey(item));
+    }
+    finishAck();
   }
   const undoItems = undo ? items.slice(saved.length) : saved;
   const action = undoItems.length ? [undo ? 'Retry' : 'Undo', () => changeAcks(undoItems, true)] : null;
@@ -518,7 +576,7 @@ function showVolatile(graph) {
     }
   }
   m.generated = app.graph.generated;
-  if (!document.getElementById('tip').hidden) refreshTip();   // keeps an open composer (showTip)
+  updateTipVolatile();
   updateTableVolatile();
   renderAge();
   renderStatus();
@@ -573,6 +631,7 @@ export async function refresh({ live = false, signal = null } = {}) {
         if (first) restoreView();
         drawn = true;
       } else showVolatile(graph);
+      clearAppliedAcks(appliedAckTurn);
     }
   } catch (e) {
     lastEtag = null;
@@ -581,6 +640,7 @@ export async function refresh({ live = false, signal = null } = {}) {
     const timedOut = !!signal?.aborted && signal.reason?.name === 'TimeoutError';
     if (timedOut || (e.name !== 'AbortError' && !signal?.aborted)) {
       ok = false;
+      clearAppliedAcks(ackVersion);
       if (!transition && !recovering && turn === layoutTurn && layoutId === currentLayout().id) {
         app.ui.refreshError = timedOut ? 'request timed out' : e.message;
       }

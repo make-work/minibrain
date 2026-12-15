@@ -88,7 +88,7 @@ export async function loadSentForAgent(sessionId) {
   }
 }
 
-export async function recordSent({id, name, target, text, status, context, at} = {}) {
+export async function recordSent({id, name, target, text, status, context, subject, at} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
     const recipient = linkTarget(target);
@@ -97,6 +97,10 @@ export async function recordSent({id, name, target, text, status, context, at} =
     const entry = {id: id.toLowerCase(), name, target: recipient, text,
       status: status === 'queued' ? 'queued' : 'sent',
       context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
+    const normalizedSubject = typeof subject === 'string'
+      ? Array.from(subject.trim().replace(/\s+/g, ' ')).slice(0, 200).join('').trimEnd()
+      : '';
+    if (normalizedSubject) entry.subject = normalizedSubject;
     // A read/modify/write in one transaction serializes concurrent tabs.
     let wrote = false;
     await history(entries => {
@@ -181,7 +185,14 @@ export function attachSent(button, isAvailable) {
       const when = at && Number.isFinite(at.getTime()) ? sentDateTime.format(at) : '';
       const meta = node('div', [when, entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
-      row.append(recipient, meta, node('p', entry.text));
+      row.append(recipient, meta);
+      const subject = typeof entry.subject === 'string' ? entry.subject.trim() : '';
+      if (subject) {
+        const quote = node('div', `Re: ${subject}`);
+        quote.className = 'sent-log-subject';
+        row.append(quote);
+      }
+      row.append(node('p', entry.text));
       list.append(row);
     }
     body.replaceChildren(list);

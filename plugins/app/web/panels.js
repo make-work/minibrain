@@ -7,8 +7,8 @@ import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, zoomWinIds } from './render.js';
-import { ackPayload, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { ackPayload, activeNowCount, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, isAckPending, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { attachSent, loadSentForAgent, onSentChange, recordSent } from './sent.js';
 
@@ -19,6 +19,10 @@ const STALE_MINUTES = 15;
 
 /* ---------- tooltip ---------- */
 const tip = $('tip');
+const tipVolatile = new Map();
+let tipPointerId = null, tipRefreshDeferred = false, tipObfuscated = false;
+let popPointerId = null, popRefreshDeferred = false, popObfuscated = false;
+const ackButtonKeys = new WeakMap();
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
 // Task bodies the user expanded, per surface, keyed by item.
 const tipExpandedBodies = new Set(), popExpandedBodies = new Set();
@@ -334,7 +338,7 @@ function openComposer(agent, item, container, trigger) {
     const request = state.request;
     if (request && sentAvailable()) {
       void recordSent({id: request.id, name: request.name, target: request.target, text: request.text,
-        status: result.status, context: request.context});
+        status: result.status, context: request.context, subject: request.subject});
     }
     pendingSends.delete(key);
     const panel = state.panel, ack = item?.role === 'acknowledgment';
@@ -393,6 +397,7 @@ function openComposer(agent, item, container, trigger) {
     }
     state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target,
       name: agent.name, text: words,
+      subject: item ? (item.title || item.id || '') : '',
       context: item ? (item.role === 'acknowledgment' ? 'Agents Map · FYI reply' : 'Agents Map · Task reply') : 'Agents Map'};
     state.draft = words;
     pendingSends.set(key, state);
@@ -454,12 +459,31 @@ function names(list, pick, hiddenCount) {
   return list.length ? list.length + ': ' + shown + more + hid : (hiddenCount ? 'none drawn' + hid : 'none');
 }
 
+function syncAckButton(button) {
+  const keys = ackButtonKeys.get(button);
+  if (!keys) return;
+  const pending = keys.every(isAckPending);
+  if (pending) button.setAttribute('aria-disabled', 'true');
+  else button.removeAttribute('aria-disabled');
+}
+
+export function syncPendingAcks() {
+  for (const panel of [tip, popover]) {
+    for (const button of panel.querySelectorAll('.ack-one, .ack-all')) syncAckButton(button);
+    for (const row of panel.querySelectorAll('.ack[data-item-key]')) {
+      row.classList.toggle('acking', isAckPending(row.dataset.itemKey));
+    }
+  }
+}
+
 function appendAckControl(parent, items, bulkLabel = '') {
   const payload = ackPayload(items);
   if (payload.length < (bulkLabel ? 4 : 1) || !canEdit()) return;
   const button = el('button', bulkLabel ? 'ack-all' : 'ack-one', bulkLabel || 'Ack');
   button.type = 'button';
   tagAckControl(button, bulkLabel ? '' : ackItemKey(items[0]), bulkLabel || 'ack');
+  ackButtonKeys.set(button, payload.map(ackItemKey));
+  syncAckButton(button);
   button.addEventListener('click', () => changeAcks(payload));
   parent.appendChild(button);
 }
@@ -642,6 +666,8 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   const list = el('ul', 't-items');
   for (const it of items) {
     const li = el('li', 't-item ack');
+    li.dataset.itemKey = ackItemKey(it);
+    li.classList.toggle('acking', isAckPending(li.dataset.itemKey));
     const mark = el('span', 't-kind');
     mark.appendChild(infoIcon());
     const body = el('div', 't-body');
@@ -818,7 +844,7 @@ function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamI
     if (mode !== 'all' && mode !== tier && !(mode === 'tasks' && tier !== 'ack')) continue;
     if (tier === 'ack') renderAckSection(parent, items, inTip, hideEmpty && mode !== 'ack');
     else if (!hideEmpty || items.length) {
-      parent.appendChild(tierHeading(label, items.length, inTip ? '' : 'tier-' + tier));
+      parent.appendChild(tierHeading(label, tier === 'now' ? activeNowCount(items) : items.length, inTip ? '' : 'tier-' + tier));
       renderTaskList(parent, items, panel);
     }
   }
@@ -851,8 +877,8 @@ async function copyBrainPath(windowId) {
 
 function detailsTabLabel(agentObj) {
   const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
-  const count = topNow.length + topLater.length + (agentObj.ackItems?.length || 0);
-  return count ? 'Tasks & FYI (' + count + ')' : 'Details';
+  const count = activeNowCount(topNow) + topLater.length + (agentObj.ackItems?.length || 0);
+  return count ? 'Tasks & FYI (' + count + ')' : topNow.length ? 'Tasks & FYI' : 'Details';
 }
 
 function tipTabs(agentObj, activeMode) {
@@ -922,6 +948,7 @@ function buildChatTimeline(sentEntries, replyTimestamps, runState) {
 }
 
 function renderMiniChat(agent) {
+  tipVolatile.clear();
   miniChat?.detach?.();
   tip.textContent = '';
   tip.classList.add('mini-chat');
@@ -1120,7 +1147,7 @@ function renderMiniChat(agent) {
     const timeline = buildChatTimeline(entries, cur.replies, cur.run);
     const href = agentLink(cur);
     const sig = JSON.stringify([href, cur.run, timeline.map(item =>
-      item.type === 'out' ? ['o', item.entry.id, item.entry.at, item.entry.status]
+      item.type === 'out' ? ['o', item.entry.id, item.entry.at, item.entry.status, item.entry.subject || '']
         : item.type === 'in' ? ['i', item.at] : ['t'])]);
     if (sig === lastSignature) {
       if (scrollToBottom) body.scrollTop = body.scrollHeight;
@@ -1140,7 +1167,8 @@ function renderMiniChat(agent) {
           if (href) { bubble.href = href; bubble.draggable = false; }
           const ctx = entry.context && entry.context !== 'Agents Map'
             ? entry.context.replace(/^Agents Map\s*·\s*/, '') : '';
-          if (ctx) bubble.appendChild(el('span', 'chat-ctx', ctx));
+          const label = entry.subject ? 'Re: ' + entry.subject : ctx;
+          if (label) bubble.appendChild(el('span', 'chat-ctx', label));
           bubble.appendChild(el('span', 'chat-text', entry.text));
           group.appendChild(bubble);
           const meta = [formatChatTime(entry.at), entry.status === 'queued' ? 'Queued' : 'Sent'].filter(Boolean).join(' · ');
@@ -1272,6 +1300,7 @@ function renderMiniChat(agent) {
 }
 
 function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'all') {
+  tipVolatile.clear();
   miniChat?.detach?.();
   miniChat = null;
   tip.classList.remove('mini-chat');
@@ -1318,8 +1347,27 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   if (agentObj) renderTiers(tip, agentObj, true, undefined, mode);
   if (!rows) return;
   const dl = el('dl', cls || '');
-  rows.forEach(function (r) { dl.appendChild(el('dt', '', r[0])); dl.appendChild(el('dd', '', r[1])); });
+  for (const [label, value] of rows) {
+    const dd = el('dd', '', typeof value === 'function' ? value(agentObj) : value);
+    if (typeof value === 'function') tipVolatile.set(dd, value);
+    dl.append(el('dt', '', label), dd);
+  }
   tip.appendChild(dl);
+}
+
+export function updateTipVolatile() {
+  if (tip.hidden || tipTarget?.kind !== 'agent') return;
+  const a = app.model?.byId.get(tipTarget.id);
+  if (!a) return;
+  if (tipTarget.mode === 'chat') {
+    if (miniChat?.agentId === a.id && tip.contains(miniChat.form)) miniChat.sync(a);
+    return;
+  }
+  if (tipTarget.mode === 'fyi' || tipTarget.mode === 'tasks') return;
+  for (const [dd, format] of tipVolatile) {
+    const text = format(a);
+    if (dd.textContent !== text) dd.textContent = text;
+  }
 }
 
 export function fillTip(target) {
@@ -1335,16 +1383,16 @@ export function fillTip(target) {
       return;
     }
     if (a.brain) {   // no session: only what the folder itself says
-      const facts = [['Changed', ago(a.last)], ['Brain', a.win.name]];
+      const facts = [['Changed', a => ago(a.last)], ['Brain', a.win.name]];
       if (a.win.minibrain?.length) facts.push(['minibrain', minibrainVersions(a.win)]);
       tipRows(a.name, '', facts, 't-stats', a.roadmaps, null, a);
       return;
     }
     const rows = [
-      ['Context', a.pct != null ? Math.round(a.pct) + '% · ' + fmtTokens(a.used) + ' of ' + fmtTokens(a.window)
+      ['Context', a => a.pct != null ? Math.round(a.pct) + '% · ' + fmtTokens(a.used) + ' of ' + fmtTokens(a.window)
         : (a.used ? fmtTokens(a.used) + ' used, window size unknown' : 'not recorded yet')],
-      ['State', stateText(a) + (a.run && a.state_at ? ' · saved ' + ago(a.state_at) : '')],
-      ['Last active', ago(a.last)],
+      ['State', a => stateText(a) + (a.run && a.state_at ? ' · saved ' + ago(a.state_at) : '')],
+      ['Last active', a => ago(a.last)],
       ['Window', a.win.name]
     ];
     if (a.win.minibrain?.length) rows.push(['minibrain', minibrainVersions(a.win)]);
@@ -1534,6 +1582,8 @@ export function showTip(target) {
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) {
+    tipPointerId = null;
+    tipRefreshDeferred = false;
     tipExpandedAcks.clear();
     tipExpandedBodies.clear();
     if (sentReceipt?.panel === tip) sentReceipt = null;
@@ -1549,6 +1599,7 @@ export function showTip(target) {
     }
   }
   fillTip(target); tip.hidden = false; placeTip(target);
+  tipObfuscated = !!app.ui.obfuscate;
   syncBodyExpanders(tip);
   tip.scrollTop = scrollTop;
   restoreTierView(tip, snapshot);
@@ -1565,6 +1616,11 @@ export function dismissTipOutside(chip) {
 }
 
 export function refreshTip() {
+  if (!(app.ui.obfuscate && !tipObfuscated) && tipPointerId !== null && !tip.hidden && tipTarget) {
+    tipRefreshDeferred = true;
+    return;
+  }
+  tipRefreshDeferred = false;
   if (tipTarget && (tipTarget.kind === 'group'
     ? app.arr.groups.some(g => g.id === tipTarget.id)
     : app.model.byId.has(tipTarget.id))) showTip(tipTarget);
@@ -1572,6 +1628,9 @@ export function refreshTip() {
 }
 
 export function hideTip() {
+  tipPointerId = null;
+  tipRefreshDeferred = false;
+  tipVolatile.clear();
   if (composer?.panel === tip) closeComposer(false);
   miniChat?.detach?.();
   miniChat = null;
@@ -2015,6 +2074,30 @@ let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
 const tierButtons = { fyi: $('bar-fyi'), now: $('bar-now') };
 let scopeAck = [], scopeNow = [], scopeAgents = [], scopeReady = false;
 
+tip.addEventListener('pointerdown', e => {
+  if (e.button === 0 && tipPointerId === null) tipPointerId = e.pointerId;
+});
+popover.addEventListener('pointerdown', e => {
+  if (e.button === 0 && popPointerId === null && tierButtons[popover.dataset.kind]) popPointerId = e.pointerId;
+});
+for (const type of ['pointerup', 'pointercancel', 'blur']) {
+  window.addEventListener(type, e => {
+    // Let the browser dispatch click on the pressed control before replacing it.
+    if (e.type === 'blur' || e.pointerId === tipPointerId) {
+      tipPointerId = null;
+      if (tipRefreshDeferred) setTimeout(() => {
+        if (tipRefreshDeferred && tipPointerId === null) refreshTip();
+      }, 0);
+    }
+    if (e.type === 'blur' || e.pointerId === popPointerId) {
+      popPointerId = null;
+      if (popRefreshDeferred) setTimeout(() => {
+        if (popRefreshDeferred && popPointerId === null) fillTierPopover();
+      }, 0);
+    }
+  });
+}
+
 function tierFocusTarget(kind = popover.dataset.kind) {
   return [tierButtons[kind], ...Object.values(tierButtons)].find(button => button && !button.hidden) || search;
 }
@@ -2051,7 +2134,8 @@ export function renderBarTiers() {
   scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
   const {fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
-  const fyiCount = String(scopeAck.length), nowCount = String(scopeNow.length);
+  const activeNow = activeNowCount(scopeNow);
+  const fyiCount = String(scopeAck.length), nowCount = String(activeNow);
   if (fyi.dataset.count !== fyiCount) {
     fyi.dataset.count = fyiCount;
     fyi.replaceChildren(infoIcon(), el('span', 'pill-n', fyiCount));
@@ -2061,9 +2145,9 @@ export function renderBarTiers() {
     now.replaceChildren(bellIcon(), el('span', 'pill-n', nowCount));
   }
   fyi.setAttribute('aria-label', scopeAck.length + ' FYI');
-  now.setAttribute('aria-label', scopeNow.length + ' now');
+  now.setAttribute('aria-label', activeNow + ' now');
   fyi.classList.toggle('unseen', scopeAck.some(it => !it.ackSeen));
-  now.classList.toggle('alert', scopeNow.some(it => !it.snoozedUntil));
+  now.classList.toggle('alert', activeNow > 0);
   fyi.hidden = !scopeAck.length;
   now.hidden = !scopeNow.length;
   $('bar-tiers').hidden = fyi.hidden && now.hidden;
@@ -2074,6 +2158,8 @@ export function renderBarTiers() {
 
 
 export function closePopover(restoreFocus = false) {
+  popPointerId = null;
+  popRefreshDeferred = false;
   if (composer?.panel === popover) closeComposer(false);
   const kind = popover.dataset.kind;
   popExpandedAcks.clear();
@@ -2119,6 +2205,11 @@ function openPopover(anchor) {
 }
 
 function fillTierPopover() {
+  if (!(app.ui.obfuscate && !popObfuscated) && popPointerId !== null && !popover.hidden && tierButtons[popover.dataset.kind]) {
+    popRefreshDeferred = true;
+    return;
+  }
+  popRefreshDeferred = false;
   if (composer?.panel === popover) {
     if (app.graph?.can_send && !app.ui.obfuscate) return;
     closeComposer(false);
@@ -2131,9 +2222,10 @@ function fillTierPopover() {
   }
   const saved = captureTierView(popover), scrollTop = popover.scrollTop;
   popover.replaceChildren();
+  popObfuscated = !!app.ui.obfuscate;
   if (fyi) renderAckSection(popover, scopeAck, false, true);
   else {
-    popover.appendChild(tierHeading('Now', scopeNow.length, 'tier-now'));
+    popover.appendChild(tierHeading('Now', activeNowCount(scopeNow), 'tier-now'));
     renderTaskList(popover, scopeNow, popover);
   }
   // A hidden pill has no box; keep the popover where it is.
@@ -2149,6 +2241,8 @@ export function openTierPopover(kind, anchor) {
   hideTip();
   // Switching tiers keeps the dialog open, but starts the new tier at its heading.
   if (tierButtons[popover.dataset.kind]) {
+    popPointerId = null;
+    popRefreshDeferred = false;
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
     popExpandedBodies.clear();

@@ -5,7 +5,7 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { backlogIcon, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
 import { CHIP_W, CHIP_H, CW, CH, framePixels } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
@@ -166,13 +166,13 @@ function buildChip(a) {
   if (left.childElementCount) node.appendChild(left);
 
   if (topNow.length) {
-    const active = topNow.some(it => !it.snoozedUntil);
-    const text = topNow.length + ' now';
+    const count = activeNowCount(topNow);
+    const text = count + ' now';
     counts.push(text);
-    const chip = el('button', 'open-chip now-chip' + (active ? ' alert' : ''));
+    const chip = el('button', 'open-chip now-chip' + (count > 0 ? ' alert' : ''));
     chip.type = 'button';
     chip.setAttribute('aria-label', text);
-    chip.append(bellIcon(), el('span', 'pill-n', String(topNow.length)));
+    chip.append(bellIcon(), el('span', 'pill-n', String(count)));
     right.appendChild(chip);
   }
   if (right.childElementCount) node.appendChild(right);
