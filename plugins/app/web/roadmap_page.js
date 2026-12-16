@@ -27,6 +27,16 @@ function applyTextSize() {
 }
 applyTextSize();
 
+const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
+let obfuscated = false;
+function syncObfuscation() {
+  obfuscated = obfuscated || readPref(OBFUSCATE_KEY) === true;
+  document.documentElement.toggleAttribute('data-obfuscate', obfuscated);
+  document.title = !obfuscated && brandName ? 'Roadmap · ' + brandName : 'Roadmap';
+  return obfuscated;
+}
+syncObfuscation();
+
 const parts = location.pathname.replace(/\/+$/, '').split('/').filter(Boolean);
 const urlId = parts[0] === 'roadmap' && parts[1] ? decodeURIComponent(parts[1]) : null;
 const params = new URLSearchParams(location.search);
@@ -62,7 +72,7 @@ const ctrl = mountRoadmap(document.getElementById('rm-page-root'), {
   listFailed,
   lane: initialLane,
   nodeId: initialNode,
-  obfuscate: readPref(OBFUSCATE_KEY) === true,
+  obfuscate: syncObfuscation(),
   standalone: true,
   apiBase: '/api/roadmap',
   apiUrl: fromMap ? null : '/api/roadmap',
@@ -73,7 +83,9 @@ const ctrl = mountRoadmap(document.getElementById('rm-page-root'), {
 });
 
 window.addEventListener('storage', e => {
-  if (e.key === OBFUSCATE_KEY || e.key === null) ctrl.setObfuscate(readPref(OBFUSCATE_KEY) === true);
+  if ((e.key === OBFUSCATE_KEY || e.key === null) && !obfuscated && readPref(OBFUSCATE_KEY) === true) {
+    ctrl.setObfuscate(syncObfuscation());
+  }
   if (e.key === THEME_KEY || e.key === null) applyTheme();
   if (e.key === TEXT_SIZE_KEY || e.key === null) applyTextSize();
 });

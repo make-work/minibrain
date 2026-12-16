@@ -1,8 +1,9 @@
 .journeys-page { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr); }
 .j-app-bar {
-  position: relative; z-index: 9; display: flex; align-items: center; justify-content: space-between;
+  position: relative; z-index: 9; display: flex; align-items: center; gap: 8px;
   padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface);
 }
+.j-app-bar #btn-sent { margin-left: auto; }
 /* Only the shared controls follow Display size; keep the board and panels at their original scale. */
 #board, #detail, #viewer { font-size: 13px; }
 #board, #detail { overflow: auto; min-width: 0; }

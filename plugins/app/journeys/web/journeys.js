@@ -42,6 +42,21 @@ const api = '/api/journeys';
 const query = new URLSearchParams(location.search).get('map');
 const token = document.querySelector('meta[name=agents-map-token]').content;
 const host = window.frameElement;
+const obscureKey = 'agents-map.obfuscate.v1';
+const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
+let obfuscated = false, storageReadable = true;
+function readObfuscate() {
+  try { return localStorage.getItem(obscureKey) === 'true'; }
+  catch { storageReadable = false; return false; }
+}
+function applyObfuscation(next) {
+  obfuscated = next;
+  document.documentElement.toggleAttribute('data-obfuscate', obfuscated);
+  const mark = $('bar-brand');
+  if (mark) mark.hidden = obfuscated;
+  const label = !obfuscated && brandName ? 'Journeys · ' + brandName : 'Journeys';
+  document.title = doc?.title ? doc.title + ' · ' + label : label;
+}
 const visible = () => !document.hidden && (!host || host.dataset.active === 'true');
 const agentsLink = $('show-agents'), journeysLink = $('show-journeys');
 function syncAppBar() {
@@ -73,6 +88,7 @@ function theme() {
   } catch { delete document.documentElement.dataset.theme; }
 }
 theme();
+applyObfuscation(readObfuscate() || !!host?.ownerDocument?.documentElement?.hasAttribute('data-obfuscate'));
 addEventListener('storage', event => {
   theme();
   if (event.key === TEXT_SIZE_KEY || event.key === null) applyTextSize(textSize());
@@ -283,7 +299,7 @@ function renderBoard() {
   for (const [i, b] of [...$('views').children].entries()) b.setAttribute('aria-pressed', original === !!i);
   for (const b of devices) b.setAttribute('aria-pressed', b.dataset.width === device);
   $('title').textContent = doc.title;
-  document.title = doc.title + ' · Journeys';
+  applyObfuscation(obfuscated);
   $('j-legend').replaceChildren(...Object.keys(labels).map(statusPill));
   const filters = [['All', undefined, doc.audiences.reduce((sum, g) => sum + g.journeys.length, 0)],
     ...doc.audiences.map(g => [g.name, g.name, g.journeys.length])];
@@ -744,12 +760,9 @@ function render() {
   [$('detail').scrollTop, $('viewer').scrollTop] = scroll.slice(1);
 }
 // Shared work is a read-only projection of the Map, indexed by canonical Journey IDs.
-const obscureKey = 'agents-map.obfuscate.v1', snoozeKey = 'agents-map.snooze.v1';
-const privateWork = () => {
-  try { return !!doc?.id && !doc.demo && localStorage.getItem(obscureKey) !== 'true'; }
-  catch { return false; }
-};
-const refreshSent = attachSent($('btn-sent'), () => !!doc?.id && !doc.demo);
+const snoozeKey = 'agents-map.snooze.v1';
+const privateWork = () => !!doc?.id && !doc.demo && storageReadable && !obfuscated;
+const refreshSent = attachSent($('btn-sent'), privateWork);
 const sentTitle = title => `Journeys · ${(title || doc.title).slice(0, 100)}`;
 async function saveSent(entry) { try { await recordSent(entry); } catch { /* Never affect delivery. */ } }
 const localDateTime = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
@@ -884,8 +897,15 @@ async function refreshWork(fresh = false) {
 }
 addEventListener('storage', event => {
   if (event.key === obscureKey || event.key === snoozeKey || event.key === null) {
+    if ((event.key === obscureKey || event.key === null) && !obfuscated && readObfuscate()) {
+      applyObfuscation(true);
+    }
     updateWork(); refreshWork();
   }
+});
+host?.addEventListener('journeys-obfuscate-change', event => {
+  applyObfuscation(event.detail.obfuscate);
+  updateWork(); refreshWork();
 });
 addEventListener('focus', () => refreshWork());
 

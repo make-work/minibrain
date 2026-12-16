@@ -25,6 +25,29 @@ For agents run in Claude Code, Codex, Cursor or another tool. The app finds brai
 
 The home folder itself, the folders above it and a disk's top folder cannot be watched. On macOS the map's **Add folder** opens the system's folder chooser; on either supported system the user can paste a path.
 
+## Brand the app (optional)
+
+An organization can show its own name and icon without changing the app folder. The profile lives in the state folder, `<state-dir>/branding/` (by default `~/Library/Application Support/minibrain/branding/`), so app updates keep it and removing it restores the stock look. Apply or remove a profile only with the user's approval.
+
+1. Prepare a `branding` folder outside the state folder with three regular files (no links):
+   - `brand.json`, with exactly these fields:
+
+     ```json
+     {"schema": 1, "name": "Example", "short_name": "Example"}
+     ```
+
+     `name` (1 to 45 characters) names the installable app and joins the page titles. `short_name` (1 to 15 characters) appears in the toolbar and under the app icon. Each is one line of plain text: no `<` or `>`, no control, invisible or bidirectional characters, and no leading, trailing or doubled spaces.
+   - `icon-192.png` and `icon-512.png`: still, square PNG images of exactly 192 and 512 pixels, at most 1 MiB each. They also serve as the favicon and the toolbar mark.
+2. Move the finished folder to `<state-dir>/branding/`, so the app never reads half a profile.
+3. Check it: `python3 -B agents_map.py --brand-status` (pass any `--state-dir` and `--app-support` from `INSTALL.md`). It only reads, and prints JSON: `active` (true or false), `status` (`active`, `absent` or `invalid`), the `name` and `short_name` the app will show (the stock ones unless active), a `reason` without paths, and a `fingerprint` of the profile's bytes.
+4. Restart the app as in [Update](#update) step 4, with the saved options. The app reads the profile once when it starts and keeps that copy while it runs. `http://127.0.0.1:<port>/api/brand` reports what the running app applied, in the same format.
+
+With a valid profile the served manifest carries the new name, short name and icons, the favicon and page titles follow the brand (`Agents Map · Example`, `Roadmap · Example`), the toolbar starts with the mark and short name, and the first-run offer shows the name and asks for the folder where the user's agents work. Functional labels, minibrain version labels, the address and port, the manifest `id`, start URL and scope, layouts, saves, acknowledgments, replies, watched folders, the registry, the login item and browser storage stay as they are. An invalid or incomplete profile is ignored as a whole: the app keeps the stock look and prints the reason when it starts.
+
+**Installed browser apps.** After the restart the page and its manifest change at once. A browser app installed earlier can keep its old name or Dock icon until the browser checks the manifest again, and Chrome may ask the user to confirm a new name or icon. Never delete an installed browser app or reset browser data without the user's consent. If the old icon stays, explain the browser's own steps to reinstall the app and let the user choose.
+
+**Remove.** Delete or rename `<state-dir>/branding/` and restart the app.
+
 ## Update, stop, remove
 
 ### Update
