@@ -2952,7 +2952,8 @@ export function openFolders(anchor = $('btn-folders'), { choose = false } = {}) 
     if (turn !== popoverTurn) return;
     popover.replaceChildren(el('div', 'p-title', 'Watched folders'));
     if (doc.notes?.length) popover.appendChild(el('div', 'p-status', hide ? 'Some watched folders could not be read fully.' : doc.notes.join(' ')));
-    if (!doc.folders.length && !doc.notes?.length) popover.appendChild(el('div', 'p-empty', 'No folders yet. Add one that holds your minibrains.'));
+    if (!doc.folders.length && !doc.notes?.length) popover.appendChild(el('div', 'p-empty', document.getElementById('bar-brand')   // a brand profile is active
+      ? 'No folders yet. Add the folder where your agents work.' : 'No folders yet. Add one that holds your minibrains.'));
     doc.folders.forEach(function (f, i) {
       const row = el('div', 'p-row'), rescan = el('button', '', 'Rescan'), remove = el('button', '', 'Remove');
       rescan.type = 'button'; remove.type = 'button';

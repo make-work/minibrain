@@ -25,6 +25,7 @@ Usage:
   python3 agents_map.py --check-collections --brain DIR
   python3 agents_map.py --add-folder PATH    watch a folder for brains (also --remove-folder, --list-folders)
   python3 agents_map.py --version    print the bundled version
+  python3 agents_map.py --brand-status   print the brand profile the app applies at its next start
 """
 import argparse
 import datetime
@@ -51,6 +52,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import branding
 import tasks
 from sources import demo, folders, parse_version, read_version_file, repoprompt
 from sources.state_io import locked_path, replace_json
@@ -1352,6 +1354,15 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
     return "\n".join(lines)
 
 
+def stock_names(web_dir=WEB_DIR):
+    """(name, short_name) of the stock installable app, from its manifest."""
+    try:
+        manifest = load_json(os.path.join(web_dir, "app.webmanifest"))
+        return manifest["name"], manifest["short_name"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return "minibrain", "minibrain"
+
+
 CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
                  ".js": "text/javascript; charset=utf-8", ".webmanifest": "application/manifest+json",
                  ".png": "image/png", ".svg": "image/svg+xml"}
@@ -1657,6 +1668,9 @@ class MapServer(ThreadingHTTPServer):
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
         if "index.html" not in self.static:
             raise SystemExit("page files not found in " + web_dir)
+        # an optional brand profile, read once: restart the app to apply a change
+        self.brand = branding.load(store.dir)
+        self.brand_status = self.brand.describe(*stock_names(web_dir))
         self.journeys = None
         if os.path.isfile(os.path.join(store.dir, "journeys.json")):
             try:
@@ -1782,8 +1796,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.static_file("index.html", inject_send_token=True)
             if method == "GET" and (path in ("/roadmap", "/roadmap/") or path.startswith("/roadmap/")):
                 return self.static_file("roadmap.html")
+            if method == "GET" and path.startswith(branding.ICON_ROUTE):
+                return self.brand_icon(path[len(branding.ICON_ROUTE):])
             if method == "GET" and path.startswith("/static/"):
                 return self.static_file(path[len("/static/"):])
+            if method == "GET" and path == "/api/brand":
+                return self.reply_json(200, self.server.brand_status)
             if method == "GET" and path.startswith("/api/task-image/"):
                 return self.task_image(path[len("/api/task-image/"):], url.query)
             if method == "GET" and path == "/api/graph":
@@ -1916,13 +1934,20 @@ class Handler(BaseHTTPRequestHandler):
         if not path:
             return self.reply_json(404, {"error": "not found"})
         with open(path, "rb") as handle:
-            body = handle.read()
+            body = self.server.brand.render(name, handle.read())
         if inject_send_token:
             meta = '<meta name="agents-map-token" content="%s">' % self.server.send_token
             body = body.replace(b"</head>", meta.encode("ascii") + b"</head>", 1)
         if transform:
             body = transform(body)
         self.reply(200, body, CONTENT_TYPES[os.path.splitext(name)[1]], headers)
+
+    def brand_icon(self, name):
+        """The active brand profile's icon, from the snapshot taken at start."""
+        body = self.server.brand.icons.get(name)
+        if not body:
+            return self.reply_json(404, {"error": "not found"})
+        return self.reply(200, body, "image/png")
 
     def page_policy(self, *, frame_directive):
         policy = dict(RESPONSE_HEADERS)["Content-Security-Policy"]
@@ -2502,9 +2527,11 @@ def main(argv=None):
     parser.add_argument("--remove-folder", metavar="PATH", action="append", default=[], help="stop watching a folder and exit")
     parser.add_argument("--list-folders", action="store_true", help="print the watched folders and the brains found in them, and exit")
     parser.add_argument("--version", action="store_true", help="print the app's version and exit")
+    parser.add_argument("--brand-status", action="store_true",
+                        help="print, as JSON, the brand profile in <state-dir>/branding that the app applies at its next start, and exit")
     args = parser.parse_args(argv)
     if args.register is not None:
-        if args.login_item or args.json or args.check_collections or args.demo or args.version or args.add_folder or args.remove_folder or args.list_folders:
+        if args.login_item or args.json or args.check_collections or args.demo or args.version or args.add_folder or args.remove_folder or args.list_folders or args.brand_status:
             raise SystemExit("--register cannot be combined with other modes")
         if args.brain is None:
             raise SystemExit("--register requires --brain")
@@ -2516,9 +2543,17 @@ def main(argv=None):
     args.collections = os.path.expanduser(args.collections) if args.collections else None
 
     if args.version:
-        if args.add_folder or args.remove_folder or args.list_folders or args.demo or args.json or args.check_collections or args.login_item:
+        if args.add_folder or args.remove_folder or args.list_folders or args.demo or args.json or args.check_collections or args.login_item or args.brand_status:
             raise SystemExit("--version cannot be combined with other modes")
         print(read_version_file(os.path.join(HERE, "VERSION")) or "unknown")
+        return
+    if args.brand_status:
+        if args.add_folder or args.remove_folder or args.list_folders or args.demo or args.json or args.check_collections or args.login_item:
+            raise SystemExit("--brand-status cannot be combined with other modes")
+        app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
+        state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(app_support, HERE))
+        status = branding.load(state_dir).describe(*stock_names(WEB_DIR))
+        print(json.dumps(status, ensure_ascii=False, indent=1))
         return
     if args.add_folder or args.remove_folder or args.list_folders:
         if args.demo or args.json or args.check_collections or args.login_item:
@@ -2670,6 +2705,8 @@ def serve(args, collect, forbidden):
         if ver is not None:
             raise SystemExit("an older Agents Map (version %s) is already running at %s; stop it first" % (ver, url))
         raise SystemExit("port %d is in use; pass --port" % args.port)
+    if server.brand.status == "invalid":
+        print("brand profile not applied: %s" % server.brand.reason, file=sys.stderr)
     actual_url = "http://127.0.0.1:%d/" % server.server_address[1]
     print("minibrain app at %s  (Ctrl-C stops it)" % actual_url, flush=True)
     if not args.no_open:
