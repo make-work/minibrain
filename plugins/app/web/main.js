@@ -5,7 +5,7 @@ import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js'
 import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -219,7 +219,8 @@ export async function selectViewIndex(index) {
 }
 
 document.addEventListener('keydown', function (e) {
-  if (showingJourneys()) return;
+  if (e.key === 'Escape' && closeLightbox()) { e.preventDefault(); return; }
+  if (showingJourneys() || $('task-lightbox').open) return;
   if (modifiedViewDigit(e)) {
     if (e.defaultPrevented) return;
     e.preventDefault();

@@ -6,9 +6,9 @@ import { $, el, ago, appendLinkedText, byName, clamp, cleanName, fmtTokens, plur
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
 import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, zoomWinIds } from './render.js';
-import { ackPayload, activeNowCount, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeAcks, changeLayout, changed, createBoxView, flash, isAckPending, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, chatIcon, zoomWinIds } from './render.js';
+import { ackPayload, activeNowCount, backlogIcon, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isResolvedReply, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { canEdit, changeAcks, changeLayout, changeReply, changed, createBoxView, flash, isAckPending, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { attachSent, loadSentForAgent, onSentChange, recordSent } from './sent.js';
 
@@ -27,6 +27,64 @@ const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
 // Task bodies the user expanded, per surface, keyed by item.
 const tipExpandedBodies = new Set(), popExpandedBodies = new Set();
 const miniChatDrafts = new Map();
+const composerDrafts = new Map();
+const cardModes = new Map(), cardChoices = new Map(), cardHashes = new Map();
+const tipExpandedAnswered = new Set(), popExpandedAnswered = new Set();
+const lightbox = $('task-lightbox');
+let lightboxTrigger = null;
+const staleImageUrls = new Set();
+
+function refreshTaskImage(url) {
+  if (staleImageUrls.has(url)) return false;
+  if (staleImageUrls.size >= 200) staleImageUrls.delete(staleImageUrls.values().next().value);
+  staleImageUrls.add(url);
+  refresh();
+  return true;
+}
+
+$('task-lightbox-image').addEventListener('error', event => {
+  const url = event.currentTarget.getAttribute('src');
+  if (!lightbox.open || !url) return;
+  closeLightbox();
+  flash(refreshTaskImage(url) ? 'Preview updated; refreshing' : 'Preview unavailable');
+});
+
+function openLightbox(url, name, trigger) {
+  if (app.ui.obfuscate || lightbox.open) return;
+  lightboxTrigger = trigger;
+  $('task-lightbox-name').textContent = name;
+  $('task-lightbox-image').src = url;
+  lightbox.hidden = false;
+  lightbox.showModal();
+}
+
+export function closeLightbox(restoreFocus = true) {
+  if (!lightbox.open) return false;
+  const trigger = lightboxTrigger;
+  lightboxTrigger = null;
+  lightbox.close();
+  lightbox.hidden = true;
+  $('task-lightbox-image').removeAttribute('src');
+  $('task-lightbox-name').textContent = '';
+  if (restoreFocus && trigger?.isConnected) trigger.focus({preventScroll: true});
+  if (!restoreFocus && document.activeElement === trigger) trigger.blur();
+  if (restoreFocus) setTimeout(() => {
+    if (tipRefreshDeferred) refreshTip();
+    if (popRefreshDeferred) fillTierPopover();
+  }, 0);
+  return true;
+}
+
+lightbox.addEventListener('click', e => {
+  if (e.target === lightbox || e.target === $('task-lightbox-close')) closeLightbox();
+});
+lightbox.addEventListener('cancel', e => { e.preventDefault(); closeLightbox(); });
+
+function holdingTaskPanel(panel) {
+  const focus = document.activeElement;
+  return (focus?.matches('.card-note-in') && panel.contains(focus)) ||
+    (lightbox.open && panel.contains(lightboxTrigger));
+}
 // The last accepted direct send, shown as a one-line receipt where it was sent from:
 // {panel, agentId, agentName, href, text, itemKey, ackIndex}.
 let sentReceipt = null;
@@ -39,11 +97,17 @@ onSentChange(sessionId => {
 
 function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
+  closeLightbox(false);
+  cardChoices.clear();
+  cardModes.clear();
+  tipExpandedAnswered.clear();
+  popExpandedAnswered.clear();
   tipExpandedAcks.clear();
   popExpandedAcks.clear();
   tipExpandedBodies.clear();
   popExpandedBodies.clear();
   miniChatDrafts.clear();
+  composerDrafts.clear();
   for (const [k, s] of pendingSends) {
     if (!s.request && !s.busy) pendingSends.delete(k);
   }
@@ -168,11 +232,14 @@ function appendCopyControl(controls, it) {
   controls.appendChild(btn);
 }
 
+const taskStaleNotice = 'Task changed; review before sending';
 const sendNotices = new Map([
+  [taskStaleNotice, ['task_stale']],
   ['Waiting for approval in RepoPrompt', ['protected_prompt', 'provider_review', 'needs_approval']],
   ['Session changed', ['target_changed']],
   ['Session not open in RepoPrompt', ['closed_or_missing', 'target_unavailable', 'target_not_resident',
-    'workspace_not_active', 'window_tools_disabled', 'ambiguous_target', 'epoch_mismatch']],
+    'workspace_not_active', 'ambiguous_target', 'epoch_mismatch']],
+  ['Window tools disabled in RepoPrompt', ['window_tools_disabled']],
   ['Session busy', ['busy', 'not_sendable', 'ledger_full']],
   ['RepoPrompt unavailable', ['app_unavailable', 'connection_denied', 'unauthorized']],
 ].flatMap(([notice, codes]) => codes.map(code => [code, notice])));
@@ -180,7 +247,7 @@ const pendingSends = new Map();
 let composer = null;
 
 function sendEnabled(agent) {
-  return !!(app.model && app.graph?.can_send && !app.ui.obfuscate && agent?.id && agent.ws && !agent.brain);
+  return !!(app.model && app.graph?.can_send && !app.graph.demo && !app.ui.obfuscate && agent?.id && agent.ws && !agent.brain);
 }
 
 export function closeComposer(restoreFocus = true) {
@@ -265,14 +332,89 @@ function shownReceipt(panel) {
   return !app.ui.obfuscate && sentReceipt?.panel === panel ? sentReceipt : null;
 }
 
+function failDelivery(state, result) {
+  state.notice = sendNotices.get(result?.reason?.code) || sendNotices.get(result?.status) || 'Not sent';
+  state.failed = true;
+  state.target = null;
+}
+
+async function resolveDelivery(state, agent) {
+  const lookup = {session_id: agent.id, workspace_id: agent.ws};
+  if (agent.tab) lookup.tab_id = agent.tab;
+  state.notice = 'Checking...';
+  state.failed = false;
+  state.render();
+  try {
+    const result = await resolveSend(lookup);
+    if (result?.target) { state.target = result.target; state.notice = ''; }
+    else failDelivery(state, result);
+  } catch (error) {
+    failDelivery(state, {status: error?.status === 0 || error?.data?.error === 'direct send unavailable'
+      ? 'app_unavailable' : 'refused'});
+  }
+}
+
+function resetDelivery(key, state, result) {
+  state.uncertain = false;
+  state.request = null;
+  if (!state.keepFailed || app.ui.obfuscate) pendingSends.delete(key);
+  failDelivery(state, result);
+}
+
+async function submitDelivery(key, state, text, accept, itemKey) {
+  pendingSends.set(key, state);
+  state.notice = 'Sending...';
+  state.render();
+  let result;
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task); }
+  catch (error) {
+    // These HTTP errors occur before the CLI is invoked.
+    if (error.status === 409 && error.data?.code === 'task_stale') {
+      result = {accepted: false, reason: {code: 'task_stale'}};
+      cardChoices.delete(itemKey);
+      cardModes.delete(itemKey);
+      flash(taskStaleNotice);
+      const active = document.activeElement;
+      if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + itemKey) active.blur();
+      refresh();
+    } else if ([400, 403, 415].includes(error.status)) {
+      result = {accepted: false, reason: {code: error.data?.error === 'direct send unavailable'
+        ? 'app_unavailable' : 'refused'}};
+    }
+  }
+  if (result?.accepted === true) { await accept(result); return; }
+  state.busy = false;
+  if (!result || result.reason?.acceptance_unknown === true) {
+    state.uncertain = true;
+    state.notice = 'Delivery uncertain';
+  } else resetDelivery(key, state, result);
+  state.render();
+}
+
+async function checkDelivery(key, state, accept, uncertainNotice) {
+  if (state.busy || !state.uncertain || !state.request) return;
+  state.busy = true;
+  state.notice = 'Checking...';
+  state.render();
+  let result;
+  try { result = await receiptSend(state.request.id, state.request.epoch); }
+  catch { /* A failed lookup does not settle delivery. */ }
+  if (result?.accepted === true) { await accept(result); return; }
+  state.busy = false;
+  if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
+    resetDelivery(key, state, result);
+  } else if (result?.reason?.code === 'in_progress') state.notice = 'Still delivering...';
+  else state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
+    ? uncertainNotice : 'Delivery uncertain';
+  state.render();
+}
+
 function openComposer(agent, item, container, trigger) {
   clearSentReceipt();
   const panel = trigger.closest('#tip, #popover');
   const key = JSON.stringify([agent.ws, agent.id, item?.source, item?.id]);
   const prefix = item ? `Re: ${item.role === 'acknowledgment' ? 'FYI' : 'task'} ${item.id} - ${item.title}\n\n` : '';
-  const lookup = {session_id: agent.id, workspace_id: agent.ws};
-  if (agent.tab) lookup.tab_id = agent.tab;
-  const state = pendingSends.get(key) || {draft: ''};
+  const state = pendingSends.get(key) || {draft: composerDrafts.get(key) || ''};
   const form = el('form', 'send-composer');
   const label = el('label', 'send-label', 'To ' + agent.name);
   const input = el('textarea');
@@ -285,7 +427,11 @@ function openComposer(agent, item, container, trigger) {
   check.type = 'button';
   const cancel = el('button', 'send-cancel', 'Cancel');
   cancel.type = 'button';
-  cancel.addEventListener('click', () => closeComposer());
+  cancel.addEventListener('click', () => {
+    composerDrafts.delete(key);
+    if (!state.request && !state.busy) pendingSends.delete(key);
+    closeComposer();
+  });
   const open = el('a', '', 'Open ' + agent.name);
   const openHref = agentLink(agent);
   if (openHref) open.href = openHref;
@@ -314,26 +460,6 @@ function openComposer(agent, item, container, trigger) {
   }
   state.render = render;
 
-  function fail(result) {
-    state.notice = sendNotices.get(result?.reason?.code) || sendNotices.get(result?.status) || 'Not sent';
-    state.failed = true;
-    state.target = null;
-  }
-
-  async function resolve() {
-    state.notice = 'Checking...';
-    state.failed = false;
-    state.render();
-    try {
-      const result = await resolveSend(lookup);
-      if (result?.target) { state.target = result.target; state.notice = ''; }
-      else fail(result);
-    } catch (error) {
-      if (error?.status === 0 || error?.data?.error === 'direct send unavailable') fail({status: 'app_unavailable'});
-      else fail({reason: {code: 'refused'}});
-    }
-  }
-
   async function accept(result) {
     const request = state.request;
     if (request && sentAvailable()) {
@@ -341,6 +467,7 @@ function openComposer(agent, item, container, trigger) {
         status: result.status, context: request.context, subject: request.subject});
     }
     pendingSends.delete(key);
+    composerDrafts.delete(key);
     const panel = state.panel, ack = item?.role === 'acknowledgment';
     const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
     const href = agentLink(agent);
@@ -374,7 +501,12 @@ function openComposer(agent, item, container, trigger) {
   state.trigger = trigger;
   state.panel = panel;
 
-  input.addEventListener('input', () => { state.draft = input.value; render(); });
+  input.addEventListener('input', () => {
+    state.draft = input.value;
+    if (input.value) composerDrafts.set(key, input.value);
+    else composerDrafts.delete(key);
+    render();
+  });
   input.addEventListener('keydown', e => {
     if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
@@ -389,7 +521,7 @@ function openComposer(agent, item, container, trigger) {
         new TextEncoder().encode(text).length > 8192) return;
     state.busy = true;
     state.render();
-    if (!state.target) await (state.resolving || resolve());
+    if (!state.target) await (state.resolving || resolveDelivery(state, agent));
     if (composer !== current || !state.target || !sendEnabled(agent)) {
       state.busy = false;
       state.render();
@@ -401,53 +533,12 @@ function openComposer(agent, item, container, trigger) {
       context: item ? (item.role === 'acknowledgment' ? 'Agents Map · FYI reply' : 'Agents Map · Task reply') : 'Agents Map'};
     state.draft = words;
     pendingSends.set(key, state);
-    state.notice = 'Sending...';
-    state.render();
-    let result;
-    try { result = await submitSend(state.request.id, state.target, text); }
-    catch (error) {
-      // These HTTP errors are emitted before invoking the CLI.
-      if ([400, 403, 415].includes(error.status)) {
-        result = {accepted: false, reason: {code: error.data?.error === 'direct send unavailable'
-          ? 'app_unavailable' : 'refused'}};
-      }
-    }
-    state.busy = false;
-    if (result?.accepted === true) { await accept(result); return; }
-    if (!result || result.reason?.acceptance_unknown === true) {
-      state.uncertain = true;
-      state.notice = 'Delivery uncertain';
-    } else {
-      state.request = null;
-      if (composer?.trigger === state.trigger) pendingSends.delete(key);
-      fail(result);
-    }
-    state.render();
+    await submitDelivery(key, state, text, accept);
   });
-  check.addEventListener('click', async () => {
-    if (state.busy || !state.uncertain || !sendEnabled(agent)) return;
-    state.busy = true;
-    state.notice = 'Checking...';
-    state.render();
-    let result;
-    try { result = await receiptSend(state.request.id, state.request.epoch); }
-    catch { /* A failed lookup does not settle delivery. */ }
-    state.busy = false;
-    if (result?.accepted === true) { await accept(result); return; }
-    if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
-      state.uncertain = false;
-      state.request = null;
-      pendingSends.delete(key);
-      fail(result);
-    } else if (result?.reason?.code === 'in_progress') {
-      state.notice = 'Still delivering...';
-    } else {
-      state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
-        ? 'Delivery uncertain; check RepoPrompt' : 'Delivery uncertain';
-    }
-    state.render();
+  check.addEventListener('click', () => {
+    if (sendEnabled(agent)) checkDelivery(key, state, accept, 'Delivery uncertain; check RepoPrompt');
   });
-  if (!state.request) state.resolving = resolve().finally(() => { state.resolving = null; state.render(); });
+  if (!state.request) state.resolving = resolveDelivery(state, agent).finally(() => { state.resolving = null; state.render(); });
   render();
   input.focus();
 }
@@ -488,7 +579,7 @@ function appendAckControl(parent, items, bulkLabel = '') {
   parent.appendChild(button);
 }
 
-function itemControls(it, container) {
+function itemControls(it, container, {inlineReply = false} = {}) {
   const controls = el('span', 'item-controls');
   function button(label, duration) {
     const b = el('button', '', label);
@@ -502,7 +593,7 @@ function itemControls(it, container) {
     controls.appendChild(b);
   }
   const agent = app.model.allById.get(it.agentId);
-  const reply = sendButton(agent, it, container);
+  const reply = inlineReply ? null : sendButton(agent, it, container);
   if (reply) controls.appendChild(reply);
   const href = agent && agentLink(agent);
   if (href) {
@@ -799,62 +890,389 @@ function taskChips(it, sameAgent) {
   return chips;
 }
 
+function taskImage(image, key) {
+  const trigger = el('button', 'task-img-wrap');
+  trigger.type = 'button';
+  trigger.dataset.tierControl = 'image:' + key;
+  const img = el('img');
+  img.alt = '';
+  img.addEventListener('error', () => {
+    trigger.hidden = true;
+    refreshTaskImage(image.url);
+  });
+  img.src = image.url;
+  trigger.append(img, el('span', 'img-pill', '⤢ ' + image.name));
+  trigger.addEventListener('click', () => openLightbox(image.url, image.name, trigger));
+  return trigger;
+}
+
+function taskLink(href, label, cls) {
+  const link = el('a', cls, label);
+  link.href = href;
+  link.draggable = false;
+  return link;
+}
+
+function replyTime(reply) {
+  const time = el('time', 'ans-time', formatTimeHHMM(Date.parse(reply.replied_at) / 1000));
+  if (time.textContent) time.dateTime = reply.replied_at;
+  return time;
+}
+
+function askedNote(it, key) {
+  const note = el('div', 'asked-note');
+  const summary = it.reply.summary.replace(/^Asked: /, '');
+  note.appendChild(el('span', '', app.ui.obfuscate ? 'Asked' : 'Asked · ' + summary));
+  if (!app.ui.obfuscate) note.appendChild(replyTime(it.reply));
+  const dismiss = el('button', '', '×');
+  dismiss.type = 'button';
+  dismiss.setAttribute('aria-label', 'Dismiss question');
+  dismiss.dataset.tierControl = 'dismiss-question:' + key;
+  dismiss.disabled = !canEdit();
+  dismiss.addEventListener('click', async () => {
+    dismiss.disabled = true;
+    const {failed} = await changeReply({source: it.source, id: it.id, hash: it.content_hash, undo: true, if_kind: 'ask'}, {silent: true});
+    if (failed) flash('Could not dismiss question');
+    dismiss.disabled = !canEdit();
+  });
+  note.appendChild(dismiss);
+  return note;
+}
+
+function answeredTask(it, panel, agent, key) {
+  const expanded = panel === tip ? tipExpandedAnswered : popExpandedAnswered;
+  const row = el('button', 'ans-row');
+  row.type = 'button';
+  row.dataset.tierControl = 'answered:' + key;
+  const icon = el('span', 'ans-ic', '✓');
+  icon.setAttribute('aria-hidden', 'true');
+  const label = el('span', 'ans-txt');
+  const summary = app.ui.obfuscate ? 'Replied' : it.reply.summary;
+  label.append(el('strong', '', it.title), ' · ' + summary);
+  const time = replyTime(it.reply);
+  const chevron = el('span', 'ans-chevron', '⌄');
+  chevron.setAttribute('aria-hidden', 'true');
+  row.append(icon, label, time, chevron);
+  const detail = el('div', 'ans-detail');
+  detail.appendChild(el('p', '', summary));
+  const controls = el('div', 'item-controls');
+  const reopen = el('button', '', 'Reopen');
+  reopen.type = 'button';
+  reopen.dataset.tierControl = 'reopen:' + key;
+  reopen.disabled = !canEdit();
+  reopen.addEventListener('click', async () => {
+    reopen.disabled = true;
+    const {saved} = await changeReply({source: it.source, id: it.id, hash: it.content_hash, undo: true});
+    if (saved) expanded.delete(key);
+    else reopen.disabled = !canEdit();
+  });
+  controls.appendChild(reopen);
+  const href = !app.ui.obfuscate && agent && agentLink(agent);
+  if (href) controls.appendChild(taskLink(href, 'Open ↗'));
+  detail.appendChild(controls);
+  function sync() {
+    detail.hidden = !expanded.has(key);
+    row.setAttribute('aria-expanded', String(!detail.hidden));
+    if (!panel.hidden && panel === tip && tipTarget) placeTip(tipTarget);
+  }
+  row.addEventListener('click', () => {
+    if (!expanded.delete(key)) expanded.add(key);
+    sync();
+  });
+  detail.hidden = !expanded.has(key);
+  row.setAttribute('aria-expanded', String(!detail.hidden));
+  return [row, detail];
+}
+
+function taskReplyText(mode, choice, note) {
+  if (mode === 'choice') return choice ? {
+    text: `Choice: ${choice.key} - ${choice.label}` + (note ? `\nNote: ${note}` : ''),
+    summary: `Choice ${choice.key}: ${choice.label}` + (note ? ` - ${note}` : ''),
+  } : {text: '', summary: ''};
+  if (!note) return {text: '', summary: ''};
+  if (mode === 'ask') return {text: `Question: ${note}`, summary: `Asked: ${note}`};
+  if (mode === 'none') return {text: `Choice: None of these\nNote: ${note}`, summary: `None: ${note}`};
+  return {text: note, summary: note};
+}
+
+function syncCardRevision(it, key, delivery) {
+  if (delivery?.busy || delivery?.request || delivery?.marking) return;
+  if (cardHashes.has(key) && cardHashes.get(key) !== it.content_hash) {
+    cardChoices.delete(key);
+    cardModes.delete(key);
+  }
+  cardHashes.set(key, it.content_hash);
+}
+
+function renderTaskReply(row, it, panel, agent, key) {
+  if (app.ui.obfuscate) {
+    if (it.reply?.kind === 'ask') row.appendChild(askedNote(it, key));
+    return;
+  }
+  const href = agent && agentLink(agent);
+  const foot = el('div', 'tier-item-foot');
+  if (it.chatOnly) {
+    if (href) {
+      const link = taskLink(href, 'Open in RepoPrompt ↗', 'card-open-chat');
+      foot.appendChild(link);
+      row.appendChild(foot);
+    }
+    return;
+  }
+  const choices = it.choices || [];
+  const editable = sendEnabled(agent);
+  const prefix = `Re: task ${it.id} - ${it.title}\n\n`;
+  const deliveryKey = 'task:' + key;
+  const state = pendingSends.get(deliveryKey) || {keepFailed: true};
+  state.panel = panel;
+  const grid = el('div', 'choices-flat');
+  const form = el('form', 'card-foot');
+  const input = el('input', 'card-note-in');
+  input.type = 'text';
+  input.value = composerDrafts.get(key) || '';
+  input.dataset.tierControl = 'note:' + key;
+  const ask = el('button', 'btn-ask', 'Ask');
+  const none = el('button', 'btn-none', 'None');
+  ask.type = none.type = 'button';
+  ask.dataset.tierControl = 'ask:' + key;
+  none.dataset.tierControl = 'none:' + key;
+  const send = el('button', 'btn-send');
+  send.type = 'submit';
+  send.dataset.tierControl = 'send:' + key;
+  const status = el('div', 'card-send-status');
+  const notice = el('span');
+  notice.setAttribute('role', 'status');
+  const check = el('button', '', 'Check status');
+  check.type = 'button';
+  check.dataset.tierControl = 'check:' + key;
+  const open = href ? taskLink(href, 'Open ' + agent.name + ' ↗') : null;
+  const receipt = shownReceipt(panel);
+
+  const mode = () => choices.length ? cardModes.get(key) || 'choice' : 'reply';
+  const selected = () => choices.find(c => c.key === cardChoices.get(key)) || choices.find(c => c.recommended);
+  function currentMessage() {
+    return taskReplyText(mode(), selected(), input.value.trim());
+  }
+  const tooLong = text => new TextEncoder().encode(prefix + text).length > 8192;
+  function render() {
+    syncCardRevision(it, key, state);
+    if (state.marking) input.value = '';
+    const active = mode(), choice = selected(), message = currentMessage();
+    const locked = !!(state.busy || state.request || state.marking);
+    for (const button of grid.children) {
+      const selected = active === 'choice' && button.dataset.choice === choice?.key;
+      button.classList.toggle('sel', selected);
+      button.setAttribute('aria-pressed', String(selected));
+      button.disabled = locked || !editable;
+    }
+    for (const [button, value] of [[ask, 'ask'], [none, 'none']]) {
+      button.classList.toggle('on', active === value);
+      button.setAttribute('aria-pressed', String(active === value));
+      button.disabled = locked;
+    }
+    input.placeholder = active === 'ask' ? 'Ask a question...' : active === 'reply' ? 'Reply...' : 'Add a note...';
+    input.setAttribute('aria-label', active === 'ask' ? 'Question' : active === 'reply' ? 'Reply' : 'Note');
+    input.readOnly = locked;
+    send.textContent = active === 'choice' && choice ? `Send ${choice.key} ↵` : active === 'ask' ? 'Ask ↵' : 'Send ↵';
+    send.hidden = !!state.uncertain;
+    send.disabled = locked || !it.content_hash || !message.text || tooLong(message.text);
+    check.hidden = !state.uncertain;
+    check.disabled = !!state.busy;
+    if (open) open.hidden = !state.failed && !state.uncertain;
+    notice.textContent = tooLong(message.text) ? 'Over 8192 bytes' : state.notice || (receipt?.itemKey === key ? receipt.text : '');
+    const hidden = !notice.textContent && check.hidden && (!open || open.hidden);
+    if (status.hidden !== hidden) {
+      status.hidden = hidden;
+      if (status.isConnected && !panel.hidden && panel === tip && tipTarget) placeTip(tipTarget);
+    }
+  }
+  function clearFailed() {
+    if (!state.failed || state.request || state.busy) return;
+    state.failed = false;
+    state.notice = '';
+    pendingSends.delete(deliveryKey);
+  }
+  function switchMode(next) {
+    clearFailed();
+    cardModes.set(key, next);
+    render();
+    input.focus();
+  }
+  for (const choice of choices) {
+    const button = el('button', 'ch-flat');
+    button.type = 'button';
+    button.dataset.choice = choice.key;
+    button.dataset.tierControl = 'choice:' + key + ':' + choice.key;
+    button.append(el('span', 'ch-k-flat', choice.key), el('span', 'ch-lbl', choice.label));
+    if (choice.recommended) button.appendChild(el('span', 'rec-txt', 'Recommended'));
+    button.addEventListener('click', () => {
+      clearFailed();
+      cardChoices.set(key, choice.key);
+      cardModes.set(key, 'choice');
+      render();
+    });
+    grid.appendChild(button);
+  }
+  if (choices.length) row.appendChild(grid);
+  if (it.reply?.kind === 'ask') row.appendChild(askedNote(it, key));
+  render();
+  if (!editable) return;
+
+  state.render = render;
+  if (choices.length) form.appendChild(ask);
+  form.appendChild(input);
+  if (choices.length) form.appendChild(none);
+  form.appendChild(send);
+  status.append(notice, check);
+  if (open) status.appendChild(open);
+  foot.append(form, status);
+  row.appendChild(foot);
+  ask.addEventListener('click', () => switchMode(mode() === 'ask' ? 'choice' : 'ask'));
+  none.addEventListener('click', () => switchMode(mode() === 'none' ? 'choice' : 'none'));
+  function updateDraft() {
+    clearFailed();
+    if (input.value) composerDrafts.set(key, input.value);
+    else composerDrafts.delete(key);
+    render();
+  }
+  input.addEventListener('input', updateDraft);
+  input.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape' && input.value && !input.readOnly) {
+      e.stopPropagation();
+      e.preventDefault();
+      input.value = '';
+      updateDraft();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!send.disabled) form.requestSubmit(send);
+    }
+  });
+
+  async function accept(result) {
+    const {id, name, target, text, subject, reply, href} = state.request;
+    if (sentAvailable()) void recordSent({id, name, target, text, status: result.status,
+      context: 'Agents Map · Task reply', subject});
+    composerDrafts.delete(key);
+    cardModes.delete(key);
+    cardChoices.delete(key);
+    const message = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + name;
+    state.busy = false;
+    state.request = null;
+    state.uncertain = false;
+    state.marking = true;
+    state.notice = message;
+    state.render?.();
+    const active = document.activeElement;
+    if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + key) {
+      active.value = '';
+      active.blur();
+    }
+    const {saved, failed, stale} = await changeReply(reply, {silent: true});
+    if (!saved || reply.kind === 'ask') {
+      state.marking = false;
+      state.render?.();
+    }
+    pendingSends.delete(deliveryKey);
+    if (!app.ui.obfuscate) {
+      flash(stale ? message + '; task updated' : failed ? message + '; could not mark answered' : message,
+        href ? {label: 'Open ' + name + ' ↗', href} : null, 15000, {sensitive: true});
+      if (!saved) {
+        sentReceipt = {panel: state.panel, itemKey: key, text: message};
+        rerenderPanel(state.panel);
+      }
+    }
+    setTimeout(refresh, 400);
+  }
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const {text, summary} = currentMessage();
+    if (state.busy || state.request || state.marking || !it.content_hash || !text || tooLong(text) || !sendEnabled(agent)) return;
+    const kind = mode(), choice = kind === 'choice' ? selected()?.key || '' : '';
+    state.busy = true;
+    pendingSends.set(deliveryKey, state);
+    await resolveDelivery(state, agent);
+    if (!state.target || !sendEnabled(agent)) {
+      state.busy = false;
+      if (!state.failed || app.ui.obfuscate) pendingSends.delete(deliveryKey);
+      state.render();
+      return;
+    }
+    const short = Array.from(summary.replace(/[^\S ]/gu, ' ').replace(/\p{C}/gu, '')).slice(0, 160).join('').trim();
+    const task = {source: it.source, id: it.id, hash: it.content_hash};
+    state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target, task,
+      name: agent.name, subject: it.title, text, href,
+      reply: {...task, kind, choice, summary: short || 'Replied'}};
+    await submitDelivery(deliveryKey, state, prefix + text, accept, key);
+  });
+  check.addEventListener('click', () => {
+    if (sendEnabled(agent)) checkDelivery(deliveryKey, state, accept, 'Delivery uncertain');
+  });
+}
+
 function renderTaskList(parent, items, panel, nested = false) {
   if (!items.length) return;
-  const receipt = shownReceipt(panel);
   const list = el('ul', 't-items' + (nested ? ' nest' : ''));
   const tipAgentId = panel === tip && tipTarget?.kind === 'agent' ? tipTarget.id : null;
   for (const it of items) {
     const sameAgent = Boolean(tipAgentId && it.agentId === tipAgentId);
-    const li = el('li', 'tier-item' + (it.snoozedUntil ? ' snoozed' : ''));
-    li.dataset.itemKey = ackItemKey(it);
+    const key = ackItemKey(it);
+    const agent = app.model.allById.get(it.agentId);
+    const li = el('li', 'tier-item');
+    li.dataset.itemKey = key;
     li.tabIndex = -1;
-    const row = el('div', 'tier-item-row');
-    const main = el('div', 'tier-item-main');
-    main.appendChild(el('div', 't-reason', it.title));
-    const body = taskBody(it, panel);
-    if (body) main.appendChild(body);
-    const chips = taskChips(it, sameAgent);
-    if (chips.hasChildNodes()) main.appendChild(chips);
-    row.appendChild(main);
-    const controls = itemControls(it, li);
-    const hasReceipt = receipt?.itemKey === li.dataset.itemKey;
-    if (hasReceipt || controls) {
-      const foot = el('div', 'tier-item-foot');
-      if (hasReceipt) {
-        const status = el('span', 'sent-receipt sent-inline');
-        status.setAttribute('role', 'status');
-        status.appendChild(el('span', 'sent-receipt-text', receipt.text));
-        foot.appendChild(status);
+    syncCardRevision(it, key, pendingSends.get('task:' + key));
+    if (isResolvedReply(it)) {
+      li.classList.add('answered');
+      li.append(...answeredTask(it, panel, agent, key));
+    } else {
+      li.classList.toggle('snoozed', !!it.snoozedUntil);
+      li.classList.toggle('urgent', it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high'));
+      const row = el('div', 'tier-item-row');
+      const meta = el('div', 'tier-top-meta');
+      const chips = taskChips(it, sameAgent);
+      const controls = itemControls(it, li, {inlineReply: true});
+      if (chips.hasChildNodes()) meta.appendChild(chips);
+      if (controls) meta.appendChild(controls);
+      if (meta.hasChildNodes()) row.appendChild(meta);
+      row.appendChild(el('div', 't-reason', it.title));
+      const body = taskBody(it, panel);
+      if (body) row.appendChild(body);
+      if (!app.ui.obfuscate && it.image?.url) row.appendChild(taskImage(it.image, key));
+      if (!app.ui.obfuscate && it.impact) {
+        const prose = el('span');
+        prose.append(el('strong', '', 'Impact: '), appendLinkedText(el('span'), it.impact));
+        row.appendChild(el('div', 'impact-stripe')).appendChild(prose);
       }
-      if (controls) foot.appendChild(controls);
-      row.appendChild(foot);
+      renderTaskReply(row, it, panel, agent, key);
+      li.appendChild(row);
     }
-    li.appendChild(row);
     if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, panel, true);
     list.appendChild(li);
   }
   parent.appendChild(list);
 }
 
-function renderTiers(parent, {nowItems, ackItems, laterItems, comingItems, teamItems}, inTip,
-                     {topNow, topLater} = topUserItems(nowItems, laterItems), mode = 'all', hideEmpty = inTip) {
-  const panel = inTip ? tip : popover;
-  for (const [tier, label, items] of [['now', 'Now', topNow], ['ack', 'FYI', ackItems], ['later', 'Backlog', topLater]]) {
-    if (mode !== 'all' && mode !== tier && !(mode === 'tasks' && tier !== 'ack')) continue;
-    if (tier === 'ack') renderAckSection(parent, items, inTip, hideEmpty && mode !== 'ack');
-    else if (!hideEmpty || mode === tier || items.length) {
-      parent.appendChild(tierHeading(label, tier === 'now' ? activeNowCount(items) : items.length, inTip ? '' : 'tier-' + tier));
-      renderTaskList(parent, items, panel);
-    }
+function renderTipTier({nowItems, ackItems, laterItems, comingItems, teamItems}, mode) {
+  if (mode === 'fyi') {
+    renderAckSection(tip, ackItems, true, false);
+    return;
   }
-  if (mode !== 'all' && mode !== 'tasks' && mode !== 'later') return;
+  const {topNow, topLater} = topUserItems(nowItems, laterItems);
+  const tray = el('div', 't-tray');
+  if (mode === 'now') {
+    tip.append(tierHeading('Now', activeNowCount(topNow)), tray);
+    renderTaskList(tray, topNow, tip);
+    return;
+  }
+  tip.append(tierHeading('Backlog', topLater.length), tray);
+  renderTaskList(tray, topLater, tip);
   for (const [items, cls, label] of [[comingItems, 'coming-sec', 'Coming once others deliver'], [teamItems, 'team-sec', 'Team open']]) {
     if (!items?.length) continue;
     const details = tierDetails(cls, label, items.length);
-    details.addEventListener('toggle', () => { if (details.open) syncBodyExpanders(panel); });
-    renderTaskList(details, items, panel);
-    parent.appendChild(details);
+    details.addEventListener('toggle', () => { if (details.open) syncBodyExpanders(tip); });
+    renderTaskList(details, items, tip);
+    tray.appendChild(details);
   }
 }
 
@@ -875,41 +1293,73 @@ async function copyBrainPath(windowId) {
   } catch (e) { flash('Path not copied: ' + e.message); }
 }
 
-function detailsTabLabel(agentObj) {
-  const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
-  const count = activeNowCount(topNow) + topLater.length + (agentObj.ackItems?.length || 0);
-  return count ? 'Tasks & FYI (' + count + ')' : topNow.length ? 'Tasks & FYI' : 'Details';
+function hasBacklog(agent, topLater) {
+  return topLater.length > 0 || (agent.comingItems?.length || 0) > 0 || (agent.teamItems?.length || 0) > 0;
 }
 
-function tipTabs(agentObj, activeMode) {
-  if (!sendEnabled(agentObj)) return null;
+function defaultAgentTipMode(agent) {
+  const {topNow, topLater} = topUserItems(agent.nowItems, agent.laterItems);
+  if (activeNowCount(topNow) > 0) return 'now';
+  if (agent.ackItems?.length) return 'fyi';
+  if (hasBacklog(agent, topLater)) return 'later';
+  return 'details';
+}
+
+function resolveAgentTipMode(agent, mode) {
+  if (mode === 'tasks') return topUserItems(agent.nowItems, agent.laterItems).topNow.length ? 'now' : 'later';
+  if (mode == null || mode === 'all' || (mode === 'chat' && !sendEnabled(agent))) return defaultAgentTipMode(agent);
+  return mode;
+}
+
+function tipTabs(agentObj, activeMode, current = null) {
+  const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
+  const nowCount = activeNowCount(topNow), fyiCount = agentObj.ackItems?.length || 0;
+  const canChat = sendEnabled(agentObj);
+  const showBacklog = hasBacklog(agentObj, topLater) || activeMode === 'later';
+  const showFyi = fyiCount > 0 || activeMode === 'fyi';
+  const showNow = topNow.length > 0 || activeMode === 'now';
+  if (!canChat && !showBacklog && !showFyi && !showNow) return null;
+  const signature = JSON.stringify([activeMode, canChat, showBacklog, topLater.length, showFyi, fyiCount, showNow, nowCount]);
+  if (current?.dataset.signature === signature) return current;
+
   const bar = el('div', 'tip-tabs');
+  bar.dataset.signature = signature;
   bar.setAttribute('role', 'tablist');
-  const chatBtn = el('button', 'tip-tab', 'Chat');
-  chatBtn.type = 'button';
-  chatBtn.setAttribute('role', 'tab');
-  chatBtn.dataset.tipTab = 'chat';
-  chatBtn.setAttribute('aria-selected', String(activeMode === 'chat'));
-  chatBtn.classList.toggle('active', activeMode === 'chat');
-  chatBtn.addEventListener('click', () => {
-    if (tipTarget?.kind === 'agent' && tipTarget.mode === 'chat') return;
-    keptId = agentObj.id;
-    showTip({ kind: 'agent', id: agentObj.id, mode: 'chat' });
-  });
-  const detailsBtn = el('button', 'tip-tab', detailsTabLabel(agentObj));
-  detailsBtn.type = 'button';
-  detailsBtn.setAttribute('role', 'tab');
-  detailsBtn.dataset.tipTab = 'details';
-  detailsBtn.setAttribute('aria-selected', String(activeMode !== 'chat'));
-  detailsBtn.classList.toggle('active', activeMode !== 'chat');
-  detailsBtn.addEventListener('click', () => {
-    if (tipTarget?.kind === 'agent' && tipTarget.mode === 'all') return;
-    const restoreFocus = document.activeElement === detailsBtn;
-    keptId = agentObj.id;
-    showTip({ kind: 'agent', id: agentObj.id, mode: 'all' });
-    if (restoreFocus) tip.querySelector('[data-tip-tab="details"]')?.focus({ preventScroll: true });
-  });
-  bar.append(chatBtn, detailsBtn);
+  function addTab(mode, label, icon, count) {
+    const btn = el('button', 'tip-tab t-' + mode);
+    btn.type = 'button';
+    btn.dataset.tipTab = mode;
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(activeMode === mode));
+    btn.classList.toggle('active', activeMode === mode);
+    btn.classList.toggle('t-tier', mode !== 'chat');
+    btn.classList.toggle('alert', mode === 'now' && count > 0);
+    if (icon) btn.appendChild(icon());
+    if (count == null) btn.append(label);
+    else {
+      btn.title = label;
+      btn.setAttribute('aria-label', label + ' (' + count + ')');
+      btn.appendChild(el('span', 'tip-tab-n', String(count)));
+    }
+    btn.addEventListener('click', () => {
+      if (activeMode === mode) return;
+      const restoreFocus = mode !== 'chat' && document.activeElement === btn;
+      keptId = agentObj.id;
+      showTip({kind: 'agent', id: agentObj.id, mode});
+      if (restoreFocus) tip.querySelector('[data-tip-tab="' + mode + '"]')?.focus({preventScroll: true});
+    });
+    bar.appendChild(btn);
+  }
+  if (canChat) {
+    addTab('chat', 'Chat', chatIcon);
+    const sep = el('span', 'tip-tabs-sep');
+    sep.setAttribute('aria-hidden', 'true');
+    bar.appendChild(sep);
+  }
+  if (showBacklog) addTab('later', 'Backlog', backlogIcon, topLater.length);
+  if (showFyi) addTab('fyi', 'FYI', infoIcon, fyiCount);
+  if (showNow) addTab('now', 'Now', bellIcon, nowCount);
+  addTab('details', 'Details');
   return bar;
 }
 
@@ -974,9 +1424,7 @@ function renderMiniChat(agent) {
   let subEl = agentSubEl(agent);
   tip.appendChild(subEl);
 
-  const tabs = tipTabs(agent, 'chat');
-  const detailsTab = tabs?.querySelector('[data-tip-tab="details"]');
-  if (tabs) tip.appendChild(tabs);
+  let tabs = null;
 
   const waitBanner = el('div', 'mini-chat-wait');
   const waitText = el('span', 'mini-chat-wait-text');
@@ -1055,7 +1503,22 @@ function renderMiniChat(agent) {
     const nextSub = agentSubEl(a);
     subEl.replaceWith(nextSub);
     subEl = nextSub;
-    if (detailsTab) detailsTab.textContent = detailsTabLabel(a);
+    const nextTabs = tipTabs(a, 'chat', tabs);
+    if (nextTabs !== tabs && tipPointerId !== null && !(app.ui.obfuscate && !tipObfuscated)) {
+      tipRefreshDeferred = true;
+    } else if (nextTabs !== tabs) {
+      const focusedTab = tabs?.contains(document.activeElement) && document.activeElement.dataset.tipTab;
+      if (nextTabs) {
+        if (tabs) tabs.replaceWith(nextTabs);
+        else subEl.after(nextTabs);
+        if (focusedTab) {
+          (nextTabs.querySelector('[data-tip-tab="' + focusedTab + '"]') || nextTabs.querySelector('.active'))
+            ?.focus({preventScroll: true});
+        }
+      } else tabs?.remove();
+      tabs = nextTabs;
+    }
+    tip.classList.toggle('has-tabs', !!tabs);
     const waiting = a.run === 'waiting';
     waitBanner.hidden = !waiting;
     if (waiting) {
@@ -1301,7 +1764,7 @@ function renderMiniChat(agent) {
   });
 }
 
-function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'all') {
+function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'details') {
   tipVolatile.clear();
   miniChat?.detach?.();
   miniChat = null;
@@ -1326,6 +1789,7 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
   tip.appendChild(head);
   if (sub) tip.appendChild(typeof sub === 'string' ? el('div', 't-sub', sub) : sub);
   const tabs = agentObj ? tipTabs(agentObj, mode) : null;
+  tip.classList.toggle('has-tabs', !!tabs);
   if (tabs) tip.appendChild(tabs);
   const receipt = shownReceipt(tip);
   if (receipt && !receipt.itemKey && receipt.agentId === agentObj?.id) tip.appendChild(sentReceiptEl(receipt));
@@ -1346,7 +1810,7 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
     });
     tip.appendChild(box);
   }
-  if (agentObj) renderTiers(tip, agentObj, true, undefined, mode);
+  if (agentObj && mode !== 'details') renderTipTier(agentObj, mode);
   if (!rows) return;
   const dl = el('dl', cls || '');
   for (const [label, value] of rows) {
@@ -1365,7 +1829,7 @@ export function updateTipVolatile() {
     if (miniChat?.agentId === a.id && tip.contains(miniChat.form)) miniChat.sync(a);
     return;
   }
-  if (tipTarget.mode !== 'all') return;
+  if (tipTarget.mode !== 'details') return;
   for (const [dd, format] of tipVolatile) {
     const text = format(a);
     if (dd.textContent !== text) dd.textContent = text;
@@ -1376,12 +1840,13 @@ export function fillTip(target) {
   const m = app.model;
   if (target.kind === 'agent') {
     const a = m.byId.get(target.id);
-    if (target.mode === 'chat' && sendEnabled(a)) {
+    const mode = resolveAgentTipMode(a, target.mode);
+    if (mode === 'chat') {
       renderMiniChat(a);
       return;
     }
-    if (['fyi', 'now', 'later', 'tasks'].includes(target.mode)) {
-      tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, target.mode === 'fyi' ? 'ack' : target.mode);
+    if (['fyi', 'now', 'later'].includes(mode)) {
+      tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, mode);
       return;
     }
     if (a.brain) {   // no session: only what the folder itself says
@@ -1434,7 +1899,7 @@ export function fillTip(target) {
 // The card sits beside the selected agent's window, not in a corner and not under the pointer:
 // to its right when the whole card fits in the map, else below, above or left; otherwise on the
 // side with the most room, capped and scrolling as before. It never covers that window.
-const TIP_INSET = 12, TIP_GAP = 10, TIP_WIDTH = 420;   // from the map's edges, from the window, and wide at 100% text
+const TIP_INSET = 12, TIP_GAP = 10, TIP_WIDTH = 480;   // from the map's edges, from the window, and wide at 100% text
 const tipMax = () => TIP_WIDTH * uiScale();
 
 function frameOf(target) {
@@ -1566,10 +2031,12 @@ let tipTarget = null, keptId = null;
 
 export function showTip(target) {
   const agent = target.kind === 'agent' ? app.model?.byId.get(target.id) : null;
-  if (target.kind === 'agent' && target.mode === 'chat' && !sendEnabled(agent)) {
-    target = { ...target, mode: 'all' };
-  }
+  if (agent) target = {...target, mode: resolveAgentTipMode(agent, target.mode)};
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
+  if (sameTarget && !(app.ui.obfuscate && !tipObfuscated) && holdingTaskPanel(tip)) {
+    tipRefreshDeferred = true;
+    return;
+  }
   if (target.kind === 'agent' && target.mode === 'chat' && sameTarget && miniChat?.agentId === target.id && tip.contains(miniChat.form)) {
     // Keep the focused Mini Chat textarea intact during live refreshes.
     miniChat.sync(agent);
@@ -1584,21 +2051,20 @@ export function showTip(target) {
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTierView(tip) : null;
   if (!sameTarget) {
+    if (tip.contains(lightboxTrigger)) closeLightbox(false);
     tipPointerId = null;
     tipRefreshDeferred = false;
     tipExpandedAcks.clear();
     tipExpandedBodies.clear();
+    tipExpandedAnswered.clear();
     if (sentReceipt?.panel === tip) sentReceipt = null;
   }
   clearObfuscatedAcks();
   tipTarget = target;
-  if (!sameTarget && target.kind === 'agent' && (target.mode === 'all' || target.mode === 'fyi')) {
-    const a = app.model?.byId.get(target.id);
-    if (a && a.unseenAcks) {
-      markAckSeen(a);
-      a.el?.querySelector('.ack-pill')?.classList.remove('unseen');
-      renderBarTiers();
-    }
+  if (target.kind === 'agent' && target.mode === 'fyi' && agent?.unseenAcks) {
+    markAckSeen(agent);
+    agent.el?.querySelector('.ack-pill')?.classList.remove('unseen');
+    renderBarTiers();
   }
   fillTip(target); tip.hidden = false; placeTip(target);
   tipObfuscated = !!app.ui.obfuscate;
@@ -1607,10 +2073,13 @@ export function showTip(target) {
   restoreTierView(tip, snapshot);
 }
 
-export function toggleTip(id, mode = 'all') {
-  if (keptId === id && tipTarget?.mode === mode) { hideTip(); return; }
+export function toggleTip(id, mode = null) {
+  const agent = app.model?.byId.get(id);
+  if (!agent) return;
+  const nextMode = resolveAgentTipMode(agent, mode);
+  if (keptId === id && !tip.hidden && (mode == null || tipTarget?.mode === nextMode)) { hideTip(); return; }
   keptId = id;
-  showTip({ kind: 'agent', id, mode });
+  showTip({kind: 'agent', id, mode: nextMode});
 }
 
 export function dismissTipOutside(chip) {
@@ -1630,17 +2099,22 @@ export function refreshTip() {
 }
 
 export function hideTip() {
+  if (tip.contains(lightboxTrigger)) closeLightbox(false);
+  tipExpandedAnswered.clear();
   tipPointerId = null;
   tipRefreshDeferred = false;
   tipVolatile.clear();
   if (composer?.panel === tip) closeComposer(false);
   miniChat?.detach?.();
   miniChat = null;
-  tip.classList.remove('mini-chat');
+  tip.classList.remove('mini-chat', 'has-tabs');
   tipExpandedAcks.clear();
   tipExpandedBodies.clear();
   if (sentReceipt?.panel === tip) sentReceipt = null;
-  tip.hidden = true; tipTarget = null; keptId = null;
+  tip.hidden = true;
+  tip.textContent = '';
+  tipTarget = null;
+  keptId = null;
 }
 
 /* ---------- tier view state ---------- */
@@ -1648,6 +2122,7 @@ function captureTierView(parent) {
   const active = document.activeElement;
   return {
     ack: captureAckFocus(parent),
+    tab: parent.contains(active) && active.dataset.tipTab,
     key: parent.contains(active) && active.dataset.tierControl,
     heading: parent.contains(active) && active.id,
     rowKey: parent.contains(active) && active.closest('.tier-item')?.dataset.itemKey,
@@ -1660,6 +2135,7 @@ function restoreTierView(parent, view) {
   for (const node of parent.querySelectorAll('details')) node.open = view.open.includes(node.className);
   if (view.open.length) syncBodyExpanders(parent);
   if (view.ack) restoreAckFocus(parent, view.ack);
+  else if (view.tab) parent.querySelector('[data-tip-tab="' + view.tab + '"]')?.focus({preventScroll: true});
   else if (view.key || view.heading || view.rowKey) {
     let candidate = view.key
       ? [...parent.querySelectorAll('[data-tier-control]')].find(node => node.dataset.tierControl === view.key)
@@ -2082,6 +2558,15 @@ tip.addEventListener('pointerdown', e => {
 popover.addEventListener('pointerdown', e => {
   if (e.button === 0 && popPointerId === null && tierButtons[popover.dataset.kind]) popPointerId = e.pointerId;
 });
+for (const panel of [tip, popover]) {
+  panel.addEventListener('focusout', e => {
+    if (!e.target.matches('.card-note-in')) return;
+    setTimeout(() => {
+      if (panel === tip && tipRefreshDeferred) refreshTip();
+      if (panel === popover && popRefreshDeferred) fillTierPopover();
+    }, 0);
+  });
+}
 for (const type of ['pointerup', 'pointercancel', 'blur']) {
   window.addEventListener(type, e => {
     // Let the browser dispatch click on the pressed control before replacing it.
@@ -2160,6 +2645,8 @@ export function renderBarTiers() {
 
 
 export function closePopover(restoreFocus = false) {
+  if (popover.contains(lightboxTrigger)) closeLightbox(false);
+  popExpandedAnswered.clear();
   popPointerId = null;
   popRefreshDeferred = false;
   if (composer?.panel === popover) closeComposer(false);
@@ -2207,7 +2694,7 @@ function openPopover(anchor) {
 }
 
 function fillTierPopover() {
-  if (!(app.ui.obfuscate && !popObfuscated) && popPointerId !== null && !popover.hidden && tierButtons[popover.dataset.kind]) {
+  if (!(app.ui.obfuscate && !popObfuscated) && (popPointerId !== null || holdingTaskPanel(popover)) && !popover.hidden && tierButtons[popover.dataset.kind]) {
     popRefreshDeferred = true;
     return;
   }
@@ -2227,8 +2714,9 @@ function fillTierPopover() {
   popObfuscated = !!app.ui.obfuscate;
   if (fyi) renderAckSection(popover, scopeAck, false, true);
   else {
-    popover.appendChild(tierHeading('Now', activeNowCount(scopeNow), 'tier-now'));
-    renderTaskList(popover, scopeNow, popover);
+    const tray = el('div', 't-tray');
+    popover.append(tierHeading('Now', activeNowCount(scopeNow), 'tier-now'), tray);
+    renderTaskList(tray, scopeNow, popover);
   }
   // A hidden pill has no box; keep the popover where it is.
   if (!tierButtons[kind].hidden) placePopover(tierButtons[kind]);
@@ -2240,6 +2728,7 @@ function fillTierPopover() {
 export function openTierPopover(kind, anchor) {
   if (popover.dataset.kind === kind) { closePopover(true); return; }
   if (anchor.hidden) return;
+  closeLightbox(false);
   hideTip();
   // Switching tiers keeps the dialog open, but starts the new tier at its heading.
   if (tierButtons[popover.dataset.kind]) {
@@ -2248,6 +2737,7 @@ export function openTierPopover(kind, anchor) {
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
     popExpandedBodies.clear();
+    popExpandedAnswered.clear();
     if (sentReceipt?.panel === popover) sentReceipt = null;
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();

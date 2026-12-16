@@ -244,6 +244,14 @@ class Routes:
         lookup = dict(session_id=agent['id'], workspace_id=agent['ws'], tab_id=agent['tab'])
         result = handler.deliver_message('resolve', {'target': lookup})
         target = result.get('target')
+        reason = result.get('reason')
+        if not target and (result.get('status') == 'window_tools_disabled' or
+                           (isinstance(reason, dict) and reason.get('code') == 'window_tools_disabled')):
+            return handler.reply_json(200, {
+                'status': 'window_tools_disabled',
+                'accepted': False,
+                'reason': {'code': 'window_tools_disabled', 'acceptance_unknown': False},
+            })
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
         result = handler.deliver_message('submit', dict(target=target, request_id=str(uuid.uuid4()), text=message))

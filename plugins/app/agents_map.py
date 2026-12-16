@@ -91,6 +91,10 @@ class Invalid(ValueError):
     """An arrangement or request field that fails validation; the text names the field."""
 
 
+class StaleTask(Exception):
+    pass
+
+
 class Conflict(Exception):
     """The caller's base revision is not the current one."""
 
@@ -1364,6 +1368,18 @@ RESPONSE_HEADERS = (
 
 
 ACK_HASH = re.compile(r"[0-9a-f]{64}")
+IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
+
+
+def task_entry(entries, source):
+    return next((entry for entry in entries if entry["id"] == source and not tasks._is_ack_entry(entry)), None)
+
+
+def require_current_task(entries, task):
+    entry = task_entry(entries, task["source"])
+    if entry is None or tasks.current_task_hash(
+            entry["collection"], task["id"], entry_id=entry["id"]) != task["hash"]:
+        raise StaleTask("task changed")
 
 
 def ack_items(data):
@@ -1468,6 +1484,147 @@ def filter_acks(data, acks):
                    "attention": sum(bool(it["attention"]) for it in items)}
 
 
+MAX_REPLIES_BYTES = 256 * 1024
+REPLY_FIELDS = ("kind", "choice", "summary")
+REPLIED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def reply_change(data):
+    _fields(data, ("source", "id", "hash", "undo", "if_kind", *REPLY_FIELDS), "reply request")
+    source = _id(data.get("source"), tasks.SLUG, "reply source")
+    item_id = _id(data.get("id"), tasks.SLUG, "reply item")
+    digest = _id(data.get("hash"), ACK_HASH, "reply hash")
+    undo = _bool(data.get("undo", False), "reply undo")
+    if undo and any(field in data for field in REPLY_FIELDS):
+        raise Invalid("reply undo")
+    change = {"source": source, "id": item_id, "hash": digest, "undo": undo}
+    if "if_kind" in data:
+        if not undo or data["if_kind"] != "ask":
+            raise Invalid("reply undo")
+        change["if_kind"] = "ask"
+    if not undo:
+        kind = _choice(data.get("kind"), ("choice", "ask", "none", "reply"), "reply kind")
+        choices = ("A", "B", "C", "D") if kind == "choice" else ("",)
+        choice = _choice(data.get("choice", ""), choices, "reply choice")
+        summary = data.get("summary")
+        if not isinstance(summary, str) or not 1 <= len(summary) <= 160 or not summary.isprintable():
+            raise Invalid("reply summary")
+        summary = tasks._clean_text(tasks._redact_host_paths(summary), 160)
+        if not summary:
+            raise Invalid("reply summary")
+        change.update(kind=kind, choice=choice, summary=summary)
+    return change
+
+
+class ReplyStore:
+    def __init__(self, state_dir, memory_only):
+        self.dir = state_dir
+        self.path = None if memory_only else os.path.join(state_dir, "replies.json")
+        self.lock = threading.Lock()
+        self.memory = {}
+
+    def snapshot(self):
+        if self.path is None:
+            return self.memory
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("not a regular reply store")
+            if info.st_size > MAX_REPLIES_BYTES:
+                raise OSError("reply store too large")
+            raw = handle.read(MAX_REPLIES_BYTES + 1)
+            if len(raw) > MAX_REPLIES_BYTES:
+                raise OSError("reply store too large")
+            try:
+                doc = json.loads(raw.decode("utf-8"))
+                if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
+                        or not isinstance(doc.get("replies"), dict)):
+                    raise ValueError
+                replies = {}
+                for key, entry in doc["replies"].items():
+                    source, _, item_id = key.partition("/")
+                    _fields(entry, ("hash", "replied_at", *REPLY_FIELDS), "stored reply",
+                            required=("hash", "replied_at", *REPLY_FIELDS))
+                    stamp = _id(entry["replied_at"], REPLIED_AT, "reply time")
+                    change = reply_change({"source": source, "id": item_id,
+                                           **{field: entry[field] for field in ("hash", *REPLY_FIELDS)}})
+                    replies[key] = {"replied_at": stamp, **{field: change[field] for field in ("hash", *REPLY_FIELDS)}}
+                return replies
+            except (ValueError, RecursionError) as error:
+                raise OSError("invalid reply store") from error
+
+    def update(self, change, entries):
+        """Record or undo a reply and prune closed items in readable collections."""
+        with self.lock:
+            if not change["undo"] and self.path is not None:
+                require_current_task(entries(), change)
+            replies = dict(self.snapshot())
+            key = change["source"] + "/" + change["id"]
+            previous = replies.get(key, {})
+            same_revision = previous.get("hash") == change["hash"]
+            if not change["undo"]:
+                if same_revision and change["kind"] == "ask" and previous["kind"] != "ask":
+                    raise StaleTask("task changed")
+                now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                replies[key] = {"replied_at": now, **{field: change[field] for field in ("hash", *REPLY_FIELDS)}}
+            elif same_revision and change.get("if_kind", previous.get("kind")) == previous.get("kind"):
+                del replies[key]
+            if replies:
+                sources = {key.partition("/")[0] for key in replies}
+                known = [entry for entry in entries() if entry["id"] in sources]
+                ack_sources = {entry["id"] for entry in known if tasks._is_ack_entry(entry)}
+                blocks, _ = tasks.load_collections([entry for entry in known if entry["id"] not in ack_sources], [])
+                open_ids = {block["id"]: {item["id"] for item in block["items"]} for block in blocks
+                            if not block.get("incomplete")}
+                for key in list(replies):
+                    source, _, item_id = key.partition("/")
+                    if source in ack_sources or (source in open_ids and item_id not in open_ids[source]):
+                        del replies[key]
+            payload = json.dumps({"version": 1, "replies": replies}, separators=(",", ":")).encode("ascii")
+            if len(payload) > MAX_REPLIES_BYTES:
+                raise OSError("reply store too large")
+            if self.path is None:
+                self.memory = replies
+                return
+            fd, tmp = tempfile.mkstemp(prefix=".replies-", dir=self.dir)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, self.path)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except FileNotFoundError:
+                    pass
+
+
+def attach_replies(data, replies):
+    """Attach matching replies without modifying cached blocks or items."""
+    if not replies or "collections" not in data:
+        return
+    cols = list(data["collections"])
+    for index, block in enumerate(cols):
+        if block.get("role") == "acknowledgment":
+            continue
+        items = list(block["items"])
+        changed = False
+        for offset, item in enumerate(items):
+            reply = replies.get(block["id"] + "/" + item["id"])
+            if reply and reply["hash"] == item.get("content_hash"):
+                items[offset] = {**item, "reply": {field: reply[field] for field in ("replied_at", *REPLY_FIELDS)}}
+                changed = True
+        if changed:
+            cols[index] = {**block, "items": items}
+    data["collections"] = cols
+
+
 def etag_matches(header, etag):
     """Whether an If-None-Match header names this entity tag (weak tags compare equal)."""
     for tag in (header or "").split(","):
@@ -1493,6 +1650,7 @@ class MapServer(ThreadingHTTPServer):
         self.direct_send = None if self.demo_mode else (
             direct_send if self.custom_send else repoprompt.direct_send)
         self.acks = AckStore(store.dir, self.demo_mode)
+        self.replies = ReplyStore(store.dir, self.demo_mode)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
         # the only files ever served: names found in the page folder at start
@@ -1609,6 +1767,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_message(send_ops[path])
             if method == "POST" and path.startswith("/api/folders/"):
                 return self.folders_change(path[len("/api/folders/"):])
+            if method == "POST" and path == "/api/replies":
+                change = reply_change(self.body(strict=True))
+                try:
+                    self.server.replies.update(change, self.server.entries)
+                except OSError as error:
+                    print("reply write failed: %r" % error, file=sys.stderr)
+                    return self.reply_json(500, {"error": "could not save replies"})
+                return self.reply_json(200, {"ok": True})
             data = None if method == "GET" else self.body()  # always read: the connection is reused
             if method == "GET" and path == "/":
                 if self.server.journeys:
@@ -1618,6 +1784,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.static_file("roadmap.html")
             if method == "GET" and path.startswith("/static/"):
                 return self.static_file(path[len("/static/"):])
+            if method == "GET" and path.startswith("/api/task-image/"):
+                return self.task_image(path[len("/api/task-image/"):], url.query)
             if method == "GET" and path == "/api/graph":
                 return self.graph(urllib.parse.parse_qs(url.query).get("recent") == ["1"])
             if method == "GET" and path == "/api/folders" and self.server.sources:
@@ -1654,6 +1822,8 @@ class Handler(BaseHTTPRequestHandler):
                     store.delete_save(save_id)
                     return self.reply_json(200, {})
             return self.reply_json(404, {"error": "not found"})
+        except StaleTask:
+            return self.reply_json(409, {"error": "task changed", "code": "task_stale"})
         except Conflict:
             return self.reply_json(409, store.current())
         except Invalid as error:
@@ -1717,6 +1887,15 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body(strict=True)
         if data.keys() & {"version", "op"}:
             raise Invalid("send fields")
+        if "task" in data:
+            if op != "submit":
+                raise Invalid("send fields")
+            task = data.pop("task")
+            fields = ("source", "id", "hash")
+            _fields(task, fields, "task", required=fields)
+            for field, pattern in (("source", tasks.SLUG), ("id", tasks.SLUG), ("hash", ACK_HASH)):
+                _id(task[field], pattern, "task " + field)
+            require_current_task(self.server.entries(), task)
         return self.reply_json(200, self.deliver_message(op, data))
 
     def deliver_message(self, op, data):
@@ -1749,6 +1928,27 @@ class Handler(BaseHTTPRequestHandler):
         policy = dict(RESPONSE_HEADERS)["Content-Security-Policy"]
         return (("Content-Security-Policy", policy.replace("frame-ancestors 'none'", frame_directive)),)
 
+    def task_image(self, route, query):
+        parts = [urllib.parse.unquote(part) for part in route.split("/")]
+        params = urllib.parse.parse_qs(query, keep_blank_values=True)
+        versions = params.get("v", [])
+        status = 404
+        if (not self.server.demo_mode and len(parts) == 2 and all(tasks.SLUG.fullmatch(part) for part in parts)
+                and set(params) == {"v"} and len(versions) == 1 and IMAGE_HASH.fullmatch(versions[0])):
+            source, item_id = parts
+            entry = task_entry(self.server.entries(), source)
+            image = tasks.task_image_result(entry["collection"], item_id) if entry else None
+            if image:
+                payload, mime, digest = image
+                if digest == versions[0]:
+                    return self.reply(200, payload, mime, headers=(
+                        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox"),
+                        ("Cache-Control", "private, max-age=60"),
+                    ))
+                status = 409
+        return self.reply(status, content_type="text/plain; charset=utf-8",
+                          headers=(("Cache-Control", "no-store"),))
+
     def graph(self, recent):
         # Errors can disclose file paths; log them only to the terminal.
         try:
@@ -1767,6 +1967,11 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
+        try:
+            attach_replies(data, self.server.replies.snapshot())
+        except OSError as error:
+            print("reply read failed: %r" % error, file=sys.stderr)
+            data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
         data["can_send"] = bool(self.server.can_send() and not data.get("demo"))
         if self.server.journeys:
             data["journeys"] = True

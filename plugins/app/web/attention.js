@@ -17,7 +17,8 @@ function load(key = KEY) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 }
 
-const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil;
+export const isResolvedReply = it => Boolean(it?.reply && it.reply.kind !== 'ask');
+const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil && !isResolvedReply(it);
 const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(hasActiveNow);
 export const activeNowCount = items => items.filter(hasActiveNow).length;
 
@@ -80,7 +81,8 @@ const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) ||
 const PRIO_RANK = { high: 0, medium: 1, '': 1, low: 2 };
 const prioRank = it => PRIO_RANK[it.priority || ''] ?? 1;
 // Mirrors tasks._item_sort_key: undated flags (bucket 2) sort by priority then newest; dated buckets stay chronological.
-const compareNow = (a, b) => Number(!!a.snoozedUntil) - Number(!!b.snoozedUntil) ||
+const nowRank = it => isResolvedReply(it) ? 2 : it.snoozedUntil ? 1 : 0;
+const compareNow = (a, b) => nowRank(a) - nowRank(b) ||
   a.now_bucket - b.now_bucket || (a.now_bucket === 2
     ? prioRank(a) - prioRank(b) || byRecordDate(a, b)
     : (a.due || '9999').localeCompare(b.due || '9999') ||
@@ -131,7 +133,7 @@ export function formatRecordDate(it, now = new Date()) {
   return formatRecordDay(it.recordDate, now);
 }
 const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
-const compareLater = (a, b) => laterRank(a) - laterRank(b) || (a.due
+const compareLater = (a, b) => Number(isResolvedReply(a)) - Number(isResolvedReply(b)) || laterRank(a) - laterRank(b) || (a.due
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
   : prioRank(a) - prioRank(b) || byRecordDate(a, b));
 
@@ -199,7 +201,8 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
       const target = allById.get(raw.agent);
       const {
         title, state_detail, state_raw, lane, kind, now_reason, summary, next,
-        record_source, source_url, waiting_on, source_title, journey, ...item
+        record_source, source_url, waiting_on, source_title, journey,
+        choices, impact, chat_only, image, reply, ...item
       } = raw;
       const it = {
         ...item, source: col.id, tier, attention: tier === 'now',
@@ -214,6 +217,11 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         nowReason: obscure && now_reason ? '•••' : (now_reason || ''),
         summary: obscure ? '' : (summary || ''),
         next: obscure ? '' : (next || ''),
+        choices: obscure || !Array.isArray(choices) ? [] : choices,
+        impact: obscure ? '' : (impact || ''),
+        chatOnly: Boolean(chat_only),
+        image: obscure || !image?.url ? null : image,
+        reply: reply ? (obscure ? {kind: reply.kind, choice: '', summary: 'Replied', replied_at: reply.replied_at} : reply) : null,
         recordSource: obscure ? '' : (record_source || ''),
         sourceUrl: obscure ? '' : validHttpsUrl(source_url),
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
@@ -258,7 +266,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         snoozeKeys.set(it, [key, sig]);
         const mark = itemSeenKey(col.id, raw.id, dueKey(raw), title, state_raw);
         live.add(mark);
-        if (!it.snoozedUntil) target?.needMarks.push([mark, true]);
+        if (isActiveNow(it)) target?.needMarks.push([mark, true]);
       }
       buckets[tier].push(it);
     }
@@ -272,7 +280,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
     allComing: buckets.coming, allTeam: buckets.team };
   if (readOnly) return all;
   const general = [...buckets.now, ...buckets.ack, ...buckets.later, ...buckets.coming].filter(it => !it.agentId);
-  const activeGeneral = general.filter(it => it.tier === 'now' ? !it.snoozedUntil : it.tier === 'ack' && !it.ackSeen);
+  const activeGeneral = general.filter(it => isActiveNow(it) || (it.tier === 'ack' && !it.ackSeen));
 
   for (const a of agents) {
     a.attItems = a.nowItems;

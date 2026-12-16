@@ -4,6 +4,7 @@ import {appendLinkedText, applyTextSize, textSize, TEXT_SIZE_KEY} from '/static/
 import {attachSent, recordSent} from '/static/sent.js';
 
 const $ = id => document.getElementById(id);
+const toolsDisabled = r => r?.reason?.code === 'window_tools_disabled' || r?.status === 'window_tools_disabled';
 const widths = ['390', '768', '1366'];
 const labels = {
   pass: '✓ Works', polished: '✦ Polished', fail: '✕ Failed', 'dead-end': '⊘ Dead end',
@@ -505,6 +506,8 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
           await refresh();
         } else if (result.reason?.acceptance_unknown) {
           d.uncertain = true; d.error = 'Delivery uncertain';
+        } else if (toolsDisabled(result)) {
+          d.error = 'Window tools disabled in RepoPrompt';
         } else {
           d.error = result.error === 'direct send unavailable' || result.reason?.code === 'app_unavailable'
             ? 'Direct send unavailable' : result.error || 'Not sent';
@@ -1030,7 +1033,9 @@ function workActions(entry, canonical, id, it, owner, title) {
       if (!await refreshWork(true)) return 'Shared work unavailable';
       if (!exactItem() || !eligible(owner)) return 'Work changed';
       const lookup = {workspace_id: owner.ws, session_id: owner.id, ...(owner.tab ? {tab_id: owner.tab} : {})};
-      const {target} = await resolveSend(lookup) || {};
+      const resolved = await resolveSend(lookup) || {};
+      const {target} = resolved;
+      if (!target && toolsDisabled(resolved)) return 'Window tools disabled in RepoPrompt';
       if (!target || !sameId(target.session_id, lookup.session_id) || !sameId(target.workspace_id, lookup.workspace_id) ||
           !sameId(target.tab_id, lookup.tab_id) || !target.app_epoch) return 'Direct send unavailable';
       // Resolve can be slow; check the current record again before submitting.
@@ -1051,7 +1056,8 @@ function workActions(entry, canonical, id, it, owner, title) {
   async function settle(result) {
     if (result?.accepted === true) return accept(result);
     if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
-      clearRequest(); return 'Not sent';
+      clearRequest();
+      return toolsDisabled(result) ? 'Window tools disabled in RepoPrompt' : 'Not sent';
     }
     return 'Delivery uncertain';
   }

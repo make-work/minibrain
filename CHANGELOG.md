@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.15](https://github.com/make-work/minibrain/compare/v0.10.14...v0.10.15) | `AGENTS.md`: Track work as it changes. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance. |
 | [0.10.14](https://github.com/make-work/minibrain/compare/v0.10.13...v0.10.14) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.13](https://github.com/make-work/minibrain/compare/v0.10.12...v0.10.13) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.12](https://github.com/make-work/minibrain/compare/v0.10.11...v0.10.12) | `AGENTS.md`: Track work as it changes. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance. Older apps read `now:` switch words as prose. No bulk migration needed. |
@@ -50,6 +51,11 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.15
+
+- Agents Map task cards can show preview links, local images, the impact of a decision and up to four choices with a recommendation.
+- Answered cards collapse and reopen when the task changes. Agents Map saves reply details, including a short summary, locally in `<state-dir>/replies.json`. Clearing **Sent** in the browser does not remove these records.
 
 ## 0.10.14
 

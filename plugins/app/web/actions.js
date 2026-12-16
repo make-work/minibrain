@@ -6,7 +6,7 @@ import { store } from './util.js';
 import { buildModel, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
-import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, step } from './server.js';
+import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, saveReply, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, packingFootprint, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, syncPendingAcks, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
@@ -73,6 +73,24 @@ export async function changeAcks(items, undo = false, {silent = false} = {}) {
   const result = ackQueue.then(() => saveAcks(items, undo, silent));
   ackQueue = result.then(() => {}, () => {});
   return result;
+}
+
+export async function changeReply(payload, {silent = false} = {}) {
+  if (payload.undo ? !canEdit() : !app.model) return {saved: false, failed: false};
+  try {
+    await saveReply(payload);
+    ackTurn++;
+    refresh();
+    if (payload.undo && !silent) flash('Task reopened');
+    return {saved: true, failed: false};
+  } catch (error) {
+    if (error.status === 409 && error.data?.code === 'task_stale') {
+      refresh();
+      return {saved: false, failed: false, stale: true};
+    }
+    if (!silent) flash(payload.undo ? 'Could not reopen task' : 'Could not save reply');
+    return {saved: false, failed: true};
+  }
 }
 
 function finishAck() {

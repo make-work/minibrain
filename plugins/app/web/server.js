@@ -67,8 +67,12 @@ export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
-export function submitSend(request_id, target, text) { return send('', {request_id, target, text}); }
+export function submitSend(request_id, target, text, task = null) {
+  return send('', {request_id, target, text, ...(task ? {task} : {})});
+}
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
+
+export function saveReply(payload) { return api('POST', '/api/replies', payload); }
 
 export function ackItems(items, undo = false) { return api('POST', '/api/ack', {items, undo}); }
 

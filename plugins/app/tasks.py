@@ -39,7 +39,10 @@ MAX_COLLECTIONS = 50
 ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
-SEMANTIC_FIELDS = frozenset({"state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority"})
+SEMANTIC_FIELDS = frozenset({
+    "state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority",
+    "choice-a", "choice-b", "choice-c", "choice-d", "recommend", "impact", "reply", "image",
+})
 DEFAULT_LEAD_DAYS = 14
 _PRIORITY_VALUES = {"high": "high", "medium": "medium", "med": "medium", "low": "low"}
 _PRIORITY_RANK = {"high": 0, "medium": 1, "": 1, "low": 2}
@@ -140,7 +143,11 @@ def _parse_record(text):
                 fields[key] = value
                 headers.append((key, value))
         elif FIELDLIKE.match(raw):
-            errors.append("malformed header field: %s" % raw[:60])
+            field, _, _ = raw.partition(":")
+            if re.fullmatch(r"\s*[-*+]\s+image\s*", field, re.IGNORECASE):
+                errors.append("malformed image header")
+            else:
+                errors.append("malformed header field: %s" % raw[:60])
         else:
             if seen_keys and raw.strip():
                 errors.append("malformed header line (separate the body with a blank line)")
@@ -402,6 +409,11 @@ def _parse_now(raw):
     return True, text
 
 
+def _decision_text(value, limit):
+    printable = "".join(ch for ch in value if ch.isprintable())
+    return _clean_text(_redact_host_paths(printable), limit)
+
+
 def _build_item(label, title, headers, fields, body, cname, archived=False):
     state_raw = fields.get("state", "").strip()
     state, state_detail = parse_state(state_raw)
@@ -411,6 +423,12 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     record_day, record_dt = _record_date(fields, fields.get("source", ""))
     priority = _parse_priority(fields.get("priority"))
     now_flag, now_reason = _parse_now(fields.get("now", ""))
+    recommended = fields.get("recommend", "").strip().upper()
+    choices = []
+    for key in "ABCD":
+        label_text = _decision_text(fields.get("choice-" + key.lower(), ""), 160)
+        if label_text:
+            choices.append({"key": key, "label": label_text, "recommended": key == recommended})
     return {
         "id": label,
         "title": title,
@@ -435,6 +453,10 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "summary": fields.get("summary", "").strip(),
         "next": fields.get("next", "").strip(),
         "headers": generic,
+        "choices": choices,
+        "impact": _decision_text(fields.get("impact", ""), 300),
+        "reply": "chat-only" if fields.get("reply", "").strip().lower() in ("chat-only", "chat_only", "chat") else "",
+        "_image_raw": fields.get("image", "").strip(),
         "_needs_local": needs_local,
         "_needs_ext": needs_ext,
         "_serves_local": serves_local,
@@ -453,6 +475,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
 # cross-collection resolution never see another call's state.
 _CACHE_LOCK = threading.Lock()
 _FILE_CACHE = {}      # str(path) -> (sig, (title, headers, fields, body, seen_keys, parse_errors, content_hash))
+_IMAGE_CACHE = {}     # canonical image path -> (stat signature, validated hash or None)
 _ARCHIVE_CACHE = {}   # str(archive path) -> (sig, ((rid, title, headers, fields, body), ...), problems, incomplete)
 _DIR_CACHE = {}       # str(collection dir) -> ((ino, mtime_ns), md file names)
 _SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings, cacheable, next_flip)
@@ -480,6 +503,181 @@ def _cache_put(cache, key, value, limit=_FILE_CACHE_MAX):
         if len(cache) >= limit and key not in cache:
             cache.clear()
         cache[key] = value
+
+
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif"}
+_IMAGE_LIMIT = 10 * 1024 * 1024
+_MAX_RECORD_BYTES = 1024 * 1024
+_IMAGE_MAGIC = {"image/png": (b"\x89PNG\r\n\x1a\n",), "image/jpeg": (b"\xff\xd8\xff",),
+                "image/gif": (b"GIF87a", b"GIF89a")}
+
+
+def _open_regular(path):
+    """Open an absolute canonical path without following symlinks during the open."""
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        file_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    finally:
+        os.close(fd)
+    try:
+        if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+            raise OSError("not a regular file")
+        return os.fdopen(file_fd, "rb")
+    except BaseException:
+        os.close(file_fd)
+        raise
+
+
+def _image_sig(st):
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns
+
+
+def _read_image(path, mime, sig):
+    with _open_regular(path) as handle:
+        before = os.fstat(handle.fileno())
+        if _image_sig(before) != sig or not 1 <= before.st_size <= _IMAGE_LIMIT:
+            return None
+        header = handle.read(12)
+        if mime == "image/webp":
+            valid = header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+        else:
+            valid = header.startswith(_IMAGE_MAGIC[mime])
+        if not valid:
+            return None
+        payload = header + handle.read(max(0, before.st_size + 1 - len(header)))
+        if len(payload) != before.st_size or _image_sig(os.fstat(handle.fileno())) != sig:
+            return None
+        return payload
+
+
+def resolve_task_image(collection_dir, raw_image):
+    """Return private path and validated raster metadata for a brain-local image."""
+    resolved = _resolve_task_image(collection_dir, raw_image)
+    return resolved[0] if resolved else None
+
+
+def _regular_marker(path):
+    try:
+        return stat.S_ISREG(path.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _resolve_task_image(collection_dir, raw_image, *, need_payload=False):
+    parts = raw_image.split("/")
+    if (not raw_image or len(raw_image) > 260 or raw_image.startswith(("/", "~"))
+            or "\\" in raw_image or "://" in raw_image or any(part in ("", ".", "..") for part in parts)
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw_image)):
+        return None
+    relative = Path(raw_image)
+    mime = _IMAGE_TYPES.get(relative.suffix)
+    if not mime:
+        return None
+    try:
+        folder = Path(os.path.abspath(collection_dir))
+        folder = folder.parent.resolve(strict=True) / folder.name
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return None
+        root = folder
+        for parent in (folder.parent, folder.parent.parent):
+            if (_regular_marker(parent / ".minibrain-version")
+                    or all(_regular_marker(parent / marker) for marker in ("AGENTS.md", "MEMORY.md", "MAP.md"))):
+                root = parent
+                break
+        candidate = root
+        for part in parts:
+            if not stat.S_ISDIR(candidate.lstat().st_mode):
+                return None
+            candidate /= part
+        st = candidate.lstat()
+        path = Path(os.path.realpath(candidate))
+        if (path != candidate or path == root or os.path.commonpath([root, path]) != str(root)
+                or not stat.S_ISREG(st.st_mode) or not 1 <= st.st_size <= _IMAGE_LIMIT):
+            return None
+        sig = _image_sig(st)
+        cached = _cache_get(_IMAGE_CACHE, path, sig)
+        payload = None
+        if cached is None:
+            payload = _read_image(path, mime, sig)
+            if not payload:
+                return None
+            digest = hashlib.sha256(payload).hexdigest()[:12]
+            _cache_put(_IMAGE_CACHE, path, (sig, digest))
+        else:
+            digest = cached[0]
+            if need_payload:
+                payload = _read_image(path, mime, sig)
+                if not payload or hashlib.sha256(payload).hexdigest()[:12] != digest:
+                    return None
+        return (path, mime, _clean_text(path.name, 120), digest), payload if need_payload else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _task_content_hash(normalized_text, image_digest=None, *, text_hash=None):
+    """Reuse the cached text hash when adding an image to a loaded task."""
+    if text_hash is None:
+        text_hash = hashlib.sha256(normalized_text.strip().encode("utf-8")).hexdigest()
+    if image_digest is None:
+        return text_hash
+    return hashlib.sha256((text_hash + "\0image:" + image_digest).encode("ascii")).hexdigest()
+
+
+def _read_open_task(collection_dir, item_id, *, entry_id=None):
+    if (not isinstance(item_id, str) or not SLUG.fullmatch(item_id)
+            or _is_ack_entry({"id": entry_id or "", "collection": str(collection_dir)})):
+        return None
+    try:
+        folder = Path(os.path.abspath(collection_dir))
+        folder = folder.parent.resolve(strict=True) / folder.name
+        if not stat.S_ISDIR(folder.lstat().st_mode):
+            return None
+        record = folder / (item_id + ".md")
+        with _open_regular(record) as handle:
+            if os.fstat(handle.fileno()).st_size > _MAX_RECORD_BYTES:
+                return None
+            raw = handle.read(_MAX_RECORD_BYTES + 1)
+        if len(raw) > _MAX_RECORD_BYTES:
+            return None
+        normalized = raw.decode("utf-8").replace("\r\n", "\n")
+        _, _, fields, _, _, _ = _parse_record(normalized.replace("\r", "\n"))
+        if parse_state(fields.get("state", ""))[0] == "done":
+            return None
+        return folder, normalized, fields.get("image", "").strip()
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def current_task_hash(collection_dir, item_id, *, entry_id=None):
+    record = _read_open_task(collection_dir, item_id, entry_id=entry_id)
+    if record is None:
+        return None
+    folder, normalized, raw_image = record
+    image = resolve_task_image(folder, raw_image) if entry_id is None or SLUG.fullmatch(entry_id) else None
+    return _task_content_hash(normalized, image[3] if image else None)
+
+
+def task_image_result(collection_dir, item_id):
+    """Return the verified bytes, MIME type and digest of an open task's image."""
+    record = _read_open_task(collection_dir, item_id)
+    if record is None:
+        return None
+    folder, _, raw_image = record
+    resolved = _resolve_task_image(folder, raw_image, need_payload=True)
+    if resolved:
+        image, payload = resolved
+        return payload, image[1], image[3]
+    return None
+
+
+def task_image_payload(collection_dir, item_id):
+    result = task_image_result(collection_dir, item_id)
+    return result[:2] if result else None
 
 
 def _parse_archive(text, archive_name):
@@ -629,7 +827,7 @@ def _load_all(collection_dir, warn_external=True):
                 normalized = path.read_bytes().decode("utf-8").replace("\r\n", "\n")
                 title, headers, fields, body, seen_keys, parse_errors = _parse_record(normalized.replace("\r", "\n"))
                 hit = (title, tuple(headers), fields, body, frozenset(seen_keys), tuple(parse_errors),
-                       hashlib.sha256(normalized.strip().encode("utf-8")).hexdigest())
+                       _task_content_hash(normalized))
                 _cache_put(_FILE_CACHE, str(path), (sig, hit))
             else:
                 hit = hit[0]
@@ -1058,15 +1256,31 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             "lane": _redact_host_paths(eff_lane),
             "kind": _redact_host_paths(it["kind"]),
             "agent": agent_id,
+            "content_hash": it["content_hash"],
         })
         if include_journey and "_journey_ref" in it:
             out[-1]["journey"] = it["_journey_ref"]
         if is_ack:
             out[-1].update({
-                "content_hash": it["content_hash"],
                 "record_source": _clean_text(_redact_host_paths(it["source"]), 500),
                 "source_url": _https_url(it["source"]),
             })
+        else:
+            if it["choices"]:
+                out[-1]["choices"] = it["choices"]
+            if it["impact"]:
+                out[-1]["impact"] = it["impact"]
+            if it["reply"] == "chat-only":
+                out[-1]["chat_only"] = True
+            if all(SLUG.fullmatch(part) for part in (entry["id"], it["id"])):
+                image = resolve_task_image(entry["collection"], it["_image_raw"])
+                if image:
+                    _, _, name, digest = image
+                    source, item_id = (urllib.parse.quote(part, safe="") for part in (entry["id"], it["id"]))
+                    out[-1]["image"] = {"url": "/api/task-image/%s/%s?v=%s" % (source, item_id, digest),
+                                        "name": name, "hash": digest}
+                    out[-1]["content_hash"] = _task_content_hash(
+                        None, digest, text_hash=it["content_hash"])
     block = {
         "id": entry["id"],
         "title": _redact_host_paths(entry["title"]),
@@ -1432,7 +1646,7 @@ def _md_names(folder):
     return dir_sig, names
 
 
-def _collection_sigs(collection_dir):
+def _collection_sigs(collection_dir, *, include_images=False):
     """Everything on disk one collection's load depends on: folder, archive and record files."""
     folder = Path(collection_dir)
     archive_sig = _stat_sig(folder.parent / (folder.name + ".archive.md"))
@@ -1443,7 +1657,18 @@ def _collection_sigs(collection_dir):
             break
         with _CACHE_LOCK:   # a listed file is gone without the folder looking changed: list it again
             _DIR_CACHE.pop(str(folder), None)
-    return (str(collection_dir), dir_sig, names is None, archive_sig, files)
+    images, cold = [], False
+    if include_images:
+        for name, sig in files:
+            cached = _cache_get(_FILE_CACHE, str(folder / name), sig)
+            if cached is None:
+                cold = True
+                continue
+            fields = cached[0][2]
+            raw = fields.get("image", "")
+            if raw and parse_state(fields.get("state", ""))[0] != "done":
+                images.append((name, resolve_task_image(folder, raw)))
+    return (str(collection_dir), dir_sig, names is None, archive_sig, files, tuple(images), cold)
 
 
 def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False, warning_ids=None):
@@ -1455,6 +1680,12 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     """
     include_journey = bool(include_journey)
     today, now_tz, now_epoch = _now_parts(now)
+
+    def collection_sigs():
+        return tuple(_collection_sigs(e["collection"], include_images=not _is_ack_entry(e)) for e in entries)
+
+    sigs = collection_sigs()
+    cold = any(sig[-1] for sig in sigs)
     key = (
         today,
         now_tz,
@@ -1462,16 +1693,30 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
         tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
         tuple(allowed_schemes),
         include_journey,
-        tuple(_collection_sigs(e.get("collection")) for e in entries),
+        sigs,
     )
     with _CACHE_LOCK:
-        hit = _SNAPSHOT_CACHE.get(key)
+        hit = None if cold else _SNAPSHOT_CACHE.get(key)
     # A cached result expires when a timed deadline it shows as not yet overdue is reached.
     if hit is not None and not (hit[3] is None or now_epoch is None or now_epoch < hit[3]):
         hit = None
     if hit is None:
         hit = _load_collections(entries, agents, now, allowed_schemes, include_journey=include_journey)
-        if hit[2]:
+        cacheable = hit[2]
+        if cacheable and cold:
+            warm_sigs = collection_sigs()
+            # The warm key must describe the records and images used by this snapshot.
+            cacheable = all(not warm[-1] and warm[:5] == original[:5]
+                            for original, warm in zip(sigs, warm_sigs))
+            images = {(entry["id"], Path(name).stem): resolved[2:]
+                      for entry, warm in zip(entries, warm_sigs) for name, resolved in warm[-2] if resolved}
+            for block in hit[0]:
+                for item in block["items"]:
+                    image = item.get("image")
+                    if images.get((block["id"], item["id"])) != ((image["name"], image["hash"]) if image else None):
+                        cacheable = False
+            key = (*key[:-1], warm_sigs)
+        if cacheable:
             with _CACHE_LOCK:
                 while key not in _SNAPSHOT_CACHE and len(_SNAPSHOT_CACHE) >= _SNAPSHOT_MAX:
                     _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))

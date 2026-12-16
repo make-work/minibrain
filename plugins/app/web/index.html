@@ -143,6 +143,15 @@
 <div id="tip" class="card" role="region" aria-labelledby="tip-name" hidden></div>
 <div id="menu" class="card" role="menu" hidden></div>
 <div id="popover" class="card" hidden></div>
+<dialog id="task-lightbox" aria-labelledby="task-lightbox-name" hidden>
+  <div class="task-lightbox-frame">
+    <div class="task-lightbox-head">
+      <span id="task-lightbox-name"></span>
+      <button type="button" id="task-lightbox-close" aria-label="Close image" autofocus>×</button>
+    </div>
+    <img id="task-lightbox-image" alt="">
+  </div>
+</dialog>
 <script type="module" src="/static/main.js"></script>
 <script src="/static/check.js" defer></script>
 </body>

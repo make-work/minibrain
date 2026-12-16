@@ -187,7 +187,7 @@ function buildChip(a) {
   return node;
 }
 
-function chatIcon() {
+export function chatIcon() {
   const s = svg('svg', { viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' });
   s.appendChild(svg('path', {
     d: 'M2 5A2.5 2.5 0 0 1 4.5 2.5H13.5A2.5 2.5 0 0 1 16 5V10A2.5 2.5 0 0 1 13.5 12.5H8L4.5 15.5V12.5A2.5 2.5 0 0 1 2 10Z',
@@ -285,7 +285,8 @@ export function captureViewTransition() {
   ghost.id = 'view-ghost';
   ghost.inert = true;
   ghost.setAttribute('aria-hidden', 'true');
-  for (const name of ['--title-scale', '--name-fs', '--far-name-lh', '--map-meta-scale', '--pill-cap', '--inv-k', '--att-scale']) {
+  for (const name of ['--title-scale', '--win-title-gap', '--frame-title-gap', '--name-fs', '--far-name-lh',
+    '--map-meta-scale', '--pill-cap', '--inv-k', '--att-scale']) {
     ghost.style.setProperty(name, world.style.getPropertyValue(name));
   }
   const {tx, ty, k} = oldView;
@@ -836,14 +837,19 @@ function paintCamera() {
   updateViewportScope(false, width, height);
 }
 
-function titleScale(k, s) { return clamp((0.95 * s) / k, s, 3.4 * s); }
+function titleScale(k, s) {
+  const lo = 1 + (s - 1) * 0.65;
+  const hi = 2.25 + (s - 1) * 0.4;
+  return clamp((0.82 * lo) / k, lo, hi);
+}
 
 function paintViewLabels(k) {
   // Display > Text size (1 to 1.45) enlarges map labels too; world geometry never changes.
-  // At 1 every value below is the same as without the setting.
   const s = uiScale(), more = (s - 1) / 0.45;              // 0 at 100%, 1 at 145%
   paintedTitleScale = titleScale(k, s);
   world.style.setProperty('--title-scale', paintedTitleScale.toFixed(3));
+  world.style.setProperty('--win-title-gap', clamp(3.6 / k, 7, 10).toFixed(2) + 'px');
+  world.style.setProperty('--frame-title-gap', clamp(5 / k, 8, 15).toFixed(2) + 'px');
   // world px; about 9 px on screen when far out (more with larger text), capped so two lines fit the 54 px box
   const nameSize = clamp((9.4 * s) / k, 12.5 * Math.min(s, 1.3), s === 1 ? 20 : Math.min(23, 20 * s));
   world.style.setProperty('--name-fs', nameSize.toFixed(2) + 'px');

@@ -10,12 +10,13 @@ import { CW, CH, framePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
 import { canEdit, changed, createBoxView, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, closePopover, dismissTipOutside, syncTableSelection, toggleTip } from './panels.js';
+import { applyFilter, hasFilterQuery, closePopover, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
 const CHROME = '#table-panel, #index, #view, #focus-title, #first-run';
+const TABLE_KEEP = '#table-panel, #btn-table, #search, #view, .view-switch, #task-lightbox';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -212,8 +213,30 @@ stage.addEventListener('wheel', function (e) {
 /* ---------- click: agent card, chat link, or highlight pin ---------- */
 // Resolve the latest viewport scope before the top bar opens a scoped popover.
 $('bar-live').addEventListener('click', finishWheelZoom, true);
+let tablePressOutside = null, tableReleaseOutside = null, tablePressTimer = 0;
+function resetTablePress() {
+  clearTimeout(tablePressTimer);
+  tablePressTimer = 0;
+  tablePressOutside = tableReleaseOutside = null;
+}
+document.addEventListener('pointerdown', function (e) {
+  if (e.button !== 0) return;
+  resetTablePress();
+  tablePressOutside = app.ui.tableOpen && !e.target.closest(TABLE_KEEP);
+}, true);
+document.addEventListener('pointerup', function (e) {
+  if (e.button !== 0 || tablePressOutside === null) return;
+  tableReleaseOutside = !e.target.closest(TABLE_KEEP);
+  tablePressTimer = setTimeout(resetTablePress, 0);
+}, true);
+window.addEventListener('blur', resetTablePress);
+window.addEventListener('pointercancel', resetTablePress, true);
 document.addEventListener('click', function (e) {
-  if (!swallowClick && !e.target.closest('#tip, #view, .view-switch')) dismissTipOutside(e.target.closest('.agent'));
+  const pressOutside = tablePressOutside, releaseOutside = tableReleaseOutside;
+  resetTablePress();
+  const pointerKeep = e.detail > 0 && (pressOutside === false || releaseOutside === false);
+  if (!swallowClick && !e.target.closest('#tip, #view, .view-switch, #task-lightbox')) dismissTipOutside(e.target.closest('.agent'));
+  if (!swallowClick && app.ui.tableOpen && !e.target.closest(TABLE_KEEP) && !pointerKeep) toggleTable(false);
 }, true);
 
 stage.addEventListener('keydown', function (e) {
@@ -691,5 +714,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover();
 }, true);
