@@ -476,6 +476,53 @@ class ServerTests(unittest.TestCase):
             connection.close()
 
 
+SWITCHER_HARNESS = r"""
+import {pathToFileURL} from 'node:url';
+const [switcher, title, start] = process.argv.slice(-3);
+const listeners = {};
+const node = () => ({children: [], dataset: {}, style: {}, classList: {toggle() {}}, setAttribute() {}, append() {},
+                     prepend() {}, addEventListener() {}, dispatchEvent() {}, focus() {}});
+const elements = {};
+globalThis.document = {title, createElement: node, getElementById: id => (elements[id] ??= node()),
+                       body: {children: [], append() {}}, documentElement: {classList: {toggle() {}}}, addEventListener() {}};
+globalThis.location = {pathname: start, search: '', hash: ''};
+globalThis.history = {pushState(state, unused, url) { location.pathname = url; }};
+globalThis.window = {addEventListener(type, fn) { listeners[type] = fn; }, dispatchEvent() {}};
+console.error = () => {};   // the stubbed page cannot load main.js
+await import(pathToFileURL(switcher));
+const titles = [document.title];
+for (const path of start === '/' ? ['/journeys', '/'] : ['/', '/journeys']) {
+  location.pathname = path;
+  listeners.popstate();
+  titles.push(document.title);
+}
+console.log(JSON.stringify(titles));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js runs the Journeys switcher")
+class JourneysTitleTests(unittest.TestCase):
+    """The Journeys view switcher retitles the page on load and on every switch."""
+
+    def titles(self, title, start):
+        result = subprocess.run(["node", "--input-type=module", "-e", SWITCHER_HARNESS, "--",
+                                 str(APP / "journeys/web/switcher.js"), title, start],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_stock_titles_are_unchanged(self):
+        self.assertEqual(self.titles("Agents Map", "/"), ["Agents Map", "Journeys", "Agents Map"])
+        self.assertEqual(self.titles("Agents Map", "/journeys"), ["Journeys", "Agents Map", "Journeys"])
+
+    def test_brand_suffix_survives_load_and_every_switch(self):
+        branded = "Agents Map · Tom & \"Jerry's\""   # the page title as the browser decodes it
+        self.assertEqual(self.titles(branded, "/"), [
+            branded, "Journeys · Tom & \"Jerry's\"", branded])
+        self.assertEqual(self.titles(branded, "/journeys"), [
+            "Journeys · Tom & \"Jerry's\"", branded, "Journeys · Tom & \"Jerry's\""])
+
+
 class StatusCommandTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="brand-cli-")

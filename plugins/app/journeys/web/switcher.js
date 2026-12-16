@@ -12,6 +12,8 @@ nav.append(agents, journeys);
 document.getElementById('bar-left').prepend(nav);
 document.getElementById('bar-right').append(document.getElementById('btn-sent'));
 
+// A brand profile makes the server title the page 'Agents Map · <name>'; keep that suffix on both views.
+const titleSuffix = document.title.startsWith('Agents Map') ? document.title.slice('Agents Map'.length) : '';
 const map = new URLSearchParams(location.search).get('map');
 let agentsURL = '/', journeysURL = '/journeys' + (map ? '?' + new URLSearchParams({map}) : '');
 let frame, startedAgents, agentsModule;
@@ -49,7 +51,7 @@ function showView(moveFocus = false) {
   showingJourneys = next;
   viewSwitchTurn++;
   document.documentElement.classList.toggle('show-journeys', next);
-  document.title = next ? 'Journeys' : 'Agents Map';
+  document.title = (next ? 'Journeys' : 'Agents Map') + titleSuffix;
   const sent = document.getElementById('sent-log');
   if (next && sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
   for (const el of document.body.children) {
