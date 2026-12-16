@@ -12,12 +12,34 @@ nav.append(agents, journeys);
 document.getElementById('bar-left').prepend(nav);
 document.getElementById('bar-right').append(document.getElementById('btn-sent'));
 
-// A brand profile makes the server title the page 'Agents Map · <name>'; keep that suffix on both views.
-const titleSuffix = document.title.startsWith('Agents Map') ? document.title.slice('Agents Map'.length) : '';
+const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
 const map = new URLSearchParams(location.search).get('map');
 let agentsURL = '/', journeysURL = '/journeys' + (map ? '?' + new URLSearchParams({map}) : '');
 let frame, startedAgents, agentsModule;
 let showingJourneys, viewSwitchTurn = 0;
+const obfuscationKey = 'agents-map.obfuscate.v1';
+const root = document.documentElement;
+function syncTitle() {
+  document.title = (showingJourneys ? 'Journeys' : 'Agents Map') +
+    (!root.hasAttribute('data-obfuscate') && brandName ? ' · ' + brandName : '');
+}
+function readObfuscate() {
+  try { return localStorage.getItem(obfuscationKey) === 'true'; }
+  catch { return false; }
+}
+function syncObfuscation() {
+  if (readObfuscate()) root.setAttribute('data-obfuscate', '');
+  syncTitle();
+}
+window.addEventListener('agents-obfuscate-change', () => {
+  syncTitle();
+  frame?.dispatchEvent(new CustomEvent('journeys-obfuscate-change', {
+    detail: {obfuscate: root.hasAttribute('data-obfuscate')},
+  }));
+});
+window.addEventListener('storage', e => {
+  if (e.key === obfuscationKey || e.key === null) syncObfuscation();
+});
 function go(url) {
   history.pushState(null, '', url);
   showView(true);
@@ -51,7 +73,7 @@ function showView(moveFocus = false) {
   showingJourneys = next;
   viewSwitchTurn++;
   document.documentElement.classList.toggle('show-journeys', next);
-  document.title = (next ? 'Journeys' : 'Agents Map') + titleSuffix;
+  syncObfuscation();
   const sent = document.getElementById('sent-log');
   if (next && sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
   for (const el of document.body.children) {

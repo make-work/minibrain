@@ -18,6 +18,7 @@ export function onSentChange(fn) {
 }
 
 function unobfuscated() {
+  if (document.documentElement?.hasAttribute('data-obfuscate')) return false;
   try { return localStorage.getItem(obfuscationKey) !== 'true'; }
   catch { return false; }
 }

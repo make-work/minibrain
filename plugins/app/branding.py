@@ -87,7 +87,9 @@ class Brand:
         if page == "index.html":
             return self._index(body)
         if page == "roadmap.html":
-            return self._roadmap(body)
+            return self._append_brand_head(body)
+        if page == "journeys.html":
+            return self._journeys(body)
         if page == "app.webmanifest":
             return self._manifest(body)
         return body
@@ -100,28 +102,32 @@ class Brand:
         return ('<link rel="icon" href="%s" type="image/png" sizes="192x192">'
                 '<link rel="apple-touch-icon" href="%s">' % (small, small))
 
-    def _title(self, body, label):
-        old = ("<title>%s</title>" % label).encode("utf-8")
-        new = ("<title>%s · %s</title>" % (label, self._text(self.name))).encode("utf-8")
-        return body.replace(old, new, 1)
+    def _brand_meta(self):
+        return '<meta name="agents-map-brand" content="%s">' % self._text(self.name)
+
+    def _toolbar_mark(self):
+        small = self._text(self.icon_url("icon-192.png"))
+        return ('<span id="bar-brand" hidden><img src="%s" alt="" width="20" height="20">'
+                '<span id="bar-brand-name">%s</span></span>' % (small, self._text(self.short_name))).encode("utf-8")
 
     def _index(self, body):
-        small = self._text(self.icon_url("icon-192.png"))
         large = self._text(self.icon_url("icon-512.png"))
-        body = self._title(body, "Agents Map")
         body = body.replace(b'<link rel="icon" href="/static/icon.svg" type="image/svg+xml">',
-                            self._head_icons().encode("utf-8"), 1)
-        mark = ('<div id="bar-left"><span id="bar-brand"><img src="%s" alt="" width="20" height="20">'
-                '<span id="bar-brand-name">%s</span></span>' % (small, self._text(self.short_name)))
-        body = body.replace(b'<div id="bar-left">', mark.encode("utf-8"), 1)
-        offer = ('<div id="first-run" hidden><div id="first-run-brand"><img src="%s" alt="" width="72" height="72">'
+                            (self._head_icons() + self._brand_meta()).encode("utf-8"), 1)
+        bar = b'<div id="bar-left">'
+        body = body.replace(bar, bar + self._toolbar_mark(), 1)
+        offer = ('<div id="first-run" hidden><div id="first-run-brand" hidden><img src="%s" alt="" width="72" height="72">'
                  '<span>%s</span></div>' % (large, self._text(self.name)))
         body = body.replace(b'<div id="first-run" hidden>', offer.encode("utf-8"), 1)
         return body.replace(FIRST_RUN_STOCK, FIRST_RUN_BRANDED, 1)
 
-    def _roadmap(self, body):
-        body = self._title(body, "Roadmap")
-        return body.replace(b"</head>", self._head_icons().encode("utf-8") + b"</head>", 1)
+    def _append_brand_head(self, body):
+        return body.replace(b"</head>", (self._head_icons() + self._brand_meta()).encode("utf-8") + b"</head>", 1)
+
+    def _journeys(self, body):
+        body = self._append_brand_head(body)
+        bar = b'<header class="j-app-bar">'
+        return body.replace(bar, bar + self._toolbar_mark(), 1)
 
     def _manifest(self, body):
         manifest = json.loads(body.decode("utf-8"))
@@ -136,7 +142,7 @@ class Brand:
 
 
 def load(state_dir):
-    """Read <state_dir>/branding once. Never raises: any failure is the stock look and a reason."""
+    """Read <state-dir>/branding once. Never raises: any problem keeps the stock look and a reason."""
     try:
         base = os.path.join(os.path.realpath(os.path.expanduser(state_dir)), DIR_NAME)
         for _ in range(LOAD_ATTEMPTS):
@@ -151,37 +157,60 @@ def load(state_dir):
         return Brand("invalid", "brand profile unreadable")
 
 
+def _folder_signature(info):
+    return (info.st_dev, info.st_ino, info.st_mode)
+
+
+def _check_folder(base, signature):
+    try:
+        if _folder_signature(os.lstat(base)) != signature:
+            raise _Changed()
+    except FileNotFoundError:
+        raise _Changed() from None
+
+
 def _load_once(base):
     try:
-        folder = os.lstat(base)
+        dir_fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return Brand("absent", ABSENT)
-    if stat.S_ISLNK(folder.st_mode) or not stat.S_ISDIR(folder.st_mode):
-        raise Rejected("branding is not a folder")
-    profile_path = os.path.join(base, PROFILE_NAME)
-    if not os.path.lexists(profile_path):
-        return Brand("absent", ABSENT)
-    profile, signature = _read(profile_path, PROFILE_NAME, PROFILE_LIMIT)
-    signatures = [(profile_path, signature)]
-    name, short_name = parse_profile(profile)
-    icons = {}
-    for file_name, size in ICONS:
-        path = os.path.join(base, file_name)
-        if not os.path.lexists(path):
-            raise Rejected("%s missing" % file_name)
-        data, signature = _read(path, file_name, ICON_LIMIT)
-        check_png(data, size, file_name)
-        icons[file_name] = data
-        signatures.append((path, signature))
-    # A consistent snapshot: nothing replaced or rewritten while we read it.
-    if os.lstat(base).st_ino != folder.st_ino:
-        raise _Changed()
-    for path, signature in signatures:
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise Rejected("branding is not a folder") from None
+        raise Rejected("brand profile unreadable") from None
+
+    try:
+        folder = _folder_signature(os.fstat(dir_fd))
+        _check_folder(base, folder)
+
         try:
-            if _signature(os.lstat(path)) != signature:
-                raise _Changed()
+            profile, signature = _read(dir_fd, PROFILE_NAME, PROFILE_LIMIT)
+        except FileNotFoundError:
+            _check_folder(base, folder)
+            return Brand("absent", ABSENT)
+        signatures = [(PROFILE_NAME, signature)]
+        name, short_name = parse_profile(profile)
+        icons = {}
+        for file_name, size in ICONS:
+            try:
+                data, signature = _read(dir_fd, file_name, ICON_LIMIT)
+            except FileNotFoundError:
+                _check_folder(base, folder)
+                raise Rejected("%s missing" % file_name) from None
+            check_png(data, size, file_name)
+            icons[file_name] = data
+            signatures.append((file_name, signature))
+
+        try:
+            for file_name, signature in signatures:
+                if _signature(os.lstat(file_name, dir_fd=dir_fd)) != signature:
+                    raise _Changed()
         except FileNotFoundError:
             raise _Changed() from None
+        _check_folder(base, folder)
+    finally:
+        os.close(dir_fd)
+
     digest = hashlib.sha256()
     for part in [profile] + [icons[file_name] for file_name, _ in ICONS]:
         digest.update(struct.pack(">Q", len(part)))
@@ -193,16 +222,21 @@ def _signature(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _read(path, label, limit):
+def _read(dir_fd, label, limit):
     """A regular file's bytes, refusing links, devices, pipes and oversized files."""
-    info = os.lstat(path)
+    try:
+        info = os.lstat(label, dir_fd=dir_fd)
+    except FileNotFoundError:
+        raise
+    except OSError:
+        raise Rejected("%s unreadable" % label) from None
     if stat.S_ISLNK(info.st_mode):
         raise Rejected("%s is a link" % label)
     if not stat.S_ISREG(info.st_mode):
         raise Rejected("%s is not a regular file" % label)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(label, flags, dir_fd=dir_fd)
     except FileNotFoundError:
         raise _Changed() from None
     except OSError as error:
@@ -211,7 +245,7 @@ def _read(path, label, limit):
         raise Rejected("%s unreadable" % label) from None
     try:
         opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        if _signature(opened) != _signature(info):
             raise _Changed()
         if opened.st_size > limit:
             raise Rejected("%s is too large" % label)
@@ -222,9 +256,13 @@ def _read(path, label, limit):
                 break
             chunks.append(chunk)
             total += len(chunk)
+        if _signature(os.fstat(fd)) != _signature(opened):
+            raise _Changed()
         if total > limit:
             raise Rejected("%s is too large" % label)
         return b"".join(chunks), _signature(opened)
+    except OSError:
+        raise Rejected("%s unreadable" % label) from None
     finally:
         os.close(fd)
 
@@ -319,7 +357,7 @@ def check_png(data, size, label):
             if length or end != len(data):
                 raise bad
             break
-        elif kind in ANIMATION or not kind[0] & 0x20:   # animated, or an unknown critical chunk
+        elif kind in ANIMATION or not kind[0] & 0x20:   # animated, or an unknown required chunk
             raise bad
         seen.append(kind)
         pos = end

@@ -185,11 +185,11 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
   #bar:has(> #bar-live:not([hidden]))::after { content: ""; order: 2; flex: 0 0 100%; height: 0; }
   #bar-live { order: 3; flex: none; margin-inline: auto; }
 }
-/* With the switcher, wrap whole controls rather than squeezing View and Filter.
+/* Wrap whole controls when the switcher or the brand is visible.
    Measure in UI ems so a larger Display size also gives Live its own row. */
-#bar:has(.view-switch) { container: switch-bar / inline-size; }
-#bar-left:has(.view-switch) { flex-wrap: wrap; flex-basis: 35em; }
-#bar-left:has(.view-switch) #match { white-space: normal; }
+#bar:has(.view-switch), html:not([data-obfuscate]) #bar:has(#bar-brand:not([hidden])) { container: switch-bar / inline-size; }
+#bar-left:has(.view-switch), html:not([data-obfuscate]) #bar-left:has(#bar-brand:not([hidden])) { flex-wrap: wrap; flex-basis: 35em; }
+#bar-left:has(.view-switch) #match, html:not([data-obfuscate]) #bar-left:has(#bar-brand:not([hidden])) #match { white-space: normal; }
 @container switch-bar (width < 70em) {
   #bar-live { grid-column: 1 / -1; grid-row: 2; max-width: 100%; flex-wrap: wrap; justify-content: center; }
 }
@@ -197,9 +197,10 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
 /* Optional brand profile (branding/ in the state folder): the server adds #bar-brand and
    #first-run-brand only while one is active. The mark stays first, before any view switch;
    on narrow windows the name is kept for screen readers but not drawn. */
-#bar-brand { order: -1; display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; max-width: 12em; color: var(--ink); font-weight: 600; font-size: var(--text-ui); }
+#bar-brand { order: -1; display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: calc(20px * var(--ui-scale, 1)); max-width: 12em; color: var(--ink); font-weight: 600; font-size: var(--text-ui); }
 #bar-brand img { flex: none; width: calc(20px * var(--ui-scale, 1)); height: calc(20px * var(--ui-scale, 1)); border-radius: 5px; }
-#bar-brand-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-obfuscate] :is(#bar-brand, #first-run-brand) { display: none; }
+#bar-brand-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 640px) {
   #bar-brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }

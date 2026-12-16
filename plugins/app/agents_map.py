@@ -1768,7 +1768,7 @@ class Handler(BaseHTTPRequestHandler):
     def route(self):
         url = urllib.parse.urlsplit(self.path)
         path, method = url.path, "GET" if self.command == "HEAD" else self.command
-        api = path.startswith("/api/")
+        api = path.startswith("/api/") or path.startswith(branding.ICON_ROUTE)
         status = self.refused(api, method != "GET")
         if status:
             return self.reply_json(status, {"error": "refused"})
@@ -1947,7 +1947,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self.server.brand.icons.get(name)
         if not body:
             return self.reply_json(404, {"error": "not found"})
-        return self.reply(200, body, "image/png")
+        return self.reply(200, body, "image/png", headers=(
+            ("Cross-Origin-Resource-Policy", "same-origin"),
+            ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox"),
+        ))
 
     def page_policy(self, *, frame_directive):
         policy = dict(RESPONSE_HEADERS)["Content-Security-Policy"]

@@ -256,13 +256,22 @@ class LoadTests(unittest.TestCase):
         finally:
             (folder / "icon-512.png").chmod(stat.S_IRUSR | stat.S_IWUSR)
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_unreadable_folder_is_invalid(self):
+        folder = write_profile(self.state)
+        folder.chmod(0o000)
+        try:
+            self.assertStock(branding.load(self.state), "brand profile unreadable")
+        finally:
+            folder.chmod(0o700)
+
     def test_replacement_during_load_retries_then_falls_back(self):
         folder = write_profile(self.state)
         real_read = branding._read
         calls = []
 
-        def replace_once(path, label, limit):
-            result = real_read(path, label, limit)
+        def replace_once(dir_fd, label, limit):
+            result = real_read(dir_fd, label, limit)
             if label == "icon-512.png" and not calls:
                 calls.append(label)   # an installer swaps the profile while we read it
                 new = folder / "brand.json.new"
@@ -275,8 +284,8 @@ class LoadTests(unittest.TestCase):
         self.assertTrue(brand.active)
         self.assertEqual(brand.name, "Replaced")   # the second, consistent read
 
-        def always_replace(path, label, limit):
-            result = real_read(path, label, limit)
+        def always_replace(dir_fd, label, limit):
+            result = real_read(dir_fd, label, limit)
             if label == "icon-512.png":   # every attempt sees a different icon-192.png
                 calls.append(label)
                 (folder / "icon-192.png").write_bytes(png(192, color=2 if len(calls) % 2 else 6))
@@ -319,10 +328,10 @@ class ServerTests(unittest.TestCase):
         self.servers.append(server)
         return server
 
-    def get(self, server, path, method="GET"):
+    def get(self, server, path, method="GET", headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
         try:
-            connection.request(method, path)
+            connection.request(method, path, headers=headers or {})
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:
@@ -373,13 +382,13 @@ class ServerTests(unittest.TestCase):
         version = server.brand.fingerprint
         small, large = "/static/brand/icon-192.png?v=" + version, "/static/brand/icon-512.png?v=" + version
         page = self.get(server, "/")[2].decode("utf-8")
-        self.assertIn("<title>Agents Map · Example</title>", page)
+        self.assertIn("<title>Agents Map</title>", page)
         self.assertIn('<link rel="icon" href="%s" type="image/png" sizes="192x192">' % small, page)
         self.assertIn('<link rel="apple-touch-icon" href="%s">' % small, page)
         self.assertNotIn("/static/icon.svg", page)
-        self.assertIn('<div id="bar-left"><span id="bar-brand"><img src="%s" alt="" width="20" height="20">'
+        self.assertIn('<div id="bar-left"><span id="bar-brand" hidden><img src="%s" alt="" width="20" height="20">'
                       '<span id="bar-brand-name">Example</span></span>' % small, page)
-        self.assertIn('<div id="first-run" hidden><div id="first-run-brand"><img src="%s" alt="" width="72" height="72">'
+        self.assertIn('<div id="first-run" hidden><div id="first-run-brand" hidden><img src="%s" alt="" width="72" height="72">'
                       '<span>Example</span></div>' % large, page)
         self.assertIn(branding.FIRST_RUN_BRANDED.decode(), page)
         self.assertNotIn("minibrain", page.split('id="first-run"')[1].split("</div>", 2)[1])
@@ -390,7 +399,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(page.count("Agents Map"), stock.count("Agents Map"))
         self.assertEqual(page.count("Roadmap"), stock.count("Roadmap"))
         roadmap = self.get(server, "/roadmap/anything")[2].decode("utf-8")
-        self.assertIn("<title>Roadmap · Example</title>", roadmap)
+        self.assertIn("<title>Roadmap</title>", roadmap)
         self.assertIn('<link rel="icon" href="%s"' % small, roadmap)
         status, headers, body = self.get(server, "/static/app.webmanifest")
         self.assertEqual((status, headers["Content-Type"]), (200, "application/manifest+json"))
@@ -421,7 +430,10 @@ class ServerTests(unittest.TestCase):
         write_profile(self.state, {"schema": 1, "name": name, "short_name": "T&J"})
         server = self.start()
         page = self.get(server, "/")[2].decode("utf-8")
-        self.assertIn("<title>Agents Map · Tom &amp; &quot;Jerry&#x27;s&quot;</title>", page)
+        for path in ("/", "/roadmap"):
+            html = self.get(server, path)[2].decode("utf-8")
+            self.assertIn('<meta name="agents-map-brand" content="Tom &amp; &quot;Jerry&#x27;s&quot;">',
+                          html.split("</head>")[0])
         self.assertIn('<span id="bar-brand-name">T&amp;J</span>', page)
         self.assertNotIn(name, page)
         manifest = json.loads(self.get(server, "/static/app.webmanifest")[2])
@@ -431,7 +443,7 @@ class ServerTests(unittest.TestCase):
         folder = write_profile(self.state)
         server = self.start()
         write_profile(self.state, {**PROFILE, "name": "Changed"}, icons={"icon-192.png": png(192, color=2)})
-        self.assertIn("<title>Agents Map · Example</title>", self.get(server, "/")[2].decode("utf-8"))
+        self.assertIn('<meta name="agents-map-brand" content="Example">', self.get(server, "/")[2].decode("utf-8"))
         self.assertEqual(self.get(server, "/static/brand/icon-192.png")[2], png(192))
         shutil.rmtree(folder)
         self.assertEqual(self.get(server, "/static/brand/icon-192.png")[2], png(192))
@@ -461,9 +473,28 @@ class ServerTests(unittest.TestCase):
         server = self.start()
         self.assertIsNotNone(server.journeys)
         page = self.get(server, "/journeys")[2].decode("utf-8")
-        self.assertIn("<title>Agents Map · Example</title>", page)
-        self.assertIn('<span id="bar-brand">', page)
+        self.assertIn("<title>Agents Map</title>", page)
+        self.assertIn('<span id="bar-brand" hidden>', page)
         self.assertIn('src="/journeys/switcher.js"', page)
+
+        embedded = self.get(server, "/journeys/embedded")[2].decode("utf-8")
+        self.assertIn("<title>Journeys</title>", embedded)
+        self.assertIn('<meta name="agents-map-brand" content="Example">', embedded.split("</head>")[0])
+        self.assertIn('<header class="j-app-bar"><span id="bar-brand" hidden>', embedded)
+        self.assertIn('<link rel="icon" href="/static/brand/icon-192.png?v=', embedded)
+
+    def test_brand_icons_are_same_origin(self):
+        write_profile(self.state)
+        server = self.start()
+        path = "/static/brand/icon-192.png"
+        self.assertEqual(self.get(server, path, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        for request in ({}, {"Sec-Fetch-Site": "same-origin"}):
+            with self.subTest(request=request):
+                status, headers, _ = self.get(server, path, headers=request)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+                self.assertEqual(headers["Content-Security-Policy"],
+                                 "default-src 'none'; frame-ancestors 'none'; sandbox")
 
     def test_page_refusals_still_apply(self):
         write_profile(self.state)
@@ -478,25 +509,53 @@ class ServerTests(unittest.TestCase):
 
 SWITCHER_HARNESS = r"""
 import {pathToFileURL} from 'node:url';
-const [switcher, title, start] = process.argv.slice(-3);
+const [switcher, brand, start, obscured] = process.argv.slice(-4);
+let stored = obscured;
+globalThis.localStorage = {getItem: () => stored};
+const attributes = new Set();
 const listeners = {};
+const frameMasks = [];
 const node = () => ({children: [], dataset: {}, style: {}, classList: {toggle() {}}, setAttribute() {}, append() {},
-                     prepend() {}, addEventListener() {}, dispatchEvent() {}, focus() {}});
+                     prepend() {}, addEventListener() {}, dispatchEvent(event) {
+                       if (event.type === 'journeys-obfuscate-change') frameMasks.push(event.detail.obfuscate);
+                     }, focus() {}});
 const elements = {};
-globalThis.document = {title, createElement: node, getElementById: id => (elements[id] ??= node()),
-                       body: {children: [], append() {}}, documentElement: {classList: {toggle() {}}}, addEventListener() {}};
+globalThis.document = {title: 'Agents Map', querySelector: () => brand ? {content: brand} : null,
+                       createElement: node, getElementById: id => (elements[id] ??= node()),
+                       body: {children: [], append() {}}, documentElement: {classList: {toggle() {}},
+                         hasAttribute: name => attributes.has(name),
+                         setAttribute: name => attributes.add(name)}, addEventListener() {}};
 globalThis.location = {pathname: start, search: '', hash: ''};
 globalThis.history = {pushState(state, unused, url) { location.pathname = url; }};
 globalThis.window = {addEventListener(type, fn) { listeners[type] = fn; }, dispatchEvent() {}};
 console.error = () => {};   // the stubbed page cannot load main.js
 await import(pathToFileURL(switcher));
-const titles = [document.title];
+const titles = [], masks = [];
+function record() {
+  titles.push(document.title);
+  masks.push(attributes.has('data-obfuscate'));
+}
+record();
 for (const path of start === '/' ? ['/journeys', '/'] : ['/', '/journeys']) {
   location.pathname = path;
   listeners.popstate();
-  titles.push(document.title);
+  record();
 }
-console.log(JSON.stringify(titles));
+if (obscured === 'true') {
+  const key = 'agents-map.obfuscate.v1';
+  for (const [value, eventKey] of [['false', key], [null, null]]) {
+    stored = value;
+    listeners.storage({key: eventKey});
+    record();
+  }
+  attributes.delete('data-obfuscate');
+  listeners['agents-obfuscate-change']();
+  record();
+  stored = 'true';
+  listeners.storage({key});
+  record();
+}
+console.log(JSON.stringify({titles, masks, frameMasks}));
 """
 
 
@@ -504,23 +563,169 @@ console.log(JSON.stringify(titles));
 class JourneysTitleTests(unittest.TestCase):
     """The Journeys view switcher retitles the page on load and on every switch."""
 
-    def titles(self, title, start):
+    def run_switcher(self, brand, start, obscured="false"):
         result = subprocess.run(["node", "--input-type=module", "-e", SWITCHER_HARNESS, "--",
-                                 str(APP / "journeys/web/switcher.js"), title, start],
+                                 str(APP / "journeys/web/switcher.js"), brand, start, obscured],
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def titles(self, brand, start):
+        return self.run_switcher(brand, start)["titles"]
+
     def test_stock_titles_are_unchanged(self):
-        self.assertEqual(self.titles("Agents Map", "/"), ["Agents Map", "Journeys", "Agents Map"])
-        self.assertEqual(self.titles("Agents Map", "/journeys"), ["Journeys", "Agents Map", "Journeys"])
+        self.assertEqual(self.titles("", "/"), ["Agents Map", "Journeys", "Agents Map"])
+        self.assertEqual(self.titles("", "/journeys"), ["Journeys", "Agents Map", "Journeys"])
+
+    def test_obfuscation_stays_on_until_explicit_local_opt_out(self):
+        for brand in ("", "Example"):
+            with self.subTest(brand=brand):
+                restored = "Journeys · Example" if brand else "Journeys"
+                self.assertEqual(self.run_switcher(brand, "/journeys", "true"), {
+                    "titles": ["Journeys", "Agents Map", "Journeys", "Journeys", "Journeys", restored, "Journeys"],
+                    "masks": [True, True, True, True, True, False, True],
+                    "frameMasks": [False],
+                })
 
     def test_brand_suffix_survives_load_and_every_switch(self):
-        branded = "Agents Map · Tom & \"Jerry's\""   # the page title as the browser decodes it
-        self.assertEqual(self.titles(branded, "/"), [
-            branded, "Journeys · Tom & \"Jerry's\"", branded])
-        self.assertEqual(self.titles(branded, "/journeys"), [
-            "Journeys · Tom & \"Jerry's\"", branded, "Journeys · Tom & \"Jerry's\""])
+        brand = 'Tom & "Jerry\'s"'
+        agents, journeys = "Agents Map · " + brand, "Journeys · " + brand
+        self.assertEqual(self.titles(brand, "/"), [agents, journeys, agents])
+        self.assertEqual(self.titles(brand, "/journeys"), [journeys, agents, journeys])
+
+
+VIEW_PRIVACY_HARNESS = r"""
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const [file, title, brand, initial, inheritance, sentFile] = process.argv.slice(-6);
+const key = 'agents-map.obfuscate.v1';
+const attribute = 'data-obfuscate';
+let stored = JSON.parse(initial);
+const inherited = inheritance === 'true';
+const noop = () => {};
+const localStorage = {getItem: name => name === key ? stored : null};
+const node = () => ({
+  listeners: {}, hidden: true, children: [], dataset: {}, classList: {toggle: noop}, style: {setProperty: noop},
+  setAttribute: noop, getAttribute: noop, append: noop, replaceChildren: noop, querySelectorAll: () => [],
+  addEventListener(type, fn) { this.listeners[type] = fn; },
+});
+const nodes = new Map();
+const $ = id => {
+  if (!brand && ['bar-brand', 'first-run-brand'].includes(id)) return null;
+  if (!nodes.has(id)) nodes.set(id, node());
+  return nodes.get(id);
+};
+const attributes = new Set();
+if (inherited && title === 'Agents Map') attributes.add(attribute);
+const root = Object.assign(node(), {
+  hasAttribute: name => attributes.has(name),
+  toggleAttribute: (name, enabled) => enabled ? attributes.add(name) : attributes.delete(name),
+});
+const document = Object.assign(node(), {
+  title, documentElement: root, getElementById: $, createElement: node, body: node(),
+  querySelector: selector => selector.includes('agents-map-brand') ? brand && {content: brand} :
+    selector.includes('agents-map-token') ? {content: ''} : null,
+});
+const listeners = [];
+const addEventListener = (type, fn) => { if (type === 'storage') listeners.push(fn); };
+const frameListeners = {};
+const frameElement = title === 'Journeys' ? {
+  ownerDocument: {documentElement: {hasAttribute: name => name === attribute && inherited}},
+  dataset: {}, addEventListener: (type, fn) => { frameListeners[type] = fn; },
+} : undefined;
+const changes = [];
+const window = {
+  addEventListener, setInterval: noop, matchMedia: node, frameElement,
+  dispatchEvent(event) {
+    if (event.type === 'agents-obfuscate-change') changes.push(root.hasAttribute(attribute));
+  },
+};
+const location = new URL('http://localhost/');
+const app = {ui: {}};
+let roadmapMasked, sentAvailable;
+const {attachSent} = eval(readFileSync(sentFile, 'utf8').replace(/^export /gm, '') + '\n({attachSent})');
+const agentSent = title === 'Agents Map' ? attachSent($('btn-sent'), () => true) : noop;
+const deps = {
+  $, app, textSize: () => '100',
+  store: (_, name, value) => {
+    if (name === key && value !== undefined) stored = JSON.stringify(value);
+    return JSON.parse(localStorage.getItem(name));
+  },
+  boot: async () => {}, refreshSentAvailability: agentSent,
+  attachSent(button, available) {
+    sentAvailable = available;
+    return attachSent(button, available);
+  },
+  mountRoadmap: (_, opts) => {
+    roadmapMasked = opts.obfuscate;
+    return {setObfuscate: value => { roadmapMasked = value; }};
+  },
+};
+const source = readFileSync(file, 'utf8')
+  .replace(/^import \{([^}]+)\} from .*;$/gm, (_, names) => 'const {' + names + '} = deps;')
+  .replace(/^export /gm, '');
+for (const match of source.matchAll(/^const \{([^}]+)\} = deps;$/gm)) {
+  for (const name of match[1].split(',').map(name => name.trim())) deps[name] ??= noop;
+}
+const ResizeObserver = class { observe() {} };
+const workProbe = title === 'Journeys' ? '\ndoc = {id: "fixture"}; updateWork(); return privateWork;' : '';
+const privateWork = await eval('(async () => {\n' + source + workProbe + '\n})()');
+function assertMasked(masked) {
+  assert.equal(root.hasAttribute(attribute), masked);
+  assert.equal(document.title, !masked && brand ? title + ' · ' + brand : title);
+  if (title === 'Roadmap') assert.equal(roadmapMasked, masked);
+  else {
+    assert.equal($('btn-sent').hidden, masked);
+    if (brand) assert.equal($('bar-brand').hidden, masked);
+  }
+  if (title === 'Agents Map') {
+    assert.equal(app.ui.obfuscate, masked);
+    if (brand) assert.equal($('first-run-brand').hidden, masked);
+  }
+  if (privateWork) {
+    assert.equal(privateWork(), !masked);
+    assert.equal(sentAvailable(), !masked);
+  }
+}
+const initiallyMasked = stored === 'true' || inherited;
+assertMasked(initiallyMasked);
+for (const [value, eventKey] of [['true', key], ['false', key], [null, null]]) {
+  stored = value;
+  for (const listener of listeners) listener({key: eventKey});
+  assertMasked(true);
+}
+if (title === 'Agents Map') {
+  const option = $('opt-obfuscate');
+  option.checked = false;
+  option.listeners.change();
+  assert.equal(changes.at(-1), false);
+  assert.equal(stored, 'false');
+  assertMasked(false);
+}
+if (frameElement) {
+  frameListeners['journeys-obfuscate-change']({detail: {obfuscate: false}});
+  assertMasked(false);
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js runs the view scripts")
+class ViewPrivacyTests(unittest.TestCase):
+    def test_storage_can_mask_each_view_but_cannot_unmask_it(self):
+        for script, title in (("web/main.js", "Agents Map"), ("web/roadmap_page.js", "Roadmap"),
+                              ("journeys/web/journeys.js", "Journeys")):
+            starts = [("false", False), ("true", False)]
+            if title != "Roadmap":
+                starts.extend([("false", True), (None, True)])
+            for brand in ("", "Example"):
+                for initial, inherited in starts:
+                    with self.subTest(script=script, brand=brand, initial=initial, inherited=inherited):
+                        result = subprocess.run(
+                            ["node", "--input-type=module", "-e", VIEW_PRIVACY_HARNESS, "--",
+                             str(APP / script), title, brand, json.dumps(initial), json.dumps(inherited),
+                             str(WEB / "sent.js")],
+                            capture_output=True, text=True, timeout=30)
+                        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class StatusCommandTests(unittest.TestCase):

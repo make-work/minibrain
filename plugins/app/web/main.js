@@ -11,7 +11,20 @@ import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoa
 
 const search = $('search');
 const obfuscationKey = 'agents-map.obfuscate.v1';
-app.ui.obfuscate = store('local', obfuscationKey) === true;
+const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
+const hasSwitcher = !!document.querySelector('#bar-left .view-switch');
+function applyObfuscation(obfuscate) {
+  const wasObfuscated = app.ui.obfuscate;
+  app.ui.obfuscate = obfuscate;
+  document.documentElement.toggleAttribute('data-obfuscate', obfuscate);
+  for (const id of ['bar-brand', 'first-run-brand']) {
+    const mark = $(id);
+    if (mark) mark.hidden = obfuscate;
+  }
+  if (!hasSwitcher) document.title = !obfuscate && brandName ? 'Agents Map · ' + brandName : 'Agents Map';
+  if (obfuscate || wasObfuscated) window.dispatchEvent(new Event('agents-obfuscate-change'));
+}
+applyObfuscation(document.documentElement.hasAttribute('data-obfuscate') || store('local', obfuscationKey) === true);
 
 /* ---------- remembered preferences ---------- */
 // Only the theme and the text size are cached here for first paint.
@@ -59,10 +72,10 @@ function toggleView(open) {
 $('btn-view').addEventListener('click', function () { renderView(); toggleView(); });
 document.addEventListener('pointerdown', function (e) { if (!e.target.closest('#view')) toggleView(false); }, true);
 renderView();
-$('opt-obfuscate').addEventListener('change', function () {
-  app.ui.obfuscate = $('opt-obfuscate').checked;
+function setObfuscation(obfuscate) {
+  if (app.ui.obfuscate === obfuscate) return;
+  applyObfuscation(obfuscate);
   closeComposer();
-  store('local', obfuscationKey, app.ui.obfuscate);
   refreshSentAvailability();
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
@@ -70,6 +83,14 @@ $('opt-obfuscate').addEventListener('change', function () {
   if (app.model) rebuild();
   else renderView();
   syncDrawerObfuscate();
+}
+$('opt-obfuscate').addEventListener('change', function () {
+  const obfuscate = $('opt-obfuscate').checked;
+  store('local', obfuscationKey, obfuscate);
+  setObfuscation(obfuscate);
+});
+window.addEventListener('storage', e => {
+  if ((e.key === obfuscationKey || e.key === null) && store('local', obfuscationKey) === true) setObfuscation(true);
 });
 $('opt-links').addEventListener('change', ready(function () { setLinks($('opt-links').checked); }));
 $('opt-counts').addEventListener('change', ready(function () { setCounts($('opt-counts').checked); }));
