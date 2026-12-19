@@ -4,12 +4,7 @@ Read this guide; adapt the contents of [starter/](starter/AGENTS.md) into the de
 
 ## Reading order
 
-1. [AGENTS.md](starter/AGENTS.md) — operating blocks, local rules and procedures.
-2. [Reflect](starter/.agents/skills/reflect/SKILL.md) — locally retained maintenance procedure.
-3. Applicable references: [Git helper header](starter/tools/minibrain.py). Read it when choosing or changing the Git mechanism, not at every startup.
-4. [Acceptance checks](#verify-the-installation) — plan and verify the final adapted installation.
-
-Existing minibrain? Start with [Upgrading](#upgrading).
+Existing minibrain installation: start with [Upgrading](#upgrading). Otherwise read [AGENTS.md](starter/AGENTS.md), [Reflect](starter/.agents/skills/reflect/SKILL.md) and the [acceptance checks](#verify-the-installation). Read the [Git helper header](starter/tools/minibrain.py) when choosing or changing the Git mechanism.
 
 ## Setting up a brain for another agent
 
@@ -20,7 +15,7 @@ Leave a short setup note in the destination folder with the brain's purpose, the
 ## 1. Inspect
 
 - Read the source online or in a temporary checkout outside the destination; never clone this public distribution into private memory.
-- Gather context progressively: the user’s purpose, delegation, approval boundaries, privacy/storage policy. Ask for consequential missing choices when the answer would change what you do next—not as an upfront questionnaire—and do not repeat questions already answered.
+- Use known answers about purpose, delegation, approval boundaries, privacy and storage. Ask only when a missing decision affects the next action.
 - Agree each continuing agent's name and scope with the user; preserve existing assignments. Record them in `MEMORY.md` → Owners.
 - Inspect existing notes, instructions, host entrypoints, Git/backup state and available tools. Preserve compatible arrangements; propose consequential restructuring and a backup before migration.
 - Keep one writer during setup; read-only helpers may assist when authorised. No installation into shared or global instructions without the relevant user's approval.
@@ -38,7 +33,12 @@ Leave a short setup note in the destination folder with the brain's purpose, the
 | `.gitignore` | Default local exclusions; review them and preserve existing policy. |
 | `licenses/minibrain.txt` | Retain this notice for copied minibrain material; never replace the destination's own license. |
 
-Use the brain's existing task collection and keep its name and location. If there is no task collection, use `collection.tasks/` when the first task needs a record. If adopting `collection.py`, adopt the matching core changes too, preserving local helper names and configuration. Set `GOVERNED_FIELDS` for fields requiring recorded authority and `NUMERIC_FIELDS` for confirmed numeric fields. `SATISFIED_STATES` applies only to prerequisite queries. For example, `{"tasks": {"done"}}` treats a task in state `done` as satisfying a dependency. Agents Map has its own routing rules. If retaining `kb.py`, set the extension's `CORE_HELPER` to that filename. Create each collection folder where its records belong: usually inside the space that owns them, or at the root when it spans spaces. Collection names are unique across the brain. A collection whose records link to each other by path stays where it is, because moving it breaks those links. List the collection in the This brain section of `AGENTS.md`. If installed, run `python3 tools/collection.py` for the format and commands. Use `source: <location> @ <observation>` (or `unknown`) for evidence. The observation may be undated. Record a known date separately. To preview a collection, use `grep -H -i -E '^- (state|owner|due):' collection.tasks/*.md`, then open the records you need. With the user's approval, migrate genuine active holds into the appropriate task collection. Carry over the needed action, recommendation or question, and any due date or dependency. Verify each record before retiring its old entry or replacing it with a pointer. Leave routine work and closed history where they are.
+Use task and FYI collections from the first real item, even without Agents Map or `collection.py`. Keep compatible names, paths and permissions. See **Memory rules** in `AGENTS.md` for defaults and examples.
+
+- **Location:** Default to the brain root for tasks and FYIs. Agents Map checks only the root and one folder down, excluding nested brains. For other collections, use the owning space or the root if shared. Names are unique across the brain. Keep path-linked collections in place. List each in `AGENTS.md` under This brain.
+- **Evidence:** Record known dates separately from `source: <location> @ <observation>` or `source: unknown`. Preview records without the helper: `grep -H -i -E '^- (state|owner|due):' collection.tasks/*.md`.
+- **Migration:** With user approval, move active holds into tasks. Preserve the action, recommendation or question, deadlines and dependencies. Verify each record before retiring the old entry or replacing it with a pointer. Leave routine work and closed history in place.
+- **Optional helper:** If adopting `collection.py`, include matching core changes. Preserve local names and configuration. For `kb.py`, set the extension's `CORE_HELPER` to `"kb.py"`. Configure `GOVERNED_FIELDS` for recorded authority and `NUMERIC_FIELDS` for confirmed numeric fields. `SATISFIED_STATES` (e.g. `{"tasks": {"done"}}`) affects prerequisite queries only. Agents Map routes independently. Run `python3 tools/collection.py` for syntax.
 
 When an authorised governance change makes an existing header field governed, manually move its value into a dated `## History` entry with reason and authority, removing the header assignment in the same save. Preserve prior History entries and record the approved instruction change.
 
@@ -48,7 +48,14 @@ Keep the XML blocks together at the start of `AGENTS.md`. Verify the host's actu
 
 Keep `## Open threads` in `MEMORY.md`, even if empty. Link to active collection records to avoid duplicating details. Control filenames (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `CHANGELOG.md` and the configured map filename) are root-only, ignoring case. For example, use `spaces/Agent-notes.md` rather than `spaces/Agents.md`, and register it in `MAP.md`.
 
-For the optional Agents Map, discover the installation via `~/Library/Application Support/minibrain/INSTALL.md`. If present, read `TASKS.md` in the installed app folder and retain this discovery and routing guidance in the local `AGENTS.md`, outside any host-specific block. Without a receipt, the installation is unverified. Report stale receipts or missing files for repair. Reinstallation requires approval. In that local guidance, record each task and FYI collection's path, expected owner destination and status: discovered, registered, awaiting approval or intentionally absent. In approved watched folders, only `collection.tasks` and `collection.awaiting-acknowledgment` appear automatically. Check discovery and routing before registering anything. If registration is needed, use the installed helper to register only the current brain's own root `collection.tasks/` and `collection.awaiting-acknowledgment/` automatically, subject to local rules, privacy and host write permissions. Follow the installed `TASKS.md`; update the app before relying on a new helper. Other collections appear only after explicit user-approved registration. Private collections, other brains' collections and new watched folders also require separate approval. If the host denies registry writes, request help only from the registered overseer within their authority; otherwise report the gap. Respect recorded intentional omissions. Report registration changes once, with an FYI only for a change that merits awareness.
+### Agents Map (optional)
+
+- **Discovery (any host):** Read `~/Library/Application Support/minibrain/INSTALL.md` and `TASKS.md` in the app folder it names. Without a receipt, treat the installation as unverified. Report stale paths or missing files. Reinstallation requires approval.
+- **Local guidance:** Keep discovery and routing instructions in `AGENTS.md` outside host blocks. For tasks and FYIs record path, expected owner destination and status: discovered, registered, awaiting approval or intentionally absent.
+- **Registration:** Check discovery and routes first. Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear automatically in approved watched folders. Respect intentional omissions. Within local and host permissions, use the installed helper to auto-register only your own missing root defaults. Update the app before relying on newer commands.
+- **Consent:** Private, custom or other brains' collections and new watched folders require explicit approval. If registry writes are denied, ask only the registered overseer within their authority or report the gap. Report verified changes once, with an FYI only if notable.
+
+### Host and writer rules
 
 For RepoPrompt CE, add the block in [hosts/repoprompt.md](hosts/repoprompt.md); keep its overseer clauses only for an assigned overseer role. Omit it if the host already supplies RepoPrompt guidance.
 
@@ -64,49 +71,37 @@ For collection SQL queries, verify the installed Python provides `sqlite3`. Coll
 
 Before `git init`, check for an enclosing repository with `git rev-parse --show-toplevel`; distinguish “not a repository” from inspection failure. Resolve integration rather than nesting accidentally. The helper supports a normal dedicated Git working copy, not linked worktrees or distributed sync. Never adopt a public code remote for private memory.
 
-For a new Git brain, copy only chosen files (including hidden skills), adapt them, stage by name, inspect the complete staged diff/stat, then use the supplied helper's `commit` command as in Checkpoint step 4. It supports the first commit and runs the staged and post-commit checks. Follow its failure message. See [helper header](starter/tools/minibrain.py).
+For a new Git brain, copy only chosen files (including hidden skills), adapt them, stage by name, inspect the complete staged diff/stat, then use the supplied helper's `commit` command as in the Checkpoint section of `AGENTS.md`. It supports the first commit and runs the staged and post-commit checks. Follow its failure message. See [helper header](starter/tools/minibrain.py).
 
 For existing brains, preserve knowledge and local adaptations; see [Upgrading](#upgrading) for legacy paths and names.
 
-Run applicable [acceptance checks](#verify-the-installation). Verify manually that no unresolved adoption placeholders remain. Reconcile every actual unresolved user decision or action in Open threads and current work against its owner's open task record or a dependency link to that record. Report missing records or approval gaps. If the brain uses Agents Map, follow `TASKS.md` in the installed app folder to verify originating collections and intended destinations for these records and pending FYIs. Run `python3 -B <app-folder>/agents_map.py --check-collections` with its usual configuration. Check empty destinations too. Exit status 0 and global counts cannot establish coverage. Resolve missing own-default destinations under the registration rule in [Adapt the starter](#2-adapt-the-starter). Distinguish intentional absence from pending registration.
+Run the [essential and applicable extended checks](#verify-the-installation). Verify manually that no unresolved adoption placeholders remain.
+
+- Match actual waits and pending news in Open threads and current work to owners' tasks and FYIs. Report missing records or approvals. Use `needs:` only for locally resolvable dependencies. Otherwise cite the owner and task ID in the body.
+- With Agents Map, follow the installed `TASKS.md`. Run `python3 -B "<app-folder>/agents_map.py" --check-collections --brain <brain-dir>` with the installed options. Verify source paths and both owner destinations, even empty. Exit 0 and global counts cannot establish coverage. Apply [registration rules](#agents-map-optional) to missing routes, respecting intentional omissions.
 
 After successful adoption, copy the release's `VERSION` file verbatim to `<brain-root>/.minibrain-version`. Write this marker last, including for a docs-only adoption. If adoption is incomplete, leave any existing marker unchanged. Report the changes, preserved material, local entrypoint and remaining decisions. No implicit push or new tool/service/data-access permission.
 
 ## Verify the installation
 
-Test the final local installation. Inject faults only into disposable copies.
-Fresh-session checks require a separate session without the setup conversation;
-compaction is not a fresh-session test.
+Run essential checks on every adoption or upgrade. Report host, revision and pass / fail / not run for each check, noting why any were skipped. Describe observed equivalents for adapted mechanisms. Unfinished required checks mean partial acceptance.
 
-- Loading: verify the actual entrypoint loads the contract once, with the local
-  skills; required skills and assets survive saving without the source checkout.
-- Resume: from files alone, recover purpose, current work, every human wait
-  and next action within budget. Compare with sources, not just the index.
-  Preserve and report another writer's unfinished work. Where map use is agreed, compare actual user waits with the owner's task IDs, originating discovered or registered paths and intended routes. Verify the FYI destination even if no notification is due. No synthetic items are needed in a quiet brain.
-- Memory: find knowledge without an open thread; trace its evidence and
-  supersession. Distinguish current state, history, inference and unknowns.
-  Evidence dates, not save dates; sourced focus.
-- Saving: persist related knowledge, navigation, index and outcome together.
-  Check that incomplete staged saves, broken links, duplicate registrations
-  and thread overflow are detected.
-- Continuity: after restart, apply relevant lessons and revised permissions
-  with their conditions; retain decision owners and reopening conditions;
-  raise due or overdue commitments and triggered standing rules.
-- Reflection: retain explicit principles with scope; confirm inferred ones.
-  Make the smallest authorised improvement—or no change.
-- Spaces, if used: create, find, promote and extend one without losing
-  knowledge, links or attachments, or loading every descendant at startup.
-- Shared writers, if used: verify ownership, contention, release and scope
-  boundaries; agents must honour refusals. Otherwise retain one writer.
-  Replacement waits for predecessor; cross-area closure reads all owners' sources;
-  attribute saves.
-- Upgrades: preserve user knowledge, principles and local adaptations;
-  record the source revision and approved differences.
+### Essential checks
 
-Report host, revision and pass / fail / not run per applicable check;
-describe observed equivalents for adapted mechanisms. Unfinished checks
-mean partial acceptance. Structural checks do not prove agent compliance
-or comparative benefit.
+- Load the final installation through its actual entrypoint in a fresh session without the setup conversation or source checkout. Compaction doesn't count. Verify the contract loads once and local skills and assets survive saving. If the host doesn't discover skills, verify direct reads of `.agents/skills/<name>/SKILL.md`.
+- Resume from files within budget. Recover purpose, current work, every human wait and next action. Compare with sources and verify both collection destinations as in [Save and verify](#3-save-and-verify). Preserve and report another writer's unfinished work.
+- Find knowledge outside open threads. Trace evidence dates, sources for Focus and superseded claims. Distinguish current facts, history, inference and unknowns.
+- Save related knowledge, navigation, index and outcome together. After restart, verify lessons, permissions and their conditions, decision owners and reopening conditions. Surface due or overdue commitments and triggered rules.
+- Reflect: keep explicit rules in scope, confirm inferred ones and make the smallest authorised improvement or none.
+- Upgrades: verify user knowledge, standing rules and local adaptations survived. Record the source revision and approved differences.
+
+### Extended checks
+
+Run extended checks when enabling or changing the affected mechanism. Routine installs and wording-only upgrades need no fault injection or space promotion. Always verify shared writers before overlap. Inject faults only into disposable copies. Use copies for promotion and contention trials too.
+
+- Check refusals for incomplete staged saves, broken links and duplicate space registrations. A long `MEMORY.md` triggers an advisory, not a thread limit.
+- Spaces, if used: create, find, promote and extend a space. Preserve knowledge, links and attachments without loading all descendants at startup.
+- Shared writers, if used: before concurrent work, verify ownership, scope, contention, refusal handling and lock release. Keep one writer until verified. Attribute saves, wait for the predecessor before replacement and check every owner's sources before closing cross-area work.
 
 ## Optional plugins (beta)
 
@@ -115,12 +110,26 @@ The core install never requires plugins. Add one only on request: [minibrain app
 ## Upgrading
 
 1. Read the destination's instructions and adoption record: note the adopted ref and its local adaptations. Obtain upgrade authority; preserve unfinished work and keep other writers read-only during protocol changes.
-2. Inspect the upstream delta outside the destination: `git diff <adopted-ref> <target-ref> -- starter hosts plugins`, or the corresponding GitHub compare view. Read changed source files. In a separate minibrain clone checked out at the target ref, run `python3 tools/upgrade_diff.py HEAD <brain-dir> [--from <adopted-ref>]`. In step 3, account for every line it does not mark `have`. Use the recorded commit even if untagged; if unavailable, disclose the missing baseline rather than assume the nearest release. For pre-0.3.0 installations or those without a recorded minibrain ref, follow this guide's adaptation process while preserving existing memory and local rules.
-3. Compare each upstream change with the matching local file: skip it if already fully present; take it where the local text still equals the adopted ref; merge where adapted; ask the user about a change that conflicts with a local rule. Keep local rules pending resolution; report any unapplied upstream changes. Preserve user knowledge, standing rules and adaptations; move an existing `<principles>` block's rules into `<standing_rules>` intact. Inspect newly managed paths before replacing the helper. Update installed plugins by their SETUP's Update steps. A new release grants no authority to migrate, install or publish.
+2. Outside the brain, inspect `git diff <adopted-ref> <target-ref> -- starter hosts plugins` or the GitHub comparison. Read changed files. From a separate minibrain clone at the target, run `python3 tools/upgrade_diff.py HEAD <brain-dir> [--from <adopted-ref>]`. Use the recorded commit, even if untagged. Disclose missing baselines. Never substitute an estimated release for the recorded ref. For pre-0.3.0 or unrecorded installations, use the adaptation process above and preserve local memory and rules.
+3. Reconcile each change against the local file, including every line not marked `have`. Skip only changes fully present. Apply where local text matches the adopted ref. Merge where adapted. For conflicts, ask the user and keep local rules pending resolution. Report unapplied changes. Preserve user knowledge, standing rules and adaptations. Check [legacy migrations](#legacy-migrations) before applying older changes. Inspect newly managed paths before replacing the helper. Update installed plugins by their SETUP's Update steps. A new release grants no authority to migrate, install or publish.
 4. Check references to changed sections, commands and skills. Verify each recorded local adaptation against the merged files. Changes or removals require approval. Verify helper configuration and coverage match the installed layout. Keep Agents Map discovery guidance outside host-specific blocks, as in [Adapt the starter](#2-adapt-the-starter).
-5. Preserve existing collection names and locations. Migrate only approved active holds as in [Adapt the starter](#2-adapt-the-starter), including its registration boundaries. Run applicable [acceptance checks](#verify-the-installation) and, if the brain uses Agents Map, verify routing with `--check-collections` as in [Save and verify](#3-save-and-verify). Record the adopted target ref, local adaptations, unapplied upstream changes and verification gaps. After successful adoption, write `<brain-root>/.minibrain-version` last by copying the target release's `VERSION` verbatim, including for a docs-only upgrade. If adoption is incomplete, leave the marker unchanged. All writers reload before overlap resumes.
+5. Preserve collection names and locations. Follow [Adapt the starter](#2-adapt-the-starter) for migration and registration limits. Run [acceptance checks](#verify-the-installation) and verify Map routing where applicable per [Save and verify](#3-save-and-verify). Record the target ref, local adaptations, unapplied changes and verification gaps. Even for docs-only upgrades, copy the target `VERSION` to `.minibrain-version` last and only on success. All writers reload before overlap resumes.
 
-From 0.9, history lives in `git log`. Move an existing `CHANGELOG.md` to `archive/changelog-<YYYY-MM-DD>.md` (the date of the move), add the first line "Archived <YYYY-MM-DD>; history continues in `git log`.", and remove local rules that require updating it. If the local Resume reads its latest entries, replace that read with `git log -3 --date=short --format='%ad %s%n%b'`.
+## Legacy migrations
+
+Apply only authorised changes. Preserve local overrides pending agreement. Use the sections that match the installed files and versions:
+
+- [Earlier layouts, helpers and principles](#earlier-layouts-helpers-and-principles)
+- [Upgrading from before 0.9: changelog](#changelog-migration)
+- [Upgrading from before 0.10: pending acknowledgments](#migrating-acknowledgments)
+
+### Changelog migration
+
+From 0.9, history lives in `git log`. Migrate the local changelog only within approved changes and when no retained local rule conflicts. Otherwise keep it and report the gap. For an authorized migration, move an existing `CHANGELOG.md` to `archive/changelog-<YYYY-MM-DD>.md` (the date of the move), add the first line "Archived <YYYY-MM-DD>; history continues in `git log`.", and remove local rules that require updating it. If the local Resume reads its latest entries, replace that read with `git log -3 --date=short --format='%ad %s%n%b'`.
+
+### Earlier layouts, helpers and principles
+
+Move an existing `<principles>` block's rules into `<standing_rules>` intact.
 
 Legacy root notes and `topics/` remain supported; folder-space features apply only under `spaces/`. Retain `Map.md` with a matching `MAP_FILE` setting, or agree a file/link migration; case-only renames may need an intermediate name. Existing installations may retain `kb.py`; rename only during an authorised upgrade and update command references together. Retained helper lacks `commit`? Keep the earlier Checkpoint steps 4–5: `check --staged` unpiped, the commit chained with `&&`, then `check` unpiped.
 

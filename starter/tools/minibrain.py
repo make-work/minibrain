@@ -6,15 +6,14 @@ PROBLEMs fail; warnings don't. A pass proves structure, not completeness.
 acknowledgments: report matching local app acknowledgments without running Git checks.
 lock <name> / unlock <label>: acquisition-specific ownership, not enforcement.
 unlock --force requires user approval. No cross-clone coordination.
-commit [--label <label>] -m <message> [-m <paragraph>...] [--amend]: gated
-commit of the index. Refuses under a lock unless the label is its owner's, and
-on any check --staged PROBLEM; commits without -a; then runs check (a PROBLEM
-then exits non-zero and keeps the lock). A changed committed tree is reported
-after commit, without a success receipt. --amend needs the label and recommits
-only a commit recorded as made by this acquisition; it keeps
-the message unless -m is given and never opens an editor. Never releases the
-lock. Cooperative: raw Git bypasses it; a host grant for
-"python3 tools/minibrain.py *" also permits commits.
+commit [--label <label>] -m <message> [-m <paragraph>...]: index only, no -a.
+Refuses any check --staged PROBLEM or a held lock without its owner's label.
+After commit, a tree mismatch prevents a success receipt. A working-tree
+check PROBLEM exits nonzero. Failure after commit does not undo the commit.
+commit --label <label> --amend [-m <message>...]: only a commit recorded by
+this lock acquisition. Without -m, reuse the message. No editor opens.
+Neither command releases the lock. Raw Git bypasses these safeguards.
+A host grant for "python3 tools/minibrain.py *" also permits commits.
 
 Normal dedicated Git working copy. Configuration and limits below.
 Managed Markdown: root *.md, topics/**/*.md, spaces/**/*.md;

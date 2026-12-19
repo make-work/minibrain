@@ -1,6 +1,6 @@
 # minibrain app (alpha)
 
-Local observability and visualisation for multi-agent work: **Agents Map** for active agents, oversight links, open tasks and attention items (macOS, RepoPrompt CE only), **Roadmap** for cross-collection dependency graphs (any OS), and **Tasks** as plain Markdown files inside each agent's brain.
+**Agents Map** shows open tasks and FYIs from watched folders on macOS and Linux, plus live RepoPrompt CE sessions and oversight links on macOS. **Roadmap** shows cross-collection dependencies and runs standalone on any OS. Tasks are Markdown files in each agent's brain.
 
 To install, ask your agent to follow [`SETUP.md`](SETUP.md).
 

@@ -2,13 +2,13 @@
 
 ## Prerequisites
 
-Read `INSTALL.md` for the installed minibrain app. The standard macOS location is `~/Library/Application Support/minibrain/INSTALL.md`, including for installs that use a custom `--state-dir`. Read the record for the installed app folder, loopback address (`http://127.0.0.1:<port>`), and exact start or restart command. Check that `<app-folder>/journeys/` exists. If the app is absent or the `journeys/` folder is missing, stop and report that minibrain needs to be installed or updated.
+Read the app folder, `http://127.0.0.1:<port>` address and exact startup command from `INSTALL.md`. On macOS the receipt stays at `~/Library/Application Support/minibrain/INSTALL.md` even with a custom `--state-dir`. `<state-dir>` is the command's `--state-dir` value or `~/Library/Application Support/minibrain` by default.
 
-Use the command's `--state-dir` as `<state-dir>`. If the flag is omitted, use `~/Library/Application Support/minibrain` (the app's default when `--state-dir` is omitted).
+If the app or `<app-folder>/journeys/` is missing, stop and report the required install or update.
 
 ## Activation
 
-If `<state-dir>/journeys.json` already exists, append a new entry with a unique ASCII slug `id` to its `maps` array. Use the map entry below as a template and keep the existing entries. Otherwise, create `<state-dir>/journeys.json` with the configuration below. In either case, set `id` to an ASCII slug, set `title` to the map's display title, and replace the example paths with absolute paths to your existing project folders.
+Append to `maps` in `<state-dir>/journeys.json`, preserving existing entries. For a new file use the example below. Each map needs a unique ASCII slug `id`, display `title` and absolute paths to existing project folders.
 
 ```json
 {

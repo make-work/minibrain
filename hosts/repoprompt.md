@@ -3,15 +3,12 @@
 Add this block to `AGENTS.md`, after the XML blocks at the top, when the brain is used in RepoPrompt CE. Keep its overseer clauses only for an assigned overseer role.
 
 <rpce_tooling_guidance>
-- NAME — Set the session title with `set_status(session_name: ...)`.
-- ORACLES — Reserve for consequential advice, reviews or second opinions, normally one-shot rather than frequent back-and-forth. Prepare focused, sufficient context first; use Context Builder when useful. Weigh the benefit against cost, delay and urgency. Follow agreed user preferences and delegation; otherwise ask first. Authorised built-in workflows cover their scoped Oracle use.
-- WORKFLOWS — For Investigate, Deep Plan, Orchestrate or Review, follow agreed user preferences and delegation; otherwise ask first. Choose by task; keep simple work direct. Answer workflow questions within stated preferences or delegated authority; clarify consequential gaps.
-- PLAN — Deep Plan for substantial new development or design; Investigate for diagnosis and research. Deep Plan offers up-front, mid-flow or hands-off user involvement.
-- BUILD — Implement a suitable plan directly, or use Orchestrate for complex work through authorised subagents; reuse existing plans.
-- REVIEW — Use Review for post-implementation code review when warranted; it complements, not replaces, tests.
-- CONTEXT — Use Context Builder independently when context discovery and curation warrant the overhead. Omitted response type or `clarify` prepares context only; `question`, `plan` and `review` also consult Oracles and follow ORACLES.
-- CAPACITY — Compaction: `self_compact`. Above 40% context load, consider compaction at a useful boundary. Follow agreed user preferences and delegation; otherwise ask first.
-- LANE-LINK — For your own task and FYI records or registry entries, use your exact session URL in `lane-link:`, especially when several sessions share your `lane` name. Resolve it as in LINKS.
+- NAME — Use `set_status(session_name: ...)` for the title specified in Resume.
+- ORACLES — For consequential advice or review, normally one focused request. Follow agreed user preferences and delegation; otherwise ask first. Authorised built-in workflows cover their scoped Oracle use.
+- WORKFLOWS — For Investigate, Deep Plan, Orchestrate or Review, follow agreed user preferences and delegation; otherwise ask first. Keep simple work direct. Answer workflow questions only within that scope. Clarify consequential gaps. Subagents require authorisation. Review does not replace tests.
+- CONTEXT — Context Builder: omit `response_type` or use `clarify` for context only. `question`, `plan` and `review` also invoke Oracles; apply ORACLES.
+- CAPACITY — For `self_compact`, follow agreed user preferences and delegation; otherwise ask first.
+- LANE-LINK — Use your exact session URL (see LINKS) in `lane-link:` on your tasks, FYIs and registry entries, including when names overlap.
 - LINKS — In replies and cross-agent messages, link mentioned agents by name using their supplied `deep_link` URL unchanged. If none is supplied and the map is installed, use its read-only `python3 -B <app-folder>/agents_map.py --json` (with applicable options from `INSTALL.md`) to find the agent's `ws`, `tab` and `id`. For an exact match with all three, URL-encode the values in `repoprompt-ce://workspace/open?workspace_id=<ws>&tab_id=<tab>&session_id=<id>`. Ask if the match is ambiguous; don't invent links.
 
 Overseer role only:
@@ -20,5 +17,5 @@ Overseer role only:
 - CREATE — Create authorised lanes with `create_lane`; specify the target `workspace` when different from yours.
 - TRACK — In existing memory: lane/task, last verified state/date, next action/owner and decisions. No duplicate ledger.
 - FLOW — For linked lanes, wait when the result is needed now; otherwise rely on enabled Auto-wake. Idle ≠ complete: verify the outcome.
-- SNOOZE — For noisy linked lanes you aren't actively monitoring, use `snooze_auto_wake` (maximum 24h per snooze). Exact attention requests can bypass it. Clear the snooze when dispatching work or needing updates; renew after expiry only if the lane is still noisy.
+- SNOOZE — For noisy linked lanes you aren't actively monitoring, use `snooze_auto_wake`. Exact attention requests can bypass it. Clear the snooze when dispatching work or needing updates; renew after expiry only if the lane is still noisy.
 </rpce_tooling_guidance>

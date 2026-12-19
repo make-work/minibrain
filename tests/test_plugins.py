@@ -150,6 +150,89 @@ class PluginTests(unittest.TestCase):
 
         return root, check
 
+    def test_scoped_fyi_receipts_use_current_watched_and_registered_items(self):
+        root, check = self.scoped_fixture()
+        state = root / 'state'
+        store = state / 'acks.json'
+        inbox = 'collection.awaiting-acknowledgment'
+        watched = root / 'Good/sub' / inbox
+        registered = root / 'Good' / inbox
+        foreign = root / 'Bad' / inbox
+        tasks = root / 'Good/collection.tasks'
+        text = '# Private title\n- state: awaiting-user\n- summary: Private details\n\nPrivate body\n'
+        for folder in (watched, registered, foreign, tasks):
+            folder.mkdir(parents=True)
+            (folder / 'news.md').write_text(text)
+        for name in ('blank', 'number', 'broken', 'unsafe id'):
+            (watched / (name + '.md')).write_text(text)
+        entries = [{'id': 'local', 'collection': str(registered)},
+                   {'id': 'other', 'collection': str(foreign)},
+                   {'id': 'awaiting-acknowledgment', 'collection': str(tasks)}]
+        baseline = check(entries, 'Good')
+        unscoped = check(entries)
+        self.assertFalse(store.exists())
+
+        def snapshot():
+            result = subprocess.run([sys.executable, '-B', str(APP / 'agents_map.py'), '--json',
+                                     '--state-dir', str(state), '--app-support', str(root / 'support')],
+                                    env={**os.environ, 'HOME': str(root)}, text=True,
+                                    capture_output=True, check=True, timeout=30)
+            return json.loads(result.stdout)['collections']
+
+        blocks = snapshot()
+        discovered, = [b for b in blocks if b['id'] not in {e['id'] for e in entries}]
+        source = discovered['id']
+        ref = source + '/news'
+        receipt = {'acked_at': '2026-12-01T12:00:00Z', 'hash': hashlib.sha256(text.strip().encode()).hexdigest()}
+        receipts = {b['id'] + '/news': receipt for b in blocks}
+        receipts.update({source + '/blank': dict(receipt, acked_at='  '),
+                         source + '/number': dict(receipt, acked_at=1),
+                         source + '/broken': [], source + '/unsafe id': receipt})
+        store.write_text(json.dumps({'version': 1, 'acks': receipts}))
+        saved = store.read_bytes()
+        out = check(entries, 'Good')
+        self.assertTrue(out.startswith(baseline))
+        self.assertCountEqual(out[len(baseline):].splitlines(), [
+            'notice: app acknowledgment for ' + key + '; review the open record for closure'
+            for key in (ref, 'local/news')])
+        self.assertEqual(check(entries), unscoped)
+        self.assertEqual(snapshot(), blocks)
+        self.assertEqual(store.read_bytes(), saved)
+        missing = {'id': 'missing', 'collection': str(root / 'Good/collection.missing')}
+        self.assertIn(ref, check(entries + [missing], 'Good', status=1))
+        check(entries, 'Good')  # Restore the fixture registry.
+        demo = subprocess.run([sys.executable, '-B', str(APP / 'agents_map.py'), '--demo',
+                               '--state-dir', str(state), '--collections', str(state / 'collections.json'),
+                               '--check-collections', '--brain', str(root / 'Good')],
+                              env={**os.environ, 'HOME': str(root)}, text=True, capture_output=True, timeout=30)
+        self.assertIn('local (acknowledgment', demo.stdout)
+        self.assertNotIn('notice:', demo.stdout)
+        store.write_text(json.dumps({'version': True, 'acks': receipts}))
+        invalid = check(entries, 'Good')
+        self.assertIn('warning: could not read app acknowledgments', invalid)
+        self.assertNotIn('notice:', invalid)
+        store.write_bytes(saved)
+
+        (watched / 'news.md').write_text(text + 'Changed\n')
+        self.assertNotIn(ref, check(entries, 'Good'))
+        (watched / 'news.md').write_text(text)
+        self.assertIn(ref, check(entries, 'Good'))
+        del receipts[ref]  # Undo, without editing the record.
+        store.write_text(json.dumps({'version': 1, 'acks': receipts}))
+        undone = check(entries, 'Good')
+        self.assertTrue(undone.startswith(baseline))
+        self.assertNotIn(ref, undone)
+        closed = text.replace('awaiting-user', 'done')
+        (registered / 'news.md').write_text(closed)
+        receipts['local/news'] = dict(receipt, hash=hashlib.sha256(closed.strip().encode()).hexdigest())
+        store.write_text(json.dumps({'version': 1, 'acks': receipts}))
+        self.assertNotIn('notice:', check(entries, 'Good'))
+        store.write_text('{broken')
+        result = check(entries, 'Good')
+        self.assertIn('warning: could not read app acknowledgments', result)
+        self.assertNotIn('notice:', result)
+        self.assertNotIn('could not read app acknowledgments', check(entries))
+
     def test_scoped_missing_registered_collection(self):
         root, check = self.scoped_fixture()
         (root / 'Bad/sub').mkdir()

@@ -1,17 +1,10 @@
 #!/usr/bin/env python3
 """minibrain app: Agents Map and Roadmap served locally on 127.0.0.1.
 
-Starts a local server on 127.0.0.1 and opens Agents Map in the browser. The page asks
-the server for fresh data (Refresh) and stores manual arrangements: positions, groups,
-link settings, View settings, undo history and named saves.
-
-Agent state comes from source modules: sources/repoprompt.py reads RepoPrompt CE's saved
-state when it is present, and sources/folders.py finds the brains under the watched folders
-listed in folders.json. Both are read-only and merged into one map. Collections registered
-in collections.json, and those found in watched brains, provide open items, derived
-Attention/Blocked/Overdue states, and Roadmap dependency graphs. The graph never includes
-transcripts or host filesystem paths; only the Watched folders panel shows the folders the
-user added and the brains found in them.
+Reads live session data from RepoPrompt CE's saved state and finds brains in
+watched folders. Both sources are read-only. Registered and discovered collections supply attention items and
+Roadmap dependencies. The graph excludes transcripts and host filesystem paths.
+Only the Watched folders panel shows added folders and discovered brains.
 
 State, folders.json and the default collections.json registry live in
 ~/Library/Application Support/minibrain (--state-dir), never in a source or brain folder.
@@ -1415,7 +1408,7 @@ class AckStore:
         self.lock = threading.Lock()
         self.memory = {}
 
-    def snapshot(self):
+    def snapshot(self, *, strict_version=False):
         if self.path is None:
             return self.memory
         try:
@@ -1429,7 +1422,8 @@ class AckStore:
                 doc = json.load(handle)
             except (ValueError, RecursionError) as error:
                 raise OSError("invalid acknowledgment store") from error
-        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("acks"), dict):
+        if (not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("acks"), dict)
+                or (strict_version and type(doc["version"]) is not int)):
             raise OSError("invalid acknowledgment store")
         return doc["acks"]
 
@@ -2480,7 +2474,34 @@ def _brain_paths(brain, entries, owned):
     return paths
 
 
-def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state):
+def report_scoped_acks(blocks, paths, state_dir):
+    # A registry ID alone can give a non-inbox collection the acknowledgment role.
+    inboxes = {cid for path, cid in paths.items()
+               if os.path.basename(path) == tasks.ACK_COLLECTION_FOLDER and tasks.SLUG.fullmatch(cid)}
+    if not inboxes:
+        return
+    try:
+        acks = AckStore(os.path.expanduser(state_dir), memory_only=False).snapshot(strict_version=True)
+    except OSError:
+        print('warning: could not read app acknowledgments')
+        return
+    for block in blocks:
+        if block['id'] not in inboxes or block.get('role') != 'acknowledgment':
+            continue
+        for item in block['items']:  # Current open records only; leave route counts intact.
+            if not tasks.SLUG.fullmatch(item['id']):
+                continue
+            ref = block['id'] + '/' + item['id']
+            ack = acks.get(ref)
+            if not isinstance(ack, dict) or not item.get('content_hash') or ack.get('hash') != item['content_hash']:
+                continue
+            stamp = ack.get('acked_at')
+            if isinstance(stamp, str) and stamp.strip():
+                print(f'notice: app acknowledgment for {ref}; review the open record for closure')
+
+
+def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
+                            *, state_dir=None):
     owned, invalid, cut = inspection
     paths = _brain_paths(brain, entries, owned)
     missing = list(invalid)
@@ -2500,6 +2521,8 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
     if paths:
         print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
     blocks = cur_data["collections"]
+    if state_dir is not None:
+        report_scoped_acks(blocks, paths, state_dir)
     discovered = {e["id"] for e in entries if e.get("auto_discovered")}
     failed = cut or missing or ids - {b["id"] for b in blocks} or any(
         any(not item.get("agent") for item in b["items"]) if b["items"] else b["id"] not in discovered and not b.get("owner_id")
@@ -2638,7 +2661,8 @@ def main(argv=None):
                                       warning_scope=warning_scope)
             alt_data = graph_document(collect, not active_recent, registry=registry, warning_scope=warning_scope)
             if brain is not None:
-                check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state)
+                check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
+                                        state_dir=None if args.demo else args.state_dir)
             else:
                 print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
             return

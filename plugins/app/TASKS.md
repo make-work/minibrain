@@ -1,37 +1,42 @@
 # Tasks
 
-A task is a record in a `collection.<name>/` folder in your brain. Once the app shows them (through watched-folder discovery for tasks and FYIs, or through registration), these collections drive what the user sees on the live Agents Map (`Now`, `FYI` and `Backlog` counts, cards and alerts). Keep titles and fields current and close resolved items so the user neither sees stale alerts nor misses active work. Write only your own collections. Open the app or another agent's collections only when the user asks.
+Use Markdown collections even without the app or collection helper. Keep compatible existing paths. Create each collection on first use within permissions. Update the same ID on change and before asking, handing off or pausing. Agents Map shows discovered or registered records on their owners' cards.
+
+- **Task** (`collection.tasks/`): Check prior answers and authority. Raise a ready request promptly; continue independent work while waiting. Open one task per independent ask, not per step. If a teammate or external party must act first, record your wait as `blocked`.
+- **FYI** (`collection.awaiting-acknowledgment/`): noteworthy news without an ask. Here `awaiting-user` means awaiting awareness only. Update one record per outcome, never both collections. Keep routine progress quiet.
+
+Write only your own collections. Open the app or another agent's collections only when the user asks.
 
 ## Format
 
 `<id>.md`: `# Title`, single-line `- key: value` headers, optional body.
 
-- `state`: the first word is the state; the rest is detail shown with it (`awaiting-user Reviewer`, `blocked Release editor`).
+- `state`: the first word is the state; the rest is detail shown with it (`awaiting-user Choose a cover`, `blocked Release editor`).
   - `done`: closed. Every other state is open.
   - `in-progress`: work underway.
   - `blocked`: work cannot proceed.
-  - `awaiting-user [who]`: needs a person; default the user.
+  - `awaiting-user`: the user can act now, even if the decision can wait.
   - Anything else, or none: open.
-- `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Unresolved references show as unresolved, not errors.
-- `due`: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` (include the time when a deadline has a cutoff hour; shown in local time).
-- `summary` provides optional plain-text context under the title. Include a clickable `https://` URL whenever possible. When serving a local page or report, use `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. These URLs open directly from cards. A bare file path is plain text.
-- `choice-a`, `choice-b`, `choice-c`, and `choice-d` give the user up to four bounded choices when the options are clear. Keep each label within 160 characters and set `recommend:` to the letter of the preferred choice. Keep the prose brief so the options are easy to scan.
+- `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Map can display unresolved references, but local checks may reject them. Use only IDs that resolve locally and in Map. Otherwise describe the prerequisite, owner and ID in the body instead, especially across brains.
+- `due`: the real cutoff for this decision, not a later delivery milestone. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real dates. After a cutoff passes, reassess what the user can still do.
+- `summary`: plain-text context under the title. Link relevant evidence with `https://`, `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. Bare paths aren't clickable.
+- `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter.
 - `impact` highlights what the decision changes or blocks in up to 300 characters. It supports clickable `https://` and loopback URLs.
 - `reply: chat-only`: direct the user to respond in chat.
-- `image` is an optional relative path to a visual reference inside the brain, such as `work/preview.png`. Attach a screenshot, comparison, or mockup whenever it helps the user decide at a glance. The map renders it inline and opens a zoomed view on click. Use the brain root as the base, or the collection folder if no brain root is found. Use PNG, JPEG, GIF, or WebP with a lowercase extension and a file size of at most 10 MB.
-- `now`: use `- now: true` (or `yes`) only for an undated `awaiting-user` task when agreed work cannot continue without the user's action, including a required check of a delivery. The task appears in Now when its needs are met. Leave undated, non-blocking `awaiting-user` tasks without `now:` so they stay in Backlog. Omit or remove `now` when the flag is off. Existing prose in `now:` still works.
-- `lead`: optional positive integer days (1 to 3650, default 14).
-- `priority`: optional `high`, `medium`, or `low` (`med` accepted; default `medium`) for sorting undated tasks. Use `high` only when actively blocking work or time-sensitive, `medium` for normal decisions, and `low` when it can wait.
-- Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it on updates); otherwise one unambiguous date after ` @ ` in `source`.
+- `image`: inline visual for a decision, e.g. `work/preview.png`. Use a path inside the brain, relative to its root (collection folder only if no root is found). PNG, JPEG, GIF or WebP, lowercase extension, at most 10 MB.
+- `now`: set `now: true` (or `yes`) only when agreed work cannot proceed without the user's answer or required delivery check. An idle agent isn't a blocker. Otherwise omit `now`. Keep `due` and `lead` even when flagged. Existing prose in `now:` still works.
+- `lead`: days of notice or preparation needed before `due` (1 to 3650, default 14).
+- `priority`: `high`, `medium` (default; `med` accepted) or `low`. On both agent cards and the combined queue, priority sorts undated peers within Now or Backlog. It does not reorder dated tasks. Never invent or strip dates or make cosmetic edits to change rank or defeat a snooze.
+- Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it only for substantive changes; even a timestamp edit invalidates Ack); otherwise one unambiguous date after ` @ ` in `source`.
 - `lane`: the owning agent's name; defaults to the collection's. In a watched-folder brain it is the agent's name within that brain.
 - `lane-link`: the owning session's deep link, on a host that has them (see your host guidance); defaults to the collection's.
 - Other headers are shown as written.
 
 ## Derived
 
-One home per item: if the user needs to act, write a task. If it is news only, write it in `collection.awaiting-acknowledgment/`. Never record it in both. Hold each ask or notification on the card of the agent closest to or accountable for the matter (another agent waiting on the same answer links with `needs` instead of duplicating it, and for short-lived lanes the agent that started them records the ask).
+Only the accountable agent asks. Reassess when inputs change. The launching agent owns short-lived helpers' requests. Forward answers to the owner. Never relay or duplicate requests. Route FYIs to the producer. With several agents, set `lane` on every record.
 
-Put the request in `# Title` and briefly explain why it matters or what it unlocks in `summary:`. Include a clickable `https://` or loopback URL for the relevant preview or report. Use `choice-a` through `choice-d` with `recommend:` for bounded decisions, add `impact:` when stakes or deadlines matter, and attach a brain-local `image:` when a visual helps the user decide. Use `now: true` only when agreed work is blocked without the user's action; leave non-blocking `awaiting-user` tasks in Backlog. Task cards show the title and an expandable body with `summary:` and any distinct `next:`. Legacy prose in `now:` appears first in the same body on Now cards. FYI details show `summary:` or fall back to `source:` and `next:`. Clickable `https://` and loopback links open from task cards and expanded FYI details. Name the owning agent in `lane:`.
+`# Title` states the request. Give context, recommendation and impact in `summary:` so the user can answer without chat. Expanded cards show `summary:` and any distinct `next:`; Now cards put legacy `now:` prose first. FYIs without `summary:` show `source:` and `next:`. Evidence links work in both.
 
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
 - FYI: an open notification, listed newest to oldest.
@@ -48,7 +53,8 @@ Write `approve-preview.md` when a landing page is ready for review.
 # Approve the landing page preview
 - state: awaiting-user
 - now: true
-- summary: Review the landing page at https://example.com/preview
+- summary: I recommend publishing the corrected prices at https://example.com/preview
+- source: preview @ prices match the approved list
 - impact: Publishing is blocked until the preview is approved.
 - image: work/landing-preview.png
 - choice-a: Approve for publishing
@@ -56,29 +62,56 @@ Write `approve-preview.md` when a landing page is ready for review.
 - recommend: a
 ```
 
-Omit `image`, `impact`, or `choice-a` through `choice-d` when they do not apply. With no `due` or unmet `needs`, `now: true` puts the task in Now. After a full answer that resolves the task, set `state: done` and remove `now` in the same file so it leaves Now; after a partial answer, keep the remaining request open.
+After a partial answer, update the remaining request. On resolution or supersession, set `state: done` and remove `now` in the same file. A reply receipt isn't resolution.
+
+## Example: FYI
+
+`collection.awaiting-acknowledgment/rollback.md`:
+
+```markdown
+# Release rolled back
+- state: awaiting-user
+- date: 2026-12-01T14:00Z
+- summary: Checkout failed after release. The previous version is serving orders again.
+- source: deployment log @ rollback confirmed
+```
+
+Use `source: <location> @ <observation>` or `source: unknown`. Sending a notice isn't acknowledgment. Ack applies to the current content hash and can be undone. Verify freshness before marking the FYI `done` for confirmed awareness or supersession. Ack neither approves nor closes a task.
 
 ## Brains in watched folders
 
-The user adds folders to the app (the map's **Folders** panel, or `agents_map.py --add-folder`). Every brain found under them appears on its own, with no registration: a brain is a folder with a `.minibrain-version` marker, or with `AGENTS.md`, `MEMORY.md` and `MAP.md` together (the source checkout's starter template is excluded).
+In user-approved watched folders, Map discovers brains by `.minibrain-version` or the combination of `AGENTS.md`, `MEMORY.md` and `MAP.md`. It excludes the distribution's starter template.
 
-- Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear on their own, at the brain root or one folder down (excluding another brain's root). Other collections, including a separate roadmap, need user approval and registration. Discovered collections get the lower-case ID `<brain-folder>-<name>-<stable-suffix>`; registered collections keep their IDs and titles. Use the ID shown by `--check-collections` in `needs` and `serves` from other collections.
-- The brain gets one card per agent name: each distinct `lane` in its records, plus a card named after the brain for records without a `lane`. A record goes to the card whose name equals its `lane`, inside its own brain. `lane-link` is not needed and is ignored here.
-- A brain with one agent can leave `lane` out. With several, set `lane` to the owning agent's name on every record.
-- Verify with `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>`; it prints the card and brain each record reaches. `--list-folders` prints the watched folders and the brains found.
+- Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear on their own, at the brain root or one folder down (excluding another brain's root). Other collections, including a separate roadmap, need user approval and registration. Discovered collections get the lower-case ID `<brain-folder>-<name>-<stable-suffix>`; registered collections keep their IDs and titles.
+- Folder cards: one per `lane` within each brain. Records without `lane` use the brain's card. `lane-link` is ignored.
+- `--list-folders` lists watched folders and discovered brains. Verify routes as below.
 - A brain the app also shows through a host's own sessions keeps those cards; its tasks and FYIs still appear without registration. Records route by `lane` and `lane-link` as registered ones do.
 
 ## Register a collection
 
-If the map does not already show them through a watched folder, automatically register only your own brain's `collection.tasks/` and `collection.awaiting-acknowledgment/` when present or first created. No approval is needed for those two registrations; report the verified change afterwards as an FYI. Get user approval before registering any other collection, changing another brain's entries, renaming or removing any entry, or adding a watched folder. Default guidance cannot override a real sandbox or explicit local prohibition; surface those exceptions via a registered owner.
+Check discovery first. Auto-register only your own undiscovered `collection.tasks/` and `collection.awaiting-acknowledgment/` when present or first created. Respect local permissions and intentional omissions. Report sandbox or policy restrictions through a registered owner.
 
-`python3 -B "<app folder>/agents_map.py" --register <collection-dir> --brain <brain-dir> --lane "<Agent>" [--lane-link "<deep-link>"]` (pass any `--state-dir`, `--collections` or `--app-support` from `INSTALL.md`). The helper locks `collections.json`, preserves other entries, does not rewrite an identical registration, fills a missing `lane-link` only for a verified exact existing destination, and refuses conflicts or ambiguous routes. Defaults are `<brain-slug>-tasks` (`"<Brain> tasks"`) and `<brain-slug>-acknowledgments` (`"<Brain> FYIs"`); existing IDs are retained. Collections can be at the brain root or one folder down, in a folder that is not another brain. Optional `--id` and `--title` set new entries (use a distinct ID for repeated collection names). A verified `--lane-link` alone also works for host sessions. If the watched brain has its own folder cards, omit both `--lane` and `--lane-link`: the map uses each record's `lane` within the brain. Repeat the same registration flags at checkpoints. If other records already refer to a formerly discovered custom collection by ID, pass that ID with `--id` to keep those links working.
+Get explicit user approval for private or custom collections, changes to another brain's entries, renames, removals and new watched folders.
 
-After a verified registration change (`registered:` or `updated:`), record one FYI for the user. Do not raise an FYI on repeat checkpoints (`already registered:`).
+`python3 -B "<app folder>/agents_map.py" --register <collection-dir> --brain <brain-dir> --lane "<Agent>" [--lane-link "<deep-link>"]`
+
+- Pass any `--state-dir`, `--collections` and `--app-support` from `INSTALL.md`. Use an existing non-symlink collection at the brain root or one folder down outside nested brains.
+- Host sessions accept a verified `--lane-link` alone. For watched folder cards omit both lane options. Each record's `lane` selects its card.
+- New entries accept `--id` and `--title`. Defaults: `<brain-slug>-tasks` (`<Brain> tasks`) and `<brain-slug>-acknowledgments` (`<Brain> FYIs`). Use distinct IDs for repeated names. Preserve referenced discovery IDs with `--id`.
+- The helper locks `collections.json`, preserves existing IDs, skips identical entries and refuses conflicts or ambiguous routes. It fills a missing `lane-link` only for an exact verified destination.
+
+After a verified registration change (`registered:` or `updated:`), report it once. Use an FYI only if the change merits awareness. Stay quiet for `already registered:`.
 
 On a host with session deep links, set `lane-link` whenever more than one session shares the same `lane` name so items route to the exact card; your host guidance says how to build it. If multiple sessions share your name, confirm which is yours with the user instead of guessing.
 
-At adoption and checkpoints, run `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>` (pass the same options from `INSTALL.md`). It checks for task and FYI collections at the brain root and one level down, plus registered collections there. It ignores unregistered custom collections. It exits non-zero if a task or FYI collection is missing from the map or items in a checked collection are unrouted; an empty registered collection also needs a default destination. Confirm each printed route matches your intended card/session. A task on another agent's card is insufficient unless that agent owns the request. For mixed routes, inspect the collection's `items` by `id`, `agent` and `tier` in the read-only `--json` snapshot (recent hidden); use the check's current and alternate routing summaries too. Report mismatches. A quiet brain needs no dummy records.
+## Verify routes
+
+At adoption and checkpoints, run `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>` with the installed options from `INSTALL.md`.
+
+- The same non-demo check reports current open FYI acknowledgments as `collection-id/item-id`, including watched-only inboxes. Use the installed `--state-dir` if customized. A notice is a snapshot, not automatic closure. Recheck after possible edits or undo. No match is inconclusive. If the installed app's `VERSION` predates 0.10.17, use `python3 tools/minibrain.py acknowledgments` in the brain for receipts. It checks only a registered root inbox in default state.
+- Scope: defaults and registered collections at the root or one level down. Unregistered custom collections are ignored. The check exits nonzero for existing default collections missing from Map, unrouted items or empty registrations without a destination.
+- Exit 0 cannot establish coverage. Match actual waits and pending FYIs to record IDs, source paths and exact owner cards or sessions. Verify both destinations even when empty. Respect approved omissions. Report mismatches without creating dummy records.
+- Mixed routes: compare current and alternate routing summaries with `items` in the read-only `--json` snapshot (recent hidden). Check `id`, `agent` and `tier`.
 
 ## Check
 

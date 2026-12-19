@@ -35,13 +35,20 @@ class TaskTrialTest(unittest.TestCase):
             def helper(*args, expect=0):
                 return run(sys.executable, '-B', 'tools/minibrain.py', *args, expect=expect)
 
-            registry = fixture / 'collections.json'
-            registry.write_text(json.dumps([{'id': key, 'collection': str(brain / folder)} for key, folder in (
-                ('tasks', 'collection.tasks'), ('fyi', 'collection.awaiting-acknowledgment'))]))
+            state = fixture / 'Library/Application Support/minibrain'
+            state.mkdir(parents=True)
+            registry = state / 'collections.json'
+            registry.write_text(json.dumps([
+                {'id': 'tasks', 'collection': str(brain / 'collection.tasks'), 'lane': 'Studio lead'},
+                {'id': 'fyi', 'collection': str(brain / 'collection.awaiting-acknowledgment'), 'lane': 'Schedule keeper'},
+            ]))
 
             def map_items():
                 data = json.loads(run(sys.executable, '-B', str(APP), '--demo', '--json', '--collections', str(registry)))
-                return {item['id']: item for block in data['collections'] for item in block['items']}
+                rows = [item for block in data['collections'] for item in block['items']]
+                items = {item['id']: item for item in rows}
+                self.assertEqual(len(rows), len(items), 'Trial records must not appear in both collections')
+                return items
 
             def record(folder, name, state, **fields):
                 path = brain / folder / (name + '.md')
@@ -57,7 +64,13 @@ class TaskTrialTest(unittest.TestCase):
             self.assertFalse(marker.exists())
             task, ack = 'collection.tasks', 'collection.awaiting-acknowledgment'
             rule = (brain / 'AGENTS.md').read_text().split('**Track work as it changes:**', 1)[1]
-            example = textwrap.dedent(rule.split('```markdown\n', 1)[1].split('  ```', 1)[0])
+            example, news = [textwrap.dedent(block.split('  ```', 1)[0])
+                             for block in rule.split('## Resume', 1)[0].split('```markdown\n')[1:]]
+            for sample in (example, news):
+                self.assertRegex(sample, r'(?m)^- source: .+ @ .+$')
+                self.assertRegex(sample, r'(?m)^- summary: .+$')
+            self.assertIn('- state: awaiting-user', news.splitlines())
+            self.assertNotIn('- now:', news)
             title = next(line[2:].strip() for line in example.splitlines() if line.startswith('# '))
             fields = dict(line[2:].split(': ', 1) for line in example.splitlines() if line.startswith('- '))
             self.assertTrue(title)
@@ -71,14 +84,35 @@ class TaskTrialTest(unittest.TestCase):
             deferred = record(task, 'deferred', 'awaiting-user', due=due, lead=7)
             teammate = record(task, 'teammate', 'blocked', needs='supplier')
             supplier = record(task, 'supplier', 'in-progress')
-            fyi = record(ack, 'unexpected-proof', 'awaiting-user', now='true')
-            git('add', '--', hold, deferred, teammate, supplier, fyi)
-            self.assertEqual(set(git('diff', '--cached', '--name-only').splitlines()),
-                             {hold, deferred, teammate, supplier, fyi})
+            later = record(task, 'optional', 'awaiting-user')
+            today = record(task, 'cutoff', 'awaiting-user', due=datetime.date.today().isoformat())
+            urgent = record(task, 'blocked-print', 'awaiting-user', due=due, lead=7, now='true')
+            external = record(task, 'external', 'blocked', summary='Waiting for the supplier to send proofs.')
+            fyi = f'{ack}/rollback.md'
+            (brain / ack).mkdir()
+            (brain / fyi).write_text(news)
+            memory = brain / 'MEMORY.md'
+            original = memory.read_text()
+            self.assertIn('## Open threads', original)
+            memory.write_text(original.replace('## Open threads', f'## Open threads\n\n- [Cover]({hold})'))
+            files = {hold, deferred, teammate, supplier, fyi, later, today, urgent, external, 'MEMORY.md'}
+            git('add', '--', *sorted(files))
+            self.assertEqual(set(git('diff', '--cached', '--name-only').splitlines()), files)
+
+            # A plain Markdown pointer must work even without the optional extension or Map.
+            minimal = fixture / 'minimal'
+            shutil.copytree(brain, minimal, ignore=shutil.ignore_patterns('.git', 'collection.py'))
+            run('git', '-C', str(minimal), 'init', '-q')
+            tracked = git('ls-files').splitlines()
+            run('git', '-C', str(minimal), 'add', '--', *(p for p in tracked if p != 'tools/collection.py'))
+            run('git', '-C', str(minimal), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                'commit', '-qm', 'Adopt without extension')
+            run(sys.executable, '-B', str(minimal / 'tools/minibrain.py'), 'check')
             before = map_items()  # Before the simulated question and handoff.
             self.assertEqual({key: item['tier'] for key, item in before.items()}, {
                 'approve-cover': 'now', 'deferred': 'later', 'teammate': 'team',
-                'supplier': 'team', 'unexpected-proof': 'ack',
+                'supplier': 'team', 'rollback': 'ack', 'optional': 'later', 'cutoff': 'now',
+                'blocked-print': 'now', 'external': 'team',
             })
             approval = before['approve-cover']
             self.assertEqual(approval['title'], title)
@@ -88,16 +122,51 @@ class TaskTrialTest(unittest.TestCase):
                 self.assertEqual(approval['now_reason'], '')
                 self.assertIs(approval['now_flag'], True)
             self.assertEqual(before['teammate']['waiting_on'], ['supplier'])
-            self.assertIn('top-bar Attention', run(sys.executable, '-B', str(APP), '--demo',
-                                                    '--check-collections', '--collections', str(registry)))
+            self.assertEqual(approval['agent'], 'DEMO-A0')
+            notice = before['rollback']
+            self.assertEqual(notice['agent'], 'DEMO-A1')
+            self.assertIn('- summary: ' + notice['summary'], news.splitlines())
+            run(sys.executable, '-B', str(APP), '--demo', '--check-collections', '--brain', str(brain),
+                '--collections', str(registry))
             helper('commit', '-m', 'Record pending work before asking')
             self.assertIn(hold, git('show', '--format=', '--name-only', 'HEAD'))
 
-            record(task, 'approve-cover', 'done')  # Simulated reply resolves the hold.
-            git('add', '--', hold)
+            # Acknowledging news does not authorize the print job or edit either record.
+            acks = state / 'acks.json'
+            ref = 'fyi/rollback'
+            entry = {'acked_at': '2026-12-02T12:00:00Z', 'hash': notice['content_hash']}
+
+            def acknowledge(entries):
+                acks.write_text(json.dumps({'version': 1, 'acks': entries}))
+                return helper('acknowledgments')
+
+            if (os.open in os.supports_dir_fd and os.listdir in os.supports_fd
+                    and all(hasattr(os, flag) for flag in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_DIRECTORY'))):
+                self.assertIn(ref, acknowledge({ref: entry}))
+                self.assertEqual(git('status', '--porcelain'), '')
+                self.assertNotIn(ref, acknowledge({}))  # Undo.
+                self.assertIn(ref, acknowledge({ref: entry}))
+                (brain / fyi).write_text(news + '\nNew evidence.\n')
+                self.assertNotIn(ref, helper('acknowledgments'))
+                entry['hash'] = map_items()['rollback']['content_hash']
+                self.assertIn(ref, acknowledge({ref: entry}))
+            # Confirmed awareness closes only the FYI. A partial answer keeps the same task open.
+            (brain / fyi).write_text((brain / fyi).read_text().replace('state: awaiting-user', 'state: done'))
+            partial = example.replace(title, 'Approve the blue cover for printing').replace(
+                fields['summary'], 'Red ruled out. Confirm blue so printing can start.')
+            (brain / hold).write_text(partial)
+            git('add', '--', hold, fyi)
+            helper('commit', '-m', 'Record partial answer and confirmed FYI awareness')
+            pending = map_items()
+            self.assertEqual(set(pending), set(before) - {'rollback'})
+            self.assertEqual(pending['approve-cover']['tier'], 'now')
+            self.assertNotEqual(pending['approve-cover']['content_hash'], approval['content_hash'])
+            (brain / hold).write_text(partial.replace('state: awaiting-user', 'state: done').replace('- now: true\n', ''))
+            memory.write_text(original)
+            git('add', '--', hold, 'MEMORY.md')
             helper('commit', '-m', 'Close cover approval after the reply')
             after = map_items()
-            self.assertEqual(set(after), set(before) - {'approve-cover'})
+            self.assertEqual(set(after), set(pending) - {'approve-cover'})
             self.assertEqual(git('status', '--porcelain'), '')  # No record or save for routine work.
             self.assertFalse(marker.exists())
             marker.write_bytes((ROOT / 'VERSION').read_bytes())  # Last step after successful checks.

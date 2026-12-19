@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""Show an upgrading agent, change by change, which upstream starter edits a brain already has,
-including its RepoPrompt CE block, and which plugins were added, changed or removed.
+"""Compare a brain with upstream starter changes, the RepoPrompt CE block and plugin revisions.
 
 Run from a minibrain clone, outside the brain:
     python3 tools/upgrade_diff.py <target-ref> <brain-dir> [--from <adopted-ref>|auto]
         [--map starter/path=local/path[#heading]]... [--skips <file>]
     (older form: python3 tools/upgrade_diff.py <adopted-ref> <target-ref> <brain-dir>)
 
-Base: --from <ref> uses a known adopted ref, tagged or not. Without it the tool estimates the base
-from the brain's files and uses the estimate only when one candidate is clearly ahead; otherwise it
-lists the candidates with their evidence and gives a target-only review. The banner says which.
+--from <ref>: recorded adoption ref, tagged or not. Otherwise the banner reports
+an estimated base or, without a clear match, candidates and a target-only review.
+An estimate is not proof of adoption.
 
-Prints a summary first (files needing inspection, line counts), then every upstream hunk:
-the lines removed and added upstream and, for each added line, where the brain has it:
+Output: inspection summary, then upstream hunks with local matches for added lines:
   [have L12 § Heading]      the same line, outside fenced examples
   [example L40 § Heading]   the same line, but only in an example or HTML comment
   [near L12 § Heading]      a reworded line; the changed words follow as {-brain-}{+upstream+}

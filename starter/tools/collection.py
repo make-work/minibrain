@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Local Markdown collections. Create and change records by editing collection.NAME/ID.md.
-For wikilinks, avoid # and brackets in IDs. Put collection.NAME/ where its
-records belong: usually inside the space that owns them, or at the root when it
-spans spaces. NAME is unique across the brain; hidden folders are skipped.
+"""Local Markdown collections: edit collection.NAME/ID.md in the owning space
+or brain root. NAME is unique across the brain. Hidden folders are skipped.
+Avoid # and brackets in IDs used in wikilinks.
 
 Start with '# Title', optionally one blank line, then single-line '- key: value'
 fields. Separate the body with a blank line. An ordinary prose list is body.
 Keys are case-insensitive. needs accepts local IDs or NAME/ID separated by
-spaces or commas. tags are space-separated #tags. source is 'location @ ref'
+spaces or commas. tags are space-separated #tags. source is 'location @ observation'
 or 'unknown'. Source pointers are data and are never fetched.
 
 query NAME [SQL|-] reads one SQLite SELECT from argv or stdin when SQL is '-'.
@@ -20,12 +19,11 @@ _id, _ref, _title and _unmet are metadata. _unmet counts distinct unsatisfied
 direct needs. Incomplete evidence below an item or a reachable cycle gives
 NULL. A count conveys neither authority nor capacity. Other columns are
 effective fields. Blanks and governed clearances are NULL. Only configured
-numeric fields use REAL. The leading number is the score and trailing commentary
-is non-computational. For example, 1 (1 day), 2 (1 week), 3 (1 month) score
-1, 2, 3; no unit conversion occurs. COLLATE natural_id orders P2 before P10.
-Use IS NULL for missing values. Inspect the records for rationale. Include
-operands and known/total coverage in ranked briefs. Downstream sums do not
-measure causal unlock value.
+numeric fields use REAL. Only the leading number counts:
+1 (1 day) and 2 (1 week) score 1 and 2 without unit conversion.
+COLLATE natural_id orders P2 before P10. Use IS NULL for missing values.
+Ranked briefs: include operands and known/total coverage. Rationale lives in
+the records. Downstream sums don't measure causal impact.
 
 needs(item,need) and reach(item,need,depth) use qualified refs. reach excludes
 self and gives shortest distances. graph NAME/ID lists one record's
@@ -36,13 +34,10 @@ loading, SQL writes, or source access. The budget excludes snapshot setup;
 reach is built only when queried and can grow quadratically. This is not a
 memory sandbox for adversarial SQL.
 
-Promote within a collection by changing its locally defined state. Across
-collections, create the destination record and close the source with a
-wikilink to the destination's root-relative path, e.g.
-[[spaces/Sorrel/collection.tasks/T-1]] for the ref tasks/T-1. Retain the
-committed source. Keep one canonical home. Records require no map
-registration. Follow the brain's
-Checkpoint procedure for durable outcomes.
+To promote within a collection, change its locally defined state. Across collections, create the new record
+and close the original with a root-relative wikilink to the new home, e.g.
+[[spaces/Sorrel/collection.tasks/T-1]] for tasks/T-1. Retain the committed
+original. Records need no MAP.md entry. Follow local Checkpoint.
 
 Follow the brain's writer/delegation rules, edit only your own assessments,
 and recheck waiting conditions at their approved sources before acting.

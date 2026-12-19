@@ -1,52 +1,38 @@
 ---
 name: reflect
-description: Store a new standing rule, standing instruction or direction, ground or working rule, preference, lesson, or anything the user asks to remember, where it will apply; review recurring friction, changed guidance or a request for reflection; improve the agent's approach and memory proportionately.
+description: Record standing instructions, ground rules, preferences, corrections, lessons and anything the user asks to remember. Review recurring friction, changed guidance or requests for reflection.
 ---
 
 # Reflect
 
-Read local instructions and relevant memory. Compare recent work with the user's goals, principles and observed outcomes. Diagnose recurring mistakes, contradictions, missed commitments or context friction; distinguish evidence from hypotheses.
-
-Choose the smallest useful improvement—or none. Propose anything outside existing authority.
+Read local instructions and relevant memory. Make the smallest useful authorized change or none. Add process only for safety or to correct an observed failure. Propose anything outside your authority.
 
 ## Standing rules
 
-Maintain one root `<standing_rules>` block: concise general rules, one per bullet, no examples; preserve scope and conditions. Capture explicit directions, standing rules and preferences; confirm inferred generalisations before adoption. Reconcile conflicts and revisions. Empty means unseeded, not cancellation of existing rules.
+Keep one `<standing_rules>` block in `AGENTS.md`. Add a rule there only if it applies across unrelated tasks and an agent could act incorrectly before reaching it elsewhere. One rule per bullet, with scope and conditions, no examples. An empty block doesn't revoke existing rules.
 
-Keep evidence, rationale and supersession in canonical memory outside the block. Routine capture need not wait for reflection. Permission or procedure changes retain normal approval and writer safeguards; communicate changed constraints before affected writers continue dependent work.
+Record explicit directions and preferences. Keep subject-specific preferences with the subject or procedure. Reconcile conflicts and confirm inferred generalisations before adoption.
+
+Keep evidence, rationale and supersession in canonical memory. Routine capture need not wait for reflection. Permission and procedure changes retain normal approval and writer safeguards. Communicate changed constraints before affected writers resume dependent work.
 
 ## Destinations
 
-Keep what the user asks to remember or what a future agent will need. Otherwise stop. Separate claims only when they need different homes.
+If the user asks to remember something or a future agent needs it, save it now. Otherwise stop. Use the applicable home below or create a note if none fits. Link rather than duplicate. Identify what a changed decision replaces.
 
-Keep authority and permissions in the root authority section and writer assignments in `MEMORY.md` under Owners. For other information, update the existing home if it fits. If you need to choose a home, ask when the next agent will look for it:
+- Authority and permissions: **Authority and privacy** in `AGENTS.md`. Writer assignments: **Owners** in `MEMORY.md`.
+- Next actions and waits: Open threads, with source links. Update your task or forward the answer to its owner. Update Focus when priorities change.
+- Tasks and notable unacknowledged outcomes: use the task and FYI collections from the first real item per `AGENTS.md`, regardless of size or helper installation.
+- Approved steps and task-specific preferences: local procedure or skill. Include the trigger, evidence and limits of a learned remedy or link to the lesson.
+- Facts, decisions and reasons: subject note or existing collection record.
 
-| When the agent is… | Put the information here |
-|---|---|
-| Resuming work | A next action or wait in the working index, with a link to the source. |
-| Doing a particular task | Approved steps or a task-specific preference in its procedure or skill. Keep a learned remedy there or link to a lesson with its trigger, evidence and limits. |
-| Working on a subject | Facts, decisions and their reasons in the subject note. If a collection already tracks the item, update its record. |
+## Navigation and structure
 
-If two homes fit, keep the detail where the agent will use it. Link from the other only if needed. Create a note only when no existing home fits. When a decision changes, say what it replaces.
+For new, moved or hard-to-find material, check the route from `AGENTS.md`. Fix missing or stale pointers in the nearest reachable index or note. State when to follow them. Add a root pointer only if no reachable index fits. Recheck only changed routes.
 
-### When the structure no longer fits
+For duplicated or scattered information, propose the smallest change that addresses the problem. Include examples, affected records and the new lookup path. Preserve records and incoming links. Restructure or migrate only with approval.
 
-Save the item in the closest suitable home now. A new note or a clearer link is often enough. If a category of similar items needs individual status or filtering, propose a collection. If a distinct subject needs several related notes and one place to start, propose a space in `spaces/` or the brain's equivalent.
+- Several related notes needing an entry point: propose a space under `spaces/` or its local equivalent.
+- Other items needing individual status or filtering: propose a collection. If filtering, dependencies or multi-agent updates strain plain notes, propose the optional `tools/collection.py` helper. Installation requires approval.
+- Crowded collection: if installed and authorized, archive closed records with `tools/collection.py archive`; restore reopened work.
 
-During reflection, look at what has been hard to file or find. If the same facts keep landing in two places, or one subject is scattered across unrelated notes, propose the smallest reorganization that solves the problem. Show the examples, what would move or be created, and how readers would find it afterward. A proposal grants no permission to restructure. Preserve the records and their incoming links; migrate only within the scope the user approves.
-
-### Check the route
-
-Start at `AGENTS.md` with only the task as a clue. Can you follow the links to the information before you need to act? If so, leave navigation alone. Otherwise, add or clarify the link in the nearest relevant note or index you can reach. Say when to follow it, then recheck that route.
-
-Put a new operating rule in the `<standing_rules>` block of `AGENTS.md` only if it applies across unrelated tasks **and** an agent could act incorrectly before reaching it elsewhere. Keep the rule short. Add a root pointer to a new area only when no reachable index fits.
-
-Then check working-index follow-ups:
-- Pending action or decision? → `MEMORY.md` Open threads pointer; apply Work and Threads.
-- Priority changed? → Focus.
-- Notable outcome unacknowledged? → Awaiting acknowledgment.
-- Pointers/navigation stale or missing? → Fix them.
-- Plain notes straining under tracked entries (about 100 open, or filtering, dependencies or multi-agent updates going slow or wrong)? → Propose `tools/collection.py` (minibrain `SETUP.md`); install or migrate only with user approval.
-- Collection folder crowded with closed records? → Archive them with `tools/collection.py archive`; restore any whose work reopens.
-
-Update only what needs changing; destinations are not a checklist. Persist through the local checkpoint procedure; no reflection diary or duplicate records. If nothing durable changed, no checkpoint.
+Save durable changes through local Checkpoint. Skip it if nothing durable changed. No reflection diary.
