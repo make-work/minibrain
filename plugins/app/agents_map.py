@@ -1002,13 +1002,14 @@ class Sources:
     def __call__(self, recent=False, known=()):
         return self.snapshot(recent=recent, known=known)[0]
 
-    def snapshot(self, recent=False, known=()):
+    def snapshot(self, recent=False, known=(), saved_tabs=None):
         """(graph document, [(brain, has its own cards), ...]). The second part holds paths
         and stays in the server."""
         shown = {}   # real brain path -> RepoPrompt workspace id
         has_repoprompt = repoprompt.available(self.app_support)
         if has_repoprompt:
-            data = repoprompt.collect(self.app_support, recent=recent, known=known, brain_roots=shown)
+            data = repoprompt.collect(self.app_support, recent=recent, known=known, brain_roots=shown,
+                                      **({} if saved_tabs is None else {"saved_tabs": saved_tabs}))
         else:
             data = {"schema": 2, "generated": int(time.time()), "windows": [], "agents": [], "links": [],
                     "hidden": {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0, "links": 0},
@@ -1059,10 +1060,13 @@ class Sources:
         return next((brain.path for brain in found.brains if folders.window_id(brain) == window_id), None)
 
 
-def _snapshot(collect, recent, known=()):
-    """(graph document, discovered brains) from any source; a plain source discovers none."""
+def _snapshot(collect, recent, known=(), saved_tabs=None):
+    """(graph document, discovered brains) from any source; a plain source discovers none.
+    Only a source with a snapshot method can fill `saved_tabs` (see repoprompt.collect)."""
     snapshot = getattr(collect, "snapshot", None)
     if snapshot is not None:
+        if saved_tabs is not None:
+            return snapshot(recent=recent, known=known, saved_tabs=saved_tabs)
         return snapshot(recent=recent, known=known)
     return collect(recent=recent, known=known), []
 
@@ -1207,10 +1211,44 @@ def _journeys_enabled(state_dir):
     return callable(getattr(journeys, "mount", None))
 
 
+def _stale_routes(data, entries, link_refs, saved):
+    """The page's stale-route groups, or [] whenever RepoPrompt's saved tabs cannot be trusted.
+
+    Links are checked against every saved tab (not only the agents shown, which Recent and
+    quiet tabs thin out), so a hidden but open session is never called stale."""
+    if (data.get("demo") or not data.get("app_running") or not saved
+            or not saved.get("complete") or not saved.get("sessions")):
+        return []
+    sessions = [a for a in data.get("agents", []) if not a.get("brain")]
+    known = [*saved["sessions"], *({"id": a["id"], "ws": a.get("ws"), "tab": a.get("tab")} for a in sessions),
+             *({"id": "", "ws": ws, "tab": ""} for ws in saved.get("workspaces", ()))]
+    open_sessions = [a for a in sessions if not a.get("closed") and a.get("ws") and a.get("tab")]
+    return tasks.stale_lane_links(entries, link_refs, known, open_sessions)
+
+
+def _prune_route_items(data):
+    """Acknowledged FYIs leave the map, and with them their stale-route listings."""
+    routes = data.get("stale_routes")
+    if not routes:
+        return
+    shown = {(block["id"], it["id"]) for block in data.get("collections", []) for it in block["items"]}
+    kept = []
+    for route in routes:
+        items = [it for it in route["items"] if (it["source"], it["id"]) in shown]
+        if items or route["collections"]:
+            kept.append({**route, "items": items})
+    if kept:
+        data["stale_routes"] = kept
+    else:
+        del data["stale_routes"]
+
+
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
-                   include_journey=False, warning_scope=None):
-    """The source's graph document plus registered and discovered collections and warnings."""
-    data, brains = _snapshot(collect, recent, known)
+                   include_journey=False, warning_scope=None, stale_routes=False):
+    """The source's graph document plus registered and discovered collections and warnings.
+    With stale_routes, also lane-links that name no saved RepoPrompt tab (`stale_routes`)."""
+    saved = {} if stale_routes else None
+    data, brains = _snapshot(collect, recent, known, saved_tabs=saved)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
     if app_version:
         data["appVersion"] = app_version
@@ -1236,12 +1274,17 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
     if entries_out is not None:
         entries_out.extend(entries)
     if entries:
+        link_refs = [] if stale_routes else None
         blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])),
                                                     include_journey=include_journey,
-                                                    warning_ids=warning_scope(entries) if warning_scope else None)
+                                                    warning_ids=warning_scope(entries) if warning_scope else None,
+                                                    link_refs=link_refs)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
+        routes = _stale_routes(data, entries, link_refs, saved) if stale_routes else []
+        if routes:
+            data["stale_routes"] = routes
     data["warnings"] = _cap_graph_warnings(col_notes + data["warnings"])
     return data
 
@@ -1372,6 +1415,7 @@ RESPONSE_HEADERS = (
 
 
 ACK_HASH = re.compile(r"[0-9a-f]{64}")
+ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
 
 
@@ -1775,6 +1819,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_message(send_ops[path])
             if method == "POST" and path.startswith("/api/folders/"):
                 return self.folders_change(path[len("/api/folders/"):])
+            if method == "POST" and path == "/api/routes/repair":
+                return self.repair_route()
             if method == "POST" and path == "/api/replies":
                 change = reply_change(self.body(strict=True))
                 try:
@@ -1891,6 +1937,56 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(400, {"error": str(error)})
         return self.reply_json(200, sources.watched())
 
+    def repair_route(self):
+        """Point the chosen registered collections' lane-link at one open session the user picked.
+
+        The link is built here from the live session, never taken from the page. Every
+        collection must still carry the stale link the page saw, or nothing changes (409)."""
+        if not self.page_token():
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode or not self.server.collections_file:
+            return self.reply_json(400, {"error": "repair unavailable"})
+        data = self.body(strict=True)
+        fields = ("collections", "expected_digest", "target_agent_id")
+        _fields(data, fields, "repair request", fields)
+        ids = data["collections"]
+        if (not isinstance(ids, list) or not 0 < len(ids) <= tasks.MAX_COLLECTIONS
+                or len(set(map(str, ids))) != len(ids)):
+            raise Invalid("collections")
+        for cid in ids:
+            _id(cid, tasks.SLUG, "collection")
+        digest = _id(data["expected_digest"], ROUTE_DIGEST, "expected_digest")
+        target = _id(data["target_agent_id"], ID_RE, "target_agent_id")
+        # As in graph(): errors can disclose file paths; log them only to the terminal.
+        try:
+            snapshot, brains = _snapshot(self.server.collect, True, self.server.store.known_windows())
+        except ValueError as error:
+            print("collection failed: %r" % error, file=sys.stderr)
+            return self.reply_json(503, {"error": "app data is being written; try again"})
+        except Exception as error:
+            print("collection failed: %r" % error, file=sys.stderr)
+            return self.reply_json(503, {"error": "app data unreadable"})
+        if snapshot.get("demo"):
+            return self.reply_json(400, {"error": "repair unavailable"})
+        sessions = [a for a in _open_agents(snapshot.get("agents", [])) if not a.get("brain")]
+        agent = next((a for a in sessions if a["id"] == target), None)
+        if not agent or not agent.get("ws") or not agent.get("tab"):
+            return self.reply_json(400, {"error": "session not open"})
+        link = "repoprompt-ce://agent/session?" + urllib.parse.urlencode(
+            {"workspace_id": agent["ws"], "tab_id": agent["tab"], "session_id": agent["id"]})
+        if tasks.resolve_lane_link(link, sessions) != target:
+            return self.reply_json(400, {"error": "session not open"})
+        registered, _ = tasks.read_registry(self.server.collections_file)
+        if any(e.get("scope") and e["id"] in ids for e in all_entries(registered, brains)):
+            return self.reply_json(409, {"error": "link changed", "code": "route_stale"})
+        try:
+            updated = _repair_registry(self.server.collections_file, ids, digest, link)
+        except ValueError as error:   # fixed texts without paths
+            return self.reply_json(400, {"error": str(error)})
+        if updated is None:
+            return self.reply_json(409, {"error": "link changed", "code": "route_stale"})
+        return self.reply_json(200, {"updated": updated, "target_id": target})
+
     def send_message(self, op):
         if not self.page_token():
             return self.reply_json(403, {"error": "refused"})
@@ -1977,7 +2073,8 @@ class Handler(BaseHTTPRequestHandler):
             data = graph_document(self.server.collect, recent,
                                   known=self.server.store.known_windows(),
                                   collections_file=self.server.collections_file,
-                                  include_journey=bool(self.server.journeys))
+                                  include_journey=bool(self.server.journeys),
+                                  stale_routes=not self.server.demo_mode)
         except ValueError as error:
             print("collection failed: %r" % error, file=sys.stderr)
             return self.reply_json(503, {"error": "app data is being written; try again"})
@@ -1989,6 +2086,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
+        _prune_route_items(data)
         try:
             attach_replies(data, self.server.replies.snapshot())
         except OSError as error:
@@ -2307,6 +2405,37 @@ def _registry_destination(entry, agents):
 def _replace_registry(path, raw):
     replace_json(path, raw, tasks.MAX_REGISTRY_BYTES, prefix=".collections-",
                  too_large="Collections registry would be too large.")
+
+
+def _repair_registry(path, ids, digest, link):
+    """Set `lane-link` on exactly these registry entries, all or none, under the registry lock.
+
+    Returns the updated ids, or None when any entry is gone or no longer carries the link
+    whose digest the page saw. Raises ValueError (fixed texts) for an unusable registry."""
+    registry_path = os.path.abspath(os.path.expanduser(path))
+    with locked_path(registry_path) as real:
+        try:
+            with open(real, "rb") as handle:
+                payload = handle.read(tasks.MAX_REGISTRY_BYTES + 1)
+        except FileNotFoundError:
+            return None
+        if len(payload) > tasks.MAX_REGISTRY_BYTES:
+            raise ValueError("Collections registry is too large.")
+        try:
+            raw = json.loads(payload.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise ValueError("Collections registry is unreadable.") from None
+        entries, warnings = tasks.read_registry_result(registry_path, missing_ok=False, raw=raw)
+        raw_entries = raw if isinstance(raw, list) else raw.get("collections") if isinstance(raw, dict) else None
+        if entries is None or warnings or not isinstance(raw_entries, list) or len(raw_entries) != len(entries):
+            raise ValueError("Collections registry contains invalid entries.")
+        index = {entry["id"]: i for i, entry in enumerate(entries)}
+        if any(cid not in index or tasks.lane_link_digest(entries[index[cid]]["lane_link"]) != digest for cid in ids):
+            return None
+        for cid in ids:
+            raw_entries[index[cid]]["lane-link"] = link
+        _replace_registry(real, raw)
+    return list(ids)
 
 
 def _merge_registration(path, collection, cid, title, lane, link, target_sid, agents, *, explicit_id, explicit_title, local=False):

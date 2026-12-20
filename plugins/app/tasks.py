@@ -34,8 +34,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "web"
 DEFAULT_PORT = 47615
-MAX_REGISTRY_BYTES = 256 * 1024
-MAX_COLLECTIONS = 50
+MAX_REGISTRY_BYTES = 1024 * 1024
+MAX_COLLECTIONS = 500
 ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
@@ -47,6 +47,7 @@ DEFAULT_LEAD_DAYS = 14
 _PRIORITY_VALUES = {"high": "high", "medium": "medium", "med": "medium", "low": "low"}
 _PRIORITY_RANK = {"high": 0, "medium": 1, "": 1, "low": 2}
 SOON_WINDOW_DAYS = 7
+IMMINENT_WINDOW_SECONDS = 24 * 60 * 60
 STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
 TASK_COLLECTION_FOLDER = "collection.tasks"
@@ -478,8 +479,8 @@ _FILE_CACHE = {}      # str(path) -> (sig, (title, headers, fields, body, seen_k
 _IMAGE_CACHE = {}     # canonical image path -> (stat signature, validated hash or None)
 _ARCHIVE_CACHE = {}   # str(archive path) -> (sig, ((rid, title, headers, fields, body), ...), problems, incomplete)
 _DIR_CACHE = {}       # str(collection dir) -> ((ino, mtime_ns), md file names)
-_SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings, cacheable, next_flip)
-_FILE_CACHE_MAX = 4096
+_SNAPSHOT_CACHE = {}  # load_collections key -> (blocks, warnings, cacheable, next_flip, link_refs)
+_FILE_CACHE_MAX = 40960
 _SNAPSHOT_MAX = 8
 
 
@@ -952,6 +953,22 @@ def _timed_due(raw, now_tz):
     return due_dt.date(), int(due_dt.replace(tzinfo=now_tz).timestamp())
 
 
+def _now_band(overdue, days, due_at, now_epoch, flagged, priority):
+    """Return the sort bucket and display kind for an item already in Now."""
+    if overdue:
+        return 0, "overdue"
+    if days == 0 or (due_at is not None and now_epoch is not None
+                     and 0 < due_at - now_epoch <= IMMINENT_WINDOW_SECONDS):
+        return 1, "soon"
+    if flagged and priority == "high":
+        return 2, "flag"
+    if days is not None and 0 <= days <= SOON_WINDOW_DAYS:
+        return 3, "soon"
+    if flagged:
+        return (6 if priority == "low" else 4), "flag"
+    return 5, "due"
+
+
 def derive(items, archived=None, now=None, external_items=None, *, is_ack=False):
     """Compute task tiers and Roadmap flags on every active record in place."""
     today, now_tz, now_epoch = _now_parts(now)
@@ -1009,13 +1026,7 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
                 tier = "coming"
             elif overdue or (days is not None and 0 <= days <= lead) or flagged:
                 tier = "now"
-                soon = days is not None and 0 <= days <= SOON_WINDOW_DAYS
-                bucket = (0 if overdue else
-                          1 if soon else
-                          2 if flagged and days is None else 3)
-                kind = ("overdue" if overdue else
-                        "soon" if soon else
-                        "flag" if flagged else "due")
+                bucket, kind = _now_band(overdue, days, due_at, now_epoch, flagged, item.get("priority"))
             else:
                 tier = "later"
                 if due is not None and lead < due.toordinal():
@@ -1098,14 +1109,10 @@ def resolve_lanes(lanes, agents, exact_only=False):
     return found
 
 
-def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """Resolve a harness deep link to a unique open agent id, or None.
-
-    Only link schemes in `allowed_schemes` are accepted so a record can never inject an
-    arbitrary URL into the browser.
-    """
+def _link_parts(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
+    """(route, session, workspace, tab), lower-cased, from a RepoPrompt CE deep link, or None."""
     text = (raw_link or "").strip()
-    if not text or not agents:
+    if not text:
         return None
     parsed = urllib.parse.urlsplit(text)
     scheme = (parsed.scheme or "").lower()
@@ -1120,9 +1127,44 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
     for key in ("session_id", "workspace_id", "tab_id"):
         if len(qs.get(key) or ()) > 1:
             return None
-    sid_q = (qs.get("session_id") or [""])[0].strip().lower()
-    ws_q = (qs.get("workspace_id") or [""])[0].strip().lower()
-    tab_q = (qs.get("tab_id") or [""])[0].strip().lower()
+    return (route,) + tuple((qs.get(key) or [""])[0].strip().lower()
+                            for key in ("session_id", "workspace_id", "tab_id"))
+
+
+def _link_identity(parts):
+    """What a parsed link names: a session (with the workspace it must sit in, when given), else
+    a tab, else a workspace. Tab IDs and parameter order beside a session ID do not count."""
+    route, sid, ws, tab = parts
+    if sid:
+        return ("session", sid, ws)
+    if ws and tab:
+        return ("tab", ws, tab)
+    if route == ("workspace", "/open") and ws:
+        return ("workspace", ws)
+    return None
+
+
+def lane_link_digest(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
+    """A short digest of the session a deep link names (not its spelling), or None."""
+    parts = _link_parts(raw_link, allowed_schemes)
+    identity = parts and _link_identity(parts)
+    if not identity:
+        return None
+    return hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:16]
+
+
+def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
+    """Resolve a harness deep link to a unique open agent id, or None.
+
+    Only link schemes in `allowed_schemes` are accepted so a record can never inject an
+    arbitrary URL into the browser.
+    """
+    if not agents:
+        return None
+    parts = _link_parts(raw_link, allowed_schemes)
+    if parts is None:
+        return None
+    route, sid_q, ws_q, tab_q = parts
     if sid_q:
         matches = [
             a["id"] for a in agents
@@ -1143,6 +1185,67 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
     return None
 
 
+def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
+    """Explicit lane-links that name no saved RepoPrompt tab, one group per owner.
+
+    entries: registry entries (watched-folder `scope` entries ignore lane-links and are skipped);
+    item_links: open record overrides from load_collections(link_refs=...); saved: every saved
+    tab and window as {id, ws, tab} (ws alone for a window); agents: open non-folder sessions,
+    which may name one unambiguous suggestion. Returns path-free dicts for the page.
+    """
+    def low(value):
+        return (value or "").strip().lower()
+
+    ids = {low(s.get("id")) for s in saved} - {""}
+    pairs = {(low(s.get("id")), low(s.get("ws"))) for s in saved}
+    tabs = {(low(s.get("ws")), low(s.get("tab"))) for s in saved}
+    spaces = {low(s.get("ws")) for s in saved} - {""}
+
+    def dead(parts):   # parts with an identity: a session, a workspace tab or a workspace
+        _, sid, ws, tab = parts
+        if sid:
+            return (sid, ws) not in pairs if ws else sid not in ids
+        return (ws, tab) not in tabs if tab else ws not in spaces
+
+    groups = {}
+
+    def add(raw_link, lane, kind, value):
+        parts = _link_parts(raw_link, allowed_schemes)
+        identity = parts and _link_identity(parts)
+        if not identity or not dead(parts):
+            return
+        lane = (lane or "").strip()
+        key = hashlib.sha256("\0".join((*identity, lane.lower())).encode("utf-8")).hexdigest()[:12]
+        if key not in groups:
+            _, sid, ws, tab = parts
+            groups[key] = {"key": key, "lane": _redact_host_paths(lane), "old_target": (sid or tab or ws)[:8].upper(),
+                           "old_link_digest": lane_link_digest(raw_link, allowed_schemes),
+                           "collections": [], "items": [], "_ws": ws, "_lane": lane.lower()}
+        groups[key][kind].append(value)
+
+    for entry in entries:
+        if entry.get("scope") or not entry.get("lane_link"):
+            continue
+        add(entry["lane_link"], entry.get("lane"), "collections", {
+            "id": entry["id"], "title": _redact_host_paths(entry["title"]),
+            "role": "acknowledgment" if _is_ack_entry(entry) else "tasks"})
+    for ref in item_links:
+        add(ref["lane_link"], ref["lane"], "items", {
+            "source": ref["source"], "source_title": _redact_host_paths(ref["source_title"]),
+            "id": ref["id"], "title": _redact_host_paths(ref["title"])})
+
+    out = []
+    for group in sorted(groups.values(), key=lambda g: (g["_lane"], g["key"])):
+        ws, lane = group.pop("_ws"), group.pop("_lane")
+        named = [a for a in agents if lane and low(a.get("name")) == lane]
+        here = [a for a in named if ws and low(a.get("ws")) == ws]
+        pick = here if len(here) == 1 else named if len(named) == 1 else []
+        if pick:
+            group["suggested_id"] = pick[0]["id"]
+        out.append(group)
+    return out
+
+
 def _item_sort_key(item):
     tier, rid = item["tier"], item["id"]
     due_date = item.get("due_date", item["due"])   # serialized nodes carry the normalized day as "due"
@@ -1150,12 +1253,11 @@ def _item_sort_key(item):
                  -(item["record_at"] if item.get("record_at") is not None else -1))
     prio = _PRIORITY_RANK.get(item.get("priority", ""), 1)
     if tier == "now":
-        if item["now_bucket"] == 2:
-            return (0, 2, prio, date_rank, rid)
-        days = item["days_until_due"]
+        bucket = item["now_bucket"]
+        if bucket in (2, 4, 6):
+            return (0, bucket, date_rank, rid)
         due_at = item.get("due_at")
-        return (0, item["now_bucket"], days if days is not None else float("inf"),
-                due_at if due_at is not None else float("inf"), rid)
+        return (0, bucket, due_date, due_at if due_at is not None else float("inf"), prio, rid)
     if tier == "ack":
         return (1, date_rank, rid)
     if tier == "later":
@@ -1671,12 +1773,14 @@ def _collection_sigs(collection_dir, *, include_images=False):
     return (str(collection_dir), dir_sig, names is None, archive_sig, files, tuple(images), cold)
 
 
-def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False, warning_ids=None):
+def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False, warning_ids=None,
+                     link_refs=None):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
     entries, open agents, the local day, record files), the last result is reused; callers
     get fresh top-level block dicts and must not change anything nested inside them.
+    A `link_refs` list receives each open record's own lane-link outside watched folders.
     """
     include_journey = bool(include_journey)
     today, now_tz, now_epoch = _now_parts(now)
@@ -1689,6 +1793,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     key = (
         today,
         now_tz,
+        now_epoch is None,  # Date-only calls ignore clock time, even in the same local zone.
         tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link", "scope")) for e in entries),
         tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
         tuple(allowed_schemes),
@@ -1697,8 +1802,8 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     )
     with _CACHE_LOCK:
         hit = None if cold else _SNAPSHOT_CACHE.get(key)
-    # A cached result expires when a timed deadline it shows as not yet overdue is reached.
-    if hit is not None and not (hit[3] is None or now_epoch is None or now_epoch < hit[3]):
+    # Timed deadlines can become imminent or overdue without a change of day.
+    if hit is not None and hit[3] is not None and now_epoch is not None and now_epoch >= hit[3]:
         hit = None
     if hit is None:
         hit = _load_collections(entries, agents, now, allowed_schemes, include_journey=include_journey)
@@ -1722,15 +1827,18 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
                     _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
                 _SNAPSHOT_CACHE[key] = hit
     blocks, warnings = hit[0], hit[1]
+    if link_refs is not None:
+        link_refs.extend(dict(ref) for ref in hit[4])
     notes = [note for cid, note in warnings if warning_ids is None or cid in warning_ids]
     return [dict(b) for b in blocks], notes
 
 
 def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=False):
-    """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip).
+    """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs).
 
-    Not cacheable when any collection was partly unreadable. next_flip is the earliest timed
-    deadline (epoch) of an open item not yet overdue, or None when no such item exists.
+    Not cacheable when any collection was partly unreadable. next_flip is the next time
+    an open deadline becomes imminent or overdue (epoch seconds), or None. link_refs are
+    the open records' own lane-links outside watched folders (raw links stay server-side).
     """
     now_epoch = _now_parts(now)[2]
     records, _, external_items, incoming = _load_registry_graph(entries, now=now)
@@ -1748,10 +1856,16 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
         )
         blocks.append(block)
         warnings.extend((rec["entry"]["id"], note) for note in notes)
-    flips = [it["due_at"] for block in blocks for it in block["items"]
+    flips = (flip for block in blocks for it in block["items"]
              if it.get("due_at") is not None and not it["overdue"]
-             and (now_epoch is None or it["due_at"] > now_epoch)]
-    return blocks, warnings, cacheable, min(flips) if flips else None
+             for flip in (it["due_at"] - IMMINENT_WINDOW_SECONDS, it["due_at"])
+             if now_epoch is not None and flip > now_epoch)
+    link_refs = tuple(
+        {"source": rec["entry"]["id"], "source_title": rec["entry"]["title"], "id": rid,
+         "title": item["title"] or rid, "lane": item["lane"] or rec["entry"]["lane"], "lane_link": item["lane_link"]}
+        for rec in records if rec["items"] is not None and not rec["entry"].get("scope")
+        for rid, item in sorted(rec["items"].items()) if item.get("open") and item["lane_link"])
+    return blocks, warnings, cacheable, min(flips, default=None), link_refs
 
 
 def document_from_registry(entries, collection_id, now=None):

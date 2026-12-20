@@ -5,7 +5,7 @@ import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js'
 import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openRoutes, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -76,6 +76,7 @@ function setObfuscation(obfuscate) {
   if (app.ui.obfuscate === obfuscate) return;
   applyObfuscation(obfuscate);
   closeComposer();
+  closeSnoozePicker(false);
   refreshSentAvailability();
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
@@ -178,7 +179,7 @@ $('btn-fit').addEventListener('click', ready(function () { doFit(); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
 onViewportScopeChange(renderBarTiers);
-for (const kind of ['fyi', 'now']) {
+for (const kind of ['fyi', 'backlog', 'now']) {
   const anchor = $('bar-' + kind);
   anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
 }
@@ -194,6 +195,9 @@ $('btn-saves').addEventListener('click', ready(function () { if ($('popover').hi
 // Watched folders work before any map is drawn: the first folder is added from an empty page.
 $('btn-folders').addEventListener('click', function () { if ($('popover').dataset.kind === 'folders') closePopover(); else openFolders(); });
 $('btn-add-folder').addEventListener('click', function () { openFolders($('btn-add-folder'), { choose: true }); });
+$('btn-stale-routes').addEventListener('click', ready(function () {
+  if ($('popover').dataset.kind === 'routes') closePopover(true); else openRoutes();
+}));
 $('index-toggle').addEventListener('click', ready(function () {
   app.ui.indexCollapsed = !app.ui.indexCollapsed;
   store('local', 'agents-map.index.v2', app.ui.indexCollapsed);
@@ -248,9 +252,11 @@ document.addEventListener('keydown', function (e) {
     if (!e.repeat) selectViewIndex(+e.key - 1);
     return;
   }
-  const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement;
+  const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement ||
+    e.target instanceof HTMLSelectElement;
   if (e.key === 'Escape') {
     if (closeComposer()) { e.preventDefault(); return; }
+    if (closeSnoozePicker()) { e.preventDefault(); return; }
     if (!$('view-panel').hidden) { toggleView(false); return; }
     const tipOpen = !$('tip').hidden;
     hideTip();

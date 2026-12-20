@@ -2,7 +2,7 @@ import { app, membership, visible } from './state.js';
 // Turns a graph document into linked objects: windows with their agents, agents with
 // their links, and each box's size. No DOM apart from one canvas to measure text.
 
-import { CHIP_W, CHIP_H, GAP, GAP_Y, PAD, PAD_Y, CW, GAPX, boxSize, colsFor } from './grid.js';
+import { CHIP_W, CHIP_H, GAP, GAP_Y, PAD, PAD_Y, SUB_INDENT, SUB_H, SUB_GAP_Y, SUB_LABEL_H, CW, GAPX, boxSize, colsFor } from './grid.js';
 import { clamp } from './util.js';
 import { applyCollections } from './attention.js';
 
@@ -52,22 +52,36 @@ function mainOverseer(a) {
 // Columns the user fixed stay as set.
 export function sizeBox(w, arr, shared) {
   const stored = (arr.windows[w.id] || shared?.windows[w.id]);
-  const n = w.agents.length;
-  const kept = stored && stored.cols ? stored.cols : 0;
-  const fixed = !!(kept && stored.fixed);
-  const linked = w.agents.filter(function (a) { return a.linked || a.pinned || a.brain; }).length;   // always drawn
-  const cols = fixed ? kept : colsFor(n);
-  // What the arrangement should remember. Agents without links are a view option, so
-  // they may widen the box while shown but never change what is remembered.
-  w.colsKeep = fixed ? kept : colsFor(linked);
+  const primary = w.agents.filter(a => !a.subagentParent);
+  const n = primary.length, strips = w.agents.length - n;
+  const fixed = stored?.fixed && stored.cols;
+  const cols = fixed || colsFor(n + Math.ceil(strips / 2));
+  // Remember only stable primary cards. Strips can widen the drawn window temporarily.
+  w.colsKeep = fixed || colsFor(primary.filter(a => a.linked || a.pinned || a.brain).length);
   const emptyCells = clamp(Math.ceil((titleWidth(windowTitle(w.sourceName, w.count)) * 1.7 + 16 + GAPX) / CW), 4, 8);
-  const s = boxSize(n, cols, emptyCells);
-  w.cols = s.cols; w.w = s.w; w.h = s.h; w.wc = s.wc; w.hc = s.hc;
-  w.agents.forEach(function (a, i) {
-    a.col = i % cols;
-    a.cx = PAD + a.col * (CHIP_W + GAP);
-    a.cy = PAD_Y + Math.floor(i / cols) * (CHIP_H + GAP_Y);
-  });
+  function position(agents, x, y, stride) {
+    agents.forEach((a, i) => {
+      a.col = i % cols;
+      a.cx = x + a.col * (CHIP_W + GAP);
+      a.cy = y + Math.floor(i / cols) * stride;
+    });
+  }
+  position(primary, PAD, PAD_Y, CHIP_H + GAP_Y);
+  const bottom = Math.ceil(n / cols) * (CHIP_H + GAP_Y);
+  let bandHeight = 0;
+  w.subagentBands = [];
+  for (const parent of primary) {
+    if (!parent.subagents.length) continue;
+    const agents = parent.subagents.filter(a => !a.subagentCompacted);
+    if (!agents.length) continue;
+    const labelH = n > 1 ? SUB_LABEL_H : 0;
+    const y = bottom + bandHeight + SUB_GAP_Y;
+    const h = labelH + Math.ceil(agents.length / cols) * (SUB_H + SUB_GAP_Y) - SUB_GAP_Y;
+    w.subagentBands.push({parent, agents, y, h, labelH});
+    position(agents, PAD + SUB_INDENT, y + labelH, SUB_H + SUB_GAP_Y);
+    bandHeight += SUB_GAP_Y + h;
+  }
+  Object.assign(w, boxSize(n, cols, emptyCells, bandHeight));
 }
 
 const WAITING = { waitingForUser: 'waiting for your reply', waitingForQuestion: 'waiting for your answer', waitingForApproval: 'waiting for your approval' };
@@ -157,6 +171,43 @@ export function refreshSearchNames(model, arr) {
   }
 }
 
+const subagentRank = a => a.run === 'waiting' || a.run === 'failed' ? 0 : a.run === 'running' ? 1 : 2;
+export function compareSubagents(a, b) {
+  return subagentRank(a) - subagentRank(b) || (b.last || 0) - (a.last || 0) ||
+    a.sourceName.localeCompare(b.sourceName) || a.id.localeCompare(b.id);
+}
+
+// A nested session belongs to its root card. Resolve each chain once, including
+// malformed paths in older or imported snapshots, without recursing through it.
+function groupSubagents(agents, byId) {
+  if (!agents.some(a => a.subagent_of)) return;
+  const roots = new Map(agents.filter(a => !a.subagent_of).map(a => [a, a]));
+  for (const a of agents) {
+    if (roots.has(a)) continue;
+    const path = new Set();
+    let current = a;
+    while (!roots.has(current) && !path.has(current)) {
+      path.add(current);
+      current = byId.get(current.subagent_of);
+      if (current?.win !== a.win) { current = null; break; }
+    }
+    const parent = roots.get(current) || null;
+    for (const child of path) {
+      roots.set(child, parent);
+      if (!parent) continue;
+      child.subagentParent = parent;
+      child.subagentCompacted = !(child.run || child.linked || child.pinned || child.nowItems.length ||
+        child.ackItems.length || child.laterItems.length || child.roadmaps.length);
+      parent.subagents.push(child);
+    }
+  }
+  for (const parent of agents) {
+    if (!parent.subagents.length) continue;
+    parent.subagents.sort(compareSubagents);
+    parent.compactedSubagents = parent.subagents.filter(a => a.subagentCompacted);
+  }
+}
+
 export function buildModel(graph, arr, layout, shared) {
   const obscure = app.ui.obfuscate;
   const windowNames = obscure && aliases(graph.windows, i => 'window ' + String(i + 1).padStart(2, '0'));
@@ -187,6 +238,8 @@ export function buildModel(graph, arr, layout, shared) {
     if (!win) return;
     const a = Object.assign({}, raw);
     a.out = []; a.inn = []; a.win = win;
+    a.subagentParent = null; a.subagentCompacted = false;
+    a.subagents = []; a.compactedSubagents = [];
     a.sourceName = String(a.name); a.name = agentNames ? agentNames.get(a.id) : a.sourceName; a.model = String(a.model); a.state = String(a.state); a.cli = String(a.cli);
     // What the app last saved, shown only while it can still be true (the server marks the rest stale).
     a.stale = a.stale === true;
@@ -201,18 +254,17 @@ export function buildModel(graph, arr, layout, shared) {
     a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';
     a.hay = (a.name + ' ' + a.model + ' ' + (a.effort || '') + ' ' + a.cliName + ' ' + (a.brain ? '' : a.stale ? 'unconfirmed' : a.state) + (a.run ? ' active ' + a.run : '') + (a.needs ? ' attention' : '') + (a.pinned ? ' pinned' : '')).toLowerCase();
     allById.set(a.id, a);
-    win.agents.push(a);
     allAgents.push(a);
   });
   const wins = allWins.filter(w => (!w.closed || arr.windows[w.id]) && visible(layout, w.id, members.get(w.id)));
   const winById = new Map(wins.map(w => [w.id, w]));
-  const agents = allAgents.filter(a => winById.has(a.win.id));
-  const byId = new Map(agents.map(a => [a.id, a]));
   const collections = Array.isArray(graph.collections) ? graph.collections : [];
   const attention = applyCollections(collections, allAgents, allById, obscure);
   const roadmaps = collections.filter(c => c && c.has_graph).map((r, i) => ({
     ...r,
     title: obscure ? 'Roadmap ' + (i + 1) : r.title,
+    // Lane names also feed chip data attributes and drawer filters. Keep only the session mapping when masked.
+    lanes: obscure ? Object.fromEntries(Object.entries(r.lanes || {}).map(([sid, info]) => [sid, {...info, lane: null}])) : r.lanes,
   }));
   allAgents.forEach(a => { a.roadmaps = []; });
   roadmaps.forEach(r => {
@@ -236,7 +288,8 @@ export function buildModel(graph, arr, layout, shared) {
       l.src.win.peers.set(l.dst.win, (l.src.win.peers.get(l.dst.win) || 0) + 1);
       l.dst.win.peers.set(l.src.win, (l.dst.win.peers.get(l.src.win) || 0) + 1);
     }
-    const src = byId.has(raw.o), dst = byId.has(raw.t);
+    l.src.linked = l.dst.linked = true;
+    const src = winById.has(l.src.win.id), dst = winById.has(l.dst.win.id);
     if (!src || !dst) {
       if (src) l.src.out_hidden = (l.src.out_hidden || 0) + 1;
       if (dst) l.dst.in_hidden = (l.dst.in_hidden || 0) + 1;
@@ -245,6 +298,10 @@ export function buildModel(graph, arr, layout, shared) {
     l.src.out.push(l); l.dst.inn.push(l);
     links.push(l);
   });
+  groupSubagents(allAgents, allById);
+  for (const a of allAgents) if (!a.subagentCompacted) a.win.agents.push(a);
+  const agents = allAgents.filter(a => !a.subagentCompacted && winById.has(a.win.id));
+  const byId = new Map(agents.map(a => [a.id, a]));
   agents.forEach(function (a) {
     a.wakeText = wakeSummary(a);
     if (a.wakeText) a.hay += ' ' + a.wakeText.toLowerCase();

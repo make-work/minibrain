@@ -5,6 +5,7 @@
 // Sizes and gaps are whole cells, so "is this spot free" is integer arithmetic.
 
 export const CHIP_W = 232, CHIP_H = 54, GAP = 8, GAP_Y = 16, PAD = 12, PAD_Y = 16;
+export const SUB_INDENT = 12, SUB_W = CHIP_W - SUB_INDENT, SUB_H = 28, SUB_GAP_Y = 7, SUB_LABEL_H = 20;
 // One cell is a quarter of a chip column (240 px) and half a chip row (70 px).
 export const CW = 60, CH = 35;
 // Free space kept between boxes, chosen so that box plus gap is whole cells:
@@ -15,15 +16,26 @@ export const GAPX = 44, GAPY = 89;
 // above them (room for their own titles), FRAME_PAD_BOTTOM below. Right and bottom padding
 // fit inside the members' own gap, so the frame stays within frameRect.
 export const FRAME_PAD_X = 20, FRAME_PAD_TOP = 56, FRAME_PAD_BOTTOM = 16;
+// A subgroup's frame inside its group is tighter at the sides: SUBFRAME_PAD_TOP still clears
+// the members' own titles (about 48 px at 145% text, zoomed out to 0.3). A group with subgroups
+// wraps each subgroup frame by NEST_PAD_X left and right,
+// NEST_PAD_TOP above (room for the subgroup's title) and NEST_PAD_BOTTOM below, so its
+// right and bottom edges stay inside the members' own gap (28 of GAPX 44, 24 of GAPY 89).
+export const SUBFRAME_PAD_X = 14, SUBFRAME_PAD_TOP = 50, SUBFRAME_PAD_BOTTOM = 12;
+export const NEST_PAD_X = 14, NEST_PAD_TOP = 36, NEST_PAD_BOTTOM = 12;
+// A subgroup title's line box (12.5 px at line height 1.2, map.css) and the room always kept
+// between its top and its group frame's top edge.
+export const SUBFRAME_TITLE_H = 15, SUBFRAME_TITLE_CLEAR = 4;
 
 export function colsFor(n) { return n <= 4 ? 1 : n <= 13 ? 2 : n <= 27 ? 3 : 4; }
 
-// Pixel size (w, h) and cell size including the gap (wc, hc) of a box with n chips.
-// A box without chips is emptyCells wide, wide enough for its own title.
-export function boxSize(n, cols, emptyCells) {
-  if (!n) return { w: emptyCells * CW - GAPX, h: 4 * CH - GAPY, wc: emptyCells, hc: 4, cols: 1 };
-  const rows = Math.ceil(n / cols);
-  return { w: 240 * cols + 16, h: 70 * rows + 16, wc: 4 * cols + 1, hc: 2 * rows + 3, cols: cols };
+// Each primary row takes two cells and each subagent row takes one. Round the
+// combined height just once, since group labels can occupy fractional cells.
+export function boxSize(n, cols, emptyCells, bandHeight = 0) {
+  const wc = n ? 4 * cols + 1 : emptyCells;
+  const contentH = (n ? Math.ceil(n / cols) * (CHIP_H + GAP_Y) : 0) + bandHeight;
+  const hc = Math.max(4, Math.ceil((contentH + PAD_Y + GAPY) / CH));
+  return { w: wc * CW - GAPX, h: hc * CH - GAPY, wc, hc, cols: n ? cols : 1 };
 }
 
 export function hit(a, b) {
@@ -58,6 +70,31 @@ export function framePixels(members) {
   const b = bounds(members);
   const x = b.x0 * CW - FRAME_PAD_X, y = b.y0 * CH - FRAME_PAD_TOP;
   return { x: x, y: y, w: b.x1 * CW - GAPX + FRAME_PAD_X - x, h: b.y1 * CH - GAPY + FRAME_PAD_BOTTOM - y };
+}
+
+// A subgroup's frame as drawn inside its group, in pixels.
+export function subframePixels(members) {
+  const b = bounds(members);
+  const x = b.x0 * CW - SUBFRAME_PAD_X, y = b.y0 * CH - SUBFRAME_PAD_TOP;
+  return { x: x, y: y, w: b.x1 * CW - GAPX + SUBFRAME_PAD_X - x, h: b.y1 * CH - GAPY + SUBFRAME_PAD_BOTTOM - y };
+}
+
+// A group's frame as drawn around its drawn subgroup frames (pixel rects) and its members
+// outside any subgroup. Without subgroup frames it is exactly framePixels(members).
+export function nestedFramePixels(members, subgroupRects, looseMembers) {
+  if (!subgroupRects.length) return framePixels(members);
+  const parts = subgroupRects.map(r => ({ x: r.x - NEST_PAD_X, y: r.y - NEST_PAD_TOP,
+    w: r.w + 2 * NEST_PAD_X, h: r.h + NEST_PAD_TOP + NEST_PAD_BOTTOM }));
+  if (looseMembers.length) parts.push(framePixels(looseMembers));
+  const b = bounds(parts);
+  return { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 };
+}
+
+// The gap below a subgroup's title and its scale at zoom k, given the scale group titles use:
+// never larger than that, and capped so gap plus scaled title fit the NEST_PAD_TOP band.
+export function subframeTitleFit(k, titleScale) {
+  const gap = Math.min(6, Math.max(4, 2.5 / k));
+  return { gap, scale: Math.min(titleScale, (NEST_PAD_TOP - SUBFRAME_TITLE_CLEAR - gap) / SUBFRAME_TITLE_H) };
 }
 
 // What the moving boxes (one box, or boxes of one group) must not touch.
@@ -235,12 +272,20 @@ export function tidy(boxes, keepFrame = false) {
 
 // Compacts toward the pixel centroid or the original top-left corner without
 // introducing overlaps. `fixed` contains immutable obstacle rects {x, y, w, h}.
+// `pinned` is an optional Set of entity ids (group id or standalone box id) that
+// stay in place while remaining entities compact around them.
+//
+// Compactness is the container's bounding box. A pack that shrinks neither its width
+// nor its height moves nothing. When it does shrink, every entity whose original x, y
+// or both still fit inside the smaller box goes back there, so only the entities that
+// make the box smaller move. Packing its own result again moves nothing.
 // Returns Map id -> {x, y} for boxes that moved.
-export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
+export function pack(boxes, { fixed = [], anchor = 'center', pinned = null } = {}) {
   const list = entitiesOf(boxes).map(e => {
     const cloned = e.map(b => ({ ...b }));
     const outer = cloned[0].g ? frameRect(cloned) : { x: cloned[0].x, y: cloned[0].y, w: cloned[0].w, h: cloned[0].h };
-    return { id: cloned[0].g || cloned[0].id, boxes: cloned, outer, area: outer.w * CW * outer.h * CH };
+    const id = cloned[0].g || cloned[0].id;
+    return { id, pinned: !!pinned?.has(id), boxes: cloned, outer, area: outer.w * CW * outer.h * CH };
   });
   if (list.length <= 1) return new Map();
 
@@ -252,20 +297,97 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
   };
   const byId = (a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   const indices = list.map((_, i) => i).sort((a, b) => byId(list[a], list[b]));
+  const snapshot = () => list.map(e => e.outer);
+  const restore = rects => rects.forEach((rect, i) => shift(list[i], rect));
 
-  if (anchor === 'top-left') {
+  // Top-left packs a group's interior: its frame wraps the member boxes, so a subgroup
+  // counts by its members, not by the frame and title room around them. Centre packs
+  // the map, which spans every entity's claimed space.
+  const drawn = (ent, r) => anchor === 'top-left' && ent.boxes[0].g
+    ? { x: r.x + 1, y: r.y + 2, w: r.w - 1, h: r.h - 2 } : r;
+  function extent(override = -1, rect = null) {
+    const b = bounds(list.map((e, j) => drawn(e, j === override ? rect : e.outer)));
+    return { w: b.x1 - b.x0, h: b.y1 - b.y0 };
+  }
+  const smaller = (a, b) => a.w <= b.w && a.h <= b.h && (a.w < b.w || a.h < b.h);
+
+  // Width plus height drops on every round, so the loop ends. It stops at a layout
+  // that compaction cannot shrink, which is why packing that layout again moves nothing.
+  // The round cap only bounds absurd coordinates; it then keeps the original scene.
+  const original = snapshot();
+  for (let round = 0; ; round++) {
+    if (round === 400) { restore(original); break; }
+    const target = compact();
+    if (!target) break;
+    revert(target);
+  }
+
+  // One compaction from the current layout. Top-left tries sliding up first and left
+  // first: either order alone can trap an outlier beside a row, and keeps whichever
+  // shrinks the container more. Returns the new container size, or null (and the
+  // layout unchanged) when no order shrinks it.
+  function compact() {
+    const start = snapshot(), before = extent();
+    let best = null;
+    for (const axes of anchor === 'top-left' ? [['y', 'x'], ['x', 'y']] : [null]) {
+      restore(start);
+      if (!(axes ? packTopLeft(axes) : packCenter())) continue;
+      const size = extent();
+      if (!smaller(size, before)) continue;
+      if (!best || size.w * size.h < best.size.w * best.size.h
+        || (size.w * size.h === best.size.w * best.size.h && size.w + size.h < best.size.w + best.size.h)) {
+        best = { size, rects: snapshot() };
+      }
+    }
+    restore(best ? best.rects : start);
+    return best && best.size;
+  }
+
+  // Puts entities back on their original x and y, or on one of them, wherever that is
+  // free and keeps the container within `target`. A coordinate once restored stays.
+  function revert(target) {
+    const fits = (i, rect) => {
+      if (!free(i, rect)) return false;
+      const size = extent(i, rect);
+      return size.w <= target.w && size.h <= target.h;
+    };
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const i of indices) {
+        const ent = list[i], r = ent.outer, o = original[i];
+        if (ent.pinned || (r.x === o.x && r.y === o.y)) continue;
+        const cands = [{ ...r, x: o.x, y: o.y }];
+        if (r.x !== o.x && r.y !== o.y) cands.push({ ...r, x: o.x }, { ...r, y: o.y });
+        const cand = cands.find(c => fits(i, c));
+        if (cand) { shift(ent, cand); changed = true; }
+      }
+    }
+  }
+
+  // Slides entities along `axes` in turn (up then left, or left then up) toward the
+  // container's top-left corner. Returns false when a safety cap interrupted it.
+  function packTopLeft(axes) {
     const { x0: ax, y0: ay } = bounds(list.map(e => e.outer));
+    const hasGroups = list.some(e => e.boxes[0].g);
+    const minBoxX = hasGroups ? Math.min(...list.flatMap(e => e.boxes.map(b => b.x))) : ax;
+    const minBoxY = hasGroups ? Math.min(...list.flatMap(e => e.boxes.map(b => b.y))) : ay;
+    const minFor = (ent, coord) => {
+      if (!hasGroups || ent.boxes[0].g) return coord === 'y' ? ay : ax;
+      return coord === 'y' ? Math.max(ay, minBoxY) : Math.max(ax, minBoxX);
+    };
+    const [first, second] = axes;
     for (let pass = 0; pass < 12; pass++) {
-      const order = indices.slice().sort((a, b) => list[a].outer.y - list[b].outer.y
-        || list[a].outer.x - list[b].outer.x || byId(list[a], list[b]));
+      const order = indices.slice().sort((a, b) => list[a].outer[first] - list[b].outer[first]
+        || list[a].outer[second] - list[b].outer[second] || byId(list[a], list[b]));
       let movedAny = false;
       for (const i of order) {
         const ent = list[i];
+        if (ent.pinned) continue;
         let steps = 0;
         while (steps < 500) {
           const before = steps;
-          for (const coord of ['y', 'x']) {
-            const min = coord === 'y' ? ay : ax;
+          for (const coord of axes) {
+            const min = minFor(ent, coord);
             while (steps < 500 && ent.outer[coord] > min) {
               const cand = { ...ent.outer, [coord]: ent.outer[coord] - 1 };
               if (!free(i, cand)) break;
@@ -280,33 +402,14 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
       if (!movedAny) break;
     }
     // Do not publish a partial result if a safety cap interrupted compaction.
-    if (list.some(({outer}, i) => (outer.y > ay && free(i, { ...outer, y: outer.y - 1 }))
-      || (outer.x > ax && free(i, { ...outer, x: outer.x - 1 })))) return new Map();
-  } else {
-    // Reverting a coordinate can open a path that was blocked during the balloon pass.
-    // Finish packing those paths now, rather than moving more on the next call.
-    const seen = new Map();
-    const positionKey = () => JSON.stringify(indices.map(i => [list[i].outer.x, list[i].outer.y]));
-    for (let round = 0; ; round++) {
-      const key = positionKey();
-      if (seen.has(key)) {
-        // If two or more layouts repeat, keep one deterministic representative.
-        const cycle = [...seen.keys()].slice(seen.get(key).index).sort();
-        seen.get(cycle[0]).rects.forEach((rect, i) => shift(list[i], rect));
-        break;
-      }
-      // Keep the original scene if no stable result fits the synchronous budget.
-      if (round === 400) return new Map();
-      seen.set(key, { index: seen.size, rects: list.map(e => e.outer) });
-      packCenter();
-      if (positionKey() === key) break;
-    }
+    return !list.some((ent, i) => !ent.pinned && ((ent.outer.y > minFor(ent, 'y') && free(i, { ...ent.outer, y: ent.outer.y - 1 }))
+      || (ent.outer.x > minFor(ent, 'x') && free(i, { ...ent.outer, x: ent.outer.x - 1 }))));
   }
 
   function centroid() {
     let sx = 0, sy = 0, sa = 0;
-    for (const e of list) {
-      const r = e.outer;
+    for (const i of indices) {   // a fixed order keeps the floating-point sum independent of input order
+      const e = list[i], r = e.outer;
       sx += (r.x + r.w / 2) * CW * e.area;
       sy += (r.y + r.h / 2) * CH * e.area;
       sa += e.area;
@@ -314,37 +417,11 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
     return sa ? [sx / sa, sy / sa] : null;
   }
 
+  // Pulls entities toward the area-weighted centroid, one cell at a time. Every entity
+  // stays within the current bounding box, so neither its width nor its height can grow.
   function packCenter() {
-    const original = list.map(({outer}) => outer);
-    balloon();
-    const touches = (a, b) => (
-      (a.x + a.w === b.x || b.x + b.w === a.x) && a.y < b.y + b.h && b.y < a.y + a.h
-      || (a.y + a.h === b.y || b.y + b.h === a.y) && a.x < b.x + b.w && b.x < a.x + a.w
-    );
-    const touchesAny = (i, rect) => list.some((e, j) => j !== i && touches(rect, e.outer)) || fixed.some(o => touches(rect, o));
-    function envelope(overrideIdx = -1, overrideRect = null) {
-      const b = bounds(list.map((e, j) => j === overrideIdx ? overrideRect : e.outer));
-      return { w: b.x1 - b.x0, h: b.y1 - b.y0 };
-    }
-    for (let pass = 0; pass < 10; pass++) {
-      let reverted = false;
-      for (const i of indices) {
-        const ent = list[i];
-        for (const coord of ['x', 'y']) {
-          if (ent.outer[coord] === original[i][coord]) continue;
-          const cand = { ...ent.outer, [coord]: original[i][coord] };
-          const size = coord === 'x' ? 'w' : 'h';
-          if (free(i, cand) && envelope(i, cand)[size] <= envelope()[size] && touchesAny(i, cand)) {
-            shift(ent, cand);
-            reverted = true;
-          }
-        }
-      }
-      if (!reverted) break;
-    }
-  }
-
-  function balloon() {
+    const box = bounds(list.map(e => e.outer));
+    const inside = r => r.x >= box.x0 && r.y >= box.y0 && r.x + r.w <= box.x1 && r.y + r.h <= box.y1;
     const stepBudget = Math.max(CW, 2 * CH), minCost = Math.min(CW, CH);
     for (let round = 0; round < 400; round++) {
       const c = centroid();
@@ -361,6 +438,7 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
       let movedAny = false;
       for (const i of order) {
         const ent = list[i];
+        if (ent.pinned) continue;
         let budget = stepBudget;
         while (budget >= minCost) {
           const r = ent.outer, curD = dist2(r);
@@ -381,7 +459,7 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
           if (cands.length === 2 && cands[1].gain > cands[0].gain) cands.reverse();
           let picked = null;
           for (const cand of cands) {
-            if (free(i, cand.shifted)) { picked = cand; break; }
+            if (inside(cand.shifted) && free(i, cand.shifted)) { picked = cand; break; }
           }
           if (!picked) break;
           shift(ent, picked.shifted);
@@ -391,6 +469,7 @@ export function pack(boxes, { fixed = [], anchor = 'center' } = {}) {
       }
       if (!movedAny) break;
     }
+    return true;
   }
 
   const moved = new Map();

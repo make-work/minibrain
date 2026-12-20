@@ -773,11 +773,36 @@ def available(base):
     return os.path.isfile(os.path.join(base, "windowSessions.json"))
 
 
-def collect(base, recent=False, known=(), brain_roots=None):
+def _validate_subagents(agents):
+    """Keep direct owners only on chains that reach a primary in the same window."""
+    valid = {sid: True for sid, agent in agents.items() if agent["subagent_of"] is None}
+    for sid, agent in agents.items():
+        if sid in valid:
+            continue
+        path = set()
+        current = sid
+        while current not in valid and current not in path:
+            path.add(current)
+            parent = agents[current]["subagent_of"]
+            if parent not in agents or agents[parent]["ws"] != agent["ws"]:
+                break
+            current = parent
+        # Memoize broken paths too, so no child gets folded under a promoted orphan.
+        ok = valid.get(current, False)
+        for child in path:
+            valid[child] = ok
+            if not ok:
+                agents[child]["subagent_of"] = None
+
+
+def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
     """One graph document. Only the fields named here leave the app's files.
 
     `brain_roots`, when given, is filled with {real brain path: workspace id} so the server
-    can tell which watched-folder brains this source already shows. It is not part of the document."""
+    can tell which watched-folder brains this source already shows. It is not part of the document.
+    `saved_tabs`, when given, receives every saved tab of the windows read, shown or not:
+    {"sessions": [{id, ws, tab}], "workspaces": [id], "complete": False when a window's tabs
+    were unreadable}. The server checks deep links against it; it is not part of the document."""
     warnings = []
     windows, seen, primary_paths = [], {}, {}
     ws_brains = {}  # workspace id -> real paths of its brains
@@ -807,13 +832,17 @@ def collect(base, recent=False, known=(), brain_roots=None):
     ws_files, names = workspace_files(base)
     # Read saved tabs for open windows and known closed workspaces.
     open_tab, pinned, stashed = {}, set(), set()
+    tab_ws, tabs_complete = {}, True   # session id -> the workspace whose saved tabs hold it
     for wid in [*seen, *sorted(set(known) & ws_files.keys() - seen.keys())]:
         path = ws_files.get(wid)
+        if not path:
+            tabs_complete = False   # an open window whose saved tabs cannot be found
         try:
             workspace = load_json(path) if path else {}
             if not isinstance(workspace, dict):
                 raise ValueError("not an object")
         except (OSError, ValueError):
+            tabs_complete = False
             if wid not in seen:
                 continue
             workspace = {}
@@ -848,6 +877,7 @@ def collect(base, recent=False, known=(), brain_roots=None):
             sid = upper(tab.get("activeAgentSessionID")) if isinstance(tab, dict) else None
             if sid and isinstance(tab.get("id"), str):
                 open_tab[sid] = upper(tab["id"])
+                tab_ws[sid] = wid
                 if tab.get("isPinned") is True:
                     pinned.add(sid)
                 if open_tab[sid] == active:  # the chat the window shows: a link to it just brings the window forward
@@ -945,6 +975,7 @@ def collect(base, recent=False, known=(), brain_roots=None):
             # move without the agent doing anything (rare), so it is a fallback, not the truth.
             "last": unix_time(entry.get("lastActivityAt")) or (int(saved) if saved else None),
             "lane_of": upper(entry.get("createdByOverseerSessionID")),
+            "subagent_of": upper(entry.get("ownedSubagentOf")) or None,
             "wake": wake_settings(entry),
             "out_hidden": 0,
             "in_hidden": 0,
@@ -976,6 +1007,7 @@ def collect(base, recent=False, known=(), brain_roots=None):
     for agent in agents.values():
         if agent["lane_of"] not in agents:
             agent["lane_of"] = None
+    _validate_subagents(agents)
 
     populated_ws = {a["ws"] for a in agents.values()}
     windows = [w for w in windows if w["id"] not in system_ws or w["id"] in populated_ws]
@@ -983,6 +1015,9 @@ def collect(base, recent=False, known=(), brain_roots=None):
         for window in windows:
             for root in ws_brains.get(window["id"], ()):
                 brain_roots.setdefault(root, window["id"])
+    if saved_tabs is not None:
+        saved_tabs.update(sessions=[{"id": sid, "ws": tab_ws[sid], "tab": tab} for sid, tab in open_tab.items()],
+                          workspaces=sorted(seen), complete=tabs_complete)
 
     return {
         "schema": 2,

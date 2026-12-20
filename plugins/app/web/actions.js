@@ -3,11 +3,11 @@
 
 import { app, currentLayout, membership, topLevelIds, visible } from './state.js';
 import { store } from './util.js';
-import { buildModel, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
+import { buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
 import { conflicts } from './grid.js';
 import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, saveReply, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, packingFootprint, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, syncPendingAcks, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -144,7 +144,7 @@ async function saveAcks(items, undo, silent) {
 
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
-export function rebuild(focused, {graphChanged = false, adopted = false} = {}) {
+export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false, allowTransition = false} = {}) {
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   const note = document.getElementById('empty');   // left by a start that could not load
   if (note) note.remove();
@@ -179,8 +179,9 @@ export function rebuild(focused, {graphChanged = false, adopted = false} = {}) {
   world.classList.add('rebuilding');
   try {
     renderAll(focused);
-    if (adopted) lastFootprint = undefined;
-    const packed = packGrowth(graphChanged);
+    if (adopted || resetPin || autoPack) pinnedMove = null;
+    if (adopted || resetBaseline) { lastGeometry = undefined; pendingGeometryPack = false; }
+    const packed = packAuto({ force: autoPack, allowTransition: allowTransition || autoPack });
     if (packed) writes.push(packed);
     applyFilter();
     refitChangedMap();
@@ -205,44 +206,59 @@ export function expireSnoozes() {
 }
 
 // The arrangement changed in place (a move, a group, a link setting): redraw cheaply.
-let tidying = false, lastFootprint, pendingGraphGrowth = false;
+let tidying = false, lastGeometry, pendingGeometryPack = false, pinnedMove = null;
 
-function grew(before, after) {
-  if (!after) return false;
-  return !before || after.x1 - after.x0 > before.x1 - before.x0 || after.y1 - after.y0 > before.y1 - before.y0;
+function packingGeometry() {
+  const wins = app.model.wins
+    .map(w => [w.id, w.wc, w.hc])
+    .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  const groups = app.arr.groups
+    .map(g => [
+      g.id,
+      g.members.filter(id => app.model.winById.has(id)).sort(),
+      (g.subgroups || [])
+        .map(sg => [sg.id, sg.members.filter(id => app.model.winById.has(id)).sort()])
+        .filter(([, members]) => members.length)
+        .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+    ])
+    .filter(([, members]) => members.length)
+    .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return { layout: currentLayout().id, key: JSON.stringify([wins, groups]) };
 }
 
-function packGrowth(graphChanged = false) {
-  const before = lastFootprint, next = packingFootprint();
-  // Loading a layout (including at boot) or applying history sets a fresh baseline.
-  if (!app.ui.autopack || !canEdit() || before?.layout !== next.layout) {
-    lastFootprint = next;
-    pendingGraphGrowth = false;
+function packSelection(zoom = app.ui.zoom) {
+  if (!zoom?.subgroupId) return undefined;
+  return { group: () => false, subgroup: id => id === zoom.subgroupId };
+}
+
+function packAuto({ force = false, manualMove = null, allowTransition = false, respectZoom = false } = {}) {
+  if (manualMove) pinnedMove = manualMove;
+  const before = lastGeometry, next = packingGeometry();
+  const editable = canEdit() || (allowTransition && !!app.model && !recovering && !historyPending);
+  // Boot, history, or an unreadable state sets a fresh baseline without packing.
+  if (!app.ui.autopack || !editable) {
+    lastGeometry = next;
+    pendingGeometryPack = false;
     return null;
   }
+  const sameLayout = before?.layout === next.layout;
+  const geometryChanged = sameLayout && before.key !== next.key;
   if (app.unsaved) {
-    pendingGraphGrowth ||= graphChanged;
+    if (force || manualMove || geometryChanged) pendingGeometryPack = true;
     return null;
   }
-  lastFootprint = next;
-  // A graph rebuild can grow the whole map even while the user is focused inside it.
-  const mapGrew = grew(before.map, next.map);
-  const packMap = (graphChanged || pendingGraphGrowth) && mapGrew;
-  pendingGraphGrowth = false;
-  const {groupId, subgroupId} = (packMap ? null : app.ui.zoom) || {};
-  const group = id => grew(before.groups.get(id), next.groups.get(id));
-  const subgroup = id => grew(before.subgroups.get(id), next.subgroups.get(id));
-  const growing = subgroupId ? subgroup(subgroupId) : groupId ? group(groupId) : mapGrew;
-  if (!growing) return null;
-  return packPlacement(true, {
-    group: id => !subgroupId && group(id),
-    subgroup: id => (!subgroupId || id === subgroupId) && subgroup(id),
-  }, groupId || null);
+  lastGeometry = next;
+  const shouldPack = force || !!manualMove || pendingGeometryPack || geometryChanged;
+  const packMap = !respectZoom && (force || pendingGeometryPack || geometryChanged);
+  pendingGeometryPack = false;
+  if (!shouldPack) return null;
+  const zoom = packMap ? null : app.ui.zoom;
+  return packPlacement(true, packSelection(zoom), zoom?.groupId || null, pinnedMove);
 }
 export function refitChangedMap() {
   if (app.ui.autofit && !dragging && !transition) fitChangedBounds();
 }
-export function redraw() {
+export function redraw({ manualMove = null } = {}) {
   if (expireSnoozes()) return;
   sync();
   refreshSearchNames(app.model, app.arr);
@@ -250,7 +266,7 @@ export function redraw() {
   if (app.tooClose && canEdit() && !app.unsaved && !tidying) {
     handled = doTidy();
   }
-  const packed = packGrowth();
+  const packed = packAuto({ manualMove });
   if (packed) showResult(packed);
   if (hasFilterQuery()) applyFilter();
   refitChangedMap();
@@ -275,15 +291,15 @@ export async function retry() {
   return result;
 }
 
-export function changed(label, full, seeds) {
+export function changed(label, full, seeds, opts) {
   const done = showResult(commit(label, false, {seeds}));
-  if (full) rebuild(); else redraw();
+  if (full) rebuild(); else redraw(opts);
   return done;
 }
 
-export function layoutChanged(patch) {
+export function layoutChanged(patch, opts) {
   const done = showResult(commitLayout(patch));
-  redraw();
+  redraw(opts);
   return done;
 }
 
@@ -323,6 +339,17 @@ function restoreZoomCamera(saved) {
   else persistViewport();
 }
 
+function autoPackScope(zoom = app.ui.zoom) {
+  pinnedMove = null;
+  if (!app.ui.autopack || !canEdit() || app.unsaved) return false;
+  const packed = packPlacement(true, packSelection(zoom), zoom?.groupId || null, null);
+  if (!packed) return false;
+  if (hasFilterQuery()) applyFilter();
+  showResult(packed);
+  renderPanels();
+  return true;
+}
+
 // Shows one group (or one of its subgroups) alone and fits it. In a View that is that one
 // group already, only a subgroup zooms; the group itself just fits. Each zoom remembers the
 // zoom and camera it came from, so zooming out goes back to exactly that.
@@ -332,18 +359,22 @@ export function zoomTo(groupId, subgroupId = null) {
   setHover(null);
   if (baseSolo && !subgroupId) {
     const saved = cur ? rootPrevView(cur) : null;
+    const packed = autoPackScope(null);
     app.ui.zoom = null;
-    zoomChanged(() => restoreZoomCamera(saved));
+    zoomChanged(() => (packed ? fitZoom(true) : restoreZoomCamera(saved)));
     return;
   }
   if (cur && cur.groupId === groupId && cur.subgroupId && !subgroupId) {
     // Up from a subgroup to its group.
     if (cur.prev && cur.prev.groupId === groupId && !cur.prev.subgroupId) {
       const saved = cur.prevView;
+      const packed = autoPackScope(cur.prev);
       app.ui.zoom = cur.prev;
-      zoomChanged(() => restoreZoomCamera(saved));
+      zoomChanged(() => (packed ? fitZoom(false) : restoreZoomCamera(saved)));
     } else {
-      app.ui.zoom = {groupId, subgroupId: null, fitK: app.ui.view.k, baseSolo, prev: null, prevView: cur.prevView};
+      const next = {groupId, subgroupId: null, fitK: app.ui.view.k, baseSolo, prev: null, prevView: cur.prevView};
+      autoPackScope(next);
+      app.ui.zoom = next;
       zoomChanged(() => fitZoom(false));
     }
     return;
@@ -354,7 +385,9 @@ export function zoomTo(groupId, subgroupId = null) {
   else if (cur.groupId === groupId && (cur.subgroupId === subgroupId || (cur.subgroupId && subgroupId))) {
     prev = cur.prev; prevView = cur.prevView;
   } else { prev = null; prevView = rootPrevView(cur); }
-  app.ui.zoom = {groupId, subgroupId, fitK: app.ui.view.k, baseSolo, prev, prevView};
+  const next = {groupId, subgroupId, fitK: app.ui.view.k, baseSolo, prev, prevView};
+  autoPackScope(next);
+  app.ui.zoom = next;
   zoomChanged(() => fitZoom(false));
 }
 export function zoomToGroup(groupId) { zoomTo(groupId); }
@@ -474,6 +507,7 @@ export function selectNumberedView(layout) {
   if (!canEdit() || app.unsaved) return;
   cancelViewTransition();
   cancelDrag();
+  autoPackScope(null);
   if (app.ui.zoom) {
     app.ui.zoom = null;
     zoomChanged(() => fitZoom(true));
@@ -492,9 +526,14 @@ export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = 
   const result = await catalogue({op, ...fields});
   const loaded = result === 'ok' || result === 'conflict';
   const fitting = result === 'ok' && (op === 'select' || (op === 'create' && fitOnCreate));
-  if (loaded && op !== 'rename' && op !== 'reorder') app.ui.zoom = null;
+  const switching = op !== 'rename' && op !== 'reorder';
+  if (loaded && switching) app.ui.zoom = null;
   const snapshot = fitting ? captureViewTransition() : null;
-  if (loaded) rebuild(snapshot?.focused);
+  if (loaded) rebuild(snapshot?.focused, {
+    autoPack: result === 'ok' && op === 'select',
+    resetBaseline: !(result === 'ok' && op === 'select'),
+    resetPin: switching,
+  });
   recovering = result === 'failed';
   transition = false;
   if (fitting) {
@@ -517,7 +556,7 @@ export async function removeWindow(w) {
   flushViewport();
   try {
     const result = await showResult(forgetWindow(w.id, 'Removed ' + w.sourceName));
-    if (result === 'ok') rebuild();
+    if (result === 'ok') rebuild(undefined, { allowTransition: true });
     if (result === 'failed') flash('Could not remove window');
   } finally {
     transition = false;
@@ -545,7 +584,7 @@ export async function restoreNamedSave(id, name) {
       }
     }
     const result = await showResult(restoreSave(save, 'Restored "' + name + '"'));
-    if (result === 'ok') { app.ui.zoom = null; rebuild(); restoreView(); }
+    if (result === 'ok') { app.ui.zoom = null; rebuild(undefined, { resetBaseline: true, resetPin: true }); restoreView(); }
     else if (result === 'failed' && !app.unsaved) recovering = true;
   } catch (e) { flash('Not restored: ' + e.message); }
   finally { transition = false; renderPanels(); if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh(); }
@@ -584,14 +623,18 @@ function thresholdsMoved(graph, before, after) {
 function showVolatile(graph) {
   const m = app.model;
   if (graph) {
+    const resort = new Set();
     for (const raw of graph.agents) {
       const a = m.allById.get(raw.id);
       if (!a) continue;
       const before = a.pct;
+      if (a.subagentParent && a.last !== raw.last) resort.add(a.subagentParent);
       a.last = raw.last; a.state_at = raw.state_at; a.used = raw.used; a.pct = pctOf(raw);
       a.replies = !app.ui.obfuscate && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
       updateChipContext(a, before);
     }
+    // Keep the browser in recency order without replacing chips on each Live tick.
+    for (const parent of resort) parent.subagents.sort(compareSubagents);
   }
   m.generated = app.graph.generated;
   updateTipVolatile();
@@ -645,7 +688,7 @@ export async function refresh({ live = false, signal = null } = {}) {
       app.graph = graph;
       if (first || key !== graphKey) {
         graphKey = key;
-        rebuild(undefined, {graphChanged: !first});
+        rebuild();
         if (first) restoreView();
         drawn = true;
       } else showVolatile(graph);
@@ -694,7 +737,8 @@ export async function history(kind) {
     const result = await step(kind);
     if (result === 'failed') { flash('Could not load the server state'); return; }
     if (result === 'dropped') return;
-    rebuild();
+    pinnedMove = null;
+    rebuild(undefined, { resetBaseline: true });
     restoreView();
     if (result === 'discarded') flash('The change that was not saved was taken back');
     if (result === 'conflict') flash('Layout changed in another tab; reloaded');
@@ -727,7 +771,7 @@ export function doTidy(only = null) {
 
 export function doFit() {
   if (app.tooClose && canEdit() && !app.unsaved && doTidy(app.ui.zoom?.groupId || null)) {
-    const packed = packGrowth();
+    const packed = packAuto({ force: true, respectZoom: true });
     if (packed) {
       if (hasFilterQuery()) applyFilter();
       showResult(packed);
@@ -738,7 +782,8 @@ export function doFit() {
 
 export function doPack(auto = false) {
   if (!canEdit() || (auto && app.unsaved)) return false;
-  const saved = packPlacement(auto);
+  if (!auto) pinnedMove = null;
+  const saved = packPlacement(auto, packSelection(), app.ui.zoom?.groupId || null, auto ? pinnedMove : null);
   if (saved && hasFilterQuery()) applyFilter();
   if (!auto) fit(true);
   else if (saved) refitChangedMap();
@@ -748,7 +793,7 @@ export function doPack(auto = false) {
   return true;
 }
 
-function packPlacement(auto, selection, zoomed = app.ui.zoom?.groupId) {
+function packPlacement(auto, selection, zoomed = app.ui.zoom?.groupId, pinned = auto ? pinnedMove : null) {
   const patch = { groups: {}, windows: {} };
   const merge = p => {
     Object.assign(patch.groups, p.groups);
@@ -760,16 +805,16 @@ function packPlacement(auto, selection, zoomed = app.ui.zoom?.groupId) {
     if (tidyMembers(zoomed)) membersMoved = true;
     if (!zoomed || (membersMoved && conflicts(scene()).external.size)) merge(tidyAll());
   }
-  if (packMembers(zoomed, selection)) {
+  if (packMembers(zoomed, selection, pinned)) {
     membersMoved = true;
     if (conflicts(scene()).external.size) merge(tidyAll());
   }
-  if (!zoomed) merge(packAll());
+  if (!zoomed) merge(packAll(pinned));
   const hasLayoutMoves = !!(Object.keys(patch.groups).length || Object.keys(patch.windows).length);
   if (!membersMoved && !hasLayoutMoves) return null;
   const saved = commit(auto ? 'Auto-pack' : 'Pack', false, { layoutPatch: hasLayoutMoves ? patch : null });
   sync();
-  lastFootprint = packingFootprint();
+  lastGeometry = packingGeometry();
   return saved;
 }
 
@@ -834,6 +879,7 @@ export function setTransition(mode) { setView('transition', mode); }
 export function setRecent(on) { setView('recent', on); }
 export function setAutopack(on) {
   if (!canEdit()) { renderView(); return; }
+  pinnedMove = null;
   if (!on) { setView('autopack', false); return; }
   setView('autopack', true);
   doPack(true);

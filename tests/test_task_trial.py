@@ -117,7 +117,7 @@ class TaskTrialTest(unittest.TestCase):
             approval = before['approve-cover']
             self.assertEqual(approval['title'], title)
             self.assertEqual(approval['summary'], fields['summary'])
-            self.assertEqual((approval['now_kind'], approval['now_bucket']), ('flag', 2))
+            self.assertEqual((approval['now_kind'], approval['now_bucket']), ('flag', 4))
             with self.subTest('Map treats now as a switch, not prose'):
                 self.assertEqual(approval['now_reason'], '')
                 self.assertIs(approval['now_flag'], True)

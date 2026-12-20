@@ -2,7 +2,7 @@
 // Shared state-free helpers work standalone and inside Agents Map.
 // Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
 
-import { appendLinkedText, matchesLegacyNowSnooze } from './util.js';
+import { appendLinkedText, formatSnoozeUntil, matchesLegacyNowSnooze } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -830,9 +830,7 @@ export function mountRoadmap(container, opts = {}) {
         bSeen.onclick = () => { setItemSeen(st.doc.id, n, !calm.seen); changed(); };
         acts.append(bSeen);
         if (calm.until) {
-          const t = new Date(calm.until);
-          const hhmm = [t.getHours(), t.getMinutes()].map(v => String(v).padStart(2, '0')).join(':');
-          const bUnsnooze = h('button', '', `Snoozed until ${hhmm}`);
+          const bUnsnooze = h('button', '', `Snoozed until ${formatSnoozeUntil(calm.until)}`);
           bUnsnooze.type = 'button';
           bUnsnooze.onclick = () => { setItemSnooze(st.doc.id, n, null); changed(); };
           acts.append(bUnsnooze);

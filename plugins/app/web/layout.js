@@ -246,15 +246,41 @@ function tidyGroupSubgroups(parent) {
   return applyPositions(tidy(subgroupBoxes(parent), true));
 }
 
-function arrangeSubgroups(parent, arrange, inner = () => true, outer = true) {
+function resolvePinned(pinned, boxes) {
+  if (!pinned) return null;
+  if (pinned.kind === 'win') {
+    if (!boxes.has(pinned.id)) return null;
+    const g = groupOf(pinned.id);
+    const sg = g ? subgroupOf(pinned.id, g) : null;
+    return { kind: 'win', id: pinned.id, groupId: g?.id || null, subgroupId: sg?.id || null };
+  }
+  if (pinned.kind === 'subgroup') {
+    const g = app.arr.groups.find(x => x.id === pinned.groupId);
+    const sg = g?.subgroups?.find(s => s.id === pinned.subgroupId);
+    if (!sg || !sg.members.some(id => boxes.has(id))) return null;
+    return { kind: 'subgroup', groupId: g.id, subgroupId: sg.id };
+  }
+  if (pinned.kind === 'group') {
+    const g = app.arr.groups.find(x => x.id === pinned.groupId);
+    if (!g || !g.members.some(id => boxes.has(id))) return null;
+    return { kind: 'group', groupId: g.id };
+  }
+  return null;
+}
+
+function arrangeSubgroups(parent, arrange, inner = () => true, outer = true, pinned = null) {
   let changed = false;
   const boxes = subgroupBoxes(parent);
+  const pinSg = pinned?.groupId === parent.id ? pinned.subgroupId : null;
+  const pinWin = pinned?.kind === 'win' && pinned.groupId === parent.id ? pinned.id : null;
   for (const sg of parent.subgroups) {
     if (!inner(sg.id)) continue;
     const members = new Map(sg.members.flatMap(id => boxes.has(id) ? [[id, {...boxes.get(id), g: null}]] : []));
-    if (members.size > 1 && applyPositions(arrange(members))) changed = true;
+    const innerPinned = pinWin && members.has(pinWin) ? new Set([pinWin]) : null;
+    if (members.size > 1 && applyPositions(arrange(members, innerPinned))) changed = true;
   }
-  return (outer && applyPositions(arrange(subgroupBoxes(parent)))) || changed;
+  const outerPinned = pinSg ? new Set([pinSg]) : (pinWin && boxes.has(pinWin) ? new Set([pinWin]) : null);
+  return (outer && applyPositions(arrange(subgroupBoxes(parent), outerPinned))) || changed;
 }
 
 export function tidyMembers(only = null) {
@@ -278,14 +304,15 @@ export function tidyMembers(only = null) {
 export function tidyAll() { return moveBlocks(tidy(scene())); }
 
 // Explicit packing tightens all interiors in scope. Automatic packing can limit
-// each pass to frames whose dimensions grew, keeping other interiors intact.
-export function packMembers(only = null, {group = () => true, subgroup = () => true} = {}) {
+// scope or hold the latest manually moved entity fixed while compacting around it.
+export function packMembers(only = null, {group = () => true, subgroup = () => true} = {}, pinned = null) {
   const boxes = scene();
+  const pin = resolvePinned(pinned, boxes);
   let changed = false;
   for (const g of app.arr.groups) {
     if (only && g.id !== only) continue;
     if (g.subgroups?.length) {
-      if (arrangeSubgroups(g, members => pack(members, {anchor: 'top-left'}), subgroup, group(g.id))) changed = true;
+      if (arrangeSubgroups(g, (members, p) => pack(members, {anchor: 'top-left', pinned: p}), subgroup, group(g.id), pin)) changed = true;
       continue;
     }
     if (!group(g.id)) continue;
@@ -300,12 +327,18 @@ export function packMembers(only = null, {group = () => true, subgroup = () => t
       }
     }
     if (members.size < 2) continue;
-    if (applyPositions(pack(members, { fixed, anchor: 'top-left' }))) changed = true;
+    const innerPinned = pin?.kind === 'win' && pin.groupId === g.id && members.has(pin.id) ? new Set([pin.id]) : null;
+    if (applyPositions(pack(members, { fixed, anchor: 'top-left', pinned: innerPinned }))) changed = true;
   }
   return changed;
 }
 
-export function packAll() { return moveBlocks(pack(scene())); }
+export function packAll(pinned = null) {
+  const boxes = scene();
+  const pin = resolvePinned(pinned, boxes);
+  const topId = pin ? (pin.groupId || (pin.kind === 'win' ? pin.id : null)) : null;
+  return moveBlocks(pack(boxes, { pinned: topId ? new Set([topId]) : null }));
+}
 
 // Drops one box, or the open members of one group shifted together, at the free spot
 // nearest to the wanted cells. `wanted` maps window id -> {x, y}. Returns the final

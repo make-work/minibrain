@@ -10,7 +10,7 @@ agents.href = '/'; agents.textContent = 'Agents'; agents.setAttribute('aria-curr
 journeys.href = '/journeys'; journeys.textContent = 'Journeys';
 nav.append(agents, journeys);
 document.getElementById('bar-left').prepend(nav);
-document.getElementById('bar-right').append(document.getElementById('btn-sent'));
+document.getElementById('bar-right').append(document.getElementById('btn-sent'), document.getElementById('bar-alerts'));
 
 const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
 const map = new URLSearchParams(location.search).get('map');

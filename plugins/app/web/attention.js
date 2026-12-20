@@ -21,24 +21,40 @@ export const isResolvedReply = it => Boolean(it?.reply && it.reply.kind !== 'ask
 const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil && !isResolvedReply(it);
 const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(hasActiveNow);
 export const activeNowCount = items => items.filter(hasActiveNow).length;
+// An unanswered high-priority Backlog task, at any nesting depth, tints the Backlog pill and tab.
+export const hasHighPriorityBacklog = items => (items || []).some(it =>
+  (it.tier === 'later' && it.priority === 'high' && !isResolvedReply(it)) || hasHighPriorityBacklog(it.nestedChildren));
 
 export function ackPayload(items) {
   return items.filter(it => it.role === 'acknowledgment' && it.content_hash)
     .map(it => ({source: it.source, id: it.id, hash: it.content_hash}));
 }
 
-export function setSnooze(it, duration) {
+const morningIn = (now, days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 9).getTime();
+
+// value: null, false or undefined unsnoozes; 'hour' is an hour from now; 'day' (or 'tomorrow') is tomorrow at 09:00
+// local; 'week' is seven days from today at 09:00 local; a number is an epoch in ms (NaN or 0 never unsnoozes).
+// Returns true when the snooze was saved or cleared, false (storage untouched) when the item is
+// unknown or the time is not strictly in the future.
+export function setSnooze(it, value) {
   const pair = snoozeKeys.get(it);
-  if (!pair) return;
-  const [key, sig] = pair, saved = load(SNOOZE);
-  if (!duration) delete saved[key];
-  else {
+  if (!pair) return false;
+  let until = null;
+  if (value || typeof value === 'number') {
     const now = new Date();
-    const until = duration === 'hour' ? now.getTime() + 3600000
-      : new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9).getTime();
-    saved[key] = { until, sig };
+    until = value === 'hour' ? now.getTime() + 3600000
+      : value === 'day' || value === 'tomorrow' ? morningIn(now, 1)
+      : value === 'week' ? morningIn(now, 7)
+      : typeof value === 'number' ? value : NaN;
+    if (!Number.isFinite(until) || until <= Date.now()) return false;
   }
+  // Stamp the signature of the version the user saw: non-material edits keep it,
+  // while an unseen material edit resurfaces the task on rebuild.
+  const [key, sig] = pair, saved = load(SNOOZE);
+  if (until === null) delete saved[key];
+  else saved[key] = { until, sig };
   store('local', SNOOZE, Object.keys(saved).length ? saved : null);
+  return true;
 }
 
 function marked(s, mark) {
@@ -77,16 +93,18 @@ function keySource(k) {
 }
 
 const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) ||
-  (b.recordAt ?? -1) - (a.recordAt ?? -1) || a.id.localeCompare(b.id);
+  (b.recordAt ?? -1) - (a.recordAt ?? -1);
+const newestFirst = (a, b) => byRecordDate(a, b) || a.id.localeCompare(b.id);
 const PRIO_RANK = { high: 0, medium: 1, '': 1, low: 2 };
 const prioRank = it => PRIO_RANK[it.priority || ''] ?? 1;
-// Mirrors tasks._item_sort_key: undated flags (bucket 2) sort by priority then newest; dated buckets stay chronological.
+// Mirror tasks._item_sort_key, including Python's lexical order for ASCII record IDs.
 const nowRank = it => isResolvedReply(it) ? 2 : it.snoozedUntil ? 1 : 0;
 const compareNow = (a, b) => nowRank(a) - nowRank(b) ||
-  a.now_bucket - b.now_bucket || (a.now_bucket === 2
-    ? prioRank(a) - prioRank(b) || byRecordDate(a, b)
-    : (a.due || '9999').localeCompare(b.due || '9999') ||
-      (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id.localeCompare(b.id));
+  a.now_bucket - b.now_bucket || ([2, 4, 6].includes(a.now_bucket)
+    ? byRecordDate(a, b)
+    : (a.due || '').localeCompare(b.due || '') ||
+      (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || prioRank(a) - prioRank(b)) ||
+  (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const pad = n => String(n).padStart(2, '0');
@@ -135,7 +153,7 @@ export function formatRecordDate(it, now = new Date()) {
 const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
 const compareLater = (a, b) => Number(isResolvedReply(a)) - Number(isResolvedReply(b)) || laterRank(a) - laterRank(b) || (a.due
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
-  : prioRank(a) - prioRank(b) || byRecordDate(a, b));
+  : prioRank(a) - prioRank(b) || newestFirst(a, b));
 
 export function nestServedItems(items) {
   const keyOf = it => it.source + '/' + it.id;
@@ -150,6 +168,8 @@ export function nestServedItems(items) {
     for (const ref of child.serves) {
       const parent = nodes.get(ref);
       if (!parent || (child.tier === 'now' && parent.tier !== 'now')) continue;
+      // Requiring an active parent at each step keeps the entire Now ancestry active.
+      if (isActiveNow(child) && !isActiveNow(parent)) continue;
       let ancestor = ref;
       while (ancestor && ancestor !== key) ancestor = parents.get(ancestor);
       if (ancestor === key) continue;
@@ -169,7 +189,7 @@ export function topUserItems(nowItems, laterItems) {
 }
 
 const tiers = ['now', 'ack', 'later', 'coming', 'team'];
-const comparators = { now: compareNow, ack: byRecordDate, later: compareLater };
+const comparators = { now: compareNow, ack: newestFirst, later: compareLater };
 const itemField = tier => tier + 'Items';
 
 export function applyCollections(collections, agents, allById, obscure) {

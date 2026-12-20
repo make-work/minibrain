@@ -107,6 +107,20 @@ export function matchesLegacyNowSnooze(saved, sig) {
 
 export function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
 
+const SNOOZE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// When a snooze ends, in local time: "17:30" later today, else "27 Dec" ("3 Jan 2027" in another year).
+// Pure, so the standalone Roadmap page can share it.
+export function formatSnoozeUntil(untilMs, now = new Date()) {
+  const d = new Date(untilMs);
+  if (!Number.isFinite(untilMs) || !Number.isFinite(d.getTime())) return '';
+  const pad = n => String(n).padStart(2, '0');
+  const sameYear = d.getFullYear() === now.getFullYear();
+  if (sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+    return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  return d.getDate() + ' ' + SNOOZE_MONTHS[d.getMonth()] + (sameYear ? '' : ' ' + d.getFullYear());
+}
+
 // Display > Text size, kept per browser. roadmap_page.js keeps its own copy (it stays import-free).
 export const TEXT_SIZE_KEY = 'agents-map.text-size.v1';
 export const TEXT_SIZES = ['100', '115', '130', '145'];

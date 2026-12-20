@@ -339,7 +339,6 @@ def inspect_collections(path, registered_paths=(), *, all_collections=False):
         collections, invalid, _, cut = _collection_locations(
             path, budget, budget.listing(path), all_collections=all_collections, holders_out=holders)
         paths = [folder for _, folder in collections]
-        # A missing registered folder still belongs to a holder we actually inspected.
         missing = {p for p in budget.registered_paths if os.path.dirname(p) in holders} - set(paths)
         return paths + sorted(missing), invalid, cut
 
@@ -425,7 +424,7 @@ def cards(brain):
         (lane, "lane", _id(brain.path, lane.lower())) for lane in brain.lanes]
     agents = [{"id": aid, "ws": wid, "tab": None, "name": name, "cli": "minibrain", "model": role,
                "effort": None, "used": None, "window": None, "state": "none", "stale": False,
-               "state_at": None, "last": brain.changed or None, "lane_of": None, "wake": None,
+               "state_at": None, "last": brain.changed or None, "lane_of": None, "subagent_of": None, "wake": None,
                "out_hidden": 0, "in_hidden": 0, "linked": False, "pinned": False, "brain": True}
               for name, role, aid in names]
     return window, agents

@@ -5,9 +5,9 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeNowCount, backlogIcon, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, bellIcon, hasHighPriorityBacklog, infoIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
-import { CHIP_W, CHIP_H, CW, CH, framePixels } from './grid.js';
+import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
 import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
 
@@ -29,6 +29,8 @@ function chipLabel(a, counts) {
     ', context ' + contextText(a.pct, ' percent', 'unknown') + (a.pinned ? ', pinned' : '') +
     (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
     ', window ' + a.win.name + ', ' + stateText(a, true)) +
+    (a.subagentParent ? ', subagent of ' + a.subagentParent.name : '') +
+    (a.subagents.length ? ', ' + plural(a.subagents.length, 'subagent', 'subagents') : '') +
     (a.ackItems.length ? ', ' + plural(a.ackItems.length, 'acknowledgment', 'acknowledgments') : '') +
     (counts.length ? ', ' + counts.join(', ') : '');
 }
@@ -55,12 +57,25 @@ export function resyncPillGlows() {
   }
 }
 
-function buildChip(a) {
+function subagentPill(a) {
+  const total = a.subagents.length, idle = a.compactedSubagents.length;
+  const text = idle && idle < total ? '+' + idle + ' idle' : total + ' sub';
+  const pill = el('button', 'sub-pill', text);
+  pill.type = 'button';
+  pill.setAttribute('aria-controls', 'tip');
+  pill.setAttribute('aria-label', plural(total, 'subagent', 'subagents') + ' of ' + a.name + (idle ? ', ' + idle + ' idle' : ''));
+  return pill;
+}
+
+function buildChip(a, bandY = 0) {
+  const strip = !!a.subagentParent;
   const node = el('div', 'agent ' + a.cliClass);
+  if (strip) node.classList.add('subagent');
+  if (a.subagents.length) node.classList.add('has-subagents');
   node.tabIndex = 0;
   node.setAttribute('role', 'group');
   node.dataset.id = a.id;
-  node.style.left = a.cx + 'px'; node.style.top = a.cy + 'px';
+  node.style.left = a.cx + 'px'; node.style.top = (a.cy - bandY) + 'px';
   if (a.out.length) node.classList.add('overseer');
   if (a.brain) node.classList.add('brain');
   else if (!a.linked) node.classList.add('unlinked');
@@ -78,7 +93,7 @@ function buildChip(a) {
       s.appendChild(svg('circle', { 'class': 'arc', cx: 16, cy: 16, r: 14, transform: 'rotate(-90 16 16)',
         'stroke-dasharray': contextArc(a.pct) }));
     }
-    s.appendChild(svg('circle', { 'class': 'core', cx: 16, cy: 16, r: 10 }));
+    s.appendChild(svg('circle', { 'class': 'core', cx: 16, cy: 16, r: strip ? 11 : 10 }));
     disc.appendChild(s);
     disc.appendChild(el('span', 'abbr', a.abbr));
     disc.appendChild(el('span', 'run'));
@@ -91,16 +106,17 @@ function buildChip(a) {
   const deg = (a.out.length ? '→' + a.out.length : '') + (a.out.length && a.inn.length > 1 ? ' ' : '') + (a.inn.length > 1 ? '←' + a.inn.length : '');
   if (deg) top.appendChild(el('span', 'deg', deg));
   txt.appendChild(top);
-  if (!a.brain) {
-    const meta = el('span', 'meta');
+  const meta = el('span', 'meta');
+  if (a.subagents.length) meta.appendChild(subagentPill(a));
+  if (!a.brain && !strip) {
     meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
     if (a.wakeText) { meta.appendChild(el('span', 'wake', a.wakeText)); node.classList.add('has-wake'); }
-    meta.appendChild(el('span', 'pct', contextText(a.pct, '%', '–')));
-    txt.appendChild(meta);
   }
+  if (!a.brain) meta.appendChild(el('span', 'pct', contextText(a.pct, '%', '–')));
+  if (meta.childElementCount) txt.appendChild(meta);
   node.appendChild(txt);
 
-  const actions = el('div', 'agent-actions');
+  const actions = el('span', 'agent-actions');
   if (app.graph?.can_send && !app.ui.obfuscate && !a.brain && a.id && a.ws) {
     const chat = el('button', 'agent-chat');
     chat.type = 'button';
@@ -128,7 +144,7 @@ function buildChip(a) {
   }
   if (actions.childElementCount) node.appendChild(actions);
 
-  // Calm -> Urgent top-edge grammar: left = roadmap, backlog, FYI; right = Now alone.
+  // Urgency rises to the right: Roadmap alone top-left; FYI, Backlog, then red Now top-right.
   const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
   const left = el('div', 'calm-slot'), right = el('div', 'tier-slot'), counts = [];
   if (a.roadmaps?.length) {
@@ -146,25 +162,26 @@ function buildChip(a) {
     chip.appendChild(ic);
     left.appendChild(chip);
   }
-  if (topLater.length) {
-    const text = topLater.length + ' backlog';
-    counts.push(text);
-    const chip = el('button', 'open-chip backlog-chip');
-    chip.type = 'button';
-    chip.setAttribute('aria-label', text);
-    chip.append(backlogIcon(), el('span', 'pill-n', String(topLater.length)));
-    left.appendChild(chip);
-  }
+  if (left.childElementCount) node.appendChild(left);
+
   if (a.ackItems && a.ackItems.length) {
     const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
     ack.type = 'button';
     if (a.unseenAcks) ack.style.animationDelay = phaseDelay(1800);   // a redraw keeps the glow's phase (map.css)
     ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
     ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
-    left.appendChild(ack);
+    right.appendChild(ack);
   }
-  if (left.childElementCount) node.appendChild(left);
-
+  if (topLater.length) {
+    const high = hasHighPriorityBacklog(topLater);
+    const text = topLater.length + ' backlog' + (high ? ', high priority' : '');
+    counts.push(text);
+    const chip = el('button', 'open-chip backlog-chip' + (high ? ' prio-high' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(backlogIcon(), el('span', 'pill-n', String(topLater.length)));
+    right.appendChild(chip);
+  }
   if (topNow.length) {
     const count = activeNowCount(topNow);
     const text = count + ' now';
@@ -178,7 +195,7 @@ function buildChip(a) {
   if (right.childElementCount) node.appendChild(right);
 
   if (a.run === 'running' || a.run === 'waiting' || a.run === 'failed') {
-    node.appendChild(liveBorder(a.run));
+    node.appendChild(liveBorder(a.run, strip));
   }
 
   node.setAttribute('aria-label', chipLabel(a, counts));
@@ -205,9 +222,10 @@ function openIcon() {
   return s;
 }
 
-function liveBorder(run) {
-  const s = svg('svg', { 'class': 'live-border ' + run, viewBox: '0 0 240 62', 'aria-hidden': 'true' });
-  const attrs = { x: 4.5, y: 4.5, width: 231, height: 53, rx: 8.5, ry: 8.5, pathLength: 560 };
+function liveBorder(run, strip) {
+  const w = strip ? SUB_W : CHIP_W, h = strip ? SUB_H : CHIP_H, radius = strip ? 5.5 : 8.5;
+  const s = svg('svg', { 'class': 'live-border ' + run, viewBox: `0 0 ${w + 8} ${h + 8}`, 'aria-hidden': 'true' });
+  const attrs = { x: 4.5, y: 4.5, width: w - 1, height: h - 1, rx: radius, ry: radius, pathLength: strip ? 476 : 560 };
   if (run === 'running' || run === 'waiting') {
     s.appendChild(svg('rect', { 'class': 'lb-track', ...attrs }));
   }
@@ -253,7 +271,8 @@ function minibrainBadge(win) {
 let viewTransition, zoomFadeTimer = 0;
 const frameKey = f => JSON.stringify([f.g.id, f.sg?.id]);
 const visibleFrames = () => [...frames.filter(f => !f.el.classList.contains('dissolved')),
-  ...subframes.filter(f => f.el.classList.contains('visible'))];
+  ...subframes.filter(f => f.el.classList.contains('visible'))]
+  .filter(f => !f.el.classList.contains('zoom-hidden'));
 
 function clearZoomFade() {
   clearTimeout(zoomFadeTimer);
@@ -285,7 +304,8 @@ export function captureViewTransition() {
   ghost.id = 'view-ghost';
   ghost.inert = true;
   ghost.setAttribute('aria-hidden', 'true');
-  for (const name of ['--title-scale', '--win-title-gap', '--frame-title-gap', '--name-fs', '--far-name-lh',
+  for (const name of ['--title-scale', '--win-title-gap', '--frame-title-gap', '--subframe-title-gap',
+    '--subframe-title-scale', '--name-fs', '--far-name-lh',
     '--map-meta-scale', '--pill-cap', '--inv-k', '--att-scale']) {
     ghost.style.setProperty(name, world.style.getPropertyValue(name));
   }
@@ -401,7 +421,21 @@ export function renderAll(focused = document.activeElement) {
     header.appendChild(title);
     w.fg.appendChild(header);
     if (!w.agents.length) w.fg.appendChild(el('div', 'none', 'no agents shown'));
-    w.agents.forEach(function (a) { w.fg.appendChild(buildChip(a)); });
+    for (const a of w.agents) if (!a.subagentParent) w.fg.appendChild(buildChip(a));
+    for (const {parent, agents, y, h, labelH} of w.subagentBands) {
+      const band = el('div', 'subagent-band');
+      band.style.top = y + 'px'; band.style.height = h + 'px';
+      band.setAttribute('role', 'group');
+      band.setAttribute('aria-label', 'Subagents of ' + parent.name);
+      if (labelH) {
+        const label = el('div', 'subagent-label', '↳ ' + parent.name);
+        label.setAttribute('aria-hidden', 'true');   // already named by the group
+        label.style.height = labelH + 'px';
+        band.appendChild(label);
+      }
+      for (const a of agents) band.appendChild(buildChip(a, y));
+      w.fg.appendChild(band);
+    }
     [w.bg, w.fg].forEach(function (e) { e.style.width = w.w + 'px'; e.style.height = w.h + 'px'; });
     layerBg.appendChild(w.bg);
     layerFg.appendChild(w.fg);
@@ -413,16 +447,22 @@ export function renderAll(focused = document.activeElement) {
     edgeG.appendChild(l.path);
   });
   sync();
-  const nextChip = focusedChip && m.byId.get(focusedChip.dataset.id)?.el;
-  if (nextChip) {
+  const nextAgent = focusedChip && m.allById.get(focusedChip.dataset.id);
+  const nextChip = nextAgent?.el;
+  if (nextAgent?.subagentCompacted) {
+    nextAgent.subagentParent.el?.querySelector('.sub-pill')?.focus({preventScroll: true});
+  } else if (nextChip) {
     const next = focused === focusedChip ? nextChip : nextChip.querySelector(
       focused.matches('.agent-chat') ? '.agent-chat'
         : focused.matches('.agent-open') ? '.agent-open'
+        : focused.matches('.sub-pill') ? '.sub-pill'
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
         : focused.matches('.backlog-chip') ? '.backlog-chip'
         : '.rm-chip'
     );
+    // Keyboard-only actions are revealed by focus on the chip itself.
+    if (next?.closest('.agent-actions')) nextChip.focus({preventScroll: true});
     (next || nextChip).focus({ preventScroll: true });
   }
 }
@@ -467,10 +507,10 @@ export function sync() {
     .forEach(function (w) { layerFg.appendChild(w.fg); });
   layerFrames.textContent = '';
   frames = []; subframes = [];
-  function drawFrame(g, sg, members) {
-    if (!members.length) return;
-    const r = framePixels(members.map(boxOf));
-    const node = el('div', sg ? 'frame subframe' : 'frame'), title = el('div', 'frame-title');
+  // A group's frame wraps its subgroups' frames, which are drawn after it: they paint over
+  // its tint, and their titles (in the band above each subgroup) take the pointer first.
+  function drawFrame(g, sg, members, r, nested = false) {
+    const node = el('div', sg ? 'frame subframe' : nested ? 'frame has-subgroups' : 'frame'), title = el('div', 'frame-title');
     node.dataset.gid = g.id; title.dataset.gid = g.id;
     if (sg) node.dataset.sgid = title.dataset.sgid = sg.id;
     title.appendChild(el('span', '', sg ? subgroupName(sg) : groupName(g)));
@@ -485,9 +525,14 @@ export function sync() {
   const c = sceneConflicts(scene());
   for (const g of app.arr.groups) {
     const members = openMembers(g).filter(w => app.arr.windows[w.id]);
-    drawFrame(g, null, members);
-    if (!g.subgroups?.length) continue;
-    for (const sg of g.subgroups) drawFrame(g, sg, openMembers(sg).filter(w => app.arr.windows[w.id]));
+    if (!members.length) continue;
+    const subs = (g.subgroups || []).map(sg => ({sg, members: openMembers(sg).filter(w => app.arr.windows[w.id])}))
+      .filter(s => s.members.length);
+    const rects = subs.map(s => subframePixels(s.members.map(boxOf)));
+    const inSub = new Set(subs.flatMap(s => s.members.map(w => w.id)));
+    const loose = members.filter(w => !inSub.has(w.id));
+    drawFrame(g, null, members, nestedFramePixels(members.map(boxOf), rects, loose.map(boxOf)), subs.length > 0);
+    subs.forEach((s, i) => drawFrame(g, s.sg, s.members, rects[i]));
   }
   m.wins.forEach(function (w) {
     w.bg.classList.toggle('overlap', c.boxes.has(w.id));
@@ -516,7 +561,9 @@ export function sync() {
 }
 
 /* ---------- geometry ---------- */
-function rectOf(a) { return { x: a.win.px + a.cx, y: a.win.py + a.cy, w: CHIP_W, h: CHIP_H }; }
+function rectOf(a) {
+  return { x: a.win.px + a.cx, y: a.win.py + a.cy, w: a.subagentParent ? SUB_W : CHIP_W, h: a.subagentParent ? SUB_H : CHIP_H };
+}
 
 function edgePath(S, T, sameSideLeft) {
   const sx = S.x + S.w / 2, sy = S.y + S.h / 2, tx = T.x + T.w / 2, ty = T.y + T.h / 2;
@@ -678,9 +725,10 @@ function applyFocusState() {
   const focused = frames.find(f => f.g.id === id);
   const zoomedSg = z?.subgroupId && z.groupId === id ? z.subgroupId : null;
   for (const f of frames) f.el.classList.toggle('dissolved', f === focused);
+  // Subgroups show inside their group in every view; only the one zoomed into dissolves.
   for (const f of subframes) {
     const zoomed = f.g.id === id && f.sg.id === zoomedSg;
-    f.el.classList.toggle('visible', f.g.id === id && !zoomed);
+    f.el.classList.toggle('visible', !zoomed);
     f.el.classList.toggle('dissolved', zoomed);
   }
   title.hidden = !focused;
@@ -699,7 +747,7 @@ function applyFocusState() {
     });
   } else delete title.dataset.gid;
   for (const w of app.model.wins) {
-    const g = groupOf(w.id), sg = g?.id === id ? subgroupOf(w.id, g) : null;
+    const g = groupOf(w.id), sg = g ? subgroupOf(w.id, g) : null;
     const hue = subgroupHue(g, sg);
     if (w.mbEl) {
       const tint = hue && scheme(fillId(hue, 3), mode);
@@ -850,6 +898,10 @@ function paintViewLabels(k) {
   world.style.setProperty('--title-scale', paintedTitleScale.toFixed(3));
   world.style.setProperty('--win-title-gap', clamp(3.6 / k, 7, 10).toFixed(2) + 'px');
   world.style.setProperty('--frame-title-gap', clamp(5 / k, 8, 15).toFixed(2) + 'px');
+  // A subgroup's title stays inside the band of its group's frame at any zoom and text size.
+  const sub = subframeTitleFit(k, paintedTitleScale);
+  world.style.setProperty('--subframe-title-gap', sub.gap.toFixed(2) + 'px');
+  world.style.setProperty('--subframe-title-scale', (Math.floor(sub.scale * 1000) / 1000).toFixed(3));
   // world px; about 9 px on screen when far out (more with larger text), capped so two lines fit the 54 px box
   const nameSize = clamp((9.4 * s) / k, 12.5 * Math.min(s, 1.3), s === 1 ? 20 : Math.min(23, 20 * s));
   world.style.setProperty('--name-fs', nameSize.toFixed(2) + 'px');

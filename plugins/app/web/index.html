@@ -22,11 +22,14 @@
     <button id="btn-active" type="button" aria-pressed="false" hidden></button>
     <div id="bar-tiers" class="bar-tiers" hidden>
       <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-backlog" type="button" class="bar-pill bar-backlog" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
       <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
     </div>
   </div>
   <div id="bar-right">
     <div id="bar-items">
+      <button id="btn-fit" type="button" title="F">Fit</button>
+      <button id="btn-pack" type="button" title="P">Pack</button>
       <button id="btn-refresh" type="button" title="R">Refresh</button>
       <span class="pair">
         <button id="btn-undo" type="button" disabled aria-label="Undo" title="Nothing to undo">&#9664;</button>
@@ -36,16 +39,15 @@
       <button id="btn-saves" type="button">Saves &#9662;</button>
       <button id="btn-folders" type="button" hidden>Folders &#9662;</button>
       <button id="btn-table" type="button" aria-pressed="false" title="T">Table</button>
-      <button id="btn-fit" type="button" title="F">Fit</button>
-      <button id="btn-pack" type="button" title="P">Pack</button>
       <span id="age"></span>
-    </div>
-    <div id="bar-alerts">
-      <span id="sample-data" hidden>Sample data</span>
-      <span id="status" hidden></span>
     </div>
     <button type="button" id="btn-sent" hidden>Sent</button>
     <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
+    <div id="bar-alerts">
+      <button id="btn-stale-routes" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <span id="sample-data" hidden>Sample data</span>
+      <span id="status" hidden></span>
+    </div>
   </div>
 </header>
 <div id="workspace">

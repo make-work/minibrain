@@ -39,7 +39,7 @@ def collect(recent=False, known=()):
                                used=8000 + i * 4200, window=100000,
                                state={5: "running", 12: "waitingForApproval", 8: "failed"}.get(i, "completed"),
                                last=at, state_at=(now // 3600 * 3600 - 60 if i == 12 else at),
-                               lane_of=agent_id(bosses[i]) if i in bosses else None,
+                               lane_of=agent_id(bosses[i]) if i in bosses else None, subagent_of=None,
                                wake=dict(all=i == 0, lanes=[], limit=0, idle=0),
                                out_hidden=0, in_hidden=0, linked=i in linked, pinned=False, stale=False))
     for index, folder in ((2, "design"), (3, "design"), (4, "ops"), (5, "ops")):

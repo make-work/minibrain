@@ -401,7 +401,7 @@ print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
                     self.assertEqual(item['tier'], 'now' if enabled else 'later')
                     self.assertEqual(item['now_reason'], '')
                     self.assertIs(item.get('now_flag'), enabled)
-                    self.assertEqual(item['now_bucket'], 2 if enabled else None)
+                    self.assertEqual(item['now_bucket'], 4 if enabled else None)
                     if view == 'map' and enabled:
                         self.assertEqual(item['now_kind'], 'flag')
             for name, reason in reasons.items():
@@ -409,7 +409,7 @@ print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
                     self.assertEqual(items[name]['now_reason'], reason)
                     self.assertEqual(items[name]['tier'], 'now')
                     self.assertIs(items[name].get('now_flag'), True)
-            for name, tier, bucket in [('late', 'now', 0), ('soon', 'now', 1), ('lead', 'now', 3),
+            for name, tier, bucket in [('late', 'now', 0), ('soon', 'now', 3), ('lead', 'now', 5),
                                        ('future', 'later', None), ('supplier', 'team', None),
                                        ('waiting', 'coming', None)]:
                 with self.subTest(view=view, precedence=name):
@@ -445,7 +445,7 @@ with tempfile.TemporaryDirectory() as d:
     assert by_id['cutoff']['due_at'] == int(after.timestamp())
     assert by_id['date-only']['due_at'] is None and not by_id['date-only']['overdue']
     assert by_id['next-day']['due'] == '2026-07-01'
-    assert [i['id'] for i in items if i['now_bucket'] == 2] == ['high', 'medium', 'low']
+    assert [(i['id'], i['now_bucket']) for i in items if i['now_kind'] == 'flag'] == [('high', 2), ('medium', 4), ('low', 6)]
     later = {i['id']: i for i in snapshot(after)}
     assert later['cutoff']['overdue'] and not later['date-only']['overdue']
 '''

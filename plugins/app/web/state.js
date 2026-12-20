@@ -18,7 +18,7 @@ export const app = {
     links: true,        // global links toggle
     recent: true,       // also show recent agents without links
     autofit: false,
-    autopack: false,    // compact changes that grow the fitted footprint
+    autopack: false,    // keep the map compact while holding the latest manual move fixed
     wake: false,        // overseers' second line shows their auto-wake settings
     live: true,         // refresh on a timer
     transition: 'none',

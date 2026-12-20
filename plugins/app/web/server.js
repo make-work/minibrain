@@ -66,6 +66,11 @@ function send(path, body) { return guarded('/api/send' + path, body); }
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
 
+// Stale lane-links: point these registered collections at one open session (the server builds the link).
+export function repairRoute(collections, expected_digest, target_agent_id) {
+  return guarded('/api/routes/repair', {collections, expected_digest, target_agent_id});
+}
+
 export function resolveSend(target) { return send('/resolve', {target}); }
 export function submitSend(request_id, target, text, task = null) {
   return send('', {request_id, target, text, ...(task ? {task} : {})});

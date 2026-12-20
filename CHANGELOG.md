@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.18](https://github.com/make-work/minibrain/compare/v0.10.17...v0.10.18) | `spaces/Project.md` (repository URL only; no brain upgrade needed). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.17](https://github.com/make-work/minibrain/compare/v0.10.16...v0.10.17) | `AGENTS.md`, `.agents/skills/reflect/SKILL.md`, `tools/minibrain.py` and `tools/collection.py` (both helpers: documentation only). Review the [RepoPrompt profile](hosts/repoprompt.md) if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.16](https://github.com/make-work/minibrain/compare/v0.10.15...v0.10.16) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.15](https://github.com/make-work/minibrain/compare/v0.10.14...v0.10.15) | `AGENTS.md`: Track work as it changes. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance. |
@@ -53,6 +54,14 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.18
+
+- Agents Map orders queues from FYI to Backlog to Now across agent cards, card tabs and the top bar, which now includes a Backlog count for the active view. Backlog badges turn amber when unanswered high-priority items wait. Now places overdue items and deadlines within 24 hours ahead of high-priority `now` tasks, followed by deadlines within a week, medium `now` tasks, later deadlines within their lead window and low-priority `now` tasks. Active child tasks stay visible when a parent is snoozed or answered, and unseen FYIs show a cue on first open.
+- Snoozing a Now card opens an inline picker for 1 day, 1 week or a custom date and time. Decision cards place "None of these" and "Ask before deciding" in the choice list and collapse resolving replies into an expandable status bar while sending.
+- Agents Map flags registered collections whose session link no longer points to an open session and lets you repoint them after confirmation, writing only to `collections.json` in the state folder.
+- Subgroups always appear as nested frames inside their parent group with their own colors and direct drag and zoom controls. Active, linked, pinned or task-bearing subagents appear as compact strips under their parent, while idle subagents fold into a clickable count and Subagents tab. All cards share one floating Chat and Open control.
+- Auto-pack compacts around your latest manual drag and re-packs on view, zoom and size changes. Fit and Pack stay visible first in narrow toolbars, and the limit on registered collections rises from 50 to 500.
 
 ## 0.10.17
 

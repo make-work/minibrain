@@ -6,7 +6,7 @@ import { app, groupOf, subgroupOf, LINK_COLORS } from './state.js';
 import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
-import { CW, CH, framePixels } from './grid.js';
+import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
 import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
 import { canEdit, changed, createBoxView, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
@@ -52,6 +52,21 @@ function target(d) {
   return d.kind === 'group' ? groupLanding(d.wins, wanted) : landing(d.wins, wanted);
 }
 
+// A subgroup frame that can be pointed at: drawn and not dissolved or hidden by a zoom.
+const LIVE_SUBFRAME = '.subframe.visible:not(.zoom-hidden, .dissolved)';
+
+// The landing outline matches the frame that will be drawn there: a subgroup's inner frame,
+// or a group's frame around its visible subgroups' frames.
+function landingRect(d, cells) {
+  const boxes = ws => ws.map(w => cells.get(w.id)).filter(Boolean);
+  if (d.kind === 'subgroup') return subframePixels(Array.from(cells.values()));
+  const subs = subframes.filter(f => f.g === d.group && f.el.classList.contains('visible'));
+  if (d.kind !== 'group' || !subs.length) return framePixels(Array.from(cells.values()));
+  const inSub = new Set(subs.flatMap(f => f.members.map(w => w.id)));
+  return nestedFramePixels(Array.from(cells.values()), subs.map(f => subframePixels(boxes(f.members))),
+    boxes(d.wins.filter(w => !inSub.has(w.id))));
+}
+
 function showLanding(d) {
   const cells = target(d);
   if (!cells) { landingEl.hidden = true; return; }   // nowhere to land: the drop will be refused
@@ -59,7 +74,7 @@ function showLanding(d) {
   if (d.kind === 'win') {
     const c = cells.get(d.wins[0].id);
     r = { x: c.x * CW, y: c.y * CH, w: d.wins[0].w, h: d.wins[0].h };
-  } else r = framePixels(Array.from(cells.values()));
+  } else r = landingRect(d, cells);
   landingEl.style.transform = 'translate(' + r.x + 'px,' + r.y + 'px)';
   landingEl.style.width = r.w + 'px'; landingEl.style.height = r.h + 'px';
   landingEl.hidden = false;
@@ -79,14 +94,16 @@ function endDrag(d, apply) {
   const cells = apply && d.moved ? target(d) : null;
   const first = d.wins[0], from = app.arr.windows[first.id], dx = cells ? cells.get(first.id).x - from.x : 0, dy = cells ? cells.get(first.id).y - from.y : 0;
   if (cells && (dx || dy)) {
-    if (d.kind === 'group') layoutChanged(translateGroup(d.group, dx, dy));
+    if (d.kind === 'group') layoutChanged(translateGroup(d.group, dx, dy), { manualMove: { kind: 'group', groupId: d.group.id } });
     else if (d.kind === 'subgroup') {
       applyPositions(cells);
-      changed('Moved subgroup ' + subgroupName(d.subgroup));
+      changed('Moved subgroup ' + subgroupName(d.subgroup), false, undefined, {
+        manualMove: { kind: 'subgroup', groupId: d.group.id, subgroupId: d.subgroup.id },
+      });
     } else if (groupOf(first.id)) {
       applyPositions(cells);
-      changed('Moved ' + first.sourceName);
-    } else layoutChanged(setStandalone(first.id, from.x + dx, from.y + dy));
+      changed('Moved ' + first.sourceName, false, undefined, { manualMove: { kind: 'win', id: first.id } });
+    } else layoutChanged(setStandalone(first.id, from.x + dx, from.y + dy), { manualMove: { kind: 'win', id: first.id } });
   } else {
     sync();
     if (hasFilterQuery()) applyFilter();
@@ -97,14 +114,14 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill, .sub-pill')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
   if (title && groupById(title.dataset.gid)) {
     const g = groupById(title.dataset.gid);
     const f = title.dataset.sgid
-      ? subframes.find(f => f.title === title && f.el.classList.contains('visible')) : frames.find(f => f.title === title);
+      ? subframes.find(f => f.title === title && f.el.matches(LIVE_SUBFRAME)) : frames.find(f => f.title === title);
     if (!f) return;
     drag = {kind: f.sg ? 'subgroup' : 'group', group: g, subgroup: f.sg, wins: f.members, frame: f};
   } else if (winEl && app.model.winById.get(winEl.dataset.id)) {
@@ -270,6 +287,11 @@ stage.addEventListener('click', function (e) {
     toggleTip(chip.dataset.id, 'fyi');
     return;
   }
+  if (chip && e.target.closest('.sub-pill')) {
+    e.preventDefault(); e.stopPropagation();
+    toggleTip(chip.dataset.id, 'subagents');
+    return;
+  }
   const agentChat = e.target.closest('.agent-chat');
   if (agentChat && chip) {
     e.preventDefault(); e.stopPropagation();
@@ -295,7 +317,7 @@ stage.addEventListener('click', function (e) {
       if (t) togglePin(t);
       if (!app.ui.pin) setHover(null);   // let go at once, though the pointer still rests on the name
     } else if (!sgid) zoomToGroup(gid);
-    else if (title.closest('.subframe.visible')) zoomToSubgroup(gid, sgid);
+    else if (title.closest(LIVE_SUBFRAME)) zoomToSubgroup(gid, sgid);
   }
   else setPin(null);
   syncTableSelection();
@@ -312,7 +334,7 @@ function hoverTarget(node) {
   const title = node.closest('.frame-title, #focus-title');
   if (title && groupById(title.dataset.gid)) {
     const {gid, sgid} = title.dataset;
-    if (sgid) return title.closest('.subframe.visible') ? {kind: 'subgroup', gid, id: sgid} : null;
+    if (sgid) return title.closest(LIVE_SUBFRAME) ? {kind: 'subgroup', gid, id: sgid} : null;
     return {kind: 'group', id: gid};
   }
   return null;
@@ -714,5 +736,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #btn-stale-routes, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover();
 }, true);

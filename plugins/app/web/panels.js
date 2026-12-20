@@ -2,12 +2,12 @@
 // the filter, the table, the group index and the legend's notes.
 
 import { app, currentLayout, groupOf, topLevelIds, visible } from './state.js';
-import { $, el, ago, appendLinkedText, byName, clamp, cleanName, fmtTokens, plural, store, svg, uiScale } from './util.js';
+import { $, el, ago, appendLinkedText, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, plural, store, svg, uiScale } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
 import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
-import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, resolveSend, submitSend } from './server.js';
+import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend } from './server.js';
 import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, chatIcon, zoomWinIds } from './render.js';
-import { ackPayload, activeNowCount, backlogIcon, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isResolvedReply, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
+import { ackPayload, activeNowCount, backlogIcon, bellIcon, infoIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, hasHighPriorityBacklog, isResolvedReply, itemMeta, markAckSeen, setSnooze, topUserItems } from './attention.js';
 import { canEdit, changeAcks, changeLayout, changeReply, changed, createBoxView, flash, isAckPending, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { attachSent, loadSentForAgent, onSentChange, recordSent } from './sent.js';
@@ -20,16 +20,27 @@ const STALE_MINUTES = 15;
 /* ---------- tooltip ---------- */
 const tip = $('tip');
 const tipVolatile = new Map();
+
+// A running strip may finish while its Details or Chat is open. Its parent still
+// anchors the card, as long as the window is part of this View.
+function tipAgent(id) {
+  const a = app.model?.allById.get(id);
+  return a && app.model.winById.has(a.win.id) ? a : null;
+}
+
 let tipPointerId = null, tipRefreshDeferred = false, tipObfuscated = false;
 let popPointerId = null, popRefreshDeferred = false, popObfuscated = false;
+// The one open snooze picker, in #tip or #popover: {panel, trigger, picker}.
+let snoozePicker = null, snoozePickerSeq = 0;
 const ackButtonKeys = new WeakMap();
 const tipExpandedAcks = new Set(), popExpandedAcks = new Set();
+const tipFreshUnseen = new Set();
 // Task bodies the user expanded, per surface, keyed by item.
 const tipExpandedBodies = new Set(), popExpandedBodies = new Set();
-const miniChatDrafts = new Map();
 const composerDrafts = new Map();
 const cardModes = new Map(), cardChoices = new Map(), cardHashes = new Map();
 const tipExpandedAnswered = new Set(), popExpandedAnswered = new Set();
+const tipExpandedSending = new Set(), popExpandedSending = new Set();
 const lightbox = $('task-lightbox');
 let lightboxTrigger = null;
 const staleImageUrls = new Set();
@@ -83,7 +94,8 @@ lightbox.addEventListener('cancel', e => { e.preventDefault(); closeLightbox(); 
 function holdingTaskPanel(panel) {
   const focus = document.activeElement;
   return (focus?.matches('.card-note-in') && panel.contains(focus)) ||
-    (lightbox.open && panel.contains(lightboxTrigger));
+    (lightbox.open && panel.contains(lightboxTrigger)) ||
+    (snoozePicker?.panel === panel && snoozePicker.picker.isConnected && !snoozePicker.picker.closest('[hidden]'));
 }
 // The last accepted direct send, shown as a one-line receipt where it was sent from:
 // {panel, agentId, agentName, href, text, itemKey, ackIndex}.
@@ -102,14 +114,20 @@ function clearObfuscatedAcks() {
   cardModes.clear();
   tipExpandedAnswered.clear();
   popExpandedAnswered.clear();
+  tipExpandedSending.clear();
+  popExpandedSending.clear();
   tipExpandedAcks.clear();
   popExpandedAcks.clear();
   tipExpandedBodies.clear();
   popExpandedBodies.clear();
-  miniChatDrafts.clear();
   composerDrafts.clear();
   for (const [k, s] of pendingSends) {
-    if (!s.request && !s.busy) pendingSends.delete(k);
+    if (s.marking) s.notice = '';
+    if (s.request || s.busy) {
+      // Keep delivery tracking, but never restore this draft after names are shown again.
+      s.draft = '';
+      s.obfuscated = true;
+    } else if (!s.marking) pendingSends.delete(k);
   }
   clearSentReceipt();
   // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
@@ -246,6 +264,23 @@ const sendNotices = new Map([
 const pendingSends = new Map();
 let composer = null;
 
+// A direct message can move between the Subagents list and Mini Chat while the
+// request is in flight. Only the currently mounted editor renders its result.
+function composerKey(agent, item) { return JSON.stringify([agent.ws, agent.id, item?.source, item?.id]); }
+
+function attachDeliveryView(state, render) {
+  state.render = render;
+  return () => { if (state.render === render) state.render = null; };
+}
+
+function clearAcceptedSend(key, state) {
+  const request = state.request;
+  pendingSends.delete(key);
+  composerDrafts.delete(key);
+  Object.assign(state, {request: null, target: null, failed: false, uncertain: false, notice: '', draft: ''});
+  return request;
+}
+
 function sendEnabled(agent) {
   return !!(app.model && app.graph?.can_send && !app.graph.demo && !app.ui.obfuscate && agent?.id && agent.ws && !agent.brain);
 }
@@ -253,11 +288,15 @@ function sendEnabled(agent) {
 export function closeComposer(restoreFocus = true) {
   if (!composer) return false;
   const {form, trigger, panel} = composer;
+  composer.detach();
   composer = null;
   form.remove();
   trigger.setAttribute('aria-expanded', 'false');
   if (restoreFocus) trigger.focus({preventScroll: true});
-  if (panel === tip && tipTarget && !tip.hidden) placeTip(tipTarget);
+  if (panel === tip && tipTarget && !tip.hidden) {
+    placeTip(tipTarget);
+    if (tipRefreshDeferred) setTimeout(() => { if (!composer && tipRefreshDeferred) refreshTip(); }, 0);
+  }
   return true;
 }
 
@@ -343,7 +382,7 @@ async function resolveDelivery(state, agent) {
   if (agent.tab) lookup.tab_id = agent.tab;
   state.notice = 'Checking...';
   state.failed = false;
-  state.render();
+  state.render?.();
   try {
     const result = await resolveSend(lookup);
     if (result?.target) { state.target = result.target; state.notice = ''; }
@@ -355,16 +394,17 @@ async function resolveDelivery(state, agent) {
 }
 
 function resetDelivery(key, state, result) {
+  if (key.startsWith('task:')) delete state.kind;
   state.uncertain = false;
   state.request = null;
-  if (!state.keepFailed || app.ui.obfuscate) pendingSends.delete(key);
+  if (!state.keepFailed || app.ui.obfuscate || state.obfuscated) pendingSends.delete(key);
   failDelivery(state, result);
 }
 
 async function submitDelivery(key, state, text, accept, itemKey) {
   pendingSends.set(key, state);
   state.notice = 'Sending...';
-  state.render();
+  state.render?.();
   let result;
   try { result = await submitSend(state.request.id, state.request.target, text, state.request.task); }
   catch (error) {
@@ -375,7 +415,9 @@ async function submitDelivery(key, state, text, accept, itemKey) {
       cardModes.delete(itemKey);
       flash(taskStaleNotice);
       const active = document.activeElement;
-      if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + itemKey) active.blur();
+      if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + itemKey) {
+        active.closest('.tier-item').focus({preventScroll: true});
+      }
       refresh();
     } else if ([400, 403, 415].includes(error.status)) {
       result = {accepted: false, reason: {code: error.data?.error === 'direct send unavailable'
@@ -388,14 +430,15 @@ async function submitDelivery(key, state, text, accept, itemKey) {
     state.uncertain = true;
     state.notice = 'Delivery uncertain';
   } else resetDelivery(key, state, result);
-  state.render();
+  if (key.startsWith('task:')) clearExpandedSending(itemKey);
+  state.render?.();
 }
 
 async function checkDelivery(key, state, accept, uncertainNotice) {
   if (state.busy || !state.uncertain || !state.request) return;
   state.busy = true;
   state.notice = 'Checking...';
-  state.render();
+  state.render?.();
   let result;
   try { result = await receiptSend(state.request.id, state.request.epoch); }
   catch { /* A failed lookup does not settle delivery. */ }
@@ -406,13 +449,13 @@ async function checkDelivery(key, state, accept, uncertainNotice) {
   } else if (result?.reason?.code === 'in_progress') state.notice = 'Still delivering...';
   else state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
     ? uncertainNotice : 'Delivery uncertain';
-  state.render();
+  state.render?.();
 }
 
 function openComposer(agent, item, container, trigger) {
   clearSentReceipt();
   const panel = trigger.closest('#tip, #popover');
-  const key = JSON.stringify([agent.ws, agent.id, item?.source, item?.id]);
+  const key = composerKey(agent, item);
   const prefix = item ? `Re: ${item.role === 'acknowledgment' ? 'FYI' : 'task'} ${item.id} - ${item.title}\n\n` : '';
   const state = pendingSends.get(key) || {draft: composerDrafts.get(key) || ''};
   const form = el('form', 'send-composer');
@@ -439,13 +482,13 @@ function openComposer(agent, item, container, trigger) {
   notice.setAttribute('role', 'status');
   controls.append(send, check, cancel, open, notice);
   form.append(label, controls);
-  const current = {form, trigger, panel};
+  const current = {form, trigger, panel, agentId: agent.id, detach: attachDeliveryView(state, render)};
   composer = current;
   trigger.setAttribute('aria-expanded', 'true');
-  if (item) container.appendChild(form);
-  else (tip.querySelector('.t-sub') || tip.querySelector('.t-head')).after(form);
+  container.appendChild(form);
 
-  function render() {
+  function render({resetDraft = false} = {}) {
+    if (resetDraft) input.value = '';
     const tooLong = new TextEncoder().encode(prefix + input.value).length > 8192;
     const busy = !!state.busy;
     input.readOnly = busy || !!state.request;
@@ -458,16 +501,15 @@ function openComposer(agent, item, container, trigger) {
     notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
     if (composer === current && panel === tip && tipTarget) placeTip(tipTarget);
   }
-  state.render = render;
 
   async function accept(result) {
-    const request = state.request;
+    const request = clearAcceptedSend(key, state);
     if (request && sentAvailable()) {
       void recordSent({id: request.id, name: request.name, target: request.target, text: request.text,
         status: result.status, context: request.context, subject: request.subject});
     }
-    pendingSends.delete(key);
-    composerDrafts.delete(key);
+    state.busy = false;
+    state.render?.({resetDraft: true});
     const panel = state.panel, ack = item?.role === 'acknowledgment';
     const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
     const href = agentLink(agent);
@@ -502,6 +544,7 @@ function openComposer(agent, item, container, trigger) {
   state.panel = panel;
 
   input.addEventListener('input', () => {
+    state.obfuscated = false;
     state.draft = input.value;
     if (input.value) composerDrafts.set(key, input.value);
     else composerDrafts.delete(key);
@@ -519,12 +562,13 @@ function openComposer(agent, item, container, trigger) {
     const text = prefix + words;
     if (!sendEnabled(agent) || state.busy || state.request || !input.value.trim() ||
         new TextEncoder().encode(text).length > 8192) return;
+    state.obfuscated = false;
     state.busy = true;
-    state.render();
+    state.render?.();
     if (!state.target) await (state.resolving || resolveDelivery(state, agent));
     if (composer !== current || !state.target || !sendEnabled(agent)) {
       state.busy = false;
-      state.render();
+      state.render?.();
       return;
     }
     state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target,
@@ -538,7 +582,7 @@ function openComposer(agent, item, container, trigger) {
   check.addEventListener('click', () => {
     if (sendEnabled(agent)) checkDelivery(key, state, accept, 'Delivery uncertain; check RepoPrompt');
   });
-  if (!state.request) state.resolving = resolveDelivery(state, agent).finally(() => { state.resolving = null; state.render(); });
+  if (!state.request) state.resolving = resolveDelivery(state, agent).finally(() => { state.resolving = null; state.render?.(); });
   render();
   input.focus();
 }
@@ -581,17 +625,6 @@ function appendAckControl(parent, items, bulkLabel = '') {
 
 function itemControls(it, container, {inlineReply = false} = {}) {
   const controls = el('span', 'item-controls');
-  function button(label, duration) {
-    const b = el('button', '', label);
-    b.type = 'button';
-    b.dataset.tierControl = 'snooze:' + ackItemKey(it) + ':' + (duration === 'tomorrow' ? 'tomorrow' : 'hour');
-    b.addEventListener('click', function () {
-      if (!canEdit()) return;
-      setSnooze(it, duration);
-      rebuild();
-    });
-    controls.appendChild(b);
-  }
   const agent = app.model.allById.get(it.agentId);
   const reply = inlineReply ? null : sendButton(agent, it, container);
   if (reply) controls.appendChild(reply);
@@ -608,16 +641,7 @@ function itemControls(it, container, {inlineReply = false} = {}) {
     appendAckControl(controls, [it]);
     return controls.hasChildNodes() ? controls : null;
   }
-  if (it.attention && canEdit()) {
-    if (it.snoozedUntil) {
-      const until = new Date(it.snoozedUntil);
-      const hhmm = [until.getHours(), until.getMinutes()].map(n => String(n).padStart(2, '0')).join(':');
-      button('snoozed until ' + hhmm, null);
-    } else {
-      button('1 h', 'hour');
-      button('Tomorrow', 'tomorrow');
-    }
-  }
+  if (it.attention && canEdit()) controls.appendChild(it.snoozedUntil ? snoozeBadge(it) : snoozeButton(it));
   if (it.has_graph && it.source) {
     const rmBtn = el('button', '', 'Roadmap');
     rmBtn.type = 'button';
@@ -629,6 +653,208 @@ function itemControls(it, container, {inlineReply = false} = {}) {
     controls.appendChild(rmBtn);
   }
   return controls.childNodes.length ? controls : null;
+}
+
+function placeIfTip(panel) {
+  if (panel === tip && tipTarget && !tip.hidden) placeTip(tipTarget);
+}
+
+function snoozeIcon() {
+  const icon = svg('svg', {
+    width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25,
+    'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  });
+  icon.append(svg('circle', {cx: 6, cy: 6, r: 4.75}), svg('path', {d: 'M6 3.5V6l1.75 1.25'}));
+  return icon;
+}
+
+function snoozeButton(it) {
+  const btn = el('button', 'snooze-btn');
+  btn.type = 'button';
+  btn.setAttribute('aria-label', 'Snooze');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.dataset.tierControl = 'snooze:' + ackItemKey(it);
+  btn.appendChild(snoozeIcon());
+  btn.addEventListener('click', () => {
+    const open = snoozePicker?.trigger === btn;
+    closeSnoozePicker(false);
+    if (!open && canEdit()) openSnoozePicker(btn, it);
+  });
+  return btn;
+}
+
+function snoozeBadge(it) {
+  const text = 'snoozed until ' + formatSnoozeUntil(it.snoozedUntil);
+  const btn = el('button', 'snooze-badge', text);
+  btn.type = 'button';
+  btn.setAttribute('aria-label', 'Unsnooze, ' + text);
+  btn.dataset.tierControl = 'snooze:' + ackItemKey(it);
+  btn.addEventListener('click', () => applySnooze(it, null, btn));
+  return btn;
+}
+
+const localDate = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+  .map((n, i) => String(n).padStart(i ? 2 : 4, '0')).join('-');
+
+// The 1 day / 1 week / Custom choices, inline under the card's title.
+function openSnoozePicker(trigger, it) {
+  const panel = trigger.closest('#tip, #popover'), header = trigger.closest('.tier-item-header');
+  if (!panel || !header) return;
+  const picker = el('div', 'snooze-picker');
+  picker.id = 'snooze-picker-' + (++snoozePickerSeq);
+  picker.setAttribute('role', 'group');
+  picker.setAttribute('aria-label', 'Snooze');
+  const presets = el('div', 'snooze-presets');
+  const preset = (value, label) => {
+    const b = presets.appendChild(el('button', '', label));
+    b.type = 'button';
+    b.dataset.snoozePreset = value;
+    if (value !== 'custom') b.addEventListener('click', () => applySnooze(it, value, b));
+    return b;
+  };
+  preset('day', '1 day');
+  preset('week', '1 week');
+  const custom = preset('custom', 'Custom');
+  custom.setAttribute('aria-expanded', 'false');
+
+  const form = el('form', 'snooze-custom');
+  form.hidden = true;
+  form.noValidate = true;
+  const now = new Date(), tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const date = el('input', 'snooze-date');
+  date.type = 'date';
+  date.setAttribute('aria-label', 'Snooze date');
+  date.min = localDate(now);
+  date.value = localDate(tomorrow);
+  const time = el('input', 'snooze-time');
+  time.type = 'time';
+  time.setAttribute('aria-label', 'Snooze time');
+  time.value = '09:00';
+  const apply = el('button', 'snooze-apply', 'Snooze');
+  apply.type = 'submit';
+  const notice = el('span', 'snooze-notice');
+  notice.setAttribute('role', 'status');
+  form.append(date, time, apply, notice);
+  custom.setAttribute('aria-controls', picker.id + '-custom');
+  form.id = picker.id + '-custom';
+
+  // Local wall-clock time from the two fields; NaN unless both name a real moment.
+  const customUntil = () => {
+    const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.value), t = /^(\d{2}):(\d{2})/.exec(time.value);
+    if (!d || !t) return NaN;
+    const at = new Date(+d[1], d[2] - 1, +d[3], +t[1], +t[2]);
+    // Also refuses a wall-clock time skipped by a daylight-saving change.
+    return at.getFullYear() === +d[1] && at.getMonth() === d[2] - 1 && at.getDate() === +d[3] &&
+      at.getHours() === +t[1] && at.getMinutes() === +t[2] ? at.getTime() : NaN;
+  };
+  const sync = () => {
+    const until = customUntil(), passed = Number.isFinite(until) && until <= Date.now();
+    apply.disabled = !Number.isFinite(until) || passed;
+    const text = passed ? 'Time has passed'
+      : (date.value && time.value && !Number.isFinite(until)) ? 'Unavailable local time' : '';
+    if (notice.textContent !== text) {
+      notice.textContent = text;
+      placeIfTip(panel);
+    }
+  };
+  for (const field of [date, time]) {
+    field.addEventListener('input', sync);
+    field.addEventListener('change', sync);
+  }
+  form.addEventListener('submit', e => {
+    e.preventDefault();
+    sync();
+    if (!apply.disabled && !applySnooze(it, customUntil(), apply)) sync();
+  });
+  custom.addEventListener('click', () => {
+    form.hidden = !form.hidden;
+    custom.setAttribute('aria-expanded', String(!form.hidden));
+    if (!form.hidden) {
+      sync();
+      date.focus({preventScroll: true});
+    }
+    placeIfTip(panel);
+  });
+
+  picker.append(presets, form);
+  header.after(picker);
+  trigger.setAttribute('aria-expanded', 'true');
+  trigger.setAttribute('aria-controls', picker.id);
+  snoozePicker = {panel, trigger, picker};
+  placeIfTip(panel);
+}
+
+// True when an open, visible picker was closed (so Escape stops there).
+export function closeSnoozePicker(restoreFocus = true) {
+  if (!snoozePicker) return false;
+  const {panel, trigger, picker} = snoozePicker;
+  const shown = picker.isConnected && !picker.closest('[hidden]');
+  snoozePicker = null;
+  picker.remove();
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.removeAttribute('aria-controls');
+  if (restoreFocus && trigger.isConnected) trigger.focus({preventScroll: true});
+  placeIfTip(panel);
+  // Run the Live refresh held while the picker was open.
+  setTimeout(() => {
+    if (snoozePicker?.panel === panel) return;
+    if (panel === tip && tipRefreshDeferred && !tip.hidden) refreshTip();
+    if (panel === popover && popRefreshDeferred && !popover.hidden && tierButtons[popover.dataset.kind]) fillTierPopover();
+  }, 0);
+  return shown;
+}
+
+// A click anywhere but a picker or a Snooze button closes the open picker. Click, not pointerdown:
+// a scroll gesture leaves it open, and nothing moves under the pointer before the click lands.
+document.addEventListener('click', e => {
+  if (snoozePicker && !(e.target instanceof Element && e.target.closest('.snooze-picker, .snooze-btn'))) {
+    closeSnoozePicker(false);
+  }
+}, true);
+
+// Each card's top within its own frame (the card it nests in, or the panel), keyed by item.
+function itemTops(panel) {
+  const tops = new Map();
+  for (const li of panel.querySelectorAll('.tier-item[data-item-key]')) {
+    if (tops.has(li.dataset.itemKey)) continue;
+    const frame = li.parentElement.closest('.tier-item') || panel;
+    tops.set(li.dataset.itemKey, {frame: frame === panel ? '' : frame.dataset.itemKey,
+      top: li.getBoundingClientRect().top - frame.getBoundingClientRect().top});
+  }
+  return tops;
+}
+
+// FLIP: cards that moved in the redraw glide from where they were. A card that changed parent
+// (a child promoted when its parent is snoozed) simply appears in place.
+function glideItems(panel, before) {
+  if (panel.hidden || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const after = itemTops(panel), seen = new Set();
+  for (const li of panel.querySelectorAll('.tier-item[data-item-key]')) {
+    const key = li.dataset.itemKey, was = before.get(key), now = after.get(key);
+    if (seen.has(key) || !was || was.frame !== now.frame) continue;
+    seen.add(key);
+    const dy = was.top - now.top;
+    if (Math.abs(dy) > 2) {
+      li.animate([{transform: `translateY(${dy}px)`}, {transform: 'none'}],
+        {duration: 240, easing: 'cubic-bezier(0.22, 1, 0.36, 1)'});
+    }
+  }
+}
+
+// value as for setSnooze; null unsnoozes. False when the time is no longer in the future.
+function applySnooze(it, value, from) {
+  const panel = from.closest('#tip, #popover');
+  if (!canEdit() || !panel) return false;
+  const before = itemTops(panel);
+  if (!setSnooze(it, value)) return false;
+  // Focus goes back to the card's Snooze control, which the redraw keeps under the same key.
+  closeSnoozePicker(!!snoozePicker?.picker.contains(document.activeElement));
+  rebuild();
+  // The card may have moved out of view; scroll first, so the glide starts where it was seen.
+  if (panel.contains(document.activeElement)) document.activeElement.scrollIntoView({block: 'nearest'});
+  glideItems(panel, before);
+  return true;
 }
 
 function ackSourceLink(url) {
@@ -757,8 +983,10 @@ function renderAckSection(parent, items, inTip, hideEmpty) {
   const list = el('ul', 't-items');
   for (const it of items) {
     const li = el('li', 't-item ack');
-    li.dataset.itemKey = ackItemKey(it);
-    li.classList.toggle('acking', isAckPending(li.dataset.itemKey));
+    const key = ackItemKey(it);
+    li.dataset.itemKey = key;
+    li.classList.toggle('ack-unseen', !it.ackSeen || (inTip && tipFreshUnseen.has(key)));
+    li.classList.toggle('acking', isAckPending(key));
     const mark = el('span', 't-kind');
     mark.appendChild(infoIcon());
     const body = el('div', 't-body');
@@ -782,6 +1010,16 @@ function dueChip(it) {
   const label = 'due ' + formatCalendarDay(it.due) + dueTime(it);
   if (days === 1) return label + ' · tomorrow';
   return Number.isFinite(days) && days > 1 ? label + ' · ' + days + ' d' : label;
+}
+
+function syncDueCountdown(span) {
+  const remSec = Number(span.dataset.dueAt) - Date.now() / 1000;
+  const imminent = remSec > 0 && remSec <= 86400;
+  span.parentElement.classList.toggle('imminent', imminent);
+  const text = !imminent ? '' : remSec < 3600
+    ? ' · in ' + Math.max(1, Math.ceil(remSec / 60)) + ' m'
+    : ' · in ' + Math.round(remSec / 3600) + ' h';
+  if (span.textContent !== text) span.textContent = text;
 }
 
 function tagTierLinks(parent, key) {
@@ -878,7 +1116,14 @@ function taskChips(it, sameAgent) {
     chip('blocked', 'blocked' + (it.waitingOn.length ? ' · needs ' + it.waitingOn.join(', ') : ''));
   } else if (it.tier === 'now') {
     if (it.overdue) chip('over', 'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime(it));
-    else if (it.due) chip('soon', dueChip(it));
+    else if (it.due) {
+      const due = chip('soon', dueChip(it));
+      if (Number.isFinite(it.dueAt)) {
+        const countdown = due.appendChild(el('span'));
+        countdown.dataset.dueAt = it.dueAt;
+        syncDueCountdown(countdown);
+      }
+    }
   } else if (it.tier === 'later') {
     if (it.due) chip('', 'due ' + formatCalendarDay(it.due) + dueTime(it));
     if (it.entersNow) chip('', 'moves to Now ' + formatCalendarDay(it.entersNow));
@@ -1004,7 +1249,16 @@ function syncCardRevision(it, key, delivery) {
   cardHashes.set(key, it.content_hash);
 }
 
-function renderTaskReply(row, it, panel, agent, key) {
+function isMinimizedSending(state) {
+  return !!(state && state.kind !== 'ask' && (state.busy || state.marking) && !state.failed && !state.uncertain);
+}
+
+function clearExpandedSending(key) {
+  tipExpandedSending.delete(key);
+  popExpandedSending.delete(key);
+}
+
+function renderTaskReply(row, it, panel, agent, key, state, syncSending) {
   if (app.ui.obfuscate) {
     if (it.reply?.kind === 'ask') row.appendChild(askedNote(it, key));
     return;
@@ -1023,19 +1277,15 @@ function renderTaskReply(row, it, panel, agent, key) {
   const editable = sendEnabled(agent);
   const prefix = `Re: task ${it.id} - ${it.title}\n\n`;
   const deliveryKey = 'task:' + key;
-  const state = pendingSends.get(deliveryKey) || {keepFailed: true};
   state.panel = panel;
   const grid = el('div', 'choices-flat');
+  const choiceButtons = [];
+  const actionButtons = [];
   const form = el('form', 'card-foot');
   const input = el('input', 'card-note-in');
   input.type = 'text';
   input.value = composerDrafts.get(key) || '';
   input.dataset.tierControl = 'note:' + key;
-  const ask = el('button', 'btn-ask', 'Ask');
-  const none = el('button', 'btn-none', 'None');
-  ask.type = none.type = 'button';
-  ask.dataset.tierControl = 'ask:' + key;
-  none.dataset.tierControl = 'none:' + key;
   const send = el('button', 'btn-send');
   send.type = 'submit';
   send.dataset.tierControl = 'send:' + key;
@@ -1054,42 +1304,56 @@ function renderTaskReply(row, it, panel, agent, key) {
     return taskReplyText(mode(), selected(), input.value.trim());
   }
   const tooLong = text => new TextEncoder().encode(prefix + text).length > 8192;
-  function render() {
+  function render({resetDraft = false} = {}) {
+    if (resetDraft) {
+      input.value = '';
+      // A saved decision stays locked in its current view until the answered row replaces it.
+      if (state.marking) return;
+    }
     syncCardRevision(it, key, state);
-    if (state.marking) input.value = '';
     const active = mode(), choice = selected(), message = currentMessage();
     const locked = !!(state.busy || state.request || state.marking);
-    for (const button of grid.children) {
-      const selected = active === 'choice' && button.dataset.choice === choice?.key;
-      button.classList.toggle('sel', selected);
-      button.setAttribute('aria-pressed', String(selected));
+    const hideCheck = !state.uncertain || !!state.marking;
+    const disableCheck = !!(state.busy || state.marking);
+    const disableSend = locked || !it.content_hash || !message.text || tooLong(message.text);
+    const focused = document.activeElement;
+    if (!isMinimizedSending(state) && ((focused === check && (hideCheck || disableCheck)) ||
+        (focused === send && (state.uncertain || disableSend)))) {
+      row.closest('.tier-item')?.focus({preventScroll: true});
+    }
+    check.hidden = hideCheck;
+    check.disabled = disableCheck;
+    if (open) open.hidden = !state.failed && check.hidden;
+    notice.textContent = tooLong(message.text) ? 'Over 8192 bytes' : state.notice || (receipt?.itemKey === key ? receipt.text : '');
+    const hidden = !notice.textContent && check.hidden && (!open || open.hidden);
+    const statusChanged = status.hidden !== hidden;
+    status.hidden = hidden;
+    syncSending(check);
+    for (const button of choiceButtons) {
+      const isSelected = active === 'choice' && button.dataset.choice === choice?.key;
+      button.classList.toggle('sel', isSelected);
+      button.setAttribute('aria-pressed', String(isSelected));
       button.disabled = locked || !editable;
     }
-    for (const [button, value] of [[ask, 'ask'], [none, 'none']]) {
-      button.classList.toggle('on', active === value);
-      button.setAttribute('aria-pressed', String(active === value));
+    for (const button of actionButtons) {
+      const isSelected = active === button.dataset.mode;
+      button.classList.toggle('sel', isSelected);
+      button.setAttribute('aria-pressed', String(isSelected));
       button.disabled = locked;
     }
-    input.placeholder = active === 'ask' ? 'Ask a question...' : active === 'reply' ? 'Reply...' : 'Add a note...';
-    input.setAttribute('aria-label', active === 'ask' ? 'Question' : active === 'reply' ? 'Reply' : 'Note');
+    input.placeholder = active === 'ask' ? 'Ask a question...' : active === 'choice' ? 'Add a note...' : 'Reply...';
+    input.setAttribute('aria-label', active === 'ask' ? 'Question' : active === 'choice' ? 'Note' : 'Reply');
     input.readOnly = locked;
     send.textContent = active === 'choice' && choice ? `Send ${choice.key} ↵` : active === 'ask' ? 'Ask ↵' : 'Send ↵';
     send.hidden = !!state.uncertain;
-    send.disabled = locked || !it.content_hash || !message.text || tooLong(message.text);
-    check.hidden = !state.uncertain;
-    check.disabled = !!state.busy;
-    if (open) open.hidden = !state.failed && !state.uncertain;
-    notice.textContent = tooLong(message.text) ? 'Over 8192 bytes' : state.notice || (receipt?.itemKey === key ? receipt.text : '');
-    const hidden = !notice.textContent && check.hidden && (!open || open.hidden);
-    if (status.hidden !== hidden) {
-      status.hidden = hidden;
-      if (status.isConnected && !panel.hidden && panel === tip && tipTarget) placeTip(tipTarget);
-    }
+    send.disabled = disableSend;
+    if (statusChanged && status.isConnected && !panel.hidden && panel === tip && tipTarget) placeTip(tipTarget);
   }
   function clearFailed() {
     if (!state.failed || state.request || state.busy) return;
     state.failed = false;
     state.notice = '';
+    delete state.kind;
     pendingSends.delete(deliveryKey);
   }
   function switchMode(next) {
@@ -1111,24 +1375,36 @@ function renderTaskReply(row, it, panel, agent, key) {
       cardModes.set(key, 'choice');
       render();
     });
+    choiceButtons.push(button);
     grid.appendChild(button);
+  }
+  if (choices.length && editable) {
+    const divider = el('div', 'choices-sep');
+    divider.setAttribute('aria-hidden', 'true');
+    grid.appendChild(divider);
+    for (const [value, symbol, label] of [['none', '−', 'None of these'], ['ask', '?', 'Ask before deciding']]) {
+      const button = el('button', 'ch-flat ch-action ch-' + value);
+      button.type = 'button';
+      button.dataset.mode = value;
+      button.dataset.tierControl = value + ':' + key;
+      const badge = el('span', 'ch-k-flat', symbol);
+      badge.setAttribute('aria-hidden', 'true');
+      button.append(badge, el('span', 'ch-lbl', label));
+      button.addEventListener('click', () => switchMode(value));
+      actionButtons.push(button);
+      grid.appendChild(button);
+    }
   }
   if (choices.length) row.appendChild(grid);
   if (it.reply?.kind === 'ask') row.appendChild(askedNote(it, key));
-  render();
+  state.render = render;
   if (!editable) return;
 
-  state.render = render;
-  if (choices.length) form.appendChild(ask);
-  form.appendChild(input);
-  if (choices.length) form.appendChild(none);
-  form.appendChild(send);
+  form.append(input, send);
   status.append(notice, check);
   if (open) status.appendChild(open);
   foot.append(form, status);
   row.appendChild(foot);
-  ask.addEventListener('click', () => switchMode(mode() === 'ask' ? 'choice' : 'ask'));
-  none.addEventListener('click', () => switchMode(mode() === 'none' ? 'choice' : 'none'));
   function updateDraft() {
     clearFailed();
     if (input.value) composerDrafts.set(key, input.value);
@@ -1153,26 +1429,26 @@ function renderTaskReply(row, it, panel, agent, key) {
     const {id, name, target, text, subject, reply, href} = state.request;
     if (sentAvailable()) void recordSent({id, name, target, text, status: result.status,
       context: 'Agents Map · Task reply', subject});
-    composerDrafts.delete(key);
-    cardModes.delete(key);
-    cardChoices.delete(key);
     const message = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + name;
     state.busy = false;
     state.request = null;
-    state.uncertain = false;
     state.marking = true;
-    state.notice = message;
+    state.notice = app.ui.obfuscate ? '' : message;
     state.render?.();
     const active = document.activeElement;
     if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + key) {
-      active.value = '';
-      active.blur();
+      active.closest('.tier-item').focus({preventScroll: true});
     }
     const {saved, failed, stale} = await changeReply(reply, {silent: true});
-    if (!saved || reply.kind === 'ask') {
-      state.marking = false;
-      state.render?.();
-    }
+    composerDrafts.delete(key);
+    cardModes.delete(key);
+    cardChoices.delete(key);
+    clearExpandedSending(key);
+    delete state.kind;
+    state.uncertain = false;
+    if (!saved || reply.kind === 'ask') state.marking = false;
+    // A Live redraw may have replaced the input while the reply was being recorded.
+    state.render?.({resetDraft: true});
     pendingSends.delete(deliveryKey);
     if (!app.ui.obfuscate) {
       flash(stale ? message + '; task updated' : failed ? message + '; could not mark answered' : message,
@@ -1189,12 +1465,17 @@ function renderTaskReply(row, it, panel, agent, key) {
     const {text, summary} = currentMessage();
     if (state.busy || state.request || state.marking || !it.content_hash || !text || tooLong(text) || !sendEnabled(agent)) return;
     const kind = mode(), choice = kind === 'choice' ? selected()?.key || '' : '';
+    clearExpandedSending(key);
+    state.kind = kind;
+    state.obfuscated = false;
     state.busy = true;
     pendingSends.set(deliveryKey, state);
     await resolveDelivery(state, agent);
     if (!state.target || !sendEnabled(agent)) {
+      clearExpandedSending(key);
+      delete state.kind;
       state.busy = false;
-      if (!state.failed || app.ui.obfuscate) pendingSends.delete(deliveryKey);
+      if (!state.failed || app.ui.obfuscate || state.obfuscated) pendingSends.delete(deliveryKey);
       state.render();
       return;
     }
@@ -1227,15 +1508,62 @@ function renderTaskList(parent, items, panel, nested = false) {
       li.append(...answeredTask(it, panel, agent, key));
     } else {
       li.classList.toggle('snoozed', !!it.snoozedUntil);
-      li.classList.toggle('urgent', it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high'));
+      const imminent = it.now_bucket === 1 && Number.isFinite(it.dueAt);
+      const urgent = it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high' || imminent);
+      const state = pendingSends.get('task:' + key) || {keepFailed: true};
+      const expandedSending = panel === tip ? tipExpandedSending : popExpandedSending;
+      const sendingRow = el('button', 'ans-row sending-row');
+      sendingRow.type = 'button';
+      sendingRow.dataset.tierControl = 'sending:' + key;
+      const icon = el('span', 'ans-ic sending-ic', '…');
+      icon.setAttribute('aria-hidden', 'true');
+      const title = el('span', 'ans-txt');
+      title.appendChild(el('strong', '', app.ui.obfuscate ? '•••' : it.title));
+      const chevron = el('span', 'ans-chevron', '⌄');
+      chevron.setAttribute('aria-hidden', 'true');
+      chevron.hidden = app.ui.obfuscate;
+      sendingRow.append(icon, title, el('span', 'sending-status', 'Sending…'), chevron);
       const row = el('div', 'tier-item-row');
-      const meta = el('div', 'tier-top-meta');
-      const chips = taskChips(it, sameAgent);
+      li.append(sendingRow, row);
+      function syncSending(check) {
+        const active = isMinimizedSending(state);
+        const open = active && !app.ui.obfuscate && expandedSending.has(key);
+        const wasActive = li.classList.contains('sending');
+        const wasOpen = li.classList.contains('sending-open');
+        const wasHidden = row.hidden;
+        li.classList.toggle('sending', active);
+        li.classList.toggle('sending-open', open);
+        li.classList.toggle('urgent', urgent && !active);
+        sendingRow.disabled = app.ui.obfuscate;
+        sendingRow.setAttribute('aria-expanded', String(open));
+        if (active) sendingRow.hidden = false;
+        if (active && !open && row.contains(document.activeElement)) {
+          (sendingRow.disabled ? li : sendingRow).focus({preventScroll: true});
+        }
+        row.hidden = active && !open;
+        if (row.hidden && snoozePicker && row.contains(snoozePicker.picker)) closeSnoozePicker(false);
+        if (!active && wasActive && document.activeElement === sendingRow) {
+          (check?.isConnected && !check.hidden && !check.disabled ? check : li).focus({preventScroll: true});
+        }
+        sendingRow.hidden = !active;
+        if (wasHidden && !row.hidden) syncBodyExpanders(panel);
+        if ((active !== wasActive || open !== wasOpen) && li.isConnected && !panel.hidden && panel === tip && tipTarget) {
+          placeTip(tipTarget);
+        }
+      }
+      sendingRow.addEventListener('click', () => {
+        if (!expandedSending.delete(key)) expandedSending.add(key);
+        syncSending();
+      });
+      // Title first, quiet controls top-right, then the chips under the title.
+      const header = el('div', 'tier-item-header'), head = el('div', 'tier-item-head');
+      head.appendChild(el('div', 't-reason', it.title));
       const controls = itemControls(it, li, {inlineReply: true});
-      if (chips.hasChildNodes()) meta.appendChild(chips);
-      if (controls) meta.appendChild(controls);
-      if (meta.hasChildNodes()) row.appendChild(meta);
-      row.appendChild(el('div', 't-reason', it.title));
+      if (controls) head.appendChild(controls);
+      header.appendChild(head);
+      const chips = taskChips(it, sameAgent);
+      if (chips.hasChildNodes()) header.appendChild(chips);
+      row.appendChild(header);
       const body = taskBody(it, panel);
       if (body) row.appendChild(body);
       if (!app.ui.obfuscate && it.image?.url) row.appendChild(taskImage(it.image, key));
@@ -1244,8 +1572,9 @@ function renderTaskList(parent, items, panel, nested = false) {
         prose.append(el('strong', '', 'Impact: '), appendLinkedText(el('span'), it.impact));
         row.appendChild(el('div', 'impact-stripe')).appendChild(prose);
       }
-      renderTaskReply(row, it, panel, agent, key);
-      li.appendChild(row);
+      state.render = () => syncSending();
+      renderTaskReply(row, it, panel, agent, key, state, syncSending);
+      state.render();
     }
     if (it.nestedChildren?.length) renderTaskList(li, it.nestedChildren, panel, true);
     list.appendChild(li);
@@ -1307,7 +1636,8 @@ function defaultAgentTipMode(agent) {
 
 function resolveAgentTipMode(agent, mode) {
   if (mode === 'tasks') return topUserItems(agent.nowItems, agent.laterItems).topNow.length ? 'now' : 'later';
-  if (mode == null || mode === 'all' || (mode === 'chat' && !sendEnabled(agent))) return defaultAgentTipMode(agent);
+  if (mode == null || mode === 'all' || (mode === 'chat' && !sendEnabled(agent)) ||
+      (mode === 'subagents' && !agent.subagents.length)) return defaultAgentTipMode(agent);
   return mode;
 }
 
@@ -1318,8 +1648,10 @@ function tipTabs(agentObj, activeMode, current = null) {
   const showBacklog = hasBacklog(agentObj, topLater) || activeMode === 'later';
   const showFyi = fyiCount > 0 || activeMode === 'fyi';
   const showNow = topNow.length > 0 || activeMode === 'now';
-  if (!canChat && !showBacklog && !showFyi && !showNow) return null;
-  const signature = JSON.stringify([activeMode, canChat, showBacklog, topLater.length, showFyi, fyiCount, showNow, nowCount]);
+  const subs = agentObj.subagents.length;
+  if (!canChat && !showBacklog && !showFyi && !showNow && !subs) return null;
+  const backlogHigh = hasHighPriorityBacklog(topLater);
+  const signature = JSON.stringify([activeMode, canChat, showBacklog, topLater.length, backlogHigh, showFyi, fyiCount, showNow, nowCount, subs]);
   if (current?.dataset.signature === signature) return current;
 
   const bar = el('div', 'tip-tabs');
@@ -1334,12 +1666,14 @@ function tipTabs(agentObj, activeMode, current = null) {
     btn.classList.toggle('active', activeMode === mode);
     btn.classList.toggle('t-tier', mode !== 'chat');
     btn.classList.toggle('alert', mode === 'now' && count > 0);
+    btn.classList.toggle('prio-high', mode === 'later' && backlogHigh);
     if (icon) btn.appendChild(icon());
     if (count == null) btn.append(label);
     else {
       btn.title = label;
-      btn.setAttribute('aria-label', label + ' (' + count + ')');
-      btn.appendChild(el('span', 'tip-tab-n', String(count)));
+      btn.setAttribute('aria-label', label + ' (' + count + ')' + (mode === 'later' && backlogHigh ? ', high priority' : ''));
+      if (mode === 'subagents') btn.append(label + ' ');
+      btn.appendChild(el('span', 'tip-tab-n', mode === 'subagents' ? '(' + count + ')' : String(count)));
     }
     btn.addEventListener('click', () => {
       if (activeMode === mode) return;
@@ -1356,9 +1690,11 @@ function tipTabs(agentObj, activeMode, current = null) {
     sep.setAttribute('aria-hidden', 'true');
     bar.appendChild(sep);
   }
-  if (showBacklog) addTab('later', 'Backlog', backlogIcon, topLater.length);
+  // Urgency rises to the right: FYI, Backlog, then Now.
   if (showFyi) addTab('fyi', 'FYI', infoIcon, fyiCount);
+  if (showBacklog) addTab('later', 'Backlog', backlogIcon, topLater.length);
   if (showNow) addTab('now', 'Now', bellIcon, nowCount);
+  if (subs) addTab('subagents', 'Subagents', null, subs);
   addTab('details', 'Details');
   return bar;
 }
@@ -1405,8 +1741,8 @@ function renderMiniChat(agent) {
   tip.textContent = '';
   tip.classList.add('mini-chat');
   let cur = agent;
-  const key = JSON.stringify([agent.ws, agent.id, undefined, undefined]);
-  const state = pendingSends.get(key) || { draft: miniChatDrafts.get(agent.id) || '' };
+  const key = composerKey(agent);
+  const state = pendingSends.get(key) || { draft: composerDrafts.get(key) || '' };
 
   const head = el('div', 't-head');
   const nameWrap = el('div', 't-name mini-chat-title');
@@ -1461,24 +1797,16 @@ function renderMiniChat(agent) {
   tip.appendChild(form);
 
   let generation = 0, lastSignature = '';
-  function syncView() {
-    if (miniChat === current && !tip.hidden) renderControls();
-  }
-  function onAccepted() {
+  function syncView({resetDraft = false} = {}) {
     if (miniChat !== current || tip.hidden) return;
-    input.value = '';
-    autosize();
+    if (resetDraft) { input.value = ''; autosize(); }
     renderControls();
-    void refreshThread(true);
-    input.focus({ preventScroll: true });
+    if (resetDraft) {
+      void refreshThread(true);
+      input.focus({ preventScroll: true });
+    }
   }
-  function detach() {
-    if (state.syncView === syncView) state.syncView = null;
-    if (state.onAccepted === onAccepted) state.onAccepted = null;
-  }
-  state.syncView = syncView;
-  state.onAccepted = onAccepted;
-  const current = { agentId: agent.id, form, input, sync, refreshThread, detach };
+  const current = { agentId: agent.id, form, input, sync, refreshThread, detach: attachDeliveryView(state, syncView) };
   miniChat = current;
 
   function placeIfLive() {
@@ -1559,7 +1887,7 @@ function renderMiniChat(agent) {
     if (!silent) {
       state.notice = 'Checking...';
       state.failed = false;
-      state.syncView?.();
+      state.render?.();
     }
     const lookup = { session_id: cur.id, workspace_id: cur.ws };
     if (cur.tab) lookup.tab_id = cur.tab;
@@ -1580,16 +1908,8 @@ function renderMiniChat(agent) {
   }
 
   async function accept(result) {
-    const request = state.request;
     // Clear pending state synchronously before awaiting storage so concurrent clicks cannot re-enter.
-    pendingSends.delete(key);
-    miniChatDrafts.delete(cur.id);
-    state.request = null;
-    state.target = null;
-    state.failed = false;
-    state.uncertain = false;
-    state.notice = '';
-    state.draft = '';
+    const request = clearAcceptedSend(key, state);
     try {
       if (request && sentAvailable()) {
         await recordSent({
@@ -1601,7 +1921,7 @@ function renderMiniChat(agent) {
     } finally {
       state.busy = false;
     }
-    state.onAccepted?.();
+    state.render?.({resetDraft: true});
     setTimeout(refresh, 400);
   }
 
@@ -1668,9 +1988,10 @@ function renderMiniChat(agent) {
   }
 
   input.addEventListener('input', () => {
+    state.obfuscated = false;
     state.draft = input.value;
-    if (input.value) miniChatDrafts.set(cur.id, input.value);
-    else miniChatDrafts.delete(cur.id);
+    if (input.value) composerDrafts.set(key, input.value);
+    else composerDrafts.delete(key);
     if (state.failed) {
       state.failed = false;
       state.notice = '';
@@ -1690,15 +2011,16 @@ function renderMiniChat(agent) {
     const words = input.value;
     if (!sendEnabled(cur) || state.busy || state.request || !words.trim() ||
         new TextEncoder().encode(words).length > 8192) return;
+    state.obfuscated = false;
     state.busy = true;
-    state.syncView?.();
+    state.render?.();
     if (!state.target) {
       if (state.resolving) await state.resolving;
       if (!state.target && miniChat === current && sendEnabled(cur)) await resolve(false);
     }
     if (miniChat !== current || !state.target || !sendEnabled(cur)) {
       state.busy = false;
-      state.syncView?.();
+      state.render?.();
       return;
     }
     state.request = {
@@ -1708,7 +2030,7 @@ function renderMiniChat(agent) {
     state.draft = words;
     pendingSends.set(key, state);
     state.notice = 'Sending...';
-    state.syncView?.();
+    state.render?.();
     let result;
     try { result = await submitSend(state.request.id, state.target, words); }
     catch (error) {
@@ -1725,15 +2047,15 @@ function renderMiniChat(agent) {
     } else {
       state.request = null;
       fail(result);
-      if (state.syncView) pendingSends.delete(key);
+      if (state.render || app.ui.obfuscate || state.obfuscated) pendingSends.delete(key);
     }
-    state.syncView?.();
+    state.render?.();
   });
   checkBtn.addEventListener('click', async () => {
     if (state.busy || !state.uncertain || !state.request || !sendEnabled(cur)) return;
     state.busy = true;
     state.notice = 'Checking...';
-    state.syncView?.();
+    state.render?.();
     let result;
     try { result = await receiptSend(state.request.id, state.request.epoch); }
     catch { /* A failed lookup does not settle delivery. */ }
@@ -1743,14 +2065,14 @@ function renderMiniChat(agent) {
       state.uncertain = false;
       state.request = null;
       fail(result);
-      if (state.syncView) pendingSends.delete(key);
+      if (state.render || app.ui.obfuscate || state.obfuscated) pendingSends.delete(key);
     } else if (result?.reason?.code === 'in_progress') {
       state.notice = 'Still delivering...';
     } else {
       state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
         ? 'Delivery uncertain; check RepoPrompt' : 'Delivery uncertain';
     }
-    state.syncView?.();
+    state.render?.();
   });
 
   applyAgentHeader(agent);
@@ -1762,6 +2084,50 @@ function renderMiniChat(agent) {
     autosize();
     input.focus({ preventScroll: true });
   });
+}
+
+function subagentPercent(a) { return a.pct == null ? '–' : Math.round(a.pct) + '%'; }
+
+function listedSubagents(parent) {
+  if (!hasFilterQuery()) return parent.subagents;
+  const matches = parent.subagents.filter(a => a.match);
+  return matches.length ? matches : parent.subagents;   // a parent-only search still opens the full list
+}
+
+// This is the only surface that builds DOM for compacted subagents, and only while open.
+function renderSubagents(parent) {
+  const list = el('ul', 'subagent-list');
+  list.setAttribute('aria-label', 'Subagents of ' + parent.name);
+  const receipt = shownReceipt(tip);
+  for (const a of listedSubagents(parent)) {
+    const row = el('li', 'subagent-row');
+    row.dataset.subagentId = a.id;
+    const dot = el('span', 'chat-state-dot ' + (a.run || 'idle'));
+    dot.setAttribute('role', 'img');
+    dot.title = stateText(a, true);
+    dot.setAttribute('aria-label', dot.title);
+    const identity = el('span', 'subagent-identity');
+    const name = el('span', 'subagent-name', a.name);
+    name.title = a.name;
+    identity.append(name, el('span', 'subagent-model', modelLabel(a.model, a.effort)));
+    const percent = el('span', 'pct', subagentPercent(a));
+    const controls = el('span', 'item-controls');
+    const chat = sendButton(a, null, row);
+    if (chat) {
+      chat.dataset.tierControl = 'message:' + a.id;
+      controls.appendChild(chat);
+    }
+    const href = agentLink(a);
+    if (href) {
+      const open = openRef(href, a.name);
+      open.dataset.tierControl = 'open:' + a.id;
+      controls.appendChild(open);
+    }
+    row.append(dot, cliTag(a.abbr || '–', a.cliClass), identity, percent, controls);
+    if (receipt?.agentId === a.id && !receipt.itemKey) row.appendChild(sentReceiptEl(receipt));
+    list.appendChild(row);
+  }
+  tip.appendChild(list);
 }
 
 function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'details') {
@@ -1810,7 +2176,8 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
     });
     tip.appendChild(box);
   }
-  if (agentObj && mode !== 'details') renderTipTier(agentObj, mode);
+  if (mode === 'subagents') renderSubagents(agentObj);
+  else if (agentObj && mode !== 'details') renderTipTier(agentObj, mode);
   if (!rows) return;
   const dl = el('dl', cls || '');
   for (const [label, value] of rows) {
@@ -1823,10 +2190,20 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
 
 export function updateTipVolatile() {
   if (tip.hidden || tipTarget?.kind !== 'agent') return;
-  const a = app.model?.byId.get(tipTarget.id);
+  const a = tipAgent(tipTarget.id);
   if (!a) return;
   if (tipTarget.mode === 'chat') {
     if (miniChat?.agentId === a.id && tip.contains(miniChat.form)) miniChat.sync(a);
+    return;
+  }
+  if (tipTarget.mode === 'subagents') {
+    const rows = tip.querySelector('.subagent-list')?.children, children = listedSubagents(a);
+    if (rows?.length !== children.length) { refreshTip(); return; }
+    for (const [i, child] of children.entries()) {
+      if (rows[i]?.dataset.subagentId !== child.id) { refreshTip(); return; }
+      const pct = rows[i].querySelector('.pct'), text = subagentPercent(child);
+      if (pct.textContent !== text) pct.textContent = text;
+    }
     return;
   }
   if (tipTarget.mode !== 'details') return;
@@ -1837,15 +2214,14 @@ export function updateTipVolatile() {
 }
 
 export function fillTip(target) {
-  const m = app.model;
   if (target.kind === 'agent') {
-    const a = m.byId.get(target.id);
+    const a = tipAgent(target.id);
     const mode = resolveAgentTipMode(a, target.mode);
     if (mode === 'chat') {
       renderMiniChat(a);
       return;
     }
-    if (['fyi', 'now', 'later'].includes(mode)) {
+    if (['fyi', 'now', 'later', 'subagents'].includes(mode)) {
       tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, agentLink(a), a, mode);
       return;
     }
@@ -1867,7 +2243,9 @@ export function fillTip(target) {
       rows.push(['Oversees', names(a.out, function (l) { return l.dst; }, a.out_hidden)]);
       rows.push(['Overseen by', names(a.inn, function (l) { return l.src; }, a.in_hidden)]);
     } else rows.push(['Links', 'no oversight links']);
-    if (a.lane_of && m.byId.get(a.lane_of)) rows.push(['Created by', m.byId.get(a.lane_of).name]);
+    const creator = a.lane_of && tipAgent(a.lane_of);
+    if (creator) rows.push(['Created by', creator.name]);
+    if (a.subagentParent) rows.push(['Subagent of', a.subagentParent.name]);
     if (a.pinned) rows.push(['Pinned', 'yes, in the sidebar']);
     if (a.wakeText) {
       const w = a.wake, chosen = wakingLanes(a);
@@ -1906,7 +2284,7 @@ function frameOf(target) {
   const m = app.model;
   if (!m) return null;
   if (target.kind === 'agent') {
-    const a = m.byId.get(target.id);
+    const a = tipAgent(target.id);
     return a && a.win && a.win.fg ? a.win.fg.getBoundingClientRect() : null;
   }
   if (target.kind === 'window') {
@@ -1976,9 +2354,10 @@ function placeTip(target) {
   });
   if (pick) { tip.style.left = pick.left + 'px'; tip.style.top = pick.top + 'px'; return; }
 
-  // When a large window leaves no full-size side for Mini Chat, anchor beside the agent's chip instead of crushing the composer.
-  if (target.kind === 'agent' && target.mode === 'chat') {
-    const chipBox = app.model?.byId.get(target.id)?.el?.getBoundingClientRect();
+  // When a large window leaves no full-size side, keep the chat or list usable beside its anchor chip.
+  if (target.kind === 'agent' && (target.mode === 'chat' || target.mode === 'subagents')) {
+    const agent = tipAgent(target.id);
+    const chipBox = (agent?.el || agent?.subagentParent?.el)?.getBoundingClientRect();
     if (chipBox) {
       ['right', 'left', 'below', 'above'].some(function (side) {
         const c = clearIndex(putFrom(chipBox, side, size.w, size.h));
@@ -2030,8 +2409,9 @@ function placeTip(target) {
 let tipTarget = null, keptId = null;
 
 export function showTip(target) {
-  const agent = target.kind === 'agent' ? app.model?.byId.get(target.id) : null;
+  const agent = target.kind === 'agent' ? tipAgent(target.id) : null;
   if (agent) target = {...target, mode: resolveAgentTipMode(agent, target.mode)};
+  if (target.mode === 'subagents') target.query = filterQuery();
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
   if (sameTarget && !(app.ui.obfuscate && !tipObfuscated) && holdingTaskPanel(tip)) {
     tipRefreshDeferred = true;
@@ -2045,23 +2425,34 @@ export function showTip(target) {
   }
   if (composer?.panel === tip) {
     // Do not detach a focused textarea during live refresh.
-    if (sameTarget && app.graph?.can_send && !app.ui.obfuscate) { placeTip(target); return; }
+    if (sameTarget && app.graph?.can_send && !app.ui.obfuscate &&
+        (target.mode !== 'subagents' || app.model.allById.get(composer.agentId)?.subagentParent === agent)) {
+      if (target.mode === 'subagents') tipRefreshDeferred = true;
+      placeTip(target); return;
+    }
     closeComposer(false);
   }
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTierView(tip) : null;
+  // Reset only the replacement list. A pending refresh must not move an open editor.
+  if (snapshot && target.query !== tipTarget.query) snapshot.subScroll = 0;
   if (!sameTarget) {
     if (tip.contains(lightboxTrigger)) closeLightbox(false);
     tipPointerId = null;
     tipRefreshDeferred = false;
     tipExpandedAcks.clear();
+    tipFreshUnseen.clear();
     tipExpandedBodies.clear();
     tipExpandedAnswered.clear();
+    tipExpandedSending.clear();
     if (sentReceipt?.panel === tip) sentReceipt = null;
   }
   clearObfuscatedAcks();
+  if (snoozePicker?.panel === tip) closeSnoozePicker(false);   // the card it belongs to is redrawn
   tipTarget = target;
   if (target.kind === 'agent' && target.mode === 'fyi' && agent?.unseenAcks) {
+    // Preserve the row cues for this visit while the card and bar calm immediately.
+    for (const it of agent.ackItems) if (!it.ackSeen) tipFreshUnseen.add(ackItemKey(it));
     markAckSeen(agent);
     agent.el?.querySelector('.ack-pill')?.classList.remove('unseen');
     renderBarTiers();
@@ -2080,6 +2471,7 @@ export function toggleTip(id, mode = null) {
   if (keptId === id && !tip.hidden && (mode == null || tipTarget?.mode === nextMode)) { hideTip(); return; }
   keptId = id;
   showTip({kind: 'agent', id, mode: nextMode});
+  if (nextMode === 'subagents') tip.querySelector('.t-subagents')?.focus({preventScroll: true});
 }
 
 export function dismissTipOutside(chip) {
@@ -2094,13 +2486,17 @@ export function refreshTip() {
   tipRefreshDeferred = false;
   if (tipTarget && (tipTarget.kind === 'group'
     ? app.arr.groups.some(g => g.id === tipTarget.id)
-    : app.model.byId.has(tipTarget.id))) showTip(tipTarget);
+    : tipAgent(tipTarget.id))) showTip(tipTarget);
   else if (tipTarget) hideTip();
 }
 
 export function hideTip() {
+  if (tipTarget?.mode === 'subagents' && tip.contains(document.activeElement)) {
+    app.model?.byId.get(tipTarget.id)?.el?.querySelector('.sub-pill')?.focus({preventScroll: true});
+  }
   if (tip.contains(lightboxTrigger)) closeLightbox(false);
   tipExpandedAnswered.clear();
+  tipExpandedSending.clear();
   tipPointerId = null;
   tipRefreshDeferred = false;
   tipVolatile.clear();
@@ -2109,9 +2505,11 @@ export function hideTip() {
   miniChat = null;
   tip.classList.remove('mini-chat', 'has-tabs');
   tipExpandedAcks.clear();
+  tipFreshUnseen.clear();
   tipExpandedBodies.clear();
   if (sentReceipt?.panel === tip) sentReceipt = null;
   tip.hidden = true;
+  if (snoozePicker?.panel === tip) closeSnoozePicker(false);
   tip.textContent = '';
   tipTarget = null;
   keptId = null;
@@ -2122,6 +2520,7 @@ function captureTierView(parent) {
   const active = document.activeElement;
   return {
     ack: captureAckFocus(parent),
+    subScroll: parent.querySelector('.subagent-list')?.scrollTop,
     tab: parent.contains(active) && active.dataset.tipTab,
     key: parent.contains(active) && active.dataset.tierControl,
     heading: parent.contains(active) && active.id,
@@ -2134,6 +2533,8 @@ function restoreTierView(parent, view) {
   if (!view) return;
   for (const node of parent.querySelectorAll('details')) node.open = view.open.includes(node.className);
   if (view.open.length) syncBodyExpanders(parent);
+  const list = parent.querySelector('.subagent-list');
+  if (list && view.subScroll) list.scrollTop = view.subScroll;
   if (view.ack) restoreAckFocus(parent, view.ack);
   else if (view.tab) parent.querySelector('[data-tip-tab="' + view.tab + '"]')?.focus({preventScroll: true});
   else if (view.key || view.heading || view.rowKey) {
@@ -2145,6 +2546,7 @@ function restoreTierView(parent, view) {
       candidate = candidate.closest('.tier-body.expandable');
     }
     if (candidate?.matches('.tier-body') && candidate.tabIndex < 0) candidate = null;
+    if (candidate && (candidate.disabled || candidate.hidden || candidate.closest('[hidden]'))) candidate = null;
     const row = view.rowKey && [...parent.querySelectorAll('[data-item-key]')]
       .find(node => node.dataset.itemKey === view.rowKey);
     const fallback = parent === popover ? tierFocusTarget() : app.model.byId.get(tipTarget?.id)?.el;
@@ -2154,6 +2556,7 @@ function restoreTierView(parent, view) {
 
 /* ---------- filter ---------- */
 const search = $('search');
+function filterQuery() { return search.value.trim().toLowerCase(); }
 export function hasFilterQuery() { return !!search.value.trim(); }
 export function queryKey() { return app.ui.obfuscate ? 'agents-map.obfuscated-query.v1' : 'agents-map.query.v2'; }
 
@@ -2177,13 +2580,16 @@ function shownAgents() {
 export function applyFilter() {
   const m = app.model;
   if (!m) return;
-  const q = search.value.trim().toLowerCase();
+  const q = filterQuery();
   const terms = q ? q.split(/\s+/) : [];
   const shown = new Set(shownAgents());
   const active = terms.length > 0, only = zoomWinIds();
+  const matches = a => terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
   let hits = 0, winHits = 0;
   m.agents.forEach(function (a) {
-    a.match = !active || terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
+    // All terms must match the same session (or its window), never two different children.
+    for (const child of a.compactedSubagents) child.match = !active || matches(child);
+    a.match = !active || matches(a) || a.compactedSubagents.some(child => child.match);
     a.el.classList.toggle('nomatch', !a.match);
     if (a.match && shown.has(a)) hits++;
   });
@@ -2196,10 +2602,12 @@ export function applyFilter() {
     }
     if (w.titleMatch && (!only || only.has(w.id))) winHits++;
   }
+  const labelHit = f => active && terms.every(t => (f.sg ? subgroupName(f.sg) : groupName(f.g)).toLowerCase().includes(t));
+  // A group whose subgroup matches keeps full strength around it, like a group whose window matches.
+  const subHit = new Set(subframes.filter(labelHit).map(f => f.g.id));
   for (const f of [...frames, ...subframes]) {
-    const label = (f.sg ? subgroupName(f.sg) : groupName(f.g)).toLowerCase();
-    const hit = active && terms.every(t => label.includes(t));
-    f.el.classList.toggle('nomatch', active && !(hit || f.members.some(w => w.match)));
+    const hit = labelHit(f);
+    f.el.classList.toggle('nomatch', active && !(hit || f.members.some(w => w.match) || (!f.sg && subHit.has(f.g.id))));
     f.el.classList.toggle('filter-hit', hit);
   }
   m.links.forEach(function (l) { l.path.classList.toggle('nomatch', !(l.src.match && l.dst.match)); });
@@ -2207,6 +2615,7 @@ export function applyFilter() {
   $('btn-active').setAttribute('aria-pressed', String(isActiveQuery(q)));
   $('match').textContent = active ? `${hits} of ${shown.size} match${winHits ? ' · ' + plural(winHits, 'window', 'windows') : ''}` : '';
   store('session', queryKey(), q || null);
+  if (!tip.hidden && tipTarget?.mode === 'subagents' && q !== tipTarget.query) refreshTip();
   renderTable();
 }
 
@@ -2281,7 +2690,8 @@ export function renderTable() {
     const tr = el('tr');
     const name = el('td', 'agent-cell');
     const inner = el('div', 'agent-cell-inner');
-    inner.appendChild(el('span', 'agent-cell-name', a.name));
+    if (a.subagentParent) name.title = 'Subagent of ' + a.subagentParent.name;
+    inner.appendChild(el('span', 'agent-cell-name', (a.subagentParent ? '↳ ' : '') + a.name));
     const href = agentLink(a);
     if (href) {
       const open = el('a', 'open', '↗');
@@ -2329,6 +2739,10 @@ export function toggleTable(show) {
   document.body.classList.toggle('table-open', !panel.hidden);
   store('session', 'agents-map.table.v2', !panel.hidden);
   if (!panel.hidden) { renderHead(); renderTable(); }
+  else {
+    // Hidden rows would retain their original names and parent titles across obfuscation.
+    $('tbody').replaceChildren(); rowById.clear(); volatileCells.clear();
+  }
   if (app.model && app.ui.autofit) fit(false, false);
 }
 
@@ -2437,6 +2851,7 @@ export function renderPanels() {
   if (!m) { renderAge(); return; }
 
   renderBarTiers();
+  renderStaleRoutes();
 
   renderCliLegend(m.agents);
   const notes = [];   // only what is wrong now; the counts of hidden agents are in the table's data, not the footer
@@ -2546,11 +2961,11 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: FYI, Now, Save, Saves and Layouts ---------- */
+/* ---------- popover: Backlog, FYI, Now, Save, Saves and Layouts ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
-const tierButtons = { fyi: $('bar-fyi'), now: $('bar-now') };
-let scopeAck = [], scopeNow = [], scopeAgents = [], scopeReady = false;
+const tierButtons = { fyi: $('bar-fyi'), backlog: $('bar-backlog'), now: $('bar-now') };   // in visual order
+let scopeLater = [], scopeAck = [], scopeNow = [], scopeAgents = [], scopeReady = false;
 
 tip.addEventListener('pointerdown', e => {
   if (e.button === 0 && tipPointerId === null) tipPointerId = e.pointerId;
@@ -2589,6 +3004,32 @@ function tierFocusTarget(kind = popover.dataset.kind) {
   return [tierButtons[kind], ...Object.values(tierButtons)].find(button => button && !button.hidden) || search;
 }
 
+function renderTierPill(button, icon, count, label) {
+  const value = String(count), name = value + ' ' + label;
+  if (button.dataset.count === name) return;
+  button.dataset.count = name;
+  button.replaceChildren(icon(), el('span', 'pill-n', value));
+  button.setAttribute('aria-label', name);
+}
+
+function topBarItems(nowItems, laterItems) {
+  // Cards nest only within one agent. Unassigned tasks share their own bucket.
+  const owners = new Map();
+  for (const it of [...nowItems, ...laterItems]) {
+    const owner = it.agentId || '';
+    if (!owners.has(owner)) owners.set(owner, {now: [], later: []});
+    owners.get(owner)[it.tier].push(it);
+  }
+  const roots = new Map();
+  for (const {now, later} of owners.values()) {
+    const {topNow, topLater} = topUserItems(now, later);
+    for (const it of [...topNow, ...topLater]) roots.set(ackItemKey(it), it);
+  }
+  // Keep the global ranking, including ties, while using the nested copies.
+  const ranked = items => items.map(it => roots.get(ackItemKey(it))).filter(Boolean);
+  return {topNow: ranked(nowItems), topLater: ranked(laterItems)};
+}
+
 export function renderBarTiers() {
   const m = app.model;
   if (!m) return;
@@ -2618,35 +3059,34 @@ export function renderBarTiers() {
   scopeReady = true;
   renderActiveCount(scopeAgents);
   scopeAck = m.attention.allAck.filter(inScope);
-  scopeNow = topUserItems(m.attention.allNow.filter(inScope), []).topNow;
-  const {fyi, now} = tierButtons;
+  const {topNow, topLater} = topBarItems(m.attention.allNow.filter(inScope), m.attention.allLater.filter(inScope));
+  scopeNow = topNow;
+  scopeLater = topLater;
+  const {backlog, fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
-  const activeNow = activeNowCount(scopeNow);
-  const fyiCount = String(scopeAck.length), nowCount = String(activeNow);
-  if (fyi.dataset.count !== fyiCount) {
-    fyi.dataset.count = fyiCount;
-    fyi.replaceChildren(infoIcon(), el('span', 'pill-n', fyiCount));
-  }
-  if (now.dataset.count !== nowCount) {
-    now.dataset.count = nowCount;
-    now.replaceChildren(bellIcon(), el('span', 'pill-n', nowCount));
-  }
-  fyi.setAttribute('aria-label', scopeAck.length + ' FYI');
-  now.setAttribute('aria-label', activeNow + ' now');
+  const activeNow = activeNowCount(scopeNow), backlogHigh = hasHighPriorityBacklog(scopeLater);
+  renderTierPill(backlog, backlogIcon, scopeLater.length, backlogHigh ? 'backlog, high priority' : 'backlog');
+  renderTierPill(fyi, infoIcon, scopeAck.length, 'FYI');
+  renderTierPill(now, bellIcon, activeNow, 'now');
   fyi.classList.toggle('unseen', scopeAck.some(it => !it.ackSeen));
   now.classList.toggle('alert', activeNow > 0);
+  backlog.classList.toggle('prio-high', backlogHigh);
+  backlog.hidden = !scopeLater.length;
   fyi.hidden = !scopeAck.length;
   now.hidden = !scopeNow.length;
-  $('bar-tiers').hidden = fyi.hidden && now.hidden;
+  $('bar-tiers').hidden = backlog.hidden && fyi.hidden && now.hidden;
   $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
   if (tierButtons[popover.dataset.kind]) fillTierPopover();
-  else if ((focusedPill === fyi || focusedPill === now) && focusedPill.hidden) tierFocusTarget().focus({preventScroll: true});
+  if (Object.values(tierButtons).includes(focusedPill) && focusedPill.hidden && !popover.contains(document.activeElement)) {
+    tierFocusTarget().focus({preventScroll: true});
+  }
 }
 
 
 export function closePopover(restoreFocus = false) {
   if (popover.contains(lightboxTrigger)) closeLightbox(false);
   popExpandedAnswered.clear();
+  popExpandedSending.clear();
   popPointerId = null;
   popRefreshDeferred = false;
   if (composer?.panel === popover) closeComposer(false);
@@ -2656,14 +3096,17 @@ export function closePopover(restoreFocus = false) {
   if (sentReceipt?.panel === popover) sentReceipt = null;
   popoverTurn++;
   popover.hidden = true;
+  if (snoozePicker?.panel === popover) closeSnoozePicker(false);
   popover.textContent = '';
   popover.classList.remove('reordering');
   delete popover.dataset.kind;
   popover.removeAttribute('role');
   popover.removeAttribute('aria-labelledby');
   $('btn-layouts').setAttribute('aria-expanded', 'false');
+  $('btn-stale-routes').setAttribute('aria-expanded', 'false');
   for (const button of Object.values(tierButtons)) button.setAttribute('aria-expanded', 'false');
   if (restoreFocus && kind === 'layouts') $('btn-layouts').focus();
+  if (restoreFocus && kind === 'routes') ($('btn-stale-routes').hidden ? search : $('btn-stale-routes')).focus({ preventScroll: true });
   if (restoreFocus && tierButtons[kind]) tierFocusTarget(kind).focus({ preventScroll: true });
 }
 
@@ -2699,24 +3142,28 @@ function fillTierPopover() {
     return;
   }
   popRefreshDeferred = false;
+  if (snoozePicker?.panel === popover) closeSnoozePicker(false);   // the card it belongs to is redrawn
   if (composer?.panel === popover) {
     if (app.graph?.can_send && !app.ui.obfuscate) return;
     closeComposer(false);
   }
-  const kind = popover.dataset.kind, fyi = kind === 'fyi';
+  const kind = popover.dataset.kind, fyi = kind === 'fyi', backlog = kind === 'backlog';
+  const items = fyi ? scopeAck : backlog ? scopeLater : scopeNow;
   // The receipt for the last FYI keeps the popover open after its row is acknowledged.
-  if (!(fyi ? scopeAck : scopeNow).length && !(fyi && shownReceipt(popover)?.ackIndex != null)) {
+  if (!items.length && !(fyi && shownReceipt(popover)?.ackIndex != null)) {
     closePopover(true);
     return;
   }
   const saved = captureTierView(popover), scrollTop = popover.scrollTop;
   popover.replaceChildren();
   popObfuscated = !!app.ui.obfuscate;
-  if (fyi) renderAckSection(popover, scopeAck, false, true);
+  if (fyi) renderAckSection(popover, items, false, true);
   else {
     const tray = el('div', 't-tray');
-    popover.append(tierHeading('Now', activeNowCount(scopeNow), 'tier-now'), tray);
-    renderTaskList(tray, scopeNow, popover);
+    const heading = backlog ? tierHeading('Backlog', items.length, 'tier-backlog')
+                            : tierHeading('Now', activeNowCount(items), 'tier-now');
+    popover.append(heading, tray);
+    renderTaskList(tray, items, popover);
   }
   // A hidden pill has no box; keep the popover where it is.
   if (!tierButtons[kind].hidden) placePopover(tierButtons[kind]);
@@ -2734,17 +3181,19 @@ export function openTierPopover(kind, anchor) {
   if (tierButtons[popover.dataset.kind]) {
     popPointerId = null;
     popRefreshDeferred = false;
+    closeSnoozePicker(false);
     if (composer?.panel === popover) closeComposer(false);
     popExpandedAcks.clear();
     popExpandedBodies.clear();
     popExpandedAnswered.clear();
+    popExpandedSending.clear();
     if (sentReceipt?.panel === popover) sentReceipt = null;
     tierButtons[popover.dataset.kind].setAttribute('aria-expanded', 'false');
     popover.replaceChildren();
     popover.scrollTop = 0;
   } else openPopover(anchor);
   popover.dataset.kind = kind;
-  const heading = kind === 'fyi' ? 'tier-ack' : 'tier-now';
+  const heading = kind === 'fyi' ? 'tier-ack' : 'tier-' + kind;
   popover.setAttribute('role', 'dialog');
   popover.setAttribute('aria-labelledby', heading);
   anchor.setAttribute('aria-expanded', 'true');
@@ -3002,6 +3451,142 @@ export function openFolders(anchor = $('btn-folders'), { choose = false } = {}) 
   });
 }
 
+/* ---------- stale lane-links ---------- */
+// Owners whose explicit lane-link names no saved session. Collections are repaired only to a
+// session the user picks; record overrides are listed, never written. Hidden while obfuscated.
+let routesSig = null;
+const routeChoice = new Map();   // group key -> session id picked in this page
+let routeRefocus = null;   // {key, part} to focus after a settled Repair redraws the popover
+
+function staleRoutes() {
+  return app.ui.obfuscate || app.graph?.demo ? [] : app.graph?.stale_routes || [];
+}
+
+function routeSessions() {
+  const spaces = new Map((app.graph?.windows || []).map(w => [w.id, w.name]));
+  return (app.graph?.agents || []).filter(a => !a.closed && !a.brain && a.ws && a.tab)
+    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace')}))
+    .sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export function renderStaleRoutes() {
+  const routes = staleRoutes(), button = $('btn-stale-routes');
+  button.hidden = !routes.length;
+  button.textContent = plural(routes.length, 'stale link', 'stale links');
+  for (const key of routeChoice.keys()) if (!routes.some(r => r.key === key)) routeChoice.delete(key);
+  if (popover.dataset.kind !== 'routes') return;
+  if (routes.length) fillRoutesPopover();
+  else closePopover(true);
+}
+
+export function openRoutes() {
+  const anchor = $('btn-stale-routes');
+  if (anchor.hidden) return;
+  closeLightbox(false);
+  hideTip();
+  openPopover(anchor);
+  popover.dataset.kind = 'routes';
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-labelledby', 'routes-title');
+  anchor.setAttribute('aria-expanded', 'true');
+  routesSig = null;
+  routeRefocus = null;
+  fillRoutesPopover();
+  popover.querySelector('select:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
+}
+
+// Redrawn only when the groups or the sessions change, so a Live poll keeps a half-made choice.
+function fillRoutesPopover() {
+  const routes = staleRoutes(), sessions = routeSessions();
+  const sig = JSON.stringify([routes, sessions]);
+  if (sig === routesSig) return;
+  routesSig = sig;
+  const active = popover.contains(document.activeElement) ? document.activeElement : null;
+  // A disabled control (Repair in flight) drops focus to the page; the settled Repair says where it was.
+  const wanted = active ? {key: active.closest('[data-route]')?.dataset.route, part: active.dataset.part}
+    : routeRefocus && document.activeElement === document.body ? routeRefocus : null;
+  routeRefocus = null;
+  const title = el('div', 'p-title', 'Stale links');
+  title.id = 'routes-title';
+  popover.replaceChildren(title, ...routes.map(route => routeBlock(route, sessions)));
+  if (wanted) {
+    const same = wanted.key && wanted.part &&
+      popover.querySelector('[data-route="' + CSS.escape(wanted.key) + '"] [data-part="' + wanted.part + '"]');
+    // A repaired owner leaves; focus moves to the next control instead of the page.
+    (same && !same.disabled ? same : popover.querySelector('select:not(:disabled), button:not(:disabled)'))?.focus({ preventScroll: true });
+  }
+  placePopover($('btn-stale-routes'));
+}
+
+function routeBlock(route, sessions) {
+  const block = el('section', 'route');
+  block.dataset.route = route.key;
+  const owner = route.lane || route.old_target;
+  const head = el('div', 'route-head');
+  head.appendChild(el('strong', 'p-name', owner));
+  if (route.lane) head.appendChild(el('span', 'p-sub route-old', route.old_target));
+  block.appendChild(head);
+  if (route.collections.length) {
+    const tags = el('div', 'route-tags');
+    for (const c of route.collections) tags.appendChild(el('span', 'route-tag' + (c.role === 'acknowledgment' ? ' ack' : ''), c.title));
+    block.appendChild(tags);
+    const row = el('div', 'route-fix'), select = el('select'), repair = el('button', '', 'Repair');
+    select.dataset.part = 'session';
+    select.setAttribute('aria-label', 'Session for ' + owner);
+    select.add(new Option('Choose session…', ''));
+    for (const s of sessions) select.add(new Option(s.label, s.id));
+    const wanted = routeChoice.get(route.key) ?? route.suggested_id ?? '';
+    select.value = sessions.some(s => s.id === wanted) ? wanted : '';
+    repair.type = 'button';
+    repair.dataset.part = 'repair';
+    repair.disabled = !select.value;
+    select.addEventListener('change', () => {
+      routeChoice.set(route.key, select.value);
+      repair.disabled = !select.value;
+    });
+    repair.addEventListener('click', async () => {
+      if (!select.value) return;
+      const turn = popoverTurn;
+      select.disabled = repair.disabled = true;
+      repair.textContent = 'Repairing…';
+      try {
+        await repairRoute(route.collections.map(c => c.id), route.old_link_digest, select.value);
+        routeChoice.delete(route.key);
+        flash('Link repaired');
+      } catch (err) {
+        flash(err.status === 409 ? 'Link changed; not repaired' : 'Not repaired: ' + err.message);
+        if (turn === popoverTurn) {
+          select.disabled = false;
+          repair.disabled = !select.value;
+          repair.textContent = 'Repair';
+        }
+      }
+      routesSig = null;
+      if (turn === popoverTurn) routeRefocus = {key: route.key, part: 'repair'};
+      refresh();
+    });
+    row.append(select, repair);
+    block.appendChild(row);
+  }
+  if (route.items.length) {
+    const list = el('ul', 'route-items');
+    for (const it of route.items) {
+      const li = el('li');
+      li.append(el('span', 'p-name', it.title), el('span', 'p-sub', it.source_title + ' · ' + it.id));
+      list.appendChild(li);
+    }
+    const copy = el('button', 'route-copy', 'Copy IDs');
+    copy.type = 'button';
+    copy.dataset.part = 'copy';
+    copy.addEventListener('click', async () => {
+      if (app.ui.obfuscate) return;
+      flash(await copyText(route.items.map(it => it.source + '/' + it.id).join('\n')) ? 'IDs copied' : 'IDs not copied');
+    });
+    block.append(list, copy);
+  }
+  return block;
+}
+
 export function openSaves() {
   const anchor = $('btn-saves');
   openPopover(anchor);
@@ -3044,5 +3629,11 @@ export function openSaves() {
 export function initLegend() {
   $('lg-warn').textContent = WARN + '% or more';
   $('lg-crit').textContent = CRIT + '% or more';
-  setInterval(renderAge, 15000);
+  setInterval(() => {
+    renderAge();
+    // Unchanged Live polls leave the open panels in place.
+    for (const panel of [tip, popover]) {
+      if (!panel.hidden) panel.querySelectorAll('.reason-chip [data-due-at]').forEach(syncDueCountdown);
+    }
+  }, 15000);
 }
