@@ -8,7 +8,7 @@ Next: [owner, next action, decision-maker and reopening condition where applicab
 
 ## Adoption
 
-- Source: https://github.com/crstdr/minibrain.
+- Source: https://github.com/make-work/minibrain.
 - Inspected revision: [ref or commit; note uncommitted source changes].
 - Adopted: [adoption date].
 - Local adaptations: [changes and reasons, or none].

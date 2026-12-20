@@ -10,14 +10,14 @@
 <p align="center">
   <strong>A drop-in, folder-based memory system for dependable AI collaborators.</strong><br>
   <a href="https://minibrain.dev/">minibrain.dev</a> &middot;
-  <a href="https://github.com/crstdr/minibrain/releases">Releases</a> &middot;
+  <a href="https://github.com/make-work/minibrain/releases">Releases</a> &middot;
   <a href="LICENSE">MIT license</a>
 </p>
 
 An AI agent is only as dependable as its memory. Minibrain adds a lean set of working instructions to any folder to help your agent keep track of priorities, decisions, boundaries and unfinished work across sessions and context compactions. The instructions guide it to keep that memory organised and relevant as work evolves.
 
 ```text
-Update this folder with the memory system from https://github.com/crstdr/minibrain.
+Update this folder with the memory system from https://github.com/make-work/minibrain.
 ```
 
 Open your folder in Claude Code, Codex, OpenCode, pi or any agent-enabled editor, and paste the prompt above.
@@ -45,7 +45,7 @@ https://github.com/user-attachments/assets/42073b5a-2d26-4132-b1a1-eb0f6cae51bb
 To install the app, prompt your coding agent:
 
 ```text
-Set up the minibrain app from https://github.com/crstdr/minibrain.
+Set up the minibrain app from https://github.com/make-work/minibrain.
 ```
 
 See [plugins](plugins/README.md) and [plugins/app/README.md](plugins/app/README.md) for details and `--demo` commands.
@@ -64,4 +64,4 @@ Claims about agent memory are easy to make and hard to check. We publish control
 
 ---
 
-[Website](https://minibrain.dev/), [Releases](https://github.com/crstdr/minibrain/releases), [MIT license](LICENSE).
+[Website](https://minibrain.dev/), [Releases](https://github.com/make-work/minibrain/releases), [MIT license](LICENSE).

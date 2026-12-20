@@ -23,7 +23,7 @@ class AdoptionGuidanceTests(unittest.TestCase):
         text = (ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn(
             "\n```text\n"
-            "Update this folder with the memory system from https://github.com/crstdr/minibrain.\n"
+            "Update this folder with the memory system from https://github.com/make-work/minibrain.\n"
             "```\n",
             text,
         )
