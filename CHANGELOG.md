@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.19](https://github.com/make-work/minibrain/compare/v0.10.18...v0.10.19) | `AGENTS.md`: Memory rules (Tasks, Timing and Delivery). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for the matching `TASKS.md` reference. |
 | [0.10.18](https://github.com/make-work/minibrain/compare/v0.10.17...v0.10.18) | `spaces/Project.md` (repository URL only; no brain upgrade needed). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.17](https://github.com/make-work/minibrain/compare/v0.10.16...v0.10.17) | `AGENTS.md`, `.agents/skills/reflect/SKILL.md`, `tools/minibrain.py` and `tools/collection.py` (both helpers: documentation only). Review the [RepoPrompt profile](hosts/repoprompt.md) if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.16](https://github.com/make-work/minibrain/compare/v0.10.15...v0.10.16) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -54,6 +55,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.19
+
+- Agents keep authorised preparation moving instead of pausing for an optional question, and save any needed user ask as `awaiting-user` before pausing rather than leaving it only in chat.
+- Task records add an optional `delivery:` header for a user-agreed delivery date or trigger, kept separate from `due:` decision cutoffs without affecting ranking or authorising sending or external action.
+- Owners raise delivery risk while the user can still act and keep the task open until delivery is confirmed or the user agrees to a change.
 
 ## 0.10.18
 

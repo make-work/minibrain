@@ -2,7 +2,7 @@
 
 Use Markdown collections even without the app or collection helper. Keep compatible existing paths. Create each collection on first use within permissions. Update the same ID on change and before asking, handing off or pausing. Agents Map shows discovered or registered records on their owners' cards.
 
-- **Task** (`collection.tasks/`): Check prior answers and authority. Raise a ready request promptly; continue independent work while waiting. Open one task per independent ask, not per step. If a teammate or external party must act first, record your wait as `blocked`.
+- **Task** (`collection.tasks/`): Check prior answers and authority. Raise a ready request promptly, and continue independent work, including authorised preparation, while waiting. Don't pause for an optional question. Before pausing on a needed one, save it as `awaiting-user` rather than leaving it only in chat. Open one task per independent ask, not per step. If a teammate or external party must act first, record your wait as `blocked`.
 - **FYI** (`collection.awaiting-acknowledgment/`): noteworthy news without an ask. Here `awaiting-user` means awaiting awareness only. Update one record per outcome, never both collections. Keep routine progress quiet.
 
 Write only your own collections. Open the app or another agent's collections only when the user asks.
@@ -18,7 +18,8 @@ Write only your own collections. Open the app or another agent's collections onl
   - `awaiting-user`: the user can act now, even if the decision can wait.
   - Anything else, or none: open.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Map can display unresolved references, but local checks may reject them. Use only IDs that resolve locally and in Map. Otherwise describe the prerequisite, owner and ID in the body instead, especially across brains.
-- `due`: the real cutoff for this decision, not a later delivery milestone. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real dates. After a cutoff passes, reassess what the user can still do.
+- `due`: the real cutoff for this decision, separate from `delivery`. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real dates. After a cutoff passes, reassess what the user can still do.
+- `delivery`: the user-agreed delivery date or trigger, e.g. `YYYY-MM-DD (by the weekend)` or `after legal signs off`. Preserved in the record without affecting ranking. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
 - `summary`: plain-text context under the title. Link relevant evidence with `https://`, `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. Bare paths aren't clickable.
 - `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter.
 - `impact` highlights what the decision changes or blocks in up to 300 characters. It supports clickable `https://` and loopback URLs.

@@ -359,6 +359,45 @@ class PluginTests(unittest.TestCase):
             self.assertGreater(items['late']['record_at'], items['early']['record_at'])
             self.assertTrue(all(item['tier'] == 'ack' and 'ack_old' not in item for item in block['items']))
 
+    def test_delivery_header_preserved_without_changing_tier(self):
+        script = '''
+import datetime, json, sys, tasks
+now = datetime.datetime(2026, 6, 1, 12, tzinfo=datetime.timezone.utc)
+block, warnings = tasks.collection_summary(sys.argv[1], [], 'work', now=now)
+assert not warnings, warnings
+doc = tasks.document(sys.argv[1], now=now)
+print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
+'''
+        past = '2026-05-01 (by the weekend)'
+        future = '2026-06-15 (after legal signs off)'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'collection.work'
+            root.mkdir()
+            prep = '# Prepare proof\n- state: in-progress\n'
+            (root / 'plain.md').write_text(prep)
+            (root / 'promised.md').write_text(prep + f'- delivery: {past}\n')
+            (root / 'decision.md').write_text(
+                f'# Approve proof\n- state: awaiting-user\n- due: 2026-06-02\n- delivery: {future}\n')
+            check = subprocess.run([sys.executable, '-B', 'tasks.py', '--collection', str(root), 'check'],
+                                   cwd=APP, text=True, capture_output=True, timeout=30)
+            self.assertEqual((check.returncode, check.stdout.strip(), check.stderr), (0, 'clean: 3 tasks', ''))
+            result = subprocess.run([sys.executable, '-B', '-c', script, str(root)], cwd=APP,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for view, rows in json.loads(result.stdout).items():
+            with self.subTest(view=view):
+                items = {row['id']: row for row in rows}
+                for name in ('plain', 'promised'):
+                    self.assertEqual(items[name]['tier'], 'team')
+                    self.assertIsNone(items[name]['now_bucket'])
+                    self.assertIs(items[name]['overdue'], False)
+                self.assertEqual(items['decision']['tier'], 'now')
+                self.assertEqual(items['decision']['now_bucket'], 3)
+                if view == 'roadmap':
+                    self.assertIn(['delivery', past], items['promised']['headers'])
+                    self.assertIn(['delivery', future], items['decision']['headers'])
+
     def test_now_switches_and_precedence_in_map_and_roadmap(self):
         script = '''
 import datetime, json, sys, tasks
