@@ -5,10 +5,11 @@ import { app, currentLayout, membership, topLevelIds, visible } from './state.js
 import { store } from './util.js';
 import { buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
 import { conflicts } from './grid.js';
-import { packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
+import { openMembers, packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, saveReply, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
-import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, syncPendingAcks, updateTableVolatile, updateTipVolatile } from './panels.js';
+import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, updateTableVolatile, updateTipVolatile } from './panels.js';
+import { syncFocusPendingAcks } from './focus.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
@@ -53,12 +54,12 @@ function clearAppliedAcks(turn) {
       changed = true;
     }
   }
-  if (changed) syncPendingAcks();
+  if (changed) syncFocusPendingAcks();
 }
 // Resolves {saved, failed}: whether any item was saved, and whether saving failed (and said so).
 // Both are false when the change was skipped. Silent skips the success notice (errors still show).
 export async function changeAcks(items, undo = false, {silent = false} = {}) {
-  if (!canEdit() || !items.length) return {saved: false, failed: false};
+  if (!canEdit() || !items.length) return {saved: false, failed: false, savedKeys: []};
   if (!undo) {
     items = items.filter(item => {
       const key = ackKey(item);
@@ -66,8 +67,8 @@ export async function changeAcks(items, undo = false, {silent = false} = {}) {
       pendingAckTurns.set(key, Infinity);
       return true;
     });
-    if (!items.length) return {saved: false, failed: false};
-    syncPendingAcks();
+    if (!items.length) return {saved: false, failed: false, savedKeys: []};
+    syncFocusPendingAcks();
   }
   ackQueued++;
   const result = ackQueue.then(() => saveAcks(items, undo, silent));
@@ -94,7 +95,7 @@ export async function changeReply(payload, {silent = false} = {}) {
 }
 
 function finishAck() {
-  syncPendingAcks();
+  syncFocusPendingAcks();
   if (--ackQueued === 0 && ackNeedsRefresh) {
     ackNeedsRefresh = false;
     refresh();
@@ -105,7 +106,7 @@ async function saveAcks(items, undo, silent) {
   if (!canEdit()) {
     if (!undo) for (const item of items) pendingAckTurns.delete(ackKey(item));
     finishAck();
-    return {saved: false, failed: false};
+    return {saved: false, failed: false, savedKeys: []};
   }
   clearTimeout(flashTimer);
   const saved = [];
@@ -139,7 +140,7 @@ async function saveAcks(items, undo, silent) {
   if (failed) flash(undo ? 'Could not undo acknowledgment' : 'Could not acknowledge', action);
   else if (undo) flash('Acknowledgment undone');
   else if (!silent) flash(saved.length === 1 ? 'Acknowledged' : 'Acknowledged ' + saved.length + ' items', action);
-  return {saved: saved.length > 0, failed};
+  return {saved: saved.length > 0, failed, savedKeys: saved.map(ackKey)};
 }
 
 // The graph or the whole arrangement was replaced: build the model, give new windows
@@ -393,6 +394,20 @@ export function zoomTo(groupId, subgroupId = null) {
 export function zoomToGroup(groupId) { zoomTo(groupId); }
 export function zoomToSubgroup(groupId, subgroupId) { zoomTo(groupId, subgroupId); }
 
+// What a zoom showed went into another group, or out of one, and the map was redrawn. Shows it
+// alone where it is now; zooming out gives back the camera from before `prior`, the zoom at the
+// time of the change. Where this View does not show it, that camera comes back at once.
+export function followZoom(prior, groupId, subgroupId = null) {
+  if (!prior || !canEdit()) return;
+  const saved = rootPrevView(prior), g = app.arr.groups.find(g => g.id === groupId);
+  const target = subgroupId ? g?.subgroups?.find(sg => sg.id === subgroupId) : g;
+  app.ui.zoom = null;   // the redraw may have stepped it up to the group left behind
+  if (target && openMembers(target).length && (subgroupId || !soloView())) {
+    zoomTo(groupId, subgroupId);
+    app.ui.zoom.prevView = saved;
+  } else zoomChanged(() => restoreZoomCamera(saved));
+}
+
 // Back to the whole View and the camera from before zooming in, unless `fitting` is false.
 export function zoomOutAll(fitting = true) {
   if (!canEdit()) return;
@@ -521,6 +536,7 @@ export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = 
   cancelDrag();
   closeMenu();
   closePopover();
+  closeSearchResults();
   flushViewport();
   layoutTurn++;
   const result = await catalogue({op, ...fields});

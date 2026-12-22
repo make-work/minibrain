@@ -2,7 +2,7 @@
 // Shared state-free helpers work standalone and inside Agents Map.
 // Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
 
-import { appendLinkedText, formatSnoozeUntil, matchesLegacyNowSnooze } from './util.js';
+import { appendLinkedText, deliveryDay, deliveryLabel, formatSnoozeUntil, matchesLegacyNowSnooze } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -243,15 +243,16 @@ export function mountRoadmap(container, opts = {}) {
       colBtn.onclick = () => opts.onCollapse();
       toolsEl.append(colBtn);
     }
-    if (opts.onClose) {
-      const closeBtn = h('button', 'rm-close-btn', '×');
-      closeBtn.type = 'button';
-      closeBtn.setAttribute('aria-label', 'Close roadmap');
-      closeBtn.onclick = () => opts.onClose();
-      toolsEl.append(closeBtn);
-    }
   }
   header.append(titleWrap, chipsEl, toolsEl);
+  if (!st.standalone && opts.onClose) {   // the drawer's corner button, outside the wrapping tools
+    const closeBtn = h('button', 'rm-close-btn', '×');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', 'Close roadmap');
+    closeBtn.onclick = () => opts.onClose();
+    header.classList.add('has-close');
+    header.append(closeBtn);
+  }
 
   const body = h('div', 'rm-body');
   function syncAsideToggle(refit = false) {
@@ -762,6 +763,7 @@ export function mountRoadmap(container, opts = {}) {
       tags.append(h('span', 'rm-tag', displayState(n)));
       if (n.attention) tags.append(h('span', 'rm-tag att', 'Attention'));
       if (n.overdue) tags.append(h('span', 'rm-tag blocked', 'Overdue'));
+      if (!st.obfuscate && n.past_delivery) tags.append(h('span', 'rm-tag blocked', 'Past delivery'));
       if (n.blocked && n.state !== 'blocked') tags.append(h('span', 'rm-tag blocked', 'Blocked'));
       aside.append(tags);
       aside.append(h('h3', '', displayNodeTitle(n, n._idx)));
@@ -778,6 +780,12 @@ export function mountRoadmap(container, opts = {}) {
       kv('Lane', displayLane(targetLane));
       if (n.due) kv('Due', formatCalendarDay(n.due) + (Number.isFinite(n.due_at) ? ' · ' + formatTimeHHMM(n.due_at) : '') +
         (n.overdue ? ' (overdue)' : ''));
+      if (n.delivery) {
+        const time = Number.isFinite(n.delivery_at) ? ' · ' + formatTimeHHMM(n.delivery_at) : '';
+        const day = formatCalendarDay(deliveryDay(n.delivery_date, n.delivery_at));
+        kv('Delivery', mask(deliveryLabel(n.delivery, day && day + time) +
+          (n.past_delivery ? ' (past delivery)' : '')));
+      }
       if (n.priority) kv('Priority', n.priority);
       if (n.behind) kv('Unlocks', `${n.behind} open`);
       kv('Now', mask(n.now_reason));

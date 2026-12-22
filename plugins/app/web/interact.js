@@ -7,10 +7,11 @@ import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
-import { addToGroup, addToSubgroup, applyPositions, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, openMembers, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup } from './layout.js';
+import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
-import { canEdit, changed, createBoxView, flash, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, closePopover, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
+import { canEdit, changed, createBoxView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
+import { openFocusStage } from './focus.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
@@ -114,7 +115,7 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill, .sub-pill')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
@@ -275,16 +276,16 @@ stage.addEventListener('click', function (e) {
     syncTableSelection();
     return;
   }
-  const openChip = e.target.closest('.open-chip');
-  if (openChip && chip) {
+  const pill = e.target.closest('.now-chip, .backlog-chip, .ack-pill');
+  if (pill && chip) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id, openChip.classList.contains('now-chip') ? 'now' : 'later');
+    const tab = pill.matches('.now-chip') ? 'now' : pill.matches('.backlog-chip') ? 'backlog' : 'fyi';
+    openFocusStage(tab, {agentId: chip.dataset.id, trigger: pill});
     return;
   }
-  const ackPill = e.target.closest('.ack-pill');
-  if (ackPill && chip) {
+  if (chip && e.target.closest('.urgency-badge')) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id, 'fyi');
+    toggleTip(chip.dataset.id, 'details');
     return;
   }
   if (chip && e.target.closest('.sub-pill')) {
@@ -390,10 +391,18 @@ layerFg.addEventListener('focusout', function (e) {
 });
 
 /* ---------- right-click menu ---------- */
-let menuState = null;   // { kind: 'agent'|'window'|'group', id, x, y }
+let menuState = null;   // { kind: 'agent'|'window'|'group'|'subgroup', id, gid, x, y, sig, obfuscate }
+menu.tabIndex = -1;   // takes the focus when a refresh removes the focused button
+
+// Tracked here because Chromium can leave :hover stuck on a menu that was hidden under the pointer.
+let menuHovered = false;
+menu.addEventListener('pointerenter', () => { menuHovered = true; });
+menu.addEventListener('pointermove', () => { menuHovered = true; });
+menu.addEventListener('pointerleave', () => { menuHovered = false; });
+document.addEventListener('pointerover', e => { if (menuHovered && !menu.contains(e.target)) menuHovered = false; }, true);
 
 export function closeMenu() {
-  menuState = null;
+  menuState = null; menuHovered = false;
   if (menu.hidden) return false;
   menu.hidden = true; menu.textContent = '';
   return true;
@@ -409,62 +418,81 @@ function resolveMenuTarget(st) {
 }
 
 function menuSig(st, t) {
+  // All but an agent's menu list the other groups, as far as they have room.
+  const groups = () => app.arr.groups.map(g => [g.id, g.name, g.members.length, g.subgroups?.length || 0]);
   if (st.kind === 'agent') return JSON.stringify([t.name, !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
   if (st.kind === 'window') {
     const w = app.arr.windows[t.id] || {};
     return JSON.stringify([t.title, t.agents.length > 0, !!t.closed, groupOf(t.id) || null,
-      app.arr.groups.map(g => g.id + ':' + g.name), setting('windows', t.id), w.cols || null, !!w.fixed, app.ui.pin, app.ui.obfuscate]);
+      groups(), setting('windows', t.id), w.cols || null, !!w.fixed, app.ui.pin, app.ui.obfuscate]);
   }
-  if (st.kind === 'subgroup') return JSON.stringify([t, subgroupName(t), app.ui.obfuscate]);
-  return JSON.stringify([t, canSubgroupByFolder(t), app.ui.obfuscate]);
+  if (st.kind === 'subgroup') return JSON.stringify([t, subgroupName(t), groupById(st.gid)?.name || '', groups(), app.ui.obfuscate]);
+  return JSON.stringify([t, canSubgroupByFolder(t), groups(), app.ui.obfuscate]);
 }
 
-function populateMenu(st, target, focusIndex) {
+// Keeps the menu inside the window. Its width is measured at the left edge, where nothing squeezes it.
+function placeMenu() {
+  menu.style.left = menu.style.top = '8px';
+  const left = clamp(menuState.x, 8, Math.max(8, window.innerWidth - menu.offsetWidth - 8));
+  const top = clamp(menuState.y, 8, Math.max(8, window.innerHeight - menu.offsetHeight - 8));
+  menu.style.left = left + 'px'; menu.style.top = top + 'px';
+}
+window.addEventListener('resize', function () { if (menuState && !menu.hidden) placeMenu(); });
+
+function populateMenu(st, target) {
   menu.textContent = '';
   if (st.kind === 'agent') agentMenu(target);
   else if (st.kind === 'window') windowMenu(target);
   else if (st.kind === 'subgroup') subgroupMenu(groupById(st.gid), target);
   else groupMenu(target);
   st.sig = menuSig(st, target);
+  st.obfuscate = app.ui.obfuscate;
   menu.hidden = false;
-  menu.style.left = clamp(st.x, 8, window.innerWidth - menu.offsetWidth - 8) + 'px';
-  menu.style.top = clamp(st.y, 8, window.innerHeight - menu.offsetHeight - 8) + 'px';
-  if (focusIndex != null) {
-    const btns = menu.querySelectorAll('button');
-    const targetBtn = btns[Math.min(focusIndex, btns.length - 1)];
-    if (targetBtn) targetBtn.focus({ preventScroll: true });
-  }
+  placeMenu();
 }
 
 function openMenu(kind, id, x, y, gid) {
   closePopover(); setHover(null);
-  menuState = { kind, id, gid, x, y, sig: '' };
+  menuHovered = false;
+  menuState = { kind, id, gid, x, y, sig: '', obfuscate: app.ui.obfuscate };
   const target = resolveMenuTarget(menuState);
   if (!target) { closeMenu(); return; }
-  populateMenu(menuState, target, 0);
+  populateMenu(menuState, target);
+  menu.querySelector('button')?.focus({ preventScroll: true });
+  menu.scrollTop = 0;
 }
 
 export function refreshMenu() {
   if (!menuState || menu.hidden) return;
+  // Real names must not stay on screen, whatever the pointer or the keyboard is doing here.
+  if (app.ui.obfuscate && !menuState.obfuscate) { closeMenu(); return; }
   const target = resolveMenuTarget(menuState);
   if (!target) { closeMenu(); return; }
   // Skip repopulating when nothing in the menu changed, or while hovering/editing/confirming
   // so keyboard position is preserved and no click is lost between pointerdown and pointerup.
   if (menuSig(menuState, target) === menuState.sig) return;
-  const input = menu.querySelector('input');
-  if (menu.matches(':hover')
-      || (input && (document.activeElement === input || input.value !== input.defaultValue))
+  const active = menu.contains(document.activeElement) ? document.activeElement : null;
+  if (menuHovered
+      || Array.from(menu.querySelectorAll('input')).some(input => input === active || input.value !== input.defaultValue)
       || menu.querySelector('button.confirm')) return;
-  const btns = Array.from(menu.querySelectorAll('button'));
-  const focusIdx = menu.contains(document.activeElement) ? btns.indexOf(document.activeElement) : -1;
-  populateMenu(menuState, target, focusIdx >= 0 ? focusIdx : null);
+  const scrolled = menu.scrollTop;
+  populateMenu(menuState, target);
+  menu.scrollTop = scrolled;
+  if (active) {
+    // Only the same action takes the focus back: Enter must never run a neighbour that moved into its place.
+    const same = Array.from(menu.querySelectorAll('button')).find(b => b.dataset.menuKey === active.dataset.menuKey);
+    (same || menu).focus({ preventScroll: true });
+    same?.scrollIntoView({ block: 'nearest' });   // it may have moved past the edge of a tall menu
+  }
 }
 
 function mHead(text) { menu.appendChild(el('div', 'm-head', text)); }
 function mSep() { menu.appendChild(el('div', 'm-sep')); }
 
-function mItem(label, run, confirmLabel) {
+// Every button carries a key that names its action and target, so that a refresh finds it again.
+function mItem(label, run, confirmLabel, key = label) {
   const b = el('button', 'm-item', label);
+  b.dataset.menuKey = key;
   b.type = 'button'; b.setAttribute('role', 'menuitem');
   b.addEventListener('click', function () {
     if (confirmLabel && b.textContent === label) {
@@ -484,6 +512,7 @@ function mRow(label, options) {
   row.appendChild(el('span', 'm-label', label));
   options.forEach(function (o) {
     const b = el('button');
+    b.dataset.menuKey = label + ':' + o[0];
     b.type = 'button'; b.setAttribute('aria-pressed', String(!!o[1]));
     if (o[3]) { b.appendChild(el('span', 'ln ' + o[3])); b.title = o[0]; b.setAttribute('aria-label', o[0]); }
     else b.textContent = o[0];
@@ -497,7 +526,7 @@ function mRow(label, options) {
 function mForm(placeholder, value, submit, run) {
   const form = el('form'), input = el('input'), ok = el('button', '', submit);
   input.type = 'text'; input.maxLength = 80; input.placeholder = placeholder; input.defaultValue = value; input.value = value; input.setAttribute('aria-label', placeholder);
-  ok.type = 'submit';
+  ok.type = 'submit'; ok.dataset.menuKey = 'form:' + placeholder;
   form.appendChild(input); form.appendChild(ok);
   form.addEventListener('submit', function (e) {
     e.preventDefault();
@@ -547,6 +576,7 @@ function hueRow(current, set) {
   grid.setAttribute('role', 'group'); grid.setAttribute('aria-label', 'Colour');
   HUES.forEach(function (h) {
     const s = scheme(fillId(h[0], 3), mode), b = el('button');
+    b.dataset.menuKey = 'hue:' + h[0];
     b.type = 'button';
     b.style.background = s.bg; b.style.borderColor = s.border;
     b.title = h[1]; b.setAttribute('aria-label', h[1]);
@@ -559,7 +589,15 @@ function hueRow(current, set) {
 
 function pinItem(pin) {
   const now = app.ui.pin, on = now && now.kind === pin.kind && now.id === pin.id;
-  mItem(on ? 'Stop highlighting' : 'Keep highlighted', function () { togglePin(pin); syncTableSelection(); });
+  mItem(on ? 'Stop highlighting' : 'Keep highlighted', function () { togglePin(pin); syncTableSelection(); }, null, 'pin');
+}
+
+function groupLabel(g) { return (app.ui.obfuscate ? '' : 'group ') + groupName(g); }
+
+// The groups that pass `test`, by the names shown: masked names must not come in the order of the real ones.
+function sortedGroups(test) {
+  return app.arr.groups.filter(test).sort((a, b) => app.ui.obfuscate
+    ? groupName(a).localeCompare(groupName(b), undefined, { numeric: true }) : a.name.localeCompare(b.name));
 }
 
 function agentMenu(a) {
@@ -597,27 +635,24 @@ function windowMenu(w) {
   }
   mSep();
   if (g) {
-    mItem((app.ui.obfuscate ? 'Remove from ' : 'Remove from group ') + groupName(g), function () {
+    mItem('Remove from ' + groupLabel(g), function () {
       const cur = app.model?.winById.get(id), curG = groupOf(id);
       if (!cur || !curG) return;
       const seeds = removeFromGroup(cur);
       changed('Removed ' + cur.sourceName + ' from ' + curG.name, true, seeds);
-    });
+    }, null, 'remove-group:' + g.id);
   }
-  app.arr.groups.slice().sort(function (a, b) { return a.name.localeCompare(b.name); }).forEach(function (other) {
-    if (g && other.id === g.id) return;
+  sortedGroups(other => other !== g && canJoin(other)).forEach(function (other) {
     const otherId = other.id;
-    mItem((g ? 'Move to ' : 'Add to ') + (app.ui.obfuscate ? '' : 'group ') + groupName(other), function () {
+    mItem((g ? 'Move to ' : 'Add to ') + groupLabel(other), function () {
       const cur = app.model?.winById.get(id), dest = groupById(otherId);
-      if (!cur || !dest) return;
-      addToGroup(dest, cur);
+      if (!cur || !dest || !addToGroup(dest, cur)) return;
       changed('Added ' + cur.sourceName + ' to ' + dest.name, true);
-    });
+    }, null, (g ? 'move-group:' : 'add-group:') + otherId);
   });
-  mForm('New group name', '', 'New group', function (name) {
-    const cur = app.model?.winById.get(id);
-    if (!cur) return;
-    const seeds = createGroup(name, cur);
+  if (canCreateGroup(w)) mForm('New group name', '', 'New group', function (name) {
+    const cur = app.model?.winById.get(id), seeds = cur && createGroup(name, cur);
+    if (!seeds) return;
     changed('Grouped ' + cur.sourceName + ' as ' + name, true, seeds);
   });
   mSep();
@@ -629,13 +664,13 @@ function windowMenu(w) {
       const name = subgroupName(cur);
       removeFromSubgroup(parent, w);
       changed('Removed window from ' + name);
-    });
+    }, null, 'remove-subgroup:' + sg.id);
     for (const other of g.subgroups || []) {
       if (other === sg) continue;
       mItem((sg ? 'Move to ' : 'Add to ') + subgroupName(other), () => {
         const parent = groupOf(id), dest = parent?.subgroups?.find(s => s.id === other.id);
         if (dest && addToSubgroup(parent, dest, w)) changed('Added window to ' + subgroupName(dest));
-      });
+      }, null, 'join-subgroup:' + other.id);
     }
     if ((g.subgroups?.length ?? 0) < 100 || sg?.members.length === 1) {
       mForm('Subgroup name', '', 'New subgroup', name => {
@@ -651,6 +686,14 @@ function windowMenu(w) {
   }
   if (w.closed) mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
   pinItem({ kind: 'window', id: id });
+}
+
+// One item per other group with room for `count` more windows as a subgroup.
+function nestItems(verb, key, ownId, count, run) {
+  sortedGroups(g => g.id !== ownId && canNest(g, count)).forEach(other => mItem(verb + groupLabel(other), () => {
+    const dest = groupById(other.id);
+    if (dest) run(dest);
+  }, null, key + other.id));
 }
 
 function groupMenu(g) {
@@ -686,6 +729,24 @@ function groupMenu(g) {
     clearSubgroups(cur);
     changed('Cleared subgroups of ' + groupName(cur));
   });
+  if (!g.subgroups?.length && g.members.length) {
+    mSep();
+    // The zoom is read before the redraw drops it: its group is gone by then.
+    const zoomHere = () => app.ui.zoom?.groupId === id ? app.ui.zoom : null;
+    nestItems('Add to ', 'add-group:', id, g.members.length, dest => {
+      const cur = groupById(id), zoom = zoomHere(), res = addGroupToGroup(dest, cur);
+      if (!res) return;
+      changed('Added ' + cur.name + ' to ' + dest.name, true);
+      followZoom(zoom, dest.id, res.subgroup.id);
+    });
+    mForm('New group name', '', 'New group', name => {
+      const cur = groupById(id), zoom = zoomHere(), res = wrapGroupInNewGroup(name, cur);
+      if (!res) return;
+      changed('Grouped ' + cur.name + ' as ' + res.group.name, true, res.seeds);
+      followZoom(zoom, res.group.id);
+    });
+  }
+  mSep();
   mItem('Hide group', () => setBoxHidden('group', id, true));
   mItem('New view', () => createBoxView(g.name, id));
   mItem('Zoom to group', () => zoomToGroup(id));
@@ -712,6 +773,30 @@ function subgroupMenu(parent, sg) {
     if (hue) cur.hue = hue; else delete cur.hue;
     changed('Changed colour of ' + subgroupName(cur));
   });
+  // The zoom to carry along: on this subgroup, or on its group when it holds all of the group's drawn windows.
+  const zoomHere = (curParent, cur) => {
+    const z = app.ui.zoom;
+    if (!curParent || !cur || z?.groupId !== curParent.id) return null;
+    const drawn = openMembers(curParent).filter(w => app.arr.windows[w.id]);
+    return (z.subgroupId ? z.subgroupId === cur.id : drawn.every(w => cur.members.includes(w.id))) ? z : null;
+  };
+  mSep();
+  const above = menu.childElementCount;
+  if (canPromote(parent, sg)) mItem('Remove from ' + groupLabel(parent), () => {
+    const curParent = groupById(parent.id), cur = resolve(), zoom = zoomHere(curParent, cur);
+    const res = promoteSubgroup(curParent, cur);
+    if (!res) return;
+    changed('Removed ' + cur.name + ' from ' + curParent.name, true, res.seeds);
+    followZoom(zoom, res.group.id);
+  }, null, 'remove-group:' + parent.id);
+  nestItems('Move to ', 'move-group:', parent.id, sg.members.length, dest => {
+    const curParent = groupById(parent.id), cur = resolve(), zoom = zoomHere(curParent, cur);
+    const res = moveSubgroupToGroup(curParent, cur, dest);
+    if (!res) return;
+    changed('Moved ' + cur.name + ' to ' + dest.name, true);
+    followZoom(zoom, dest.id, res.subgroup.id);
+  });
+  if (menu.childElementCount > above) mSep();
   mItem('Zoom to subgroup', () => zoomToSubgroup(parent.id, sg.id));
   mItem('Ungroup', () => {
     const cur = resolve();
@@ -732,9 +817,14 @@ stage.addEventListener('contextmenu', function (e) {
   openMenu(t.kind, t.id, e.clientX, e.clientY, t.gid);
 });
 
+function leaveSearch(e) {
+  if (!e.target.closest?.('#search, #search-results')) closeSearchResults();
+}
+document.addEventListener('pointerdown', leaveSearch, true);
+document.addEventListener('focusin', leaveSearch, true);
 document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #btn-stale-routes, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover();
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #btn-stale-routes, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover(e.target?.id === 'focus-backdrop');
 }, true);

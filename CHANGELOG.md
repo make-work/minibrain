@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.20](https://github.com/make-work/minibrain/compare/v0.10.19...v0.10.20) | `AGENTS.md`: Memory rules (Tasks visual formats pointer). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for Focus Stage, rich decision cards, pasted screenshots and the matching `TASKS.md` reference. |
 | [0.10.19](https://github.com/make-work/minibrain/compare/v0.10.18...v0.10.19) | `AGENTS.md`: Memory rules (Tasks, Timing and Delivery). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for the matching `TASKS.md` reference. |
 | [0.10.18](https://github.com/make-work/minibrain/compare/v0.10.17...v0.10.18) | `spaces/Project.md` (repository URL only; no brain upgrade needed). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.17](https://github.com/make-work/minibrain/compare/v0.10.16...v0.10.17) | `AGENTS.md`, `.agents/skills/reflect/SKILL.md`, `tools/minibrain.py` and `tools/collection.py` (both helpers: documentation only). Review the [RepoPrompt profile](hosts/repoprompt.md) if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
@@ -55,6 +56,14 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.20
+
+- Focus Stage opens a two-pane modal for reviewing Now, Backlog, FYI and Activity across the active view or scoped to one agent from its card pills. Hovering an agent card shows a shorter preview with a button to open Focus Stage.
+- Decision cards support per-choice notes (`choice-a-note` through `choice-d-note`), per-choice images (`choice-a-image` through `choice-d-image`), before-and-after previews (`prev-image`), pinned notes on screenshots, ongoing-work cues (`continuing:`), effort hints (`effort:`), Markdown body checklists (`- [x]` / `- [ ]`) and Markdown comparison tables. `starter/AGENTS.md` and `plugins/app/TASKS.md` document these formats.
+- You can paste PNG screenshots (`Cmd+V`) into replies in Focus Stage, Mini Chat and subagent chats. Agents Map validates pasted PNGs, saves them privately in `<state-dir>/send-screenshots/` and deletes them after definite refusals or after 7 days.
+- Agents Map adds a ranked search dropdown for agents under Filter, a `!` urgency badge for blocked or failed states, a close button on the Roadmap detail drawer, group-into-group nesting with subgroup move and promote actions, and stricter stale-link verification during route repairs.
+- Open tasks with a passed leading date in `delivery:` show a `past delivery` cue in Focus Stage and Roadmap without changing tier, overdue status, ranking or counts.
 
 ## 0.10.19
 

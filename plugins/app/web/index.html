@@ -15,7 +15,7 @@
 <header id="bar" class="collapsed">
   <div id="bar-left">
     <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>View ▾</button>
-    <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents">
+    <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents" role="combobox" aria-autocomplete="list" aria-haspopup="grid" aria-controls="search-results" aria-expanded="false" autocomplete="off">
     <span id="match" aria-live="polite"></span>
   </div>
   <div id="bar-live" class="bar-live" role="region" aria-label="On-screen status" hidden>
@@ -144,7 +144,10 @@
 </footer>
 <div id="tip" class="card" role="region" aria-labelledby="tip-name" hidden></div>
 <div id="menu" class="card" role="menu" hidden></div>
+<div id="focus-backdrop" hidden></div>
+<div id="search-results" class="card" role="grid" aria-label="Matching agents" hidden></div>
 <div id="popover" class="card" hidden></div>
+<div id="focus-toast" class="focus-toast" role="status" aria-live="polite" hidden></div>
 <dialog id="task-lightbox" aria-labelledby="task-lightbox-name" hidden>
   <div class="task-lightbox-frame">
     <div class="task-lightbox-head">

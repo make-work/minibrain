@@ -2,6 +2,7 @@ import {fetchGraph, ackItems, resolveSend, submitSend, receiptSend} from '/stati
 import {projectCollections, ackPayload, setSnooze} from '/static/attention.js';
 import {appendLinkedText, applyTextSize, textSize, TEXT_SIZE_KEY} from '/static/util.js';
 import {attachSent, recordSent} from '/static/sent.js';
+import {clearScreenshot, screenshotControl} from '/static/screenshot.js';
 
 const $ = id => document.getElementById(id);
 const toolsDisabled = r => r?.reason?.code === 'window_tools_disabled' || r?.status === 'window_tools_disabled';
@@ -445,7 +446,11 @@ async function post(op, data) {
   const response = await fetch(api + '/' + op, {method: 'POST', headers: {
     'Content-Type': 'application/json', 'X-Agents-Map-Token': token
   }, body: JSON.stringify({map: doc.id, ...data})});
-  return response.json();
+  try { return await response.json(); }
+  catch (error) {
+    if (op !== 'send' || ![400, 403, 413, 415].includes(response.status)) throw error;
+    return {error: response.status === 413 ? 'Send request is too large' : 'Not sent'};
+  }
 }
 function composer(host, context, key, preferred, note, dock = host, inline = false) {
   const mount = el('div');
@@ -454,7 +459,11 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
     if (!drafts.has(key) || (drafts.get(key).sent && !drafts.get(key).open)) {
       drafts.set(key, {text: '', to: chosen()?.name, open: true});
     }
-    else drafts.get(key).open = !drafts.get(key).open;
+    else {
+      const draft = drafts.get(key);
+      draft.open = !draft.open;
+      if (!draft.open) clearScreenshot(draft);
+    }
     draw();
     mount.querySelector('textarea')?.focus();
   }, 'Message'));
@@ -463,6 +472,10 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
     mount.replaceChildren();
     const d = drafts.get(key);
     if (!d?.open) return;
+    // Unreadable app data briefly shows everyone as closed; only a different open session drops the image.
+    const sessionOf = () => doc.people.find(p => p.name === d.to)?.session;
+    const attachmentScope = () => keyFor(doc.id, context, note?.hash, d.to, sessionOf() || d.screenshotSession);
+    if (d.screenshotScope && d.screenshotScope !== attachmentScope()) clearScreenshot(d);
     const box = el('div', 'j-composer'); mount.append(box);
     if (note && d.sent && d.sentHash !== note.hash) { d.sent = ''; d.text = ''; }
     if (d.sent) { box.setAttribute('role', 'status'); box.textContent = d.sent; return; }
@@ -474,17 +487,25 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
     const send = button('Send', () => act('send'));
     const sendClose = note && button('Send and close', () => act('send', true));
     const dismiss = note && button('Close note', () => act('close'));
+    const attachment = screenshotControl(input, d, {enabled: privateWork, locked: () => !!d.busy,
+      change: sync, onPaste: () => {
+        d.screenshotSession = sessionOf();
+        d.screenshotScope = attachmentScope();
+      }});
     function sync() {
       const recipientOpen = doc.people.some(p => p.name === d.to && p.open);
       input.readOnly = !!d.busy;
       for (const [i, option] of [...people.children].entries()) option.disabled = d.busy || !doc.people[i].open;
       status.textContent = d.error || (!doc.people.some(p => p.open) ? 'Direct send unavailable' : '');
-      send.disabled = d.busy || d.uncertain || !recipientOpen || !d.text.trim();
+      attachment.draw();
+      send.disabled = d.busy || d.uncertain || !recipientOpen || !!d.screenshotPending ||
+        (!!d.screenshot && !privateWork()) || (!d.text.trim() && !d.screenshot);
       if (sendClose) sendClose.disabled = send.disabled;
       if (dismiss) dismiss.disabled = !!d.busy;
     }
     for (const p of doc.people) {
       const option = button(p.name, () => {
+        if (d.to !== p.name) clearScreenshot(d);
         d.to = p.name;
         for (const other of people.children) other.setAttribute('aria-pressed', other === option);
         sync();
@@ -498,9 +519,11 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
       if (e.metaKey && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); if (!send.disabled) act('send'); }
     };
     actions.append(send); if (note) actions.append(sendClose, dismiss);
-    box.append(people, input, actions, status); sync();
+    box.append(people, input, attachment.box, actions, status); sync();
     async function act(op, close = false) {
-      if (d.busy) return;
+      if (d.busy || !input.isConnected || (op === 'send' && (send.disabled ||
+          (d.screenshot && (!privateWork() || d.screenshotScope !== attachmentScope()))))) return;
+      const screenshot = op === 'send' ? d.screenshot?.base64 : undefined;
       const {to, text} = d, target = selected;
       const {journey, step, node} = getSelection();
       const sentContext = sentTitle(node?.title || step?.title || journey?.title);
@@ -508,16 +531,18 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
       d.busy = true; d.error = ''; sync();
       try {
         const result = await post(op, op === 'close' ? {note: note.id, hash: note.hash} :
-          {...context, to, text, ...(close ? {close: true, hash: note.hash} : {})});
+          {...context, to, text, ...(screenshot ? {screenshot, session: d.screenshotSession} : {}), ...(close ? {close: true, hash: note.hash} : {})});
         if (result.accepted === true) {
-          if (op === 'send' && privateWork()) saveSent({id: result.request_id, name: to,
-            target: result.recipient, text, status: result.status, context: sentContext,
+          if (op === 'send' && privateWork()) await saveSent({id: result.request_id, name: to,
+            target: result.recipient, text, status: result.status, context: sentContext, attached: !!screenshot,
             ...(subject ? {subject} : {})});
+          clearScreenshot(d);
           d.sent = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + to;
           d.sentHash = note?.hash;
           if (result.close_failed) d.sent += ' · Note could not be closed';
           if (close && !result.close_failed) { if (selected === target) notice = d.sent; await refresh(); }
         } else if (result.ok) {
+          clearScreenshot(d);
           if (selected === target) notice = 'Note closed';
           await refresh();
         } else if (result.reason?.acceptance_unknown) {
@@ -895,16 +920,22 @@ async function refreshWork(fresh = false) {
   })();
   try { return await workFetch; } finally { workFetch = null; }
 }
+function dropPrivateScreenshots() {
+  if (privateWork()) return;
+  for (const collection of [drafts, workDrafts]) for (const draft of collection.values()) clearScreenshot(draft);
+}
 addEventListener('storage', event => {
   if (event.key === obscureKey || event.key === snoozeKey || event.key === null) {
     if ((event.key === obscureKey || event.key === null) && !obfuscated && readObfuscate()) {
       applyObfuscation(true);
     }
+    dropPrivateScreenshots();
     updateWork(); refreshWork();
   }
 });
 host?.addEventListener('journeys-obfuscate-change', event => {
   applyObfuscation(event.detail.obfuscate);
+  dropPrivateScreenshots();
   updateWork(); refreshWork();
 });
 addEventListener('focus', () => refreshWork());
@@ -982,7 +1013,11 @@ function workActions(entry, canonical, id, it, owner, title) {
     if (it.snoozedUntil) controls.append(button('Unsnooze', () => snooze(null)));
     else controls.append(button('Snooze 1 hour', () => snooze('hour')), button('Tomorrow', () => snooze('tomorrow'), 'Snooze until tomorrow'));
   }
-  const reply = button('Reply', () => { state.open = !state.open; draw(); mount.querySelector('textarea')?.focus(); });
+  const reply = button('Reply', () => {
+    state.open = !state.open;
+    if (!state.open) clearScreenshot(state);
+    draw(); mount.querySelector('textarea')?.focus();
+  });
   if (eligible(owner)) controls.append(reply);
   entry.append(controls, mount, status);
   const prefix = `Re: ${it.tier === 'ack' ? 'FYI' : 'task'} ${it.id} - ${it.title}\njourney: ${canonical}\n\n`;
@@ -995,7 +1030,8 @@ function workActions(entry, canonical, id, it, owner, title) {
   }
   function rebuild() {
     mount.replaceChildren();
-    const changed = () => !!state.text && state.revision !== revision;
+    const changed = () => (!!state.text && state.revision !== revision) ||
+      (!!(state.screenshot || state.screenshotPending) && state.screenshotRevision !== revision);
     status.textContent = !state.request && changed() ? 'Work changed' : state.notice || '';
     for (const b of controls.children) b.disabled = !!state.busy;
     reply.setAttribute('aria-expanded', !!state.open);
@@ -1004,17 +1040,22 @@ function workActions(entry, canonical, id, it, owner, title) {
     input.dataset.draft = key; input.setAttribute('aria-label', `Reply to ${owner.name}`);
     input.readOnly = !!(state.busy || state.request);
     const send = button(state.request ? 'Check status' : 'Send', () => state.request ? check() : sendReply());
+    const attachment = screenshotControl(input, state, {enabled: () => eligible(owner),
+      locked: () => !!(state.busy || state.request), change: sync,
+      onPaste: () => { state.screenshotRevision = revision; }});
     function sync() {
-      send.disabled = !!state.busy || (!state.request && (changed() || !input.value.trim() ||
+      attachment.draw();
+      status.textContent = !state.request && changed() ? 'Work changed' : state.notice || '';
+      send.disabled = !!state.busy || (!state.request && (changed() || state.screenshotPending || (!input.value.trim() && !state.screenshot) ||
         new TextEncoder().encode(prefix + input.value).length > 8192));
     }
-    input.oninput = () => { state.text = input.value; state.revision = revision; status.textContent = ''; sync(); };
+    input.oninput = () => { state.text = input.value; state.revision = revision; state.notice = ''; sync(); };
     input.onkeydown = e => {
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.isComposing && !send.disabled) {
         e.preventDefault(); send.click();
       }
     };
-    mount.append(input, send); sync();
+    mount.append(input, attachment.box, send); sync();
   }
   async function act(run, fallback) {
     if (state.busy) return;
@@ -1035,19 +1076,25 @@ function workActions(entry, canonical, id, it, owner, title) {
   }
   async function accept(result) {
     const {request} = state;
-    saveSent({id: result.request_id || request.id, name: request.name, target: request.target,
-      text: request.words, status: result.status, context: request.context, subject: request.subject});
-    clearRequest(); state.open = false; state.text = '';
+    const saved = saveSent({id: result.request_id || request.id, name: request.name, target: request.target,
+      text: request.words, status: result.status, context: request.context, subject: request.subject,
+      attached: request.attached});
     let outcome = result.status === 'queued' ? 'Queued' : 'Sent';
     if (request.ack.length) {
       try { await ackItems(request.ack); } catch { outcome += ' · Could not acknowledge'; }
     }
+    await saved;
+    clearScreenshot(state);
+    clearRequest(); state.open = false; state.text = '';
     await refreshWork(true);
     return outcome;
   }
   function clearRequest() { state.request = null; pendingWork.delete(itemKey); }
   function sendReply() {
-    if (!eligible(owner) || state.request || state.revision !== revision || !state.text.trim() || new TextEncoder().encode(prefix + state.text).length > 8192) return;
+    const image = state.screenshot, screenshot = image?.base64;
+    if (!eligible(owner) || state.request || state.screenshotPending || (!state.text.trim() && !screenshot) ||
+        (state.text && state.revision !== revision) || (screenshot && state.screenshotRevision !== revision) ||
+        new TextEncoder().encode(prefix + state.text).length > 8192) return;
     const words = state.text, context = sentTitle(title), anchor = panelAnchor;
     act(async () => {
       if (!await refreshWork(true)) return 'Shared work unavailable';
@@ -1060,15 +1107,15 @@ function workActions(entry, canonical, id, it, owner, title) {
           !sameId(target.tab_id, lookup.tab_id) || !target.app_epoch) return 'Direct send unavailable';
       // Resolve can be slow; check the current record again before submitting.
       if (!await refreshWork(true)) return 'Shared work unavailable';
-      if (!exactItem() || !eligible(owner) || panelAnchor !== anchor) return 'Work changed';
+      if (!exactItem() || !eligible(owner) || panelAnchor !== anchor || state.screenshot !== image) return 'Work changed';
       if (pendingWork.has(itemKey)) return 'A reply still needs a delivery check';
       const request = state.request = {id: workRequestId(), target, words, context, ack,
-        name: ownerOf(exactItem()).name, subject: it.title || it.id || ''};
+        name: ownerOf(exactItem()).name, subject: it.title || it.id || '', attached: !!screenshot};
       pendingWork.set(itemKey, request);
       let result;
-      try { result = await submitSend(request.id, target, prefix + words); }
+      try { result = await submitSend(request.id, target, prefix + words, null, screenshot); }
       catch (e) {
-        if ([400, 403, 415].includes(e.status)) { clearRequest(); return 'Not sent'; }
+        if ([400, 403, 413, 415].includes(e.status)) { clearRequest(); return (screenshot && e.data?.error) || 'Not sent'; }
       }
       return settle(result);
     }, 'Direct send unavailable');

@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """minibrain app: Agents Map and Roadmap served locally on 127.0.0.1.
 
-Reads live session data from RepoPrompt CE's saved state and finds brains in
-watched folders. Both sources are read-only. Registered and discovered collections supply attention items and
-Roadmap dependencies. The graph excludes transcripts and host filesystem paths.
-Only the Watched folders panel shows added folders and discovered brains.
+Starts a local server on 127.0.0.1 and opens Agents Map in the browser. The page asks
+the server for fresh data (Refresh) and stores manual arrangements: positions, groups,
+link settings, View settings, undo history and named saves.
+
+Agent state comes from source modules: sources/repoprompt.py reads RepoPrompt CE's saved
+state when it is present, and sources/folders.py finds the brains under the watched folders
+listed in folders.json. Both are read-only and merged into one map. Collections registered
+in collections.json, and those found in watched brains, provide open items, derived
+Attention/Blocked/Overdue states, and Roadmap dependency graphs. The graph never includes
+transcripts or host filesystem paths; only the Watched folders panel shows the folders the
+user added and the brains found in them.
 
 State, folders.json and the default collections.json registry live in
 ~/Library/Application Support/minibrain (--state-dir), never in a source or brain folder.
@@ -44,10 +51,11 @@ import webbrowser
 from contextlib import nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from weakref import WeakValueDictionary
 
 import branding
 import tasks
-from sources import demo, folders, parse_version, read_version_file, repoprompt
+from sources import demo, folders, parse_version, read_version_file, repoprompt, send_screenshots
 from sources.state_io import locked_path, replace_json
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
@@ -84,6 +92,13 @@ VIEW_SWITCHES = ("links", "counts", "wake", "recent", "live")  # the View panel'
 
 class Invalid(ValueError):
     """An arrangement or request field that fails validation; the text names the field."""
+
+
+class RouteRefused(Exception):
+    """A link repair stopped before writing: the reply's status and a fixed, path-free text."""
+    def __init__(self, status, text):
+        super().__init__(text)
+        self.status = status
 
 
 class StaleTask(Exception):
@@ -513,15 +528,34 @@ def _entry_layout(raw):
     return out
 
 
+def _entry_includes(raw):
+    """What a step did to custom Views: for the ids it regrouped, which each View listed before and after."""
+    field = "entry.includes"
+    _fields(raw, ("ids", "layouts"), field, ("ids", "layouts"))
+    if not isinstance(raw["layouts"], dict) or len(raw["layouts"]) > 20:
+        raise Invalid(field + ".layouts")
+    ids, layouts = _include(raw["ids"]), {}
+    known = set(ids)
+    for lid, snap in raw["layouts"].items():
+        _id(lid, LAYOUT_ID_RE, field + ".layouts")
+        _fields(snap, ("before", "after"), field + ".layouts", ("before", "after"))
+        layouts[lid] = {side: _include(snap[side]) for side in ("before", "after")}
+        if not known.issuperset(layouts[lid]["before"] + layouts[lid]["after"]):
+            raise Invalid(field)
+    return {"ids": ids, "layouts": layouts}
+
+
 def _load_v2(raw):
     rev, cursor, entries = _history_parts(raw, 2)
     _fields(raw, ("version", "rev", "cursor", "entries", "layouts", "settings"), "state")
     history = []
     for entry in entries:
-        _fields(entry, ("t", "label", "save", "layout"), "entry", ("t", "label", "save"))
+        _fields(entry, ("t", "label", "save", "layout", "includes"), "entry", ("t", "label", "save"))
         item = dict(_entry_meta(entry), save=clean_save(entry.get("save")))
         if "layout" in entry:
             item["layout"] = _entry_layout(entry["layout"])
+        if "includes" in entry:
+            item["includes"] = _entry_includes(entry["includes"])
         history.append(item)
     layouts, ids = [], set()
     if not isinstance(raw.get("layouts"), list) or not 1 <= len(raw["layouts"]) <= 20:
@@ -559,6 +593,67 @@ def _load_v2(raw):
 
 def _membership(save):
     return {wid: group["id"] for group in save["groups"] for wid in group["members"]}
+
+
+def _membership_affected(before, after):
+    """Ids whose top-level presence in a View can change between two saves: groups added or
+    removed, and windows that became standalone or stopped being standalone."""
+    before = before or {"groups": []}
+    old, new = _membership(before), _membership(after)
+    groups = {g["id"] for g in before["groups"]} ^ {g["id"] for g in after["groups"]}
+    return sorted(groups | (old.keys() ^ new.keys()))
+
+
+def _custom_includes(layouts):
+    return {item["id"]: list(item["include"]) for item in layouts if item["include"] is not None}
+
+
+def _include_delta(previous, save, live, layouts, amended=None):
+    """The record _entry_includes reads back for the step from `previous` to `save`, or None when it
+    changes no custom View. `live` holds the Views' lists from before reconcile. `amended` is the entry
+    this save replaces: what it recorded stays, for the ids it knew, unless this save changes it."""
+    affected = _membership_affected(previous, save)
+    if not live or not affected or len(affected) > INCLUDE_LIMIT:   # a longer record could not be reloaded
+        return None
+    old = (amended or {}).get("includes") or {"ids": [], "layouts": {}}
+    regrouped = amended is not None and bool(_membership_affected(previous, amended["save"]))
+    known, after, views = set(old["ids"]), _custom_includes(layouts), {}
+    for lid, include in live.items():
+        snap = old["layouts"].get(lid)
+        if snap is None and regrouped:
+            continue   # a View made after the step: what it would have listed before is not known
+        was, now = set(include), set(after[lid])
+        old_before, old_after = (set(snap[side]) if snap else set() for side in ("before", "after"))
+        view = views[lid] = {"before": [], "after": []}
+        for key in affected:
+            recorded = snap is not None and key in known
+            if key in (old_before if recorded else was):
+                view["before"].append(key)
+            # A recorded key this save leaves alone may differ now only by hand: not the step's doing.
+            if key in (old_after if recorded and (key in was) == (key in now) else now):
+                view["after"].append(key)
+    return {"ids": affected, "layouts": views} if views else None
+
+
+def _step_includes(delta, offset, before, layouts, save):
+    """Gives custom Views back what the step being undone or redone changed in them. `before` holds their
+    lists from before reconcile; what was shown or hidden by hand since the step stays that way.
+    Returns the record for the step's next crossing: the side left behind as it really was."""
+    sides = ("before", "after") if offset == -1 else ("after", "before")
+    ids, members, groups = set(delta["ids"]), _membership(save), {g["id"] for g in save["groups"]}
+    views = dict(delta["layouts"])
+    for item in layouts:
+        snap = delta["layouts"].get(item["id"])
+        if snap is None or item["include"] is None:
+            continue
+        want, prev = (dict.fromkeys(snap[side]) for side in sides)
+        by_hand = set(before[item["id"]]) - prev.keys()
+        include = dict.fromkeys(key for key in item["include"] if key not in ids or key in want or key in by_hand)
+        include.update(dict.fromkeys(key for key in want if key not in prev and key not in members
+                                     and (key in groups or not GROUP_ID_RE.fullmatch(key))))
+        item["include"] = list(include)[:INCLUDE_LIMIT]
+        views[item["id"]] = dict(snap, **{sides[1]: [key for key in before[item["id"]] if key in ids]})
+    return {"ids": delta["ids"], "layouts": views}
 
 
 def _effective(save, membership, layout, wid):
@@ -800,9 +895,15 @@ class Store:
             if op == "layout" and (patch.get("hidden") or (lid == "main" and "include" in patch)):
                 raise Invalid("View membership must use include on a custom View")
 
-            layout_delta = None
+            layout_delta = include_delta = None
             if op == "save":
-                reconcile(self._save(doc), save, layouts, lid, mode, seeds)
+                live_includes, previous, amended = _custom_includes(layouts), self._save(doc), None
+                reconcile(previous, save, layouts, lid, mode, seeds)
+                if amend and doc["cursor"] >= 0:
+                    # The step now leads here from the entry before the amended one.
+                    amended = doc["entries"][doc["cursor"]]
+                    previous = doc["entries"][doc["cursor"] - 1]["save"] if doc["cursor"] else None
+                include_delta = _include_delta(previous, save, live_includes, layouts, amended)
                 if layout_patch:
                     before_snap = {"groups": deepcopy(layout["groups"]), "windows": deepcopy(layout["windows"])}
                     if "groups" in layout_patch:
@@ -838,10 +939,15 @@ class Store:
                 if amend and cursor >= 0:
                     entries = list(entries)
                     entries[cursor] = dict(entries[cursor], save=save)
+                    entries[cursor].pop("includes", None)
+                    if include_delta is not None:   # only a save makes one; an amend is always a save
+                        entries[cursor]["includes"] = include_delta
                 else:
                     new_entry = {"t": int(time.time()), "label": label, "save": save}
                     if layout_delta is not None:
                         new_entry["layout"] = layout_delta
+                    if include_delta is not None:
+                        new_entry["includes"] = include_delta
                     entries = (entries[:cursor + 1] + [new_entry])[-HISTORY_LIMIT:]
                     cursor = len(entries) - 1
                 doc.update(entries=entries, cursor=cursor, rev=doc["rev"] + 1)
@@ -899,8 +1005,14 @@ class Store:
             target = hist["cursor"] + offset
             if hist["cursor"] >= 0 and 0 <= target < len(hist["entries"]):
                 doc = dict(hist, cursor=target, rev=hist["rev"] + 1, layouts=deepcopy(hist["layouts"]))
+                live_includes = _custom_includes(doc["layouts"])
                 reconcile(self._save(hist), self._save(doc), doc["layouts"], doc["settings"]["current"], "restore", {}, history_step=True)
-                entry = hist["entries"][hist["cursor"]] if offset == -1 else hist["entries"][target]
+                index = hist["cursor"] if offset == -1 else target
+                entry = hist["entries"][index]
+                if offset in (-1, 1) and "includes" in entry:
+                    crossed = _step_includes(entry["includes"], offset, live_includes, doc["layouts"], self._save(doc))
+                    doc["entries"] = list(hist["entries"])   # published entries are immutable
+                    doc["entries"][index] = dict(entry, includes=crossed)
                 delta = entry.get("layout") if offset in (-1, 1) else None
                 if delta:
                     target_layout = next((item for item in doc["layouts"] if item["id"] == delta["id"]), None)
@@ -1417,6 +1529,7 @@ RESPONSE_HEADERS = (
 ACK_HASH = re.compile(r"[0-9a-f]{64}")
 ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
+TASK_IMAGE_SLOTS = frozenset({"prev", "a", "b", "c", "d"})
 
 
 def task_entry(entries, source):
@@ -1698,6 +1811,10 @@ class MapServer(ThreadingHTTPServer):
         self.demo_mode = demo_mode or collect is demo.collect
         self.direct_send = None if self.demo_mode else (
             direct_send if self.custom_send else repoprompt.direct_send)
+        self.screenshot_key = secrets.token_bytes(32)
+        self.screenshot_locks = WeakValueDictionary()
+        self.screenshot_locks_guard = threading.Lock()
+        self.screenshot_sweep_at = 0
         self.acks = AckStore(store.dir, self.demo_mode)
         self.replies = ReplyStore(store.dir, self.demo_mode)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
@@ -1721,6 +1838,20 @@ class MapServer(ThreadingHTTPServer):
                     self.journeys = mount(self)
         super().__init__(("127.0.0.1", port), Handler)  # loopback only
 
+
+    def screenshot_lock(self, name):
+        with self.screenshot_locks_guard:
+            return self.screenshot_locks.setdefault(name, threading.Lock())
+
+    def service_actions(self):
+        # serve_forever calls this even when idle.
+        now = time.monotonic()
+        if now >= self.screenshot_sweep_at:
+            self.screenshot_sweep_at = now + 60
+            try:
+                send_screenshots.expire(self.store.dir, self.screenshot_lock)
+            except OSError:
+                pass  # never log screenshot filesystem paths
 
     def can_send(self):
         return self.direct_send is not None and (
@@ -1779,14 +1910,17 @@ class Handler(BaseHTTPRequestHandler):
                 return 415
         return 0
 
-    def body(self, *, strict=False):
+    def body(self, *, strict=False, screenshot_submit=False):
         try:
             length = int(self.headers.get("Content-Length") or "")
         except ValueError:
             raise Invalid("length")
         if length < 0:
             raise Invalid("length")
-        if length > MAX_BODY:
+        if length > MAX_BODY + (send_screenshots.BASE64_LIMIT if screenshot_submit else 0):
+            self.close_connection = True  # unread bytes must not become a new request
+            if screenshot_submit:
+                raise send_screenshots.InvalidScreenshot('Send request is too large (screenshots: at most 8 MiB).')
             raise OverflowError()
         def unique_fields(pairs):
             result = dict(pairs)
@@ -1809,6 +1943,8 @@ class Handler(BaseHTTPRequestHandler):
         api = path.startswith("/api/") or path.startswith(branding.ICON_ROUTE)
         status = self.refused(api, method != "GET")
         if status:
+            if method == "POST" and path in ("/api/send", "/api/journeys/send"):
+                self.close_connection = True  # the guarded body was not read
             return self.reply_json(status, {"error": "refused"})
         store = self.server.store
         try:
@@ -1886,6 +2022,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(409, store.current())
         except Invalid as error:
             return self.reply_json(400, {"error": "invalid: %s" % error})
+        except send_screenshots.InvalidScreenshot as error:
+            return self.reply_json(400, {"error": str(error)})
         except OverflowError:
             return self.reply_json(413, {"error": "too large"})
         except KeyError:
@@ -1941,7 +2079,8 @@ class Handler(BaseHTTPRequestHandler):
         """Point the chosen registered collections' lane-link at one open session the user picked.
 
         The link is built here from the live session, never taken from the page. Every
-        collection must still carry the stale link the page saw, or nothing changes (409)."""
+        collection must still carry the link the page saw, and that link must still be
+        stale, or nothing changes (409)."""
         if not self.page_token():
             return self.reply_json(403, {"error": "refused"})
         if self.server.demo_mode or not self.server.collections_file:
@@ -1957,30 +2096,34 @@ class Handler(BaseHTTPRequestHandler):
             _id(cid, tasks.SLUG, "collection")
         digest = _id(data["expected_digest"], ROUTE_DIGEST, "expected_digest")
         target = _id(data["target_agent_id"], ID_RE, "target_agent_id")
-        # As in graph(): errors can disclose file paths; log them only to the terminal.
+
+        def live_link(registered):   # runs under the registry lock, so waiting for it cannot age the answer
+            saved = {}
+            # As in graph(): errors can disclose file paths; log them only to the terminal.
+            try:
+                snapshot, brains = _snapshot(self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved)
+            except ValueError as error:
+                print("collection failed: %r" % error, file=sys.stderr)
+                raise RouteRefused(503, "app data is being written; try again") from None
+            except Exception as error:
+                print("collection failed: %r" % error, file=sys.stderr)
+                raise RouteRefused(503, "app data unreadable") from None
+            if snapshot.get("demo"):
+                raise RouteRefused(400, "repair unavailable")
+            sessions = [a for a in _open_agents(snapshot.get("agents", [])) if not a.get("brain")]
+            agent = next((a for a in sessions if a["id"] == target), None)
+            link = _workspace_open_link(agent) if agent and agent.get("tab") else None
+            if not link or tasks.resolve_lane_link(link, sessions) != target:
+                raise RouteRefused(400, "session not open")
+            # Nothing is stale in a watched brain, or while any saved tabs are unreadable.
+            routes = _stale_routes(snapshot, all_entries(registered, brains), [], saved)
+            stale = {c["id"] for route in routes for c in route["collections"]}
+            return link if stale.issuperset(ids) else None
+
         try:
-            snapshot, brains = _snapshot(self.server.collect, True, self.server.store.known_windows())
-        except ValueError as error:
-            print("collection failed: %r" % error, file=sys.stderr)
-            return self.reply_json(503, {"error": "app data is being written; try again"})
-        except Exception as error:
-            print("collection failed: %r" % error, file=sys.stderr)
-            return self.reply_json(503, {"error": "app data unreadable"})
-        if snapshot.get("demo"):
-            return self.reply_json(400, {"error": "repair unavailable"})
-        sessions = [a for a in _open_agents(snapshot.get("agents", [])) if not a.get("brain")]
-        agent = next((a for a in sessions if a["id"] == target), None)
-        if not agent or not agent.get("ws") or not agent.get("tab"):
-            return self.reply_json(400, {"error": "session not open"})
-        link = "repoprompt-ce://agent/session?" + urllib.parse.urlencode(
-            {"workspace_id": agent["ws"], "tab_id": agent["tab"], "session_id": agent["id"]})
-        if tasks.resolve_lane_link(link, sessions) != target:
-            return self.reply_json(400, {"error": "session not open"})
-        registered, _ = tasks.read_registry(self.server.collections_file)
-        if any(e.get("scope") and e["id"] in ids for e in all_entries(registered, brains)):
-            return self.reply_json(409, {"error": "link changed", "code": "route_stale"})
-        try:
-            updated = _repair_registry(self.server.collections_file, ids, digest, link)
+            updated = _repair_registry(self.server.collections_file, ids, digest, live_link)
+        except RouteRefused as refused:
+            return self.reply_json(refused.status, {"error": str(refused)})
         except ValueError as error:   # fixed texts without paths
             return self.reply_json(400, {"error": str(error)})
         if updated is None:
@@ -1989,12 +2132,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_message(self, op):
         if not self.page_token():
+            self.close_connection = True
             return self.reply_json(403, {"error": "refused"})
         if self.server.demo_mode or not self.server.can_send():
+            self.close_connection = True
             return self.reply_json(400, {"error": "direct send unavailable"})
-        data = self.body(strict=True)
+        data = self.body(strict=True, screenshot_submit=(op == "submit"))
         if data.keys() & {"version", "op"}:
             raise Invalid("send fields")
+        # Decode and check everything before the PNG is saved or the CLI is called.
+        png = self.read_screenshot(data) if op == "submit" else None
         if "task" in data:
             if op != "submit":
                 raise Invalid("send fields")
@@ -2004,14 +2151,91 @@ class Handler(BaseHTTPRequestHandler):
             for field, pattern in (("source", tasks.SLUG), ("id", tasks.SLUG), ("hash", ACK_HASH)):
                 _id(task[field], pattern, "task " + field)
             require_current_task(self.server.entries(), task)
-        return self.reply_json(200, self.deliver_message(op, data))
+        if png is not None:
+            return self.reply_json(200, self.deliver_screenshot(data, png))
+        if op == "receipt":
+            self.check_send_payload({**data, "version": 1, "op": op})
+            name = self.screenshot_name(data["app_epoch"], data["request_id"])
+            with self.server.screenshot_lock(name):
+                result = self.deliver_message(op, data)
+                # A failed lookup is not a refusal of the original submit.
+                if (self.definitive_refusal(result) and result.get("reason", {}).get("code") not in
+                        {"app_unavailable", "receipt_unavailable", "epoch_mismatch", "in_progress"}):
+                    self.remove_screenshot(name)
+        else:
+            result = self.deliver_message(op, data)
+        return self.reply_json(200, result)
 
-    def deliver_message(self, op, data):
-        payload = {**data, "version": 1, "op": op}
+    @staticmethod
+    def read_screenshot(data):
+        return send_screenshots.decode(data.pop("screenshot")) if "screenshot" in data else None
+
+    @staticmethod
+    def definitive_refusal(result):
+        return (result.get("accepted") is False and not result.get("persisted") and not result.get("dispatched")
+                and result.get("reason", {}).get("acceptance_unknown") is False)
+
+    def screenshot_name(self, epoch, request_id):
+        # Unpredictable to the client, stable for a submit replay / receipt on this server.
+        key = self.server.screenshot_key
+        identity = (epoch.lower() + ":" + request_id.lower()).encode("utf-8")
+        return hmac.digest(key, identity, "sha256").hex()[:32] + ".png"
+
+    def remove_screenshot(self, name):
+        try:
+            with send_screenshots.directory(self.server.store.dir) as fd:
+                send_screenshots.remove(fd, name)
+        except OSError:
+            pass  # periodic expiry remains a fallback
+
+    def screenshot_message(self, text, name="0" * 32 + ".png"):
+        # The placeholder has the same byte length as a real name for preflight.
+        if not isinstance(text, str):
+            raise Invalid("send text")
+        path = os.path.join(self.server.store.dir, send_screenshots.DIRECTORY, name)
+        message = (text + "\n\nPasted screenshot (local PNG, expires in 7 days). "
+                   "If permitted, view just this file read-only with your image viewer. "
+                   "If you can't open it, say so:\n" + path)
+        try:
+            if len(message.encode("utf-8")) <= 8192:
+                return message
+        except UnicodeError:
+            pass
+        raise send_screenshots.InvalidScreenshot('Invalid or too long message (8192 bytes including context and screenshot reference).')
+
+    def deliver_screenshot(self, data, png):
+        target, request_id = data.get("target"), data.get("request_id")
+        epoch = target.get("app_epoch") if isinstance(target, dict) else None
+        text = data.get("text", "")
+        # Validate the shape before deriving a name. The real text is validated again below.
+        self.check_send_payload({**data, "text": "screenshot", "version": 1, "op": "submit"})
+        name = self.screenshot_name(epoch, request_id)
+        state = self.server.store.dir
+        data = {**data, "text": self.screenshot_message(text, name)}
+        self.check_send_payload({**data, "version": 1, "op": "submit"})
+        with self.server.screenshot_lock(name):
+            try:
+                with send_screenshots.directory(state, create=True) as fd:
+                    created = send_screenshots.save(fd, name, png)
+            except OSError:
+                raise send_screenshots.InvalidScreenshot('Could not save the pasted screenshot.') from None
+            result = self.deliver_message("submit", data)
+            # A refused replay need not describe the original delivery. Cleanup
+            # is best effort, and must not change the result after handoff.
+            if created and self.definitive_refusal(result):
+                self.remove_screenshot(name)
+            return result
+
+    @staticmethod
+    def check_send_payload(payload):
         try:
             repoprompt.encode_direct_send(payload)
         except ValueError:
             raise Invalid("send payload") from None
+
+    def deliver_message(self, op, data):
+        payload = {**data, "version": 1, "op": op}
+        self.check_send_payload(payload)
         try:
             response = self.server.direct_send(payload)
         except Exception:
@@ -2051,11 +2275,13 @@ class Handler(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(query, keep_blank_values=True)
         versions = params.get("v", [])
         status = 404
-        if (not self.server.demo_mode and len(parts) == 2 and all(tasks.SLUG.fullmatch(part) for part in parts)
+        slot = "main" if len(parts) == 2 else (parts[2] if len(parts) == 3 and parts[2] in TASK_IMAGE_SLOTS else None)
+        if (not self.server.demo_mode and slot is not None
+                and all(tasks.SLUG.fullmatch(part) for part in parts[:2])
                 and set(params) == {"v"} and len(versions) == 1 and IMAGE_HASH.fullmatch(versions[0])):
-            source, item_id = parts
+            source, item_id = parts[:2]
             entry = task_entry(self.server.entries(), source)
-            image = tasks.task_image_result(entry["collection"], item_id) if entry else None
+            image = tasks.task_image_result(entry["collection"], item_id, slot=slot) if entry else None
             if image:
                 payload, mime, digest = image
                 if digest == versions[0]:
@@ -2407,11 +2633,13 @@ def _replace_registry(path, raw):
                  too_large="Collections registry would be too large.")
 
 
-def _repair_registry(path, ids, digest, link):
+def _repair_registry(path, ids, digest, live_link):
     """Set `lane-link` on exactly these registry entries, all or none, under the registry lock.
 
-    Returns the updated ids, or None when any entry is gone or no longer carries the link
-    whose digest the page saw. Raises ValueError (fixed texts) for an unusable registry."""
+    `live_link(entries)` returns the new link, or None when any of these entries is not stale now.
+    Returns the updated ids, or None when that happens, or when any entry is gone or no longer
+    carries the link whose digest the page saw. Raises ValueError (fixed texts) for an unusable
+    registry, and whatever `live_link` raises."""
     registry_path = os.path.abspath(os.path.expanduser(path))
     with locked_path(registry_path) as real:
         try:
@@ -2431,6 +2659,9 @@ def _repair_registry(path, ids, digest, link):
             raise ValueError("Collections registry contains invalid entries.")
         index = {entry["id"]: i for i, entry in enumerate(entries)}
         if any(cid not in index or tasks.lane_link_digest(entries[index[cid]]["lane_link"]) != digest for cid in ids):
+            return None
+        link = live_link(entries)
+        if link is None:
             return None
         for cid in ids:
             raw_entries[index[cid]]["lane-link"] = link

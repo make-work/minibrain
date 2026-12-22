@@ -86,11 +86,21 @@ function readingOrder(a, b) {
 }
 
 // Moves these windows (one box, or members of one group) together to the nearest free spot.
-function ensureClear(wins) {
+// `ids` shift with them: windows not on the map now keep their place among the others.
+function ensureClear(wins, ids = wins.map(w => w.id)) {
   const moving = wins.filter(function (w) { return entry(w.id); }).map(boxOf);
   if (!moving.length) return;
   const off = nearestFree(scene(), moving);   // if a member has no free spot it stays and is marked too close
-  if (off.dx || off.dy) moving.forEach(function (b) { setPos(b.id, b.x + off.dx, b.y + off.dy); });
+  if (off.dx || off.dy) shift(ids, off.dx, off.dy);
+}
+
+function ensureClearGroup(g) { ensureClear(openMembers(g), g.members); }
+
+function shift(ids, dx, dy) {
+  for (const id of ids) {
+    const p = entry(id);
+    if (p) setPos(id, p.x + dx, p.y + dy);
+  }
 }
 
 // Find a missing position near its siblings, linked neighbours, or below the map.
@@ -424,11 +434,12 @@ function parentEnvelope(parent) {
   return frameRect(boxes);
 }
 
-function tidyAndClear(parent, before) {
+// `force` clears the group even when its frame did not grow: it was not drawn before.
+function tidyAndClear(parent, before, force = false) {
   tidyGroupSubgroups(parent);
   const after = parentEnvelope(parent);
-  if (after.x < before.x || after.y < before.y || after.x + after.w > before.x + before.w
-      || after.y + after.h > before.y + before.h) ensureClear(openMembers(parent));
+  if (force || after.x < before.x || after.y < before.y || after.x + after.w > before.x + before.w
+      || after.y + after.h > before.y + before.h) ensureClearGroup(parent);
 }
 
 export function createSubgroup(parent, name, w) {
@@ -522,17 +533,29 @@ export function subgroupByFolder(parent) {
   return parent.subgroups;
 }
 
-function newGroup(name, wins) {
+function newGroupId() {
   let id;
   do { id = 'g' + Array.from(crypto.getRandomValues(new Uint8Array(6)), n => n.toString(16).padStart(2, '0')).join(''); }
   while (app.arr.groups.some(g => g.id === id) || app.layouts.some(l => id in l.groups || l.include?.includes(id) || id in l.links.groups));
+  return id;
+}
+
+function newGroup(name, wins) {
+  const id = newGroupId();
   wins.forEach(function (w) { leaveGroups(w.id); });
   const g = { id: id, name: cleanName(name) || 'group', members: wins.map(function (w) { return w.id; }) };
   app.arr.groups.push(g);
   return g;
 }
 
+// The limits here and under nesting match the server's (agents_map.py, clean_save): change both together.
+export function canJoin(g) { return g.members.length < 1000; }
+
+// Whether a window can start a group: the group it empties makes room for the new one.
+export function canCreateGroup(w) { return app.arr.groups.length < 200 || groupOf(w.id)?.members.length === 1; }
+
 export function createGroup(name, w) {
+  if (!canCreateGroup(w)) return null;
   const g = newGroup(name, [w]);
   ensureClear([w]);   // the frame claims more room than the bare box did
   return seedGroup(g);
@@ -545,6 +568,7 @@ function seedGroup(g) {
 }
 
 export function addToGroup(g, w) {
+  if (!canJoin(g)) return false;
   const others = g.members.map(id => app.model.allWinById.get(id)).filter(o => o && o !== w && entry(o.id));
   leaveGroups(w.id);
   g = app.arr.groups.filter(function (x) { return x.id === g.id; })[0] || g;
@@ -555,6 +579,7 @@ export function addToGroup(g, w) {
     setPos(w.id, bb.x1, bb.y0);
   }
   if (visible(currentLayout(), w.id, g.id)) ensureClear([w]);
+  return true;
 }
 
 export function removeFromGroup(w) {
@@ -566,6 +591,90 @@ export function removeFromGroup(w) {
 export function ungroup(g) {
   app.arr.groups = app.arr.groups.filter(function (x) { return x.id !== g.id; });
   return detach(g.members);
+}
+
+// ---- nesting: groups hold subgroups, and subgroups hold only windows ----
+
+// Whether `dest` has room for one more subgroup of `count` windows from outside it.
+export function canNest(dest, count) {
+  return (dest.subgroups?.length ?? 0) < 100 && dest.members.length + count <= 1000;
+}
+
+// Whether a subgroup can become a group: a parent it empties makes room for it.
+export function canPromote(parent, sg) {
+  return app.arr.groups.length < 200 || sg.members.length === parent.members.length;
+}
+
+function dropGroup(g) { app.arr.groups = app.arr.groups.filter(x => x.id !== g.id); }
+
+// Takes a subgroup and its windows out of its group; a group left empty goes too.
+function takeSubgroup(parent, sg) {
+  const leaving = new Set(sg.members);
+  ungroupSubgroup(parent, sg);
+  parent.members = parent.members.filter(id => !leaving.has(id));
+  if (!parent.members.length) dropGroup(parent);
+}
+
+// Shifts these windows as one rigid block to just right of the group's own windows.
+function moveBeside(g, ids) {
+  const boxes = list => list.map(id => app.model.allWinById.get(id)).filter(w => w && entry(w.id)).map(boxOf);
+  const settled = boxes(g.members), moving = boxes(ids);
+  if (!settled.length || !moving.length) return;
+  const to = bounds(settled), from = bounds(moving);
+  shift(ids, to.x1 + 1 - from.x0, to.y0 - from.y0);
+}
+
+// Adds `sg`, whose windows are in no other group by now, to `dest` beside its windows.
+function nestSubgroup(dest, sg) {
+  const hadOpen = openMembers(dest).length > 0, before = parentEnvelope(dest);
+  moveBeside(dest, sg.members);
+  dest.members.push(...sg.members.filter(id => !dest.members.includes(id)));
+  (dest.subgroups ||= []).push(sg);
+  // In a View without `dest` there is nothing to clear: its windows are not drawn.
+  if (visible(currentLayout(), dest.id) && openMembers(dest).length) tidyAndClear(dest, before, !hadOpen);
+  return {group: dest, subgroup: sg};
+}
+
+// A flat group as a subgroup of `parent`, keeping its name, hue and windows.
+function asSubgroup(parent, g) {
+  const hue = groupHue(g);
+  return {id: newSubgroupId(parent), name: g.name, members: g.members.slice(), ...(hue ? {hue} : {})};
+}
+
+export function addGroupToGroup(dest, src) {
+  if (!dest || !src || dest.id === src.id || src.subgroups?.length || !src.members.length
+      || !canNest(dest, src.members.length)) return null;
+  const sg = asSubgroup(dest, src);
+  dropGroup(src);
+  return nestSubgroup(dest, sg);
+}
+
+export function wrapGroupInNewGroup(name, src) {
+  if (!src || src.subgroups?.length || !src.members.length) return null;
+  const next = {id: newGroupId(), name: cleanName(name) || 'group', members: src.members.slice()};
+  next.subgroups = [asSubgroup(next, src)];
+  dropGroup(src);
+  app.arr.groups.push(next);
+  tidyGroupSubgroups(next);
+  ensureClearGroup(next);
+  return {group: next, subgroup: next.subgroups[0], seeds: seedGroup(next)};
+}
+
+export function promoteSubgroup(parent, sg) {
+  if (!parent || !sg || !parent.subgroups?.includes(sg) || !sg.members.length || !canPromote(parent, sg)) return null;
+  const next = {id: newGroupId(), name: sg.name, members: sg.members.slice(), ...(sg.hue ? {hue: sg.hue} : {})};
+  takeSubgroup(parent, sg);
+  app.arr.groups.push(next);
+  ensureClearGroup(next);
+  return {group: next, seeds: seedGroup(next)};
+}
+
+export function moveSubgroupToGroup(parent, sg, dest) {
+  if (!parent || !sg || !dest || parent.id === dest.id || !parent.subgroups?.includes(sg) || !sg.members.length
+      || !canNest(dest, sg.members.length)) return null;
+  const moved = {id: sg.id, name: sg.name, members: sg.members.slice(), ...(sg.hue ? {hue: sg.hue} : {})};
+  takeSubgroup(parent, sg);
+  return nestSubgroup(dest, moved);
 }
 
 function detach(ids) {

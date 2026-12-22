@@ -120,7 +120,23 @@ body.rm-standalone * { box-sizing: border-box; }
 .rm-sizes button:last-child { border-radius: 0 7px 7px 0; }
 .rm-sizes button[aria-pressed="true"] { background: var(--rm-active); color: var(--rm-active-t); border-color: var(--rm-active); position: relative; z-index: 1; }
 .rm-aside-btn[aria-pressed="true"] { border-color: var(--rm-ink); background: var(--rm-surface); color: var(--rm-ink); font-weight: 600; }
-.rm-collapse-btn, .rm-close-btn { font-weight: 600; padding: 4px 9px !important; }
+.rm-collapse-btn { font-weight: 600; padding: 4px 9px !important; }
+
+/* The drawer's close button owns the top-right corner: the header keeps that column clear, and
+   everything beside it shrinks or wraps instead of running under the button. */
+.rm-header.has-close { --rm-close-size: calc(28px * var(--ui-scale, 1)); position: relative; padding-right: calc(var(--rm-close-size) + 16px); }
+.rm-header.has-close :is(.rm-chips, .rm-tabs, .rm-tools, .rm-tools > *) { min-width: 0; }
+.rm-header.has-close :is(.rm-title, .rm-tab, .rm-status) { min-width: 0; overflow-wrap: anywhere; }
+.rm-header.has-close .rm-status { white-space: normal; }
+.rm-header.has-close .rm-tools > :is(button, a) { overflow: hidden; text-overflow: ellipsis; }
+.rm-close-btn {
+  position: absolute; top: 9px; right: 8px; width: var(--rm-close-size); height: var(--rm-close-size); padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 7px; background: transparent; color: var(--rm-ink2); cursor: pointer;
+  font-size: calc(20px * var(--ui-scale, 1)); line-height: 1;
+}
+.rm-close-btn:hover { background: color-mix(in srgb, var(--rm-ink) 10%, transparent); color: var(--rm-ink); }
+.rm-close-btn:focus-visible { outline: 2px solid var(--rm-sel-ring); outline-offset: 0; }
 
 .rm-body { display: grid; grid-template-columns: minmax(0, 1fr) min(calc(330px * var(--ui-scale, 1)), 48%); flex: 1; min-height: 0; }
 .rm-body.aside-collapsed { grid-template-columns: minmax(0, 1fr) 0; }

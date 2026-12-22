@@ -41,8 +41,30 @@ ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
 SEMANTIC_FIELDS = frozenset({
     "state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority",
-    "choice-a", "choice-b", "choice-c", "choice-d", "recommend", "impact", "reply", "image",
+    "choice-a", "choice-b", "choice-c", "choice-d",
+    "choice-a-note", "choice-b-note", "choice-c-note", "choice-d-note",
+    "choice-a-image", "choice-b-image", "choice-c-image", "choice-d-image",
+    "recommend", "impact", "reply", "image", "prev-image",
+    "layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing", "delivery",
 })
+IMAGE_SLOTS = (
+    ("main", "image"),
+    ("prev", "prev-image"),
+    ("a", "choice-a-image"),
+    ("b", "choice-b-image"),
+    ("c", "choice-c-image"),
+    ("d", "choice-d-image"),
+)
+_IMAGE_SLOT_FIELDS = dict(IMAGE_SLOTS)
+_LAYOUT_VALUES = {"visual-grid": "visual-grid", "hero-choices": "hero-choices"}
+_STAKES_HIGH = frozenset({"high", "irreversible"})
+_IMAGE_HEADER_RE = re.compile(r"\s*[-*+]\s+(?:image|prev-image|choice-[a-d]-image)\s*", re.IGNORECASE)
+_TABLE_SEP_CELL = re.compile(r":?-{1,}:?")
+_LIST_MARKER = re.compile(r"[ \t]*(?:[-*+]|[0-9]{1,9}[.)])[ \t]+")
+_TASK_ITEM = re.compile(r"\s*[-*+][ \t]{1,4}\[([ xX])\][ \t]+(\S.*)")
+# A fence may open right after list markers or blockquote marks.
+_FENCE_OPEN = re.compile(r"((?:[ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])(?=[ \t])|>))*)[ \t]*(`{3,}(?!.*`)|~{3,})")
+_DELIVERY_FIELDS = ("delivery", "delivery_date", "delivery_at", "past_delivery")
 DEFAULT_LEAD_DAYS = 14
 _PRIORITY_VALUES = {"high": "high", "medium": "medium", "med": "medium", "low": "low"}
 _PRIORITY_RANK = {"high": 0, "medium": 1, "": 1, "low": 2}
@@ -145,16 +167,16 @@ def _parse_record(text):
                 headers.append((key, value))
         elif FIELDLIKE.match(raw):
             field, _, _ = raw.partition(":")
-            if re.fullmatch(r"\s*[-*+]\s+image\s*", field, re.IGNORECASE):
+            if _IMAGE_HEADER_RE.fullmatch(field):
                 errors.append("malformed image header")
             else:
-                errors.append("malformed header field: %s" % raw[:60])
+                errors.append("malformed header field: %s" % _redact_host_paths(raw)[:60])
         else:
             if seen_keys and raw.strip():
                 errors.append("malformed header line (separate the body with a blank line)")
             break
         at += 1
-    body = "".join(lines[at:]).strip()
+    body = re.sub(r"\A\s*[\r\n]", "", "".join(lines[at:])).rstrip()   # the first line keeps its indent
     return title, headers, fields, body, seen_keys, errors
 
 
@@ -308,7 +330,7 @@ _ABS_PATH = re.compile(
     re.IGNORECASE,
 )
 _PATH_TOKEN = re.compile(r"[^\s<>\"'`]+")
-_PATH_BOUNDARY = re.compile(r"^|(?<=[(\[{=:])")
+_PATH_BOUNDARY = re.compile(r"^|(?<=[(\[{=:*_`])")
 _URL_DATA_BOUNDARY = re.compile(r"^|(?<=[(\[{=:&?#\s])")
 _URL_FILESYSTEM_ROOT = re.compile(r"^/(?:Users|home|private|tmp|var|Volumes|opt|etc|Library|proc|sys)/", re.IGNORECASE)
 _URL_PATH_MARKER = re.compile(r"file://|~/|(?<![a-z0-9])[a-z]:[/\\]|\\", re.IGNORECASE)
@@ -360,7 +382,7 @@ def _redact_host_paths(value):
 
     def redact(match):
         token = match.group()
-        suffix = re.search(r"[)\]},;.!?]+$", token)
+        suffix = re.search(r"[)\]},;.!?*_`]+$", token)
         end = suffix.start() if suffix else len(token)
         for boundary in _PATH_BOUNDARY.finditer(token, 0, end):
             start = boundary.start()
@@ -410,9 +432,222 @@ def _parse_now(raw):
     return True, text
 
 
+def _printable(value):
+    """Tabs and other odd spacing become spaces, so a path beside one keeps its boundary."""
+    return "".join(" " if ch.isspace() else ch for ch in value if ch.isspace() or ch.isprintable()).strip()
+
+
 def _decision_text(value, limit):
-    printable = "".join(ch for ch in value if ch.isprintable())
-    return _clean_text(_redact_host_paths(printable), limit)
+    return _clean_text(_redact_host_paths(_printable(value)), limit)
+
+
+def _parse_actions(raw):
+    out, seen = [], set()
+    for part in (raw or "").split("|"):
+        label = _decision_text(part, 40)
+        if label and label not in seen:
+            seen.add(label)
+            out.append(label)
+            if len(out) >= 4:
+                break
+    return out
+
+
+def _parse_metrics(raw):
+    out = []
+    for part in (raw or "").split("|"):
+        chunk = _printable(part)
+        if not chunk or "::" not in chunk:
+            continue
+        tone = ""
+        if chunk.startswith("\u2713 "):
+            tone = "good"
+            chunk = chunk[2:].strip()
+        elif chunk.startswith("! "):
+            tone = "warn"
+            chunk = chunk[2:].strip()
+        raw_val, raw_label = chunk.split("::", 1)
+        value = _decision_text(raw_val, 32)
+        label = _decision_text(raw_label, 48)
+        if not value or not label:
+            continue
+        tile = {"value": value, "label": label}
+        if tone:
+            tile["tone"] = tone
+        out.append(tile)
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _parse_checks(raw):
+    out = []
+    for part in (raw or "").split("|"):
+        chunk = _printable(part)
+        if not chunk:
+            continue
+        ok = True
+        if chunk.startswith("! "):
+            ok = False
+            chunk = chunk[2:].strip()
+        elif chunk.startswith("\u2713 "):
+            chunk = chunk[2:].strip()
+        if "::" in chunk:
+            raw_label, raw_meta = chunk.split("::", 1)
+        else:
+            raw_label, raw_meta = chunk, ""
+        label = _decision_text(raw_label, 120)
+        if not label:
+            continue
+        meta = _decision_text(raw_meta, 32)
+        out.append({"label": label, "meta": meta, "ok": ok})
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _columns(text, start=0):
+    """The column after text that begins at column start, with tab stops every 4."""
+    into = start % 4
+    return start - into + len((" " * into + text).expandtabs(4))
+
+
+def _fence_line(line, fence, quotes, inside):
+    """What a line does to an open fence: "code", "close", or "leave" its list item or quote.
+
+    quotes is the fence's blockquote depth; inside is its container's text column, counted
+    from the quoted text when there is one."""
+    quote = re.match(r"(?:[ \t]*>){%d}" % quotes, line)
+    if not quote:
+        return "leave"
+    text = line[quote.end():].lstrip()
+    offset = _columns(line[:len(line) - len(text)])
+    if quotes:   # past the mark and its one optional space
+        offset = max(0, offset - _columns(quote.group()) - 1)
+    if text and offset < inside:
+        return "leave"
+    text = text.rstrip()
+    # A closing run is as long as the opening one and at most 3 columns into the container.
+    closes = offset < inside + 4 and text.startswith(fence) and not text.strip(fence[0])
+    return "close" if closes else "code"
+
+
+def _parse_markdown_checks(body):
+    """Rows from the first Markdown task list in body, shaped like _parse_checks.
+
+    Fenced and indented code is skipped. Blank and indented lines do not end the list."""
+    if not isinstance(body, str) or "[" not in body:
+        return []
+    out, started = [], False
+    lists = [0]   # the text column of each enclosing list item
+    fence, quotes, inside = "", 0, 0   # the open fence, its blockquote depth and its container's text column
+    for line in body.splitlines():
+        if fence:
+            effect = _fence_line(line, fence, quotes, inside)
+            if effect != "code":
+                fence = ""
+            if effect != "leave":   # a line outside the fence's container is read as usual
+                continue
+        bare = line.lstrip()
+        if not bare:
+            continue
+        indent = _columns(line[:len(line) - len(bare)])
+        while lists[-1] > indent:
+            lists.pop()
+        if indent >= lists[-1] + 4:   # an indented code block
+            continue
+        item, mark, at, column = _TASK_ITEM.fullmatch(line), _FENCE_OPEN.match(line), 0, 0
+        if started and not item and not indent:
+            break
+        while (marker := _LIST_MARKER.match(line, at)):
+            at, column = marker.end(), _columns(marker.group(), column)
+            lists.append(column)
+        if item:
+            started = True
+            raw_label, _, raw_meta = item.group(2).partition("::")
+            label = _decision_text(raw_label, 120)
+            if label:
+                out.append({"label": label, "meta": _decision_text(raw_meta, 32), "ok": item.group(1) != " "})
+                if len(out) >= 6:
+                    break
+        elif mark:
+            marks, fence = mark.groups()
+            quotes, inside = marks.count(">"), lists[-1]
+            if quotes:   # columns count from the quoted text; only a list inside the quote moves them
+                last = marks.rindex(">") + 1
+                inside = _columns(line[:mark.start(2)]) - _columns(marks[:last]) - 1 if marks[last:].strip() else 0
+    return out
+
+
+def _strip_outer_bold(text):
+    text = text.strip()
+    if len(text) >= 4 and text.startswith("**") and text.endswith("**") and "**" not in text[2:-2]:
+        return text[2:-2].strip()
+    return text
+
+
+def _split_table_row(line):
+    text = line.strip()
+    if "|" not in text:
+        return None
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    return [cell.replace("\\|", "|").strip() for cell in re.split(r"(?<!\\)\|", text)]
+
+
+def _parse_markdown_table(body):
+    """Extract the first valid GFM pipe table (2..6 cols, 1..8 data rows) from body."""
+    if not isinstance(body, str) or "|" not in body:
+        return None
+    lines = body.splitlines()
+    in_fence = False
+    i = 0
+    while i + 2 < len(lines):
+        stripped = lines[i].lstrip()
+        if stripped.startswith(("```", "~~~")):
+            in_fence = not in_fence
+            i += 1
+            continue
+        if in_fence:
+            i += 1
+            continue
+        header_cells = _split_table_row(lines[i])
+        sep_cells = _split_table_row(lines[i + 1]) if header_cells is not None else None
+        if (header_cells is None or sep_cells is None
+                or not (2 <= len(header_cells) <= 6)
+                or len(sep_cells) != len(header_cells)
+                or not all(_TABLE_SEP_CELL.fullmatch(cell) for cell in sep_cells)):
+            i += 1
+            continue
+        ncols = len(header_cells)
+        headers = [_decision_text(_strip_outer_bold(cell), 40) for cell in header_cells]
+        if not any(headers):
+            i += 1
+            continue
+        rows = []
+        j = i + 2
+        while j < len(lines):
+            row_line = lines[j].strip()
+            if not row_line or row_line.startswith(("```", "~~~")):
+                break
+            raw_cells = _split_table_row(lines[j])
+            if raw_cells is None:
+                break
+            if len(rows) < 8:
+                padded = (raw_cells + [""] * ncols)[:ncols]
+                cells = [_decision_text(_strip_outer_bold(cell), 120) for cell in padded]
+                if any(cells):
+                    rows.append({
+                        "cells": cells,
+                        "recommended": "(recommended)" in cells[0].lower(),
+                    })
+            j += 1
+        if rows:
+            return {"headers": headers, "rows": rows}
+        i = j
+    return None
 
 
 def _build_item(label, title, headers, fields, body, cname, archived=False):
@@ -429,7 +664,11 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
     for key in "ABCD":
         label_text = _decision_text(fields.get("choice-" + key.lower(), ""), 160)
         if label_text:
-            choices.append({"key": key, "label": label_text, "recommended": key == recommended})
+            choice = {"key": key, "label": label_text, "recommended": key == recommended}
+            note_text = _decision_text(fields.get("choice-" + key.lower() + "-note", ""), 240)
+            if note_text:
+                choice["note"] = note_text
+            choices.append(choice)
     return {
         "id": label,
         "title": title,
@@ -457,7 +696,17 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "choices": choices,
         "impact": _decision_text(fields.get("impact", ""), 300),
         "reply": "chat-only" if fields.get("reply", "").strip().lower() in ("chat-only", "chat_only", "chat") else "",
+        "layout": _LAYOUT_VALUES.get(fields.get("layout", "").strip().lower(), ""),
+        "effort": _decision_text(fields.get("effort", ""), 32),
+        "gate": _decision_text(fields.get("gate", ""), 48),
+        "stakes": "high" if fields.get("stakes", "").strip().lower() in _STAKES_HIGH else "",
+        "actions": _parse_actions(fields.get("actions", "")),
+        "metrics": _parse_metrics(fields.get("metrics", "")),
+        "checks": _parse_checks(fields["checks"]) if "checks" in fields else _parse_markdown_checks(body),
+        "continuing": _decision_text(fields.get("continuing", ""), 160),
+        "delivery": _decision_text(fields.get("delivery", ""), 160),
         "_image_raw": fields.get("image", "").strip(),
+        "_image_raws": {slot: fields.get(field, "").strip() for slot, field in IMAGE_SLOTS},
         "_needs_local": needs_local,
         "_needs_ext": needs_ext,
         "_serves_local": serves_local,
@@ -620,13 +869,21 @@ def _resolve_task_image(collection_dir, raw_image, *, need_payload=False):
         return None
 
 
-def _task_content_hash(normalized_text, image_digest=None, *, text_hash=None):
-    """Reuse the cached text hash when adding an image to a loaded task."""
+def _task_content_hash(normalized_text, image_digests=None, *, text_hash=None):
+    """Reuse the cached text hash when adding resolved images to a loaded task."""
     if text_hash is None:
         text_hash = hashlib.sha256(normalized_text.strip().encode("utf-8")).hexdigest()
-    if image_digest is None:
+    if not image_digests:
         return text_hash
-    return hashlib.sha256((text_hash + "\0image:" + image_digest).encode("ascii")).hexdigest()
+    if isinstance(image_digests, str):
+        return hashlib.sha256((text_hash + "\0image:" + image_digests).encode("ascii")).hexdigest()
+    pairs = [(slot, image_digests[slot]) for slot, _ in IMAGE_SLOTS if image_digests.get(slot)]
+    if not pairs:
+        return text_hash
+    if len(pairs) == 1 and pairs[0][0] == "main":
+        return hashlib.sha256((text_hash + "\0image:" + pairs[0][1]).encode("ascii")).hexdigest()
+    joined = ",".join("%s=%s" % (slot, digest) for slot, digest in pairs)
+    return hashlib.sha256((text_hash + "\0images:" + joined).encode("ascii")).hexdigest()
 
 
 def _read_open_task(collection_dir, item_id, *, entry_id=None):
@@ -649,7 +906,7 @@ def _read_open_task(collection_dir, item_id, *, entry_id=None):
         _, _, fields, _, _, _ = _parse_record(normalized.replace("\r", "\n"))
         if parse_state(fields.get("state", ""))[0] == "done":
             return None
-        return folder, normalized, fields.get("image", "").strip()
+        return folder, normalized, {slot: fields.get(field, "").strip() for slot, field in IMAGE_SLOTS}
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -658,26 +915,35 @@ def current_task_hash(collection_dir, item_id, *, entry_id=None):
     record = _read_open_task(collection_dir, item_id, entry_id=entry_id)
     if record is None:
         return None
-    folder, normalized, raw_image = record
-    image = resolve_task_image(folder, raw_image) if entry_id is None or SLUG.fullmatch(entry_id) else None
-    return _task_content_hash(normalized, image[3] if image else None)
+    folder, normalized, image_raws = record
+    slot_digests = {}
+    if entry_id is None or SLUG.fullmatch(entry_id):
+        for slot, _ in IMAGE_SLOTS:
+            raw = image_raws.get(slot, "")
+            if raw:
+                image = resolve_task_image(folder, raw)
+                if image:
+                    slot_digests[slot] = image[3]
+    return _task_content_hash(normalized, slot_digests)
 
 
-def task_image_result(collection_dir, item_id):
-    """Return the verified bytes, MIME type and digest of an open task's image."""
+def task_image_result(collection_dir, item_id, slot="main"):
+    """Return the verified bytes, MIME type and digest of an open task's image slot."""
+    if slot not in _IMAGE_SLOT_FIELDS:
+        return None
     record = _read_open_task(collection_dir, item_id)
     if record is None:
         return None
-    folder, _, raw_image = record
-    resolved = _resolve_task_image(folder, raw_image, need_payload=True)
+    folder, _, image_raws = record
+    resolved = _resolve_task_image(folder, image_raws.get(slot, ""), need_payload=True)
     if resolved:
         image, payload = resolved
         return payload, image[1], image[3]
     return None
 
 
-def task_image_payload(collection_dir, item_id):
-    result = task_image_result(collection_dir, item_id)
+def task_image_payload(collection_dir, item_id, slot="main"):
+    result = task_image_result(collection_dir, item_id, slot=slot)
     return result[:2] if result else None
 
 
@@ -953,6 +1219,22 @@ def _timed_due(raw, now_tz):
     return due_dt.date(), int(due_dt.replace(tzinfo=now_tz).timestamp())
 
 
+# Same pattern as DELIVERY_DATE in web/util.js. Fractional seconds stay in the token, so a time this app
+# does not read leaves the whole value as free text instead of losing its offset.
+_DELIVERY_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt][^\s.,;()\[\]}]+(?:[.,][0-9][^\s.,;()\[\]}]*)?)?(?=$|[\s;(\[]|[.,](?![0-9]))")
+
+
+def _timed_delivery(raw, now_tz):
+    """(local day, epoch or None) for a `delivery:` value that opens with a date; (None, None) for free text."""
+    match = _DELIVERY_DATE.match(raw)
+    if not match:
+        return None, None
+    try:
+        return _timed_due(match.group(), now_tz)
+    except (OverflowError, ValueError):   # any text is valid here, even a time no zone can express
+        return None, None
+
+
 def _now_band(overdue, days, due_at, now_epoch, flagged, priority):
     """Return the sort bucket and display kind for an item already in Now."""
     if overdue:
@@ -995,6 +1277,14 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
             overdue = opened and now_epoch >= due_at
         else:
             overdue = opened and days is not None and days < 0
+        # Display only: a delivery date never affects the tier, overdue, attention or sort order.
+        if is_ack:
+            item["delivery"] = ""   # news has nothing left to deliver
+        delivery_day, delivery_at = _timed_delivery(item["delivery"], now_tz)
+        if delivery_at is not None and now_epoch is not None:
+            past_delivery = opened and now_epoch >= delivery_at
+        else:
+            past_delivery = opened and delivery_day is not None and delivery_day < today
         blockers, all_needs = [], []
         if opened and not is_ack:
             for ref in item["needs"]:
@@ -1036,7 +1326,9 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
                     due_epoch=due_at if due_at is not None else _due_epoch(due), due_at=due_at,
                     due_date=due.isoformat() if due else "", days_until_due=days, tier=tier, now_bucket=bucket,
                     now_kind=kind, lead=lead, enters_now=enters, stale=stale, waiting_on=waiting,
-                    record_date=record_day.isoformat() if record_day else "", record_at=record_at, record_age_days=age)
+                    record_date=record_day.isoformat() if record_day else "", record_at=record_at, record_age_days=age,
+                    delivery_date=delivery_day.isoformat() if delivery_day else "", delivery_at=delivery_at,
+                    past_delivery=past_delivery)
 
 
 def has_graph_links(items, has_incoming=False):
@@ -1369,20 +1661,52 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             })
         else:
             if it["choices"]:
-                out[-1]["choices"] = it["choices"]
+                out[-1]["choices"] = [dict(c) for c in it["choices"]]
             if it["impact"]:
                 out[-1]["impact"] = it["impact"]
             if it["reply"] == "chat-only":
                 out[-1]["chat_only"] = True
+            for field in ("layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing"):
+                if it[field]:
+                    out[-1][field] = it[field]
+            if it["delivery"]:
+                out[-1].update({field: it[field] for field in _DELIVERY_FIELDS})
+            table = _parse_markdown_table(it["body"])
+            if table:
+                out[-1]["table"] = table
             if all(SLUG.fullmatch(part) for part in (entry["id"], it["id"])):
-                image = resolve_task_image(entry["collection"], it["_image_raw"])
-                if image:
+                source, item_id = (urllib.parse.quote(part, safe="") for part in (entry["id"], it["id"]))
+                slot_digests = {}
+                choices_by_key = {c["key"]: c for c in out[-1].get("choices", ())}
+                for slot, _ in IMAGE_SLOTS:
+                    raw = it["_image_raws"].get(slot, "")
+                    if not raw:
+                        continue
+                    image = resolve_task_image(entry["collection"], raw)
+                    if not image:
+                        continue
                     _, _, name, digest = image
-                    source, item_id = (urllib.parse.quote(part, safe="") for part in (entry["id"], it["id"]))
-                    out[-1]["image"] = {"url": "/api/task-image/%s/%s?v=%s" % (source, item_id, digest),
-                                        "name": name, "hash": digest}
+                    slot_digests[slot] = digest
+                    if slot == "main":
+                        out[-1]["image"] = {
+                            "url": "/api/task-image/%s/%s?v=%s" % (source, item_id, digest),
+                            "name": name, "hash": digest,
+                        }
+                    elif slot == "prev":
+                        out[-1]["prev_image"] = {
+                            "url": "/api/task-image/%s/%s/prev?v=%s" % (source, item_id, digest),
+                            "name": name, "hash": digest,
+                        }
+                    else:
+                        choice = choices_by_key.get(slot.upper())
+                        if choice is not None:
+                            choice["image"] = {
+                                "url": "/api/task-image/%s/%s/%s?v=%s" % (source, item_id, slot, digest),
+                                "name": name, "hash": digest,
+                            }
+                if slot_digests:
                     out[-1]["content_hash"] = _task_content_hash(
-                        None, digest, text_hash=it["content_hash"])
+                        None, slot_digests, text_hash=it["content_hash"])
     block = {
         "id": entry["id"],
         "title": _redact_host_paths(entry["title"]),
@@ -1476,7 +1800,7 @@ def _build_document(items, archived, problems, warnings, cname, title="", lane="
             "unresolved_needs": [_redact_host_paths(ref) for ref in it["unresolved_needs"]],
             "unresolved_serves": [_redact_host_paths(ref) for ref in it["unresolved_serves"]],
             **{field: it[field] for field in ("tier", "record_date", "record_at", "days_until_due", "now_bucket", "enters_now",
-                                              "stale", "now_flag", "now_reason", "lead", "priority")},
+                                              "stale", "now_flag", "now_reason", "lead", "priority", *_DELIVERY_FIELDS)},
             "behind": waiting[key],
             "headers": [[key, _redact_host_paths(value)] for key, value in it["headers"]],
             "body": _redact_host_paths(it["body"]),
@@ -1504,7 +1828,8 @@ def document(collection_dir, title="", lane="", collection_id="", now=None):
     Never exposes host filesystem paths outside the user's configured record text.
     """
     items, archived, problems, warnings, _ = _load_all(collection_dir)
-    derive(items, archived=archived, now=now)
+    is_ack = _is_ack_entry({"id": collection_id, "collection": str(collection_dir)})
+    derive(items, archived=archived, now=now, is_ack=is_ack)
     cname = _collection_name(collection_dir)
     return _build_document(items, archived, problems, warnings, cname,
                            title=title, lane=lane, collection_id=collection_id, now=now)
@@ -1721,8 +2046,9 @@ def _load_registry_graph(entries, now=None):
     for rec in records:
         if rec["items"] is None:
             continue
-        derive(rec["items"], archived=rec["archived"], now=now, external_items=external_items)
-        rec["has_graph"] = False if _is_ack_entry(rec["entry"]) else has_graph_links(
+        is_ack = _is_ack_entry(rec["entry"])
+        derive(rec["items"], archived=rec["archived"], now=now, external_items=external_items, is_ack=is_ack)
+        rec["has_graph"] = False if is_ack else has_graph_links(
             rec["items"], has_incoming=bool(incoming.get(rec["entry"]["id"]))
         )
     return records, by_id, external_items, incoming
@@ -1767,9 +2093,11 @@ def _collection_sigs(collection_dir, *, include_images=False):
                 cold = True
                 continue
             fields = cached[0][2]
-            raw = fields.get("image", "")
-            if raw and parse_state(fields.get("state", ""))[0] != "done":
-                images.append((name, resolve_task_image(folder, raw)))
+            if parse_state(fields.get("state", ""))[0] != "done":
+                for slot, field in IMAGE_SLOTS:
+                    raw = fields.get(field, "").strip()
+                    if raw:
+                        images.append((name, slot, resolve_task_image(folder, raw)))
     return (str(collection_dir), dir_sig, names is None, archive_sig, files, tuple(images), cold)
 
 
@@ -1802,7 +2130,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     )
     with _CACHE_LOCK:
         hit = None if cold else _SNAPSHOT_CACHE.get(key)
-    # Timed deadlines can become imminent or overdue without a change of day.
+    # Timed deadlines can become imminent or overdue, and timed deliveries pass, without a change of day.
     if hit is not None and hit[3] is not None and now_epoch is not None and now_epoch >= hit[3]:
         hit = None
     if hit is None:
@@ -1813,13 +2141,33 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
             # The warm key must describe the records and images used by this snapshot.
             cacheable = all(not warm[-1] and warm[:5] == original[:5]
                             for original, warm in zip(sigs, warm_sigs))
-            images = {(entry["id"], Path(name).stem): resolved[2:]
-                      for entry, warm in zip(entries, warm_sigs) for name, resolved in warm[-2] if resolved}
-            for block in hit[0]:
-                for item in block["items"]:
-                    image = item.get("image")
-                    if images.get((block["id"], item["id"])) != ((image["name"], image["hash"]) if image else None):
-                        cacheable = False
+            if cacheable:
+                warm_digests = {}
+                text_hashes = {}
+                for entry, warm in zip(entries, warm_sigs):
+                    if _is_ack_entry(entry):
+                        continue
+                    folder = Path(entry["collection"])
+                    for name, sig in warm[4]:
+                        cached = _cache_get(_FILE_CACHE, str(folder / name), sig)
+                        if cached is not None:
+                            text_hashes[(entry["id"], Path(name).stem)] = cached[0][6]
+                    if SLUG.fullmatch(entry["id"]):
+                        for name, slot, resolved in warm[-2]:
+                            if resolved:
+                                warm_digests.setdefault((entry["id"], Path(name).stem), {})[slot] = resolved[3]
+                for block in hit[0]:
+                    if block.get("role") == "acknowledgment":
+                        continue
+                    for item in block["items"]:
+                        pair = (block["id"], item["id"])
+                        base_hash = text_hashes.get(pair)
+                        expected_slots = warm_digests.get(pair, {}) if SLUG.fullmatch(item["id"]) else {}
+                        expected_hash = (_task_content_hash(None, expected_slots, text_hash=base_hash)
+                                         if base_hash is not None else None)
+                        if item.get("content_hash") != expected_hash:
+                            cacheable = False
+                            break
             key = (*key[:-1], warm_sigs)
         if cacheable:
             with _CACHE_LOCK:
@@ -1837,7 +2185,7 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
     """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs).
 
     Not cacheable when any collection was partly unreadable. next_flip is the next time
-    an open deadline becomes imminent or overdue (epoch seconds), or None. link_refs are
+    an open deadline becomes imminent or overdue, or a timed delivery passes (epoch seconds), or None. link_refs are
     the open records' own lane-links outside watched folders (raw links stay server-side).
     """
     now_epoch = _now_parts(now)[2]
@@ -1856,10 +2204,14 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
         )
         blocks.append(block)
         warnings.extend((rec["entry"]["id"], note) for note in notes)
-    flips = (flip for block in blocks for it in block["items"]
-             if it.get("due_at") is not None and not it["overdue"]
-             for flip in (it["due_at"] - IMMINENT_WINDOW_SECONDS, it["due_at"])
-             if now_epoch is not None and flip > now_epoch)
+    moments = []
+    for block in blocks:
+        for it in block["items"]:
+            if it.get("due_at") is not None and not it["overdue"]:
+                moments += (it["due_at"] - IMMINENT_WINDOW_SECONDS, it["due_at"])
+            if it.get("delivery_at") is not None and not it["past_delivery"]:
+                moments.append(it["delivery_at"])
+    flips = [moment for moment in moments if now_epoch is not None and moment > now_epoch]
     link_refs = tuple(
         {"source": rec["entry"]["id"], "source_title": rec["entry"]["title"], "id": rid,
          "title": item["title"] or rid, "lane": item["lane"] or rec["entry"]["lane"], "lane_link": item["lane_link"]}

@@ -5,7 +5,7 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
 import { app, currentLayout, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeNowCount, backlogIcon, bellIcon, hasHighPriorityBacklog, infoIcon, phaseDelay, topUserItems } from './attention.js';
+import { activeBacklogCount, activeNowCount, backlogIcon, bellIcon, hasHighPriorityBacklog, infoIcon, phaseDelay, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
 import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
@@ -45,7 +45,7 @@ export function updateChipContext(a, before) {
   node.setAttribute('aria-label', chipLabel(a, a.chipCounts));
 }
 
-const SYNCED_ANIMATIONS = new Set(['pill-glow', 'live-march', 'live-snap-wait', 'live-snap-err']);
+const SYNCED_ANIMATIONS = new Set(['pill-glow', 'urgency-blink', 'live-march', 'live-snap-wait', 'live-snap-err']);
 
 // A Journeys pause freezes elapsed time. Rejoin the redraw clock before painting again.
 export function resyncPillGlows() {
@@ -144,7 +144,7 @@ function buildChip(a, bandY = 0) {
   }
   if (actions.childElementCount) node.appendChild(actions);
 
-  // Urgency rises to the right: Roadmap alone top-left; FYI, Backlog, then red Now top-right.
+  // Urgency rises to the right: Roadmap alone top-left; FYI, Backlog, red Now, then ! top-right.
   const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
   const left = el('div', 'calm-slot'), right = el('div', 'tier-slot'), counts = [];
   if (a.roadmaps?.length) {
@@ -172,14 +172,15 @@ function buildChip(a, bandY = 0) {
     ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
     right.appendChild(ack);
   }
-  if (topLater.length) {
+  const backlog = activeBacklogCount(topNow, topLater);
+  if (topLater.length || backlog) {
     const high = hasHighPriorityBacklog(topLater);
-    const text = topLater.length + ' backlog' + (high ? ', high priority' : '');
+    const text = backlog + ' backlog' + (high ? ', high priority' : '');
     counts.push(text);
     const chip = el('button', 'open-chip backlog-chip' + (high ? ' prio-high' : ''));
     chip.type = 'button';
     chip.setAttribute('aria-label', text);
-    chip.append(backlogIcon(), el('span', 'pill-n', String(topLater.length)));
+    chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
     right.appendChild(chip);
   }
   if (topNow.length) {
@@ -191,6 +192,14 @@ function buildChip(a, bandY = 0) {
     chip.setAttribute('aria-label', text);
     chip.append(bellIcon(), el('span', 'pill-n', String(count)));
     right.appendChild(chip);
+  }
+  if (a.run === 'waiting' || a.run === 'failed') {   // the card's own label already names the state
+    const badge = el('button', 'urgency-badge ' + a.run, '!');
+    badge.type = 'button';
+    badge.style.animationDelay = phaseDelay(1600);   // matches urgency-blink in map.css
+    badge.setAttribute('aria-controls', 'tip');
+    badge.setAttribute('aria-label', a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
+    right.appendChild(badge);
   }
   if (right.childElementCount) node.appendChild(right);
 
@@ -459,6 +468,7 @@ export function renderAll(focused = document.activeElement) {
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
         : focused.matches('.backlog-chip') ? '.backlog-chip'
+        : focused.matches('.urgency-badge') ? '.urgency-badge'
         : '.rm-chip'
     );
     // Keyboard-only actions are revealed by focus on the chip itself.

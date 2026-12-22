@@ -1,5 +1,6 @@
 """Optional Journeys HTTP routes. Browser requests never carry target or file paths."""
 import hashlib
+import hmac
 import json
 import os
 import uuid
@@ -49,6 +50,12 @@ def agents_for(server, people):
     return {key: rows[0] for key, rows in matches.items() if len(rows) == 1}
 
 
+def session_token(server, agent):
+    """Names one open session to the page without revealing its ids. Changes when the app restarts."""
+    identity = json.dumps(['journeys-session', agent['ws'], agent['id'], agent['tab']])
+    return hmac.digest(server.screenshot_key, identity.encode('utf-8'), 'sha256').hex()
+
+
 def image_open(ref):
     file = open_regular(ref.path)
     if image_open_stamp(file) != ref.stamp:
@@ -91,8 +98,11 @@ class Routes:
                     return self.missing(handler)
                 doc['demo'] = bool(handler.server.demo_mode)
                 agents = agents_for(handler.server, people) if handler.server.can_send() else {}
-                doc['people'] = [dict(name=p['name'], role=p['role'], open=(p['name'], p['workspace']) in agents)
-                                 for p in people]
+                doc['people'] = []
+                for p in people:
+                    agent = agents.get((p['name'], p['workspace']))
+                    doc['people'].append(dict(name=p['name'], role=p['role'], open=agent is not None,
+                                              **({'session': session_token(handler.server, agent)} if agent else {})))
                 body = json.dumps(doc, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
                 etag = '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()
                 headers = (('ETag', etag),)
@@ -101,11 +111,15 @@ class Routes:
                     return handler.reply(304, headers=headers)
                 return handler.reply(200, body, headers=headers)
         if method == 'POST' and path in (API + '/send', API + '/close'):
+            submit = path == API + '/send'
             if not handler.page_token():
+                if submit:
+                    handler.close_connection = True
                 return handler.reply_json(403, {'error': 'refused'})
-            data = handler.body(strict=True)
+            data = handler.body(strict=True, screenshot_submit=submit)
+            pasted = handler.read_screenshot(data) if submit else None
             keys = {'map', 'note', 'hash'} if path.endswith('/close') else {
-                'map', 'to', 'text', 'step', 'journey', 'walk', 'width', 'note', 'close', 'hash', *STORY_FIELDS}
+                'map', 'to', 'text', 'step', 'journey', 'walk', 'width', 'note', 'close', 'hash', 'session', *STORY_FIELDS}
             if (data.keys() - keys or not isinstance(data.get('map'), str)
                     or any(type(v) is not (bool if k == 'close' else str) for k, v in data.items())):
                 return handler.reply_json(400, {'error': 'invalid fields'})
@@ -117,7 +131,7 @@ class Routes:
                 if not note:
                     return self.missing(handler)
                 return self.close(handler, doc['id'], note, data.get('hash'), files[0]['notes', note['id']])
-            return self.send(handler, data, people, journeys, steps, walks, notes, files)
+            return self.send(handler, data, people, journeys, steps, walks, notes, files, pasted=pasted)
         return self.missing(handler)
 
     @staticmethod
@@ -148,9 +162,9 @@ class Routes:
             return handler.reply(200, raw, ref.mime, headers)
         return self.missing(handler)
 
-    def send(self, handler, data, people, journeys, steps, walks, notes, files):
+    def send(self, handler, data, people, journeys, steps, walks, notes, files, *, pasted=None):
         text = data.get('text', '')
-        if not text.strip():
+        if pasted is None and not text.strip():
             return handler.reply_json(400, {'error': 'message required'})
         person = next((p for p in people if p['name'] == data.get('to')), None)
         if person is None:
@@ -230,17 +244,24 @@ class Routes:
         if SLUG.fullmatch(data['map']) and SLUG.fullmatch(work_ref):
             lines.append(f'journey: {data["map"]}/{work_ref}')
         message = '\n'.join(lines) + '\n\n' + text
-        try:
-            valid = len(message.encode('utf-8')) <= 8192
-        except UnicodeError:
-            valid = False
-        if not valid:
-            return handler.reply_json(400, {'error': 'invalid or too long message (8192 bytes including context)'})
+        if pasted is not None:
+            handler.screenshot_message(message)  # preflight before resolving the recipient
+        else:
+            try:
+                valid = len(message.encode('utf-8')) <= 8192
+            except UnicodeError:
+                valid = False
+            if not valid:
+                return handler.reply_json(400, {'error': 'invalid or too long message (8192 bytes including context)'})
         server = handler.server
         agent = (agents_for(server, people).get((person['name'], person['workspace']))
                  if server.can_send() else None)
         if not agent:
             return handler.reply_json(400, UNAVAILABLE)
+        # A name can pass to another session; a pasted image must not follow it there.
+        if ((pasted is not None or 'session' in data)
+                and data.get('session') != session_token(server, agent)):
+            return handler.reply_json(400, {'error': 'Session changed'})
         lookup = dict(session_id=agent['id'], workspace_id=agent['ws'], tab_id=agent['tab'])
         result = handler.deliver_message('resolve', {'target': lookup})
         target = result.get('target')
@@ -254,7 +275,9 @@ class Routes:
             })
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
-        result = handler.deliver_message('submit', dict(target=target, request_id=str(uuid.uuid4()), text=message))
+        payload = dict(target=target, request_id=str(uuid.uuid4()), text=message)
+        result = (handler.deliver_screenshot(payload, pasted) if pasted is not None
+                  else handler.deliver_message('submit', payload))
         if result.get('accepted') is True and data.get('close'):
             try:
                 if not self.store.close(data['map'], note, data['hash'], path):

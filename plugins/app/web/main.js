@@ -5,7 +5,8 @@ import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js'
 import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openRoutes, openSaveForm, openSaves, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openRoutes, openSaveForm, openSaves, openSearchResults, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { clearAllFocusEphemeral, handleFocusKeydown } from './focus.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
@@ -74,7 +75,10 @@ document.addEventListener('pointerdown', function (e) { if (!e.target.closest('#
 renderView();
 function setObfuscation(obfuscate) {
   if (app.ui.obfuscate === obfuscate) return;
+  closeSearchResults();
+  closeMenu();   // its labels, and a name being typed in it, may be private
   applyObfuscation(obfuscate);
+  if (obfuscate) clearAllFocusEphemeral();
   closeComposer();
   closeSnoozePicker(false);
   refreshSentAvailability();
@@ -217,7 +221,13 @@ $('legend-toggle').addEventListener('click', function () {
   if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);   // the map area changed height
 });
 $('btn-group-prefix').addEventListener('click', ready(groupByName));
-search.addEventListener('input', applyFilter);
+search.addEventListener('input', function () { applyFilter(); openSearchResults({typed: true}); });
+
+function clearFilter() {
+  if (search.value) { search.value = ''; applyFilter(); }
+  if (document.activeElement === search) search.blur();
+  if (app.model) { setPin(null); setHover(null); syncTableSelection(); }
+}
 
 /* ---------- keyboard ---------- */
 const viewDigit = e => !e.altKey && !e.shiftKey && !e.isComposing && /^[1-9]$/.test(e.key);
@@ -227,6 +237,8 @@ const showingJourneys = () => document.documentElement.classList.contains('show-
 function selectView(index) {
   const layout = app.layouts[index];
   if (!layout) return;
+  closePopover(false);
+  closeSearchResults();
   const sent = $('sent-log');
   if (sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
   return selectNumberedView(layout);
@@ -255,6 +267,7 @@ document.addEventListener('keydown', function (e) {
   const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement ||
     e.target instanceof HTMLSelectElement;
   if (e.key === 'Escape') {
+    if (closeSearchResults()) { hideTip(); clearFilter(); return; }
     if (closeComposer()) { e.preventDefault(); return; }
     if (closeSnoozePicker()) { e.preventDefault(); return; }
     if (!$('view-panel').hidden) { toggleView(false); return; }
@@ -266,12 +279,12 @@ document.addEventListener('keydown', function (e) {
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
     if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;
     // Escape clears the filter from anywhere, not only while the box has focus.
-    if (search.value) { search.value = ''; applyFilter(); }
-    if (e.target === search) search.blur();
-    if (app.model) { setPin(null); setHover(null); syncTableSelection(); }
+    clearFilter();
     return;
   }
+  if (e.key === 'Tab' && handleFocusKeydown(e)) return;
   if (typing) return;
+  if (handleFocusKeydown(e)) return;
   // Undo only when there is a step to take back (or an unsaved change), redo only when one waits.
   const canUndo = app.undo || app.unsaved, canRedo = app.redo && !app.unsaved;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
@@ -323,6 +336,7 @@ function syncAgentsVisibility() {
 }
 document.addEventListener('visibilitychange', syncAgentsVisibility);
 window.addEventListener('agents-view-change', function () {
+  closeSearchResults();
   if (!document.documentElement.classList.contains('show-journeys')) resyncPillGlows();
   syncAgentsVisibility();
 });

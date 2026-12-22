@@ -72,8 +72,8 @@ export function repairRoute(collections, expected_digest, target_agent_id) {
 }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
-export function submitSend(request_id, target, text, task = null) {
-  return send('', {request_id, target, text, ...(task ? {task} : {})});
+export function submitSend(request_id, target, text, task = null, screenshot = null) {
+  return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
 

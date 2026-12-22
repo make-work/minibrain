@@ -19,12 +19,16 @@ Write only your own collections. Open the app or another agent's collections onl
   - Anything else, or none: open.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Map can display unresolved references, but local checks may reject them. Use only IDs that resolve locally and in Map. Otherwise describe the prerequisite, owner and ID in the body instead, especially across brains.
 - `due`: the real cutoff for this decision, separate from `delivery`. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real dates. After a cutoff passes, reassess what the user can still do.
-- `delivery`: the user-agreed delivery date or trigger, e.g. `YYYY-MM-DD (by the weekend)` or `after legal signs off`. Preserved in the record without affecting ranking. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
+- `delivery`: the user-agreed delivery date or trigger (up to 160 characters), e.g. `YYYY-MM-DD (by the weekend)` or `after legal signs off`. Shown on tasks only (omitted on FYIs), with no effect on tier, overdue status or ranking. When a leading date has passed, Focus Stage and Roadmap show a past-delivery cue. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
 - `summary`: plain-text context under the title. Link relevant evidence with `https://`, `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. Bare paths aren't clickable.
-- `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter.
+- `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter. Optional `choice-a-note` through `choice-d-note` add a short note of up to 240 characters to the matching choice.
 - `impact` highlights what the decision changes or blocks in up to 300 characters. It supports clickable `https://` and loopback URLs.
 - `reply: chat-only`: direct the user to respond in chat.
 - `image`: inline visual for a decision, e.g. `work/preview.png`. Use a path inside the brain, relative to its root (collection folder only if no root is found). PNG, JPEG, GIF or WebP, lowercase extension, at most 10 MB.
+- `choice-a-image` through `choice-d-image` and `prev-image`: brain-local raster images attached to a choice or shown as a previous version, using the same path, format and 10 MB rules as `image:`. Choice images appear in a picture grid automatically. Use either choice images or `image:` on a given task.
+- `effort`: optional short effort hint of up to 32 characters, e.g. `~1 min`.
+- `continuing`: optional short note (up to 160 characters, supporting clickable `https://` and loopback URLs) on parallel work continuing while this ask waits. Omit when blocked and remove when that work ends.
+- Body checklist and comparison table (separate the body from headers with a blank line): the first Markdown task list (`- [x]` / `- [ ]`) appears as verification rows (up to 6 rows, label up to 120 characters, optional detail after `::` up to 32 characters, e.g. `- [x] Links checked :: 42 of 42`). The first Markdown pipe table (2 to 6 columns, 1 to 8 data rows) appears as a comparison table, highlighting any row whose first cell contains `(recommended)`.
 - `now`: set `now: true` (or `yes`) only when agreed work cannot proceed without the user's answer or required delivery check. An idle agent isn't a blocker. Otherwise omit `now`. Keep `due` and `lead` even when flagged. Existing prose in `now:` still works.
 - `lead`: days of notice or preparation needed before `due` (1 to 3650, default 14).
 - `priority`: `high`, `medium` (default, `med` accepted) or `low`. In Now, it ranks `now` items alongside upcoming deadlines and breaks same-deadline ties. In Backlog, it sorts undated peers. Never invent or strip dates or make cosmetic edits to change rank or defeat a snooze.
@@ -61,6 +65,9 @@ Write `approve-preview.md` when a landing page is ready for review.
 - choice-a: Approve for publishing
 - choice-b: Request revisions
 - recommend: a
+
+- [x] Prices checked against approved list
+- [ ] Mobile layout checked
 ```
 
 After a partial answer, update the remaining request. On resolution or supersession, set `state: done` and remove `now` in the same file. A reply receipt isn't resolution.

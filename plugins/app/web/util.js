@@ -121,6 +121,22 @@ export function formatSnoozeUntil(untilMs, now = new Date()) {
   return d.getDate() + ' ' + SNOOZE_MONTHS[d.getMonth()] + (sameYear ? '' : ' ' + d.getFullYear());
 }
 
+// The date that may open a `delivery:` value: the same pattern as tasks.py _DELIVERY_DATE.
+const DELIVERY_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt][^\s.,;()\[\]}]+(?:[.,][0-9][^\s.,;()\[\]}]*)?)?(?=$|[\s;(\[]|[.,](?![0-9]))/;
+// The YYYY-MM-DD to show: a timed delivery takes its day from this browser's clock, like its hour.
+export function deliveryDay(isoDate, epoch) {
+  const d = new Date(epoch * 1000);
+  if (!Number.isFinite(epoch) || !Number.isFinite(d.getTime())) return isoDate || '';
+  const pad = (n, width = 2) => String(n).padStart(width, '0');
+  return pad(d.getFullYear(), 4) + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+}
+// "2026-12-22 (by the weekend)" with when "22 Dec" reads "22 Dec (by the weekend)"; free text (no when) stays as written.
+export function deliveryLabel(text, when) {
+  if (!when) return text;
+  const note = text.replace(DELIVERY_DATE, '').trim();
+  return when + (note && !/^[.,;]/.test(note) ? ' ' : '') + note;
+}
+
 // Display > Text size, kept per browser. roadmap_page.js keeps its own copy (it stays import-free).
 export const TEXT_SIZE_KEY = 'agents-map.text-size.v1';
 export const TEXT_SIZES = ['100', '115', '130', '145'];

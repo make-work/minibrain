@@ -4,7 +4,7 @@ import { app } from './state.js';
 import { $, clamp, store } from './util.js';
 import { fit, fitWindow, centerOn } from './render.js';
 import { rebuild, setPin } from './actions.js';
-import { hideTip, syncTableSelection } from './panels.js';
+import { closeSearchResults, hideTip, syncTableSelection } from './panels.js';
 
 const WIDTH_KEY = 'agents-map.drawer-width.v1';
 const PRESETS = [25, 50, 90];
@@ -92,6 +92,7 @@ export function collapseRoadmapDrawer() {
 
 export function expandRoadmapDrawer() {
   if (!drawer || !controller || !collapsed) return false;
+  closeSearchResults();
   collapsed = false;
   if (tabBtn) tabBtn.hidden = true;
   drawer.hidden = false;
@@ -107,6 +108,7 @@ export function expandRoadmapDrawer() {
 
 export async function openRoadmapDrawer(roadmapId, lane = null, nodeId = null) {
   if (!drawer) return;
+  closeSearchResults();
   hideTip();
   if (!mountModule) mountModule = await import('./roadmap_view.js');
   const roadmaps = app.model?.roadmaps || [];

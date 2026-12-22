@@ -21,6 +21,10 @@ export const isResolvedReply = it => Boolean(it?.reply && it.reply.kind !== 'ask
 const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil && !isResolvedReply(it);
 const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(hasActiveNow);
 export const activeNowCount = items => items.filter(hasActiveNow).length;
+// Unanswered Backlog cards as Focus Stage lists them: an answered parent hands its open children up a level.
+const openRoots = items => items.flatMap(it => isResolvedReply(it) ? openRoots(it.nestedChildren || []) : [it]);
+export const activeBacklogCount = (topNow, topLater) =>
+  openRoots([...topNow, ...topLater]).filter(it => it.tier === 'later').length;
 // An unanswered high-priority Backlog task, at any nesting depth, tints the Backlog pill and tab.
 export const hasHighPriorityBacklog = items => (items || []).some(it =>
   (it.tier === 'later' && it.priority === 'high' && !isResolvedReply(it)) || hasHighPriorityBacklog(it.nestedChildren));
@@ -222,13 +226,17 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
       const {
         title, state_detail, state_raw, lane, kind, now_reason, summary, next,
         record_source, source_url, waiting_on, source_title, journey,
-        choices, impact, chat_only, image, reply, ...item
+        choices, impact, chat_only, image, prev_image, reply,
+        layout, effort, gate, stakes, actions, metrics, checks, table, continuing,
+        delivery, delivery_date, delivery_at, past_delivery,
+        ...item
       } = raw;
       const it = {
         ...item, source: col.id, tier, attention: tier === 'now',
         ...(!obscure && journey ? {journey} : {}),
         role: tier === 'ack' ? 'acknowledgment' : '',
         sourceTitle: obscure ? 'Collection' : (source_title || col.title || col.id),
+        projectName: obscure ? '' : (target?.win ? (groupOf(target.win.id)?.name || target.win.name || '') : (source_title || col.title || '')),
         title: obscure ? '•••' : title,
         stateDetail: obscure && state_detail ? '•••' : (state_detail || ''),
         lane: obscure && lane ? 'Agent' : (lane || ''),
@@ -237,10 +245,30 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         nowReason: obscure && now_reason ? '•••' : (now_reason || ''),
         summary: obscure ? '' : (summary || ''),
         next: obscure ? '' : (next || ''),
-        choices: obscure || !Array.isArray(choices) ? [] : choices,
+        choices: obscure || !Array.isArray(choices) ? [] : choices.map(c => ({
+          key: c.key,
+          label: c.label,
+          recommended: Boolean(c.recommended),
+          ...(c.note ? {note: c.note} : {}),
+          ...(c.image?.url ? {image: c.image} : {}),
+        })),
         impact: obscure ? '' : (impact || ''),
         chatOnly: Boolean(chat_only),
         image: obscure || !image?.url ? null : image,
+        prevImage: obscure || !prev_image?.url ? null : prev_image,
+        layout: obscure ? '' : (layout || ''),
+        effort: obscure ? '' : (effort || ''),
+        gate: obscure ? '' : (gate || ''),
+        stakes: obscure ? '' : (stakes || ''),
+        continuing: obscure ? '' : (continuing || ''),
+        delivery: obscure ? '' : (delivery || ''),
+        deliveryDate: obscure ? '' : (delivery_date || ''),
+        deliveryAt: obscure || !Number.isFinite(delivery_at) ? null : delivery_at,
+        pastDelivery: obscure ? false : Boolean(past_delivery),
+        actions: obscure || !Array.isArray(actions) ? [] : actions.filter(Boolean),
+        metrics: obscure || !Array.isArray(metrics) ? [] : metrics.filter(m => m && m.value && m.label),
+        checks: obscure || !Array.isArray(checks) ? [] : checks.filter(c => c && c.label),
+        table: obscure || !table || !Array.isArray(table.headers) || !Array.isArray(table.rows) ? null : table,
         reply: reply ? (obscure ? {kind: reply.kind, choice: '', summary: 'Replied', replied_at: reply.replied_at} : reply) : null,
         recordSource: obscure ? '' : (record_source || ''),
         sourceUrl: obscure ? '' : validHttpsUrl(source_url),

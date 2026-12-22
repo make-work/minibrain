@@ -394,9 +394,11 @@ print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
                     self.assertIs(items[name]['overdue'], False)
                 self.assertEqual(items['decision']['tier'], 'now')
                 self.assertEqual(items['decision']['now_bucket'], 3)
-                if view == 'roadmap':
-                    self.assertIn(['delivery', past], items['promised']['headers'])
-                    self.assertIn(['delivery', future], items['decision']['headers'])
+                self.assertFalse(items['plain'].get('past_delivery', False))
+                self.assertEqual(items['promised']['delivery'], past)
+                self.assertIs(items['promised']['past_delivery'], True)
+                self.assertEqual(items['decision']['delivery'], future)
+                self.assertIs(items['decision']['past_delivery'], False)
 
     def test_now_switches_and_precedence_in_map_and_roadmap(self):
         script = '''

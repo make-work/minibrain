@@ -89,13 +89,21 @@ export async function loadSentForAgent(sessionId) {
   }
 }
 
-export async function recordSent({id, name, target, text, status, context, subject, at} = {}) {
+// Let acceptance UI wait briefly for the transaction, not indefinitely for blocked storage.
+export async function recordSent(entry) {
+  let timer;
+  try {
+    await Promise.race([writeSent(entry), new Promise(resolve => { timer = setTimeout(resolve, 300); })]);
+  } finally { clearTimeout(timer); }
+}
+
+async function writeSent({id, name, target, text, status, context, subject, at, attached} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
     const recipient = linkTarget(target);
     if (!recipient) return;
     const stamp = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : Date.now();
-    const entry = {id: id.toLowerCase(), name, target: recipient, text,
+    const entry = {id: id.toLowerCase(), name, target: recipient, text, attached: attached === true,
       status: status === 'queued' ? 'queued' : 'sent',
       context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
     const normalizedSubject = typeof subject === 'string'
@@ -117,6 +125,14 @@ function node(tag, text) {
   const element = document.createElement(tag);
   if (text !== undefined) element.textContent = text;
   return element;
+}
+
+export function screenshotMark() {
+  const mark = node('span', '📎');
+  mark.className = 'screenshot-mark';
+  mark.setAttribute('role', 'img');
+  mark.setAttribute('aria-label', 'Screenshot attached');
+  return mark;
 }
 
 export function attachSent(button, isAvailable) {
@@ -186,14 +202,16 @@ export function attachSent(button, isAvailable) {
       const when = at && Number.isFinite(at.getTime()) ? sentDateTime.format(at) : '';
       const meta = node('div', [when, entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
-      row.append(recipient, meta);
+      row.append(recipient);
+      if (entry.attached === true) row.append(' ', screenshotMark());
+      row.append(meta);
       const subject = typeof entry.subject === 'string' ? entry.subject.trim() : '';
       if (subject) {
         const quote = node('div', `Re: ${subject}`);
         quote.className = 'sent-log-subject';
         row.append(quote);
       }
-      row.append(node('p', entry.text));
+      if (entry.text) row.append(node('p', entry.text));
       list.append(row);
     }
     body.replaceChildren(list);
