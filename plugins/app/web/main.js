@@ -3,9 +3,9 @@
 import { app } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
 import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
-import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setCounts, setDark, setHover, setLinks, setLive, setTransition, setPin, setRecent, setWake, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, refreshSentAvailability, renderBarTiers, openLayouts, openFolders, openRoutes, openSaveForm, openSaves, openSearchResults, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
 import { clearAllFocusEphemeral, handleFocusKeydown } from './focus.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
@@ -70,7 +70,7 @@ function toggleView(open) {
   panel.hidden = open === undefined ? !panel.hidden : !open;
   $('btn-view').setAttribute('aria-expanded', String(!panel.hidden));
 }
-$('btn-view').addEventListener('click', function () { renderView(); toggleView(); });
+$('btn-view').addEventListener('click', function () { if ($('popover').dataset.kind === 'settings') closePopover(); renderView(); toggleView(); });
 document.addEventListener('pointerdown', function (e) { if (!e.target.closest('#view')) toggleView(false); }, true);
 renderView();
 function setObfuscation(obfuscate) {
@@ -81,10 +81,10 @@ function setObfuscation(obfuscate) {
   if (obfuscate) clearAllFocusEphemeral();
   closeComposer();
   closeSnoozePicker(false);
-  refreshSentAvailability();
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
   closePopover();
+  syncSettings();
   if (app.model) rebuild();
   else renderView();
   syncDrawerObfuscate();
@@ -97,14 +97,11 @@ $('opt-obfuscate').addEventListener('change', function () {
 window.addEventListener('storage', e => {
   if ((e.key === obfuscationKey || e.key === null) && store('local', obfuscationKey) === true) setObfuscation(true);
 });
-$('opt-links').addEventListener('change', ready(function () { setLinks($('opt-links').checked); }));
-$('opt-counts').addEventListener('change', ready(function () { setCounts($('opt-counts').checked); }));
-$('opt-wake').addEventListener('change', ready(function () { setWake($('opt-wake').checked); }));
+$('opt-links').addEventListener('change', function () { setLinks($('opt-links').value); });
 $('opt-recent').addEventListener('change', function () { setRecent($('opt-recent').checked); });
 $('opt-autopack').addEventListener('change', ready(function () { setAutopack($('opt-autopack').checked); }));
 $('opt-autofit').addEventListener('change', ready(function () { setAutofit($('opt-autofit').checked); }));
 $('opt-live').addEventListener('change', function () { setLive($('opt-live').checked); });
-$('opt-transition').addEventListener('change', function () { setTransition($('opt-transition').value); });
 
 /* ---------- Live: poll every second while the page is visible ---------- */
 // One poll at a time, each scheduled when the last one ends. An unchanged map costs an
@@ -142,7 +139,6 @@ function syncLive(delay = 0) {
 onLiveChange(() => syncLive());
 window.setInterval(function () { if (agentsVisible() && !app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
-  // Clears its own filter even when the counts have moved on to the other one.
   search.value = isActiveQuery(search.value.trim().toLowerCase()) ? '' : activeQuery();
   applyFilter();
 }));
@@ -170,12 +166,14 @@ function setTextSize(size, persist = true) {
 for (const b of textSizeButtons) b.addEventListener('click', () => setTextSize(b.dataset.size));
 window.addEventListener('storage', e => { if (e.key === TEXT_SIZE_KEY || e.key === null) setTextSize(textSize(), false); });
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () { syncThemeColor(); if (app.model) redraw(); });
-// The zoom path: the View steps out of zoom, a group or subgroup zooms (or re-fits) there.
+// The zoom path: Everything leaves a custom View, the View steps out of zoom, a group or subgroup
+// zooms (or re-fits) there.
 $('focus-title').addEventListener('click', function (e) {
-  const crumb = e.target.closest('.crumb');
+  const crumb = e.target.closest('button.crumb');
   if (!crumb || !canEdit()) return;
   const {act, gid, sgid} = crumb.dataset;
-  if (act === 'view') zoomOutAll();
+  if (act === 'everything') selectNumberedView(app.layouts[0]);
+  else if (act === 'view') zoomOutAll();
   else if (act === 'subgroup') zoomToSubgroup(gid, sgid);
   else zoomToGroup(gid);
 });
@@ -183,7 +181,7 @@ $('btn-fit').addEventListener('click', ready(function () { doFit(); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
 onViewportScopeChange(renderBarTiers);
-for (const kind of ['fyi', 'backlog', 'now']) {
+for (const kind of ['now', 'backlog', 'fyi']) {
   const anchor = $('bar-' + kind);
   anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
 }
@@ -196,9 +194,16 @@ $('btn-undo').addEventListener('click', function () { history('undo'); });
 $('btn-redo').addEventListener('click', function () { history('redo'); });
 $('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden) openSaveForm(); else closePopover(); }));
 $('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden) openSaves(); else closePopover(); }));
-// Watched folders work before any map is drawn: the first folder is added from an empty page.
-$('btn-folders').addEventListener('click', function () { if ($('popover').dataset.kind === 'folders') closePopover(); else openFolders(); });
-$('btn-add-folder').addEventListener('click', function () { openFolders($('btn-add-folder'), { choose: true }); });
+// Settings work before any map is drawn: the first folder is added from an empty page.
+$('btn-settings').addEventListener('click', function () {
+  toggleView(false);
+  if ($('popover').dataset.kind === 'settings') closePopover(true); else openSettings();
+});
+$('btn-add-folder').addEventListener('click', function () { openSettings($('btn-add-folder'), { focus: 'folders', choose: true }); });
+$('btn-t3-alert').addEventListener('click', function () {
+  toggleView(false);
+  if ($('btn-t3-alert').getAttribute('aria-expanded') === 'true') closePopover(true); else openSettings($('btn-t3-alert'), { focus: 't3' });
+});
 $('btn-stale-routes').addEventListener('click', ready(function () {
   if ($('popover').dataset.kind === 'routes') closePopover(true); else openRoutes();
 }));
@@ -230,6 +235,7 @@ function clearFilter() {
 }
 
 /* ---------- keyboard ---------- */
+const nextLinks = {never: 'active', active: 'hover', hover: 'always', always: 'never'};
 const viewDigit = e => !e.altKey && !e.shiftKey && !e.isComposing && /^[1-9]$/.test(e.key);
 const modifiedViewDigit = e => (e.metaKey || e.ctrlKey) && viewDigit(e);
 const showingJourneys = () => document.documentElement.classList.contains('show-journeys');
@@ -239,8 +245,6 @@ function selectView(index) {
   if (!layout) return;
   closePopover(false);
   closeSearchResults();
-  const sent = $('sent-log');
-  if (sent?.open) sent.dispatchEvent(new Event('cancel', {cancelable: true}));
   return selectNumberedView(layout);
 }
 
@@ -309,8 +313,7 @@ document.addEventListener('keydown', function (e) {
   else if ((e.key === 'f' || e.key === 'F') && canEdit()) doFit();
   else if ((e.key === 'p' || e.key === 'P') && canEdit()) doPack();
   else if (e.key === 't' || e.key === 'T') toggleTable();
-  else if (e.key === 'l' || e.key === 'L') setLinks(!app.ui.links);
-  else if (e.key === 'w' || e.key === 'W') setWake(!app.ui.wake);
+  else if (e.key === 'l' || e.key === 'L') setLinks(nextLinks[app.ui.links]);
 });
 
 window.addEventListener('resize', function () {

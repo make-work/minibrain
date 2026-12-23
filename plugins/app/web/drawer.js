@@ -139,8 +139,9 @@ export async function openRoadmapDrawer(roadmapId, lane = null, nodeId = null) {
       onSelectNode(node, doc) {
         if (!node || !app.model) return;
         const targetLane = node.lane || doc.lane;
-        const sid = (doc.node_agents && doc.node_agents[node.id])
-          || (doc.lanes && targetLane ? doc.lanes[targetLane] : null);
+        // A null entry of its own means that nobody has the node.
+        const sid = doc.node_agents && Object.prototype.hasOwnProperty.call(doc.node_agents, node.id) ? doc.node_agents[node.id]
+          : doc.lanes && targetLane ? doc.lanes[targetLane] : null;
         if (sid && app.model.byId.has(sid)) {
           setPin({ kind: 'agent', id: sid });
           syncTableSelection();

@@ -1,6 +1,21 @@
 // Shared, browser-local history of accepted sends. Never part of delivery.
+import { hostOfId, rawId, t3Env, t3ThreadLink, workspaceHref } from './util.js';
+
 export const obfuscationKey = 'agents-map.obfuscate.v1';
 const uuid = value => typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
+// T3 Code ids are opaque and case-sensitive.
+const t3Session = value => typeof value === 'string' && value.length > 7 && value.startsWith('t3code:');
+const t3Workspace = value => typeof value === 'string' && value.length > 9 && value.startsWith('t3code:p:');
+export const isT3Target = target => t3Session(target?.session_id);
+// A Minibrain Agent id is a prefixed UUID, so it never equals RepoPrompt CE's id of the same session.
+export function sameSession(a, b) {
+  return a === b || (typeof a === 'string' && typeof b === 'string' && !t3Session(a) && !t3Session(b) &&
+    a.toLowerCase() === b.toLowerCase());
+}
+// What Sent keeps of a send target: a T3 Code thread is opened by its own link.
+export function sentTarget(target, agent) {
+  return isT3Target(target) && t3ThreadLink(agent?.open_url) ? {...target, open_url: agent.open_url} : target;
+}
 const sentDateTime = new Intl.DateTimeFormat(undefined, {
   day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
 });
@@ -59,34 +74,55 @@ async function history(update) {
 }
 
 function linkTarget(target) {
-  const {session_id, workspace_id, tab_id} = target || {};
-  if (!uuid(session_id) || !uuid(workspace_id)) return null;
+  const {session_id, workspace_id, tab_id, open_url} = target || {};
+  if (t3Session(session_id)) {
+    if (!t3Workspace(workspace_id)) return null;
+    return t3ThreadLink(open_url) ? {session_id, workspace_id, open_url} : {session_id, workspace_id};
+  }
+  if (!uuid(rawId(session_id)) || !uuid(rawId(workspace_id)) || hostOfId(session_id) !== hostOfId(workspace_id)) return null;
   return uuid(tab_id) ? {session_id, workspace_id, tab_id} : {session_id, workspace_id};
 }
 
 function recipientHref(target) {
-  const normalized = linkTarget(target);
+  const normalized = unobfuscated() ? linkTarget(target) : null;
   if (!normalized) return null;
-  const params = new URLSearchParams({workspace_id: normalized.workspace_id});
-  if (normalized.tab_id) {
-    params.set('tab_id', normalized.tab_id);
-    params.set('session_id', normalized.session_id);
-  }
-  return 'repoprompt-ce://workspace/open?' + params;
+  if (isT3Target(normalized)) return normalized.open_url || null;
+  return workspaceHref(normalized.workspace_id, normalized.tab_id, normalized.session_id);
 }
 
-export async function loadSentForAgent(sessionId) {
-  if (!unobfuscated() || !uuid(sessionId)) return [];
-  const want = sessionId.toLowerCase();
+// `env` is the T3 Code environment of the thread: its id alone can also name a thread of another one.
+export async function loadSentForAgent(sessionId, env = '') {
+  if (!unobfuscated() || !(uuid(rawId(sessionId)) || t3Session(sessionId))) return [];
   try {
     const entries = await history();
     return (entries || [])
-      .filter(row => typeof row?.target?.session_id === 'string' && row.target.session_id.toLowerCase() === want)
+      .filter(row => sameSession(row?.target?.session_id, sessionId) &&
+        (!t3Session(sessionId) || t3Env(row.target.open_url) === env))
       .slice()
       .sort((a, b) => a.at - b.at);
   } catch {
     return [];
   }
+}
+
+export async function hasSentHistory() {
+  if (!unobfuscated()) return false;
+  try { return (await history()).length > 0; }
+  catch { return false; }
+}
+
+// Whether it was cleared: blocked storage and obfuscation leave it as it is.
+export async function clearSentHistory() {
+  let cleared = false;
+  try {
+    await history(() => {
+      if (!unobfuscated()) return null;
+      cleared = true;
+      return [];
+    });
+  } catch { return false; }
+  if (cleared) notifySentChange(null);
+  return cleared;
 }
 
 // Let acceptance UI wait briefly for the transaction, not indefinitely for blocked storage.
@@ -104,7 +140,7 @@ async function writeSent({id, name, target, text, status, context, subject, at, 
     if (!recipient) return;
     const stamp = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : Date.now();
     const entry = {id: id.toLowerCase(), name, target: recipient, text, attached: attached === true,
-      status: status === 'queued' ? 'queued' : 'sent',
+      status: ['queued', 'not_started'].includes(status) ? status : 'sent',
       context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
     const normalizedSubject = typeof subject === 'string'
       ? Array.from(subject.trim().replace(/\s+/g, ' ')).slice(0, 200).join('').trimEnd()
@@ -200,7 +236,7 @@ export function attachSent(button, isAvailable) {
       if (href) recipient.href = href;
       const at = typeof entry.at === 'number' && Number.isFinite(entry.at) && entry.at > 0 ? new Date(entry.at) : null;
       const when = at && Number.isFinite(at.getTime()) ? sentDateTime.format(at) : '';
-      const meta = node('div', [when, entry.status === 'queued' ? 'Queued' : '', entry.context].filter(Boolean).join(' · '));
+      const meta = node('div', [when, {queued: 'Queued', not_started: 'Saved, did not start'}[entry.status], entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
       row.append(recipient);
       if (entry.attached === true) row.append(' ', screenshotMark());

@@ -1,10 +1,14 @@
-"""RepoPrompt CE source: reads the app's saved state and returns one graph document.
+"""RepoPrompt CE and Minibrain Agent source: reads one app's saved state and returns one graph document.
+
+Both apps keep the same files and speak the same send protocol, so a `Product` is all that tells
+them apart. They can hold copies of the same workspaces and sessions under the same UUIDs: every
+Minibrain Agent id leaves here with that product's prefix, and RepoPrompt CE ids stay as they are.
 
 Graph collection is read-only and does not call MCP or the network. Graph data
 contains no transcripts or host paths. Direct send invokes the bundled CLI only
 in response to an explicit user action.
 
-Files read (under ~/Library/Application Support/RepoPrompt CE):
+Files read (under ~/Library/Application Support/<RepoPrompt CE or Minibrain Agent>):
   windowSessions.json                        open windows, one workspace each
   Overseer/continuity.sqlite                 oversight links (observer -> target)
   Overseer/link-activity.sqlite              last activity times per link
@@ -28,6 +32,7 @@ import time
 import urllib.parse
 import uuid
 from collections import namedtuple
+from typing import NamedTuple
 
 from . import brain_version
 
@@ -39,6 +44,43 @@ ACTIVE = {"running", "waitingForUser", "waitingForQuestion", "waitingForApproval
 WORKSPACE_COLORS = {"red", "orange", "yellow", "lime", "green", "teal", "aqua",
                     "blue", "indigo", "violet", "magenta", "pink", "brown", "grey"}
 APP_BINARY = "/RepoPrompt CE.app/Contents/MacOS/RepoPrompt"
+
+
+class Product(NamedTuple):
+    name: str
+    host: str             # `host` of its windows and agents in the graph document
+    scheme: str           # the only deep links the app accepts
+    id_prefix: str        # "" for RepoPrompt CE, whose saved layouts and links predate the second app
+    app_support: str
+    app_binary: str       # how its executable path ends in the process list
+    fallback_clis: tuple  # tried after the running app's own CLI
+    cli_env: str
+
+
+REPOPROMPT_CE = Product(
+    "RepoPrompt CE", "repoprompt", "repoprompt-ce", "", APP_SUPPORT, APP_BINARY,
+    ("/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp",), "AGENTS_MAP_RPCE_CLI")
+MINIBRAIN_AGENT = Product(
+    "Minibrain Agent", "minibrain-agent", "minibrain-agent", "minibrain-agent:",
+    os.path.expanduser("~/Library/Application Support/Minibrain Agent"),
+    "/Minibrain Agent.app/Contents/MacOS/MinibrainAgent",
+    ("/Applications/Minibrain Agent.app/Contents/MacOS/repoprompt-mcp",
+     os.path.expanduser("~/.minibrain/bin/minibrain-agent")), "AGENTS_MAP_MINIBRAIN_AGENT_CLI")
+
+
+def is_minibrain_agent_id(value):
+    return isinstance(value, str) and value.startswith(MINIBRAIN_AGENT.id_prefix)
+
+
+def strip_product_prefix(value, product):
+    """The id as the app itself knows it."""
+    prefix = product.id_prefix
+    return value[len(prefix):] if prefix and isinstance(value, str) and value.startswith(prefix) else value
+
+
+def prefix_product_id(value, product):
+    """The id as the map knows it; an empty value stays as it is."""
+    return product.id_prefix + value if value and not value.startswith(product.id_prefix) else value
 
 
 SEND_TARGET_KEYS = {
@@ -83,21 +125,21 @@ AppProcess = namedtuple("AppProcess", "pid started_at command probed_mono probed
 APP_PROCESS_TTL = 15.0
 APP_ABSENT_TTL = 5.0
 _app_lock = threading.Lock()
-_app_process = None
+_app_process = {}   # product host -> AppProcess
 
 
-def _probe_app_process():
+def _probe_app_process(product):
     mono, wall = time.monotonic(), time.time()
     try:
         # comm= is the full executable path (spaces kept) without arguments, so a launch with
-        # arguments still ends with APP_BINARY.
+        # arguments still ends with the product's app_binary.
         out = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,lstart=,comm="], capture_output=True, text=True,
                              timeout=3, check=False, env=dict(os.environ, LC_ALL="C")).stdout  # C locale: one date format
     except (OSError, subprocess.SubprocessError, UnicodeError):
         out = ""
     for line in out.splitlines():
         parts = line.strip().split(None, 6)   # pid, 5 lstart tokens, executable path (may contain spaces)
-        if len(parts) != 7 or not parts[6].rstrip().endswith(APP_BINARY):
+        if len(parts) != 7 or not parts[6].rstrip().endswith(product.app_binary):
             continue
         try:
             pid = int(parts[0])
@@ -111,10 +153,9 @@ def _probe_app_process():
     return AppProcess(None, None, None, mono, wall)
 
 
-def _get_app_process():
-    global _app_process
+def _get_app_process(product=REPOPROMPT_CE):
     with _app_lock:
-        hit = _app_process
+        hit = _app_process.get(product.host)
         if hit is not None:
             age = max(time.monotonic() - hit.probed_mono, abs(time.time() - hit.probed_wall))
             if hit.pid is not None and age < APP_PROCESS_TTL:
@@ -127,14 +168,19 @@ def _get_app_process():
                     pass   # gone: probe again now
             elif hit.pid is None and age < APP_ABSENT_TTL:
                 return hit
-        hit = _app_process = _probe_app_process()
+        hit = _app_process[product.host] = _probe_app_process(product)
         return hit
 
 
 def _clear_app_process_cache():
-    global _app_process
     with _app_lock:
-        _app_process = None
+        _app_process.clear()
+
+
+def _belongs_elsewhere(path, product):
+    """Whether this CLI, links followed, is part of the other app."""
+    apps = [p.app_binary.split("/Contents/")[0] + "/" for p in (REPOPROMPT_CE, MINIBRAIN_AGENT) if p.host != product.host]
+    return any(app in os.path.realpath(path) for app in apps)
 
 
 def _usable_cli(path):
@@ -142,17 +188,17 @@ def _usable_cli(path):
             and supports_direct_send(path))
 
 
-def find_direct_send_cli():
-    override = os.environ.get("AGENTS_MAP_RPCE_CLI")
-    if _usable_cli(override):
+def find_direct_send_cli(product=REPOPROMPT_CE):
+    """The product's own CLI, never the other product's: each talks only to its own app."""
+    def usable(path):
+        return bool(path) and not _belongs_elsewhere(path, product) and _usable_cli(path)
+
+    override = os.environ.get(product.cli_env)
+    if usable(override):
         return override
-    command = _get_app_process().command
-    if command:
-        path = os.path.join(os.path.dirname(command), "repoprompt-mcp")
-        if _usable_cli(path):
-            return path
-    fallback = "/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp"
-    return fallback if _usable_cli(fallback) else None
+    command = _get_app_process(product).command
+    running = os.path.join(os.path.dirname(command), "repoprompt-mcp") if command else None
+    return next((path for path in (running, *product.fallback_clis) if usable(path)), None)
 
 
 def _send_uuid(value):
@@ -169,6 +215,40 @@ def _send_target(target):
             and type(target["window_id"]) is int
             and all(isinstance(target[key], str) for key in SEND_TARGET_KEYS - {"window_id"})
             and re.fullmatch(r"[0-9]+", target["binding_transition_generation"]) is not None)
+
+
+def _send_ids(payload):
+    """The part of a send request, or of its reply, that holds ids of the app."""
+    return payload if payload.get("op") == "receipt" else payload.get("target")
+
+
+def _map_send_ids(fields, change, product):
+    return {key: change(value, product) if key in ("session_id", "workspace_id", "app_epoch") else value
+            for key, value in fields.items()}
+
+
+def send_product(payload):
+    """The product whose session a send request from the map names; ValueError when its ids name both."""
+    ids = _send_ids(payload)
+    named = {is_minibrain_agent_id(ids[key]) for key in ("session_id", "workspace_id", "app_epoch")
+             if key in ids} if isinstance(ids, dict) else set()
+    if len(named) > 1:
+        raise ValueError("send target mixes products")
+    return MINIBRAIN_AGENT if True in named else REPOPROMPT_CE
+
+
+def strip_send(payload, product):
+    """A send request with the ids the product's CLI knows."""
+    if payload.get("op") == "receipt":
+        return _map_send_ids(payload, strip_product_prefix, product)
+    target = payload.get("target")
+    return {**payload, "target": _map_send_ids(target, strip_product_prefix, product)} if isinstance(target, dict) else payload
+
+
+def prefix_send(result, product):
+    """A sanitized reply with the ids the map knows."""
+    target = result.get("target")
+    return {**result, "target": _map_send_ids(target, prefix_product_id, product)} if target else result
 
 
 def encode_direct_send(payload):
@@ -219,9 +299,9 @@ def direct_send_error(payload, unavailable=False):
     return result
 
 
-def direct_send(payload, *, cli_path=None, timeout=45):
+def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
     raw = encode_direct_send(payload)
-    cli = cli_path or find_direct_send_cli()
+    cli = cli_path or find_direct_send_cli(product)
     if cli is None:
         return direct_send_error(payload, unavailable=True)
     try:
@@ -235,7 +315,7 @@ def direct_send(payload, *, cli_path=None, timeout=45):
             if cli_path:
                 raise
             _clear_app_process_cache()
-            retry = find_direct_send_cli()
+            retry = find_direct_send_cli(product)
             if retry is None:
                 return direct_send_error(payload, unavailable=True)
             if retry == cli:
@@ -250,7 +330,7 @@ def direct_send(payload, *, cli_path=None, timeout=45):
             raise ValueError("unexpected CLI response")
         return response
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        print("RepoPrompt direct-send CLI did not return a response", file=sys.stderr)
+        print("%s direct-send CLI did not return a response" % product.name, file=sys.stderr)
         return direct_send_error(payload)
 
 
@@ -508,8 +588,22 @@ def _child_files(parent, leaf):
     return result
 
 
-def workspace_files(base):
-    """Workspace paths and catalog names, keyed by workspace id."""
+def _foreign_folders(base, other_bases):
+    """The other app's data folders, its usual one and `other_bases`, links followed."""
+    real = {os.path.realpath(folder) for folder in (REPOPROMPT_CE.app_support, MINIBRAIN_AGENT.app_support, *other_bases)}
+    return tuple(sorted(os.path.join(folder, "") for folder in real - {os.path.realpath(base)}))
+
+
+def _in_other_app(path, base, foreign):
+    """Whether a file is really in one of the `foreign` folders, however this app's data leads there."""
+    real = os.path.realpath(path)
+    return real.startswith(foreign) and not real.startswith(os.path.join(os.path.realpath(base), ""))
+
+
+def workspace_files(base, other_bases=()):
+    """Workspace paths and catalog names, keyed by workspace id. A catalog copied from the other app still names
+    files in that app's folder, and a link here can lead to one: those are not this app's."""
+    foreign = _foreign_folders(base, other_bases)
     catalogs = _child_files(os.path.join(base, "DomainRuntime", "v1"), "workspace-catalog.json")
     catalog_sigs = []
     for catalog in catalogs:
@@ -520,7 +614,7 @@ def workspace_files(base):
         catalog_sigs.append((st.st_mtime, catalog, st.st_ino, st.st_mtime_ns, st.st_size))
     workspaces_dir = os.path.join(base, "Workspaces")
     fallbacks = _child_files(workspaces_dir, "workspace.json")
-    key = (tuple(catalog_sigs), _dir_sig(workspaces_dir), fallbacks)
+    key = (tuple(catalog_sigs), _dir_sig(workspaces_dir), fallbacks, foreign)
     with _dir_lock:
         hit = _ws_files_cache.get(base)
         if hit and hit[0] == key and _fresh(hit[1], hit[2]):
@@ -537,14 +631,16 @@ def workspace_files(base):
             wid = upper(entry.get("workspaceID"))
             if wid and isinstance(url, str) and url.startswith("file://"):
                 path = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+                names[wid] = entry.get("workspaceName") or entry.get("name")
+                if _in_other_app(path, base, foreign):
+                    continue
                 if wid not in found or os.path.isfile(path) or not os.path.isfile(found[wid]):
                     found[wid] = path
-                names[wid] = entry.get("workspaceName") or entry.get("name")
     catalog_files = {wid for wid, path in found.items() if os.path.isfile(path)}
     fallback_mtimes = {}
     for path in fallbacks:
         wid = os.path.basename(os.path.dirname(path))[-36:].upper()
-        if wid in catalog_files:
+        if wid in catalog_files or _in_other_app(path, base, foreign):
             continue
         try:
             mtime = os.path.getmtime(path)
@@ -656,10 +752,10 @@ def context_usage(session):
     return used, window
 
 
-def app_started():
+def app_started(product=REPOPROMPT_CE):
     """When the running app was launched (unix seconds), or None when it is not running.
     Reads the process list only (cached, see _get_app_process); the app is never contacted."""
-    return _get_app_process().started_at
+    return _get_app_process(product).started_at
 
 
 _session_cache = {}  # session file path -> ((ino, mtime_ns), size, facts); only changed files are parsed again
@@ -769,7 +865,7 @@ def minibrain_roots(paths, found=None):
 
 
 def available(base):
-    """Whether RepoPrompt CE has saved state to read here."""
+    """Whether the app has saved state to read here."""
     return os.path.isfile(os.path.join(base, "windowSessions.json"))
 
 
@@ -795,14 +891,33 @@ def _validate_subagents(agents):
                 agents[child]["subagent_of"] = None
 
 
-def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
+def _tag(doc, product):
+    """Mark every window and agent of the document with its product, and give its ids the prefix."""
+    def tag(value):
+        return prefix_product_id(value, product)
+
+    for window in doc["windows"]:
+        window.update(id=tag(window["id"]), session=tag(window["session"]), host=product.host)
+    for agent in doc["agents"]:
+        agent.update({key: tag(agent[key]) for key in ("id", "ws", "lane_of", "subagent_of")}, host=product.host)
+        agent["wake"]["lanes"] = [tag(sid) for sid in agent["wake"]["lanes"]]
+    for link in doc["links"]:
+        link.update(o=tag(link["o"]), t=tag(link["t"]))
+    return doc
+
+
+def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, product=REPOPROMPT_CE, other_bases=()):
     """One graph document. Only the fields named here leave the app's files.
+
+    `known` holds window ids as the map knows them; another product's are ignored.
 
     `brain_roots`, when given, is filled with {real brain path: workspace id} so the server
     can tell which watched-folder brains this source already shows. It is not part of the document.
     `saved_tabs`, when given, receives every saved tab of the windows read, shown or not:
     {"sessions": [{id, ws, tab}], "workspaces": [id], "complete": False when a window's tabs
-    were unreadable}. The server checks deep links against it; it is not part of the document."""
+    were unreadable, "running": [the link scheme] while the app runs}. The server checks deep
+    links against it; it is not part of the document."""
+    known = {strip_product_prefix(wid, product) for wid in known if wid.startswith(product.id_prefix)}
     warnings = []
     windows, seen, primary_paths = [], {}, {}
     ws_brains = {}  # workspace id -> real paths of its brains
@@ -824,16 +939,16 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
             seen[wid]["folder"] = folder
         windows.append(seen[wid])
 
-    started = app_started()
+    started = app_started(product)
     links = sorted(set(read_links(os.path.join(base, "Overseer", "continuity.sqlite"))))
     linked = {sid for pair in links for sid in pair}
     recent_after = time.time() - APPLE_EPOCH - RECENT_SECONDS
 
-    ws_files, names = workspace_files(base)
+    ws_files, names = workspace_files(base, other_bases)
     # Read saved tabs for open windows and known closed workspaces.
     open_tab, pinned, stashed = {}, set(), set()
     tab_ws, tabs_complete = {}, True   # session id -> the workspace whose saved tabs hold it
-    for wid in [*seen, *sorted(set(known) & ws_files.keys() - seen.keys())]:
+    for wid in [*seen, *sorted(known & ws_files.keys() - seen.keys())]:
         path = ws_files.get(wid)
         if not path:
             tabs_complete = False   # an open window whose saved tabs cannot be found
@@ -892,8 +1007,11 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
     records = {}  # session id -> (workspace id, index entry, workspace dir)
     record_freshness = {}
     warned_indexes = set()
+    foreign = _foreign_folders(base, other_bases)
     for wid, ws_dir in session_dirs(base, ws_files, seen.keys() | ws_files.keys()):
         index_path = os.path.join(ws_dir, "AgentSessions", "AgentSessionIndex.json")
+        if _in_other_app(index_path, base, foreign):
+            continue
         try:
             entries, index_mtime = _entries_with_mtime(index_path, invalidate=False)   # many have no index
         except FileNotFoundError:
@@ -941,9 +1059,11 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
         replies = ()
         state = entry.get("lastRunStateRaw")
         filename = os.path.basename(str(entry.get("filename") or ("AgentSession-%s.json" % sid)))
+        path = os.path.join(ws_dir, "AgentSessions", filename)
         try:
-            (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort, saved) = session_facts(
-                os.path.join(ws_dir, "AgentSessions", filename))
+            if _in_other_app(path, base, foreign):
+                raise OSError("a file of the other app")
+            (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort, saved) = session_facts(path)
             state = file_state or state
             name = file_name or name
             if file_kind or file_model:
@@ -1014,12 +1134,14 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
     if brain_roots is not None:
         for window in windows:
             for root in ws_brains.get(window["id"], ()):
-                brain_roots.setdefault(root, window["id"])
+                brain_roots.setdefault(root, prefix_product_id(window["id"], product))
     if saved_tabs is not None:
-        saved_tabs.update(sessions=[{"id": sid, "ws": tab_ws[sid], "tab": tab} for sid, tab in open_tab.items()],
-                          workspaces=sorted(seen), complete=tabs_complete)
+        saved_tabs.update(sessions=[{"id": prefix_product_id(sid, product), "ws": prefix_product_id(tab_ws[sid], product),
+                                     "tab": tab} for sid, tab in open_tab.items()],
+                          workspaces=[prefix_product_id(wid, product) for wid in sorted(seen)],
+                          complete=tabs_complete, running=[product.scheme] if started is not None else [])
 
-    return {
+    doc = {
         "schema": 2,
         "generated": int(time.time()),
         "windows": windows,
@@ -1029,3 +1151,4 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None):
         "app_running": started is not None,
         "warnings": warnings[:20],
     }
+    return _tag(doc, product) if product.id_prefix else doc

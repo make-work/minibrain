@@ -8,22 +8,19 @@ export const app = {
   arr: emptyArrangement(),
   shared: emptyArrangement(),
   layouts: [],
-  settings: { current: "main", live: true, theme: null, transition: 'none' },
+  settings: { current: "main", live: true, theme: null },
   rev: 0,               // server revision of the arrangement
   undo: null,           // label of the step Undo would take back, or null
   redo: null,
   unsaved: null,        // {label, amend} of a change the server did not accept yet
   ui: {
     view: { k: 1, tx: 0, ty: 0, auto: true },   // auto: keep fitting on resize until the user pans or zooms
-    links: true,        // global links toggle
+    links: 'always',    // which links are drawn: 'never', 'active' (those in use), 'hover' (and those pointed at) or 'always'
     recent: true,       // also show recent agents without links
     autofit: false,
     autopack: false,    // keep the map compact while holding the latest manual move fixed
-    wake: false,        // overseers' second line shows their auto-wake settings
     live: true,         // refresh on a timer
-    transition: 'none',
     obfuscate: false,
-    counts: false,      // numbers after window, group and index names
     pin: null,          // {kind: 'agent'|'window', id} kept highlighted
     hover: null,        // {kind: 'agent'|'window'|'group', id} under the pointer
     indexCollapsed: false,
@@ -51,7 +48,19 @@ export function membership(groups) {
   return new Map(groups.flatMap(g => g.members.map(id => [id, g.id])));
 }
 
+// The subgroup with this id and the group it is in now, or null when there is none.
+export function findSubgroup(id, groups = app.arr.groups) {
+  if (id) for (const g of groups) {
+    const sg = g.subgroups?.find(s => s.id === id);
+    if (sg) return {g, sg};
+  }
+  return null;
+}
+
+// Whether the layout gives this box a place. A View of one subgroup draws only that (model.js), but
+// lays out its whole group: positions in a group are shared, so its hidden windows keep their room.
 export function visible(layout, id, gid) {
+  if (layout.subgroup) return findSubgroup(layout.subgroup)?.g.id === (gid || id);
   return layout.id === 'main' || layout.include == null || layout.include.includes(gid || id);
 }
 
@@ -64,7 +73,7 @@ export function topLevelIds() {
 }
 
 export function reconcileViewMembership(before, after, layout, primary) {
-  if (!Array.isArray(layout.include)) return;
+  if (!Array.isArray(layout.include) || layout.subgroup) return;
   const oldMembers = membership(before.groups), members = membership(after.groups);
   const oldGroups = new Set(before.groups.map(g => g.id)), groups = new Set(after.groups.map(g => g.id));
   const original = new Set(layout.include);

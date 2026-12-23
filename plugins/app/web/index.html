@@ -21,9 +21,9 @@
   <div id="bar-live" class="bar-live" role="region" aria-label="On-screen status" hidden>
     <button id="btn-active" type="button" aria-pressed="false" hidden></button>
     <div id="bar-tiers" class="bar-tiers" hidden>
-      <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-      <button id="bar-backlog" type="button" class="bar-pill bar-backlog" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
       <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-backlog" type="button" class="bar-pill bar-backlog" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
     </div>
   </div>
   <div id="bar-right">
@@ -37,14 +37,16 @@
       </span>
       <button id="btn-save" type="button">Save</button>
       <button id="btn-saves" type="button">Saves &#9662;</button>
-      <button id="btn-folders" type="button" hidden>Folders &#9662;</button>
       <button id="btn-table" type="button" aria-pressed="false" title="T">Table</button>
       <span id="age"></span>
     </div>
-    <button type="button" id="btn-sent" hidden>Sent</button>
     <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
+    <button id="btn-settings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden>
+      <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M7.48 3.51L7.71 1.51L10.29 1.51L10.52 3.51L11.81 4.04L13.39 2.79L15.21 4.61L13.96 6.19L14.49 7.48L16.49 7.71L16.49 10.29L14.49 10.52L13.96 11.81L15.21 13.39L13.39 15.21L11.81 13.96L10.52 14.49L10.29 16.49L7.71 16.49L7.48 14.49L6.19 13.96L4.61 15.21L2.79 13.39L4.04 11.81L3.51 10.52L1.51 10.29L1.51 7.71L3.51 7.48L4.04 6.19L2.79 4.61L4.61 2.79L6.19 4.04Z"/><circle cx="9" cy="9" r="2.4"/></svg>
+    </button>
     <div id="bar-alerts">
       <button id="btn-stale-routes" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="btn-t3-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden>Reconnect T3 Code</button>
       <span id="sample-data" hidden>Sample data</span>
       <span id="status" hidden></span>
     </div>
@@ -71,7 +73,7 @@
     <div id="landing" hidden></div>
   </div>
   <div id="first-run" hidden>
-    <button id="btn-add-folder" type="button">Add folder</button>
+    <button id="btn-add-folder" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover">Add folder</button>
     <p>Add a folder that holds your minibrain brains to see their tasks, FYIs and roadmap here.</p>
   </div>
   <div id="map-corner">
@@ -86,19 +88,17 @@
   <nav id="focus-title" class="card" aria-label="Zoom path" hidden></nav>
   <div id="view">
     <div id="view-panel" class="card" role="group" aria-label="Display" hidden>
-      <label><input type="checkbox" id="opt-links"> All links <kbd>L</kbd></label>
-      <label><input type="checkbox" id="opt-counts"> Counts after names</label>
-      <label><input type="checkbox" id="opt-wake"> Auto-wake settings <kbd>W</kbd></label>
+      <label class="view-select"><span>Links <kbd>L</kbd></span>
+        <select id="opt-links">
+          <option value="never">Never</option>
+          <option value="active">When active</option>
+          <option value="hover">All on mouseover</option>
+          <option value="always">All</option>
+        </select>
+      </label>
       <label><input type="checkbox" id="opt-recent"> Agents without links (24 h)</label>
       <label><input type="checkbox" id="opt-autopack"> Auto-pack</label>
       <label><input type="checkbox" id="opt-autofit"> Auto-fit</label>
-      <label class="view-select"><span>View transition</span>
-        <select id="opt-transition">
-          <option value="none">None</option>
-          <option value="fade">Fade</option>
-          <option value="glide">Glide</option>
-        </select>
-      </label>
       <label><input type="checkbox" id="opt-live"> Live</label>
       <label><input type="checkbox" id="opt-obfuscate"> Obfuscate names</label>
       <div class="view-select text-size" role="group" aria-labelledby="text-size-label"><span id="text-size-label">Text size</span>

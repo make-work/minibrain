@@ -79,6 +79,14 @@ export function openMembers(g) {
   return g.members.map(function (id) { return app.model.winById.get(id); }).filter(Boolean);
 }
 
+// The placed windows of a group that take up room: those drawn, and in a View of one subgroup the
+// hidden rest too. Asked of the group, not of the View: an edit may just have emptied its subgroup.
+function laidOutMembers(g) {
+  const {allWinById, winById} = app.model;
+  const wins = currentLayout().subgroup ? allWinById : winById;
+  return g.members.map(id => wins.get(id)).filter(w => w && entry(w.id));
+}
+
 function readingOrder(a, b) {
   const ea = entry(a.id), eb = entry(b.id);
   if (!ea || !eb) return byName(a, b);
@@ -94,7 +102,7 @@ function ensureClear(wins, ids = wins.map(w => w.id)) {
   if (off.dx || off.dy) shift(ids, off.dx, off.dy);
 }
 
-function ensureClearGroup(g) { ensureClear(openMembers(g), g.members); }
+function ensureClearGroup(g) { ensureClear(laidOutMembers(g), g.members); }
 
 function shift(ids, dx, dy) {
   for (const id of ids) {
@@ -253,7 +261,9 @@ export function subgroupBoxes(parent, boxes = scene()) {
 }
 
 function tidyGroupSubgroups(parent) {
-  return applyPositions(tidy(subgroupBoxes(parent), true));
+  // Without its subgroup a View of it has an empty scene(), but the group still has to be tidied.
+  const boxes = currentLayout().subgroup ? new Map(laidOutMembers(parent).map(w => [w.id, boxOf(w)])) : scene();
+  return applyPositions(tidy(subgroupBoxes(parent, boxes), true));
 }
 
 function resolvePinned(pinned, boxes) {
@@ -430,8 +440,7 @@ export function removeFromSubgroup(parent, w) {
 }
 
 function parentEnvelope(parent) {
-  const boxes = openMembers(parent).filter(w => entry(w.id)).map(boxOf);
-  return frameRect(boxes);
+  return frameRect(laidOutMembers(parent).map(boxOf));
 }
 
 // `force` clears the group even when its frame did not grow: it was not drawn before.

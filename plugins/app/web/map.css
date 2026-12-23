@@ -153,8 +153,9 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
 }
 .show-journeys #journeys-frame { visibility: visible; }
 
-/* Three zones: search on the left, the on-screen Live capsule in the centre, tools on the right.
-   Only the tools collapse to one row; the capsule is never clipped. */
+/* Three zones: search on the left, the on-screen status in the centre, tools on the right.
+   The centre holds two boxes: the running filter and the Focus Stage capsule.
+   Only the tools collapse to one row; the centre is never clipped. */
 #bar {
   position: relative; z-index: 41;
   display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: start; gap: 8px 12px; flex: none;
@@ -162,13 +163,16 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
 }
 #bar-left { grid-column: 1; display: flex; align-items: center; gap: 6px 8px; min-width: 0; min-height: calc(1lh + 12px); }
 #bar-right { grid-column: 3; display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: flex-end; gap: 8px; min-width: 0; }
-/* Keep room for Fit and Pack beside Sent and the toggle. Long alerts wrap below them. */
+/* Keep room for Fit and Pack beside the toggle and Settings. Long alerts wrap below them. */
 #bar-items { display: flex; flex: 1 1 min(50%, 9em); min-width: 0; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 8px; }
 #bar.collapsed #bar-items { max-height: calc(1lh + 12px); overflow: clip; overflow-clip-margin: 3px; }
 #bar-alerts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; min-width: 0; max-width: 100%; min-height: calc(1lh + 12px); }
 #bar-live {
-  grid-column: 2; justify-self: center; align-self: center; display: inline-flex; align-items: center; gap: 6px;
-  padding: 2px 5px; border-radius: 999px; white-space: nowrap;
+  grid-column: 2; justify-self: center; align-self: center; display: inline-flex; align-items: center; gap: 8px;
+  padding: 0; border: 0; background: none; box-shadow: none; white-space: nowrap;
+}
+#bar-tiers {
+  display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 2px 5px; border-radius: 999px;
   background: light-dark(#eceef3, #232730);
   border: 1px solid light-dark(rgba(28,37,54,0.14), rgba(210,222,245,0.16));
   box-shadow: inset 0 1px 0 light-dark(rgba(255,255,255,0.85), rgba(255,255,255,0.05));
@@ -178,8 +182,12 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
   height: calc(1lh + 6px); padding: 0 10px; border-radius: 999px;
   font-size: var(--text-meta); font-weight: 650; line-height: 1.35; font-variant-numeric: tabular-nums;
 }
-#bar-live #btn-active { background: var(--chip); }
-#bar-live #btn-active.waiting { border-color: var(--warning); background: light-dark(#fff6e0, #2f2614); }
+/* As tall as the capsule beside it: a pill plus the capsule's padding and border. */
+#bar-live #btn-active { gap: 6px; height: calc(1lh + 12px); }
+#btn-active::before {
+  content: ""; flex: none; width: calc(7px * var(--ui-scale, 1)); height: calc(7px * var(--ui-scale, 1));
+  border-radius: 50%; background: var(--good);
+}
 #bar-live #btn-active[aria-pressed="true"] { border-color: var(--border-strong); box-shadow: inset 0 0 0 1px var(--border-strong); }
 @media (max-width: 980px) {
   #bar { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 8px; }
@@ -188,12 +196,12 @@ body button#btn-sent:hover, #sent-log button:hover { border-color: var(--muted);
   #bar-left #match { white-space: normal; }
   #bar-right { flex: 1 1 calc(8em + 96px); }
   #bar-right:has(#bar-alerts > :not([hidden])) { flex-basis: 100%; }   /* room for a status and its button */
-  /* Search and tools share the first row; the capsule gets its own centred row below them. */
+  /* Search and tools share the first row; the status boxes get their own centred row below them. */
   #bar:has(> #bar-live:not([hidden]))::after { content: ""; order: 2; flex: 0 0 100%; height: 0; }
   #bar-live { order: 3; flex: none; margin-inline: auto; max-width: 100%; flex-wrap: wrap; justify-content: center; }
 }
 @media (max-width: 420px) {
-  #bar-live #btn-active, #bar-live .bar-pill { padding-inline: 5px; }
+  #bar-live .bar-pill { padding-inline: 5px; }
 }
 /* Wrap whole controls when the switcher or the brand is visible.
    Query the parent so the grid can release the centre column when Live moves down.
@@ -233,6 +241,9 @@ input:focus-visible, button:focus-visible, .agent:focus-visible, th:focus-visibl
 #bar button[aria-pressed="true"] { border-color: var(--border-strong); font-weight: 600; }
 #bar #bar-toggle { flex: none; background: none; border-color: transparent; padding-inline: 5px; color: var(--ink-2); }
 #bar #bar-toggle:hover { border-color: var(--muted); }
+#bar #btn-settings { display: inline-flex; flex: none; align-items: center; justify-content: center; height: calc(1lh + 12px); padding: 0 6px; color: var(--ink-2); }
+#bar #btn-settings:is(:hover, [aria-expanded="true"]) { border-color: var(--muted); color: var(--ink); }
+#btn-settings svg { display: block; pointer-events: none; width: calc(17px * var(--ui-scale, 1)); height: calc(17px * var(--ui-scale, 1)); }
 #bar button:disabled { opacity: 0.4; cursor: default; }
 #bar .pair { display: inline-flex; }
 #bar .pair button:first-child { border-radius: 7px 0 0 7px; }
@@ -257,6 +268,7 @@ input:focus-visible, button:focus-visible, .agent:focus-visible, th:focus-visibl
 #workspace { position: relative; flex: 1; display: flex; min-height: 0; overflow: hidden; }
 #stage {
   position: relative; flex: 1; min-width: 0; overflow: hidden; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  container: stage / inline-size;   /* the roadmap drawer can leave it far narrower than the window */
 }
 #stage-grid {
   position: absolute; inset: 0; pointer-events: none;
@@ -319,12 +331,9 @@ body.dragging #stage { cursor: grabbing; }
 /* Zoomed into one group or subgroup: everything else is hidden and out of reach (render.js applyZoom). */
 :is(.win, .win-bg, .frame, .edge).zoom-hidden { opacity: 0 !important; visibility: hidden; pointer-events: none !important; }
 .frame.zoom-hidden .frame-title { pointer-events: none; }
-/* Zoom transitions follow Display > View transition (render.js refreshZoom). Opacity and the
-   independent `scale` property only: the inline translate from placeWin/placeFrame is untouched.
-   Glide's hidden boxes rest at 0.96 so a reveal grows from there; Fade's never change size. */
-#world:not(.zoom-fade) :is(.win, .win-bg, .frame).zoom-hidden { scale: 0.96; }
-#world.zoom-fade :is(.win, .win-bg, .frame, .edge) { transition: opacity 280ms ease-out, visibility 0s linear 0s; }
-#world.zoom-fade :is(.win, .win-bg, .frame, .edge).zoom-hidden { transition: opacity 280ms ease-out, visibility 0s linear 280ms; }
+/* Zooming glides (render.js refreshZoom). Opacity and the independent `scale` property only: the
+   inline translate from placeWin/placeFrame is untouched. Hidden boxes rest at 0.96 so a reveal grows from there. */
+:is(.win, .win-bg, .frame).zoom-hidden { scale: 0.96; }
 #world.zoom-glide :is(.win, .win-bg, .frame) {
   transform-origin: center;
   transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1), scale 320ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
@@ -336,7 +345,8 @@ body.dragging #stage { cursor: grabbing; }
 #world.zoom-glide .edge.zoom-hidden { transition: opacity 300ms ease-out, visibility 0s linear 300ms; }
 #world.anim.zoom-glide { transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1); }
 #world.zoom-snap :is(.win, .win-bg, .frame, .edge) { transition: none !important; }
-@media (prefers-reduced-motion: reduce) { #world:is(.zoom-fade, .zoom-glide) :is(.win, .win-bg, .frame, .edge) { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { #world.anim { transition: none; } }
+@media (prefers-reduced-motion: reduce) { #world.zoom-glide :is(.win, .win-bg, .frame, .edge) { transition: none !important; } }
 @media (prefers-reduced-motion: reduce) { .frame { transition: none; } }
 .frame.filled { border-width: 1.5px; }
 /* Nested solid frames: a group with visible subgroups wraps them in a concentric outer frame;
@@ -352,7 +362,6 @@ body.dragging #stage { cursor: grabbing; }
   transform-origin: left bottom;
   transform: translateY(calc(-1 * var(--frame-title-gap, 8px))) scale(var(--title-scale, 1));
 }
-.frame-title .n { margin-left: 6px; font-weight: 500; color: var(--muted); }
 .frame-title:hover > span:first-child { text-decoration: underline; text-underline-offset: 0.15em; }
 /* A group frame around subgroups reaches higher (grid.js NEST_PAD_TOP): a fixed 8 px gap keeps
    its scaled title clear of a nested group stacked tightly above, even at 145% text far out. */
@@ -365,7 +374,7 @@ body.dragging .frame-title > span:first-child { text-decoration: none; }
   left: 6px; bottom: 100%; font-size: 12.5px; font-weight: 650;
   display: flex; align-items: baseline;
   /* like .win-header: a long name is cut to the subgroup's width (6 px in from each side, after
-     scaling) with its count kept; hovering shows it whole over a pill above its neighbours */
+     scaling); hovering shows it whole over a pill above its neighbours */
   max-width: calc((100% - 12px) / var(--subframe-title-scale, 1));
   transform: translateY(calc(-1 * var(--subframe-title-gap, 5px))) scale(var(--subframe-title-scale, 1));
 }
@@ -373,13 +382,24 @@ body.dragging .frame-title > span:first-child { text-decoration: none; }
   min-width: 0; overflow: hidden; text-overflow: ellipsis;
   padding: 0 4px; margin-left: -4px; border-radius: 5px;
 }
-.subframe > .frame-title .n { flex: none; margin-left: 2px; color: var(--ink-2); }   /* on the group's tint, --muted falls below 4.5:1 */
 .subframe > .frame-title:hover { max-width: none; }
 .subframe > .frame-title:hover > span:first-child { background: var(--surface); }
 .frame.subframe:has(> .frame-title:hover) { z-index: 1; }
 
 .win-bg { position: absolute; left: 0; top: 0; background: var(--fill-bg, var(--win-bg)); border: 1px solid var(--fill-border, var(--border)); border-radius: 12px; }
 .win-bg.closed, .win.closed { opacity: 0.45; }
+/* A closed box that holds inbox items fades part by part, so its grey pills stay readable. The fade is a
+   filter: it adds to the opacity that hovering, filtering and the action buttons set. */
+.win.closed:has(.tier-slot) { opacity: 1; }
+.win.closed:has(.tier-slot) :is(.win-header, .subagent-label, .agent:not(:has(.tier-slot)), .agent:has(.tier-slot) > :not(.tier-slot)),
+.win.closed:has(.tier-slot) .subagent-band::before {
+  filter: opacity(0.45);
+}
+.win.closed .agent:has(.tier-slot) {
+  background: color-mix(in srgb, var(--fill-bg, var(--chip)) 45%, transparent);
+  border-color: color-mix(in srgb, var(--fill-border, var(--muted)) 45%, transparent);
+}
+.win.closed :where(.open-chip, .ack-pill) { background: var(--surface); color: var(--ink-2); border-color: var(--muted); }
 .win-bg.filled { border-width: 2px; }
 .win-bg.overlap { border: 1.5px dashed var(--ink-2); }
 .win-bg.hl { border-color: var(--border-strong); }
@@ -410,8 +430,17 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   color: var(--mb-color, light-dark(rgba(96, 102, 110, 0.48), rgba(160, 166, 174, 0.46)));
 }
 .mb-badge + .win-title { margin-left: -2px; }
+/* Marks what comes from T3 Code or Minibrain Agent: a box's title, an agent in the search results. */
+.host-badge {
+  flex: none; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--chip);
+  color: var(--ink-2); font-size: calc(9.5px * var(--ui-scale, 1)); font-weight: 700; line-height: 1.35;
+}
+.host-badge.ma {
+  border-color: light-dark(rgba(46, 110, 98, 0.5), rgba(126, 201, 186, 0.45));
+  background: light-dark(rgba(46, 110, 98, 0.09), rgba(126, 201, 186, 0.12)); color: light-dark(#28665B, #8FD0C2);
+}
+.host-badge + .win-title { margin-left: -2px; }
 .mb-badge.outdated { color: light-dark(rgba(152, 100, 16, 0.72), rgba(226, 172, 85, 0.74)); }
-.win-title .n { margin-left: 6px; font-weight: 500; color: var(--muted); }
 .workspace-dot {
   display: inline-block; width: 8px; height: 8px;
   margin-right: 6px; border-radius: 2.5px;
@@ -442,7 +471,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .agent:hover, .agent:focus-within { z-index: 6; }
 .agent-actions {
   visibility: hidden; opacity: 0; pointer-events: none;
-  position: absolute; right: -8px; bottom: -5px; z-index: 8;
+  position: absolute; right: -8px; bottom: -4px; z-index: 8;
   display: inline-flex; align-items: center; gap: 4px; padding: 3px;
   border-radius: 999px;
   background: var(--surface); border: 1px solid var(--border-strong);
@@ -451,7 +480,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   transform: translateY(2px) scale(min(var(--att-scale, 1), 1.1));
   transition: opacity 110ms ease, transform 110ms ease, visibility 0s linear 110ms;
 }
-.agent:has(.tier-slot) .agent-actions { translate: 0 2px; }
 .agent:is(:hover, :focus-visible, :has(:focus-visible)):not(:has(.calm-slot:hover, .tier-slot:hover, .sub-pill:hover)) .agent-actions {
   visibility: visible; opacity: 1; pointer-events: auto; transform: translateY(0) scale(min(var(--att-scale, 1), 1.1));
   transition: opacity 110ms ease, transform 110ms ease, visibility 0s linear 0s;
@@ -494,8 +522,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 }
 /* Live host states own the box border via .live-border SVG (marching green dashes, stepped amber dashes, stepped solid red). */
 .agent.running, .agent.waiting, .agent.failed { border-style: solid; border-width: 1px; border-color: transparent; }
-#btn-active.waiting { border-color: var(--warning); }
-#bar-tiers { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .bar-pill {
   display: inline-flex; align-items: center; gap: 3px; white-space: nowrap;
   border: 1px solid var(--border); background: var(--surface); color: var(--ink);
@@ -506,7 +532,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 #bar .bar-backlog:hover { color: var(--ink); }
 #bar .bar-backlog.prio-high { background: var(--backlog-hi-bg); color: var(--backlog-hi-fg); border-color: var(--backlog-hi-border); }
 #bar .bar-fyi { background: var(--ack-soft-bg); color: var(--ack-soft-fg); border-color: var(--ack-soft-border); }
-#bar .bar-fyi.unseen { box-shadow: 0 0 4px var(--ack-glow); }
 #bar .bar-now { background: var(--surface); }
 #bar .bar-now.alert { background: color-mix(in srgb, var(--err-bg) 88%, black); color: var(--err-fg); border-color: var(--err-border); }
 #bar .bar-pill:hover { border-color: var(--ink-2); }
@@ -517,11 +542,11 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
     to { stroke-dashoffset: calc(-10px * var(--inv-k)); }    /* 6 px dash + 4 px gap */
   }
 }
-/* Top-left Roadmap pill (alone) and border-only live host state overlays. */
+/* Top-right Roadmap pill (alone) and border-only live host state overlays. */
 .calm-slot {
-  position: absolute; top: -8px; left: 5px; z-index: 4;
+  position: absolute; top: -14px; right: 5px; z-index: 4;
   display: inline-flex; align-items: center; gap: 4px;
-  transform: scale(min(var(--att-scale, 1), var(--pill-cap, 1.15))); transform-origin: 0% 0%;
+  transform: scale(min(var(--att-scale, 1), var(--pill-cap, 1.15))); transform-origin: 100% 0%;
 }
 .ack-pill {
   position: relative;
@@ -550,17 +575,11 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   stroke: var(--err-hi); stroke-width: 2.6;
 }
 @media (prefers-reduced-motion: no-preference) {
-  /* Fade a static halo instead of repainting its blur and spread each frame. */
-  .ack-pill.unseen::before {
-    content: ''; position: absolute; inset: -1px; z-index: -1; border-radius: inherit; pointer-events: none;
-    box-shadow: 0 0 0 4px var(--ack-glow), 0 0 10px var(--ack-glow);
-    animation: pill-glow 1.8s ease-in-out infinite;
-    animation-delay: inherit;   /* render.js sets the clock-based phase on the pill */
-  }
   .live-border.running .lb-stroke { animation: live-march 1.35s linear infinite; }
   .live-border.waiting .lb-stroke { animation: live-snap-wait 1s steps(1, end) infinite; }
   .live-border.failed .lb-stroke { animation: live-snap-err 1s steps(1, end) infinite; }
-  /* The halo blinks, not the badge, so its ! keeps full contrast. */
+  /* The halo blinks, not the badge, so its ! keeps full contrast.
+     Fade a static halo instead of repainting its blur and spread each frame. */
   .urgency-badge::before {
     content: ''; position: absolute; inset: -1px; border-radius: inherit; pointer-events: none;
     box-shadow: 0 0 0 3px var(--urgency-glow), 0 0 8px var(--urgency-glow);
@@ -569,10 +588,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   }
   .subagent .urgency-badge::before { box-shadow: 0 0 0 2px var(--urgency-glow), 0 0 5px var(--urgency-glow); }
   @keyframes urgency-blink {
-    0%, 100% { opacity: 0; }
-    50% { opacity: 1; }
-  }
-  @keyframes pill-glow {
     0%, 100% { opacity: 0; }
     50% { opacity: 1; }
   }
@@ -606,9 +621,17 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .meta .pct { flex: none; font-variant-numeric: tabular-nums; }
 :is(#world, #view-ghost).far :is(.meta, .deg) { display: none; }
 :is(#world, #view-ghost).far .name { line-height: var(--far-name-lh, 1.18); }   /* tighter above 100% text so two lines fit the box */
-.meta .wake { display: none; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
-:is(#world, #view-ghost).wake .agent.has-wake .meta .wake { display: block; }
-:is(#world, #view-ghost).wake .agent.has-wake .meta .model { display: none; }
+
+/* The badges stand in the gap above the box and reach a little into it. The name starts below them, and so
+   does the disc under the left ones: --badge-pad is their scaled 20px height less that gap, 10px until larger
+   text scales them further. Two lines of name still fit: it stops growing a little earlier than without badges. */
+.agent:has(.tier-slot, .calm-slot):not(.has-subagents, .subagent) {
+  --badge-pad: max(10px, calc(20px * min(var(--att-scale, 1), var(--pill-cap, 1.15)) - 13px));
+}
+.agent:has(.tier-slot, .calm-slot):not(.has-subagents, .subagent) .txt { padding-top: var(--badge-pad); gap: 0; }
+.agent:has(.tier-slot, .calm-slot):not(.has-subagents, .subagent) .name { font-size: min(var(--name-fs, 12.5px), calc(23px - var(--badge-pad))); line-height: 1.1; }
+:is(#world, #view-ghost).far .agent:has(.tier-slot, .calm-slot):not(.has-subagents, .subagent) .name { font-size: min(var(--name-fs, 12.5px), calc((51.8px - var(--badge-pad)) / 2.2)); line-height: 1.1; }
+.agent:has(.tier-slot):not(.has-subagents, .subagent) .disc { top: calc(var(--badge-pad) - 10px); }
 
 /* The subagent count stays in the metadata row, including at overview zoom. */
 :is(#world, #view-ghost) .agent:is(.has-subagents, .subagent) .meta { display: flex; align-items: center; }
@@ -627,7 +650,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 }
 .has-subagents :is(.calm-slot, .tier-slot) { top: -11px; transform: scale(min(var(--att-scale, 1), 1.15)); }
 .has-subagents:has(.calm-slot, .tier-slot) .txt { padding-top: 12px; }
-.has-subagents:has(.calm-slot) .disc { top: 3px; }
+.has-subagents:has(.tier-slot) .disc { top: 3px; }
 
 .subagent-band { position: absolute; left: 0; right: 0; }
 .subagent-band::before {
@@ -656,7 +679,7 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .subagent :is(.ack-n, .pill-n, .deg) { display: none; }
 .subagent .pin { margin: 0; }
 .agent.subagent .agent-actions {
-  top: calc(100% - 4px); bottom: auto; transform-origin: 100% 0%; translate: none;
+  top: calc(100% - 4px); bottom: auto; transform-origin: 100% 0%;
 }
 
 /* links: recessive by default, brighter when lit; a user colour is a marking, not a CLI */
@@ -673,7 +696,6 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
   .edge.active { animation: march 1.2s linear infinite; }
   .edge.active.up { animation-direction: reverse; }
   .show-journeys .edge.active,
-  .show-journeys .ack-pill.unseen::before,
   .show-journeys .urgency-badge::before,
   .show-journeys .agent .live-border .lb-stroke,
   .show-journeys .chat-bubble.in-redacted.typing .chat-dots i { animation-play-state: paused; }
@@ -686,11 +708,15 @@ a.win-title:hover { color: var(--ink); text-decoration: underline; max-width: no
 .edge.c3 { --link-stroke: var(--link-c3); --link-marker: url(#arr-c3); }
 .edge.c1, .edge.c2, .edge.c3 { stroke-width: 1.6; opacity: 0.95; }
 .edge.off { display: none; }
-#world.nolinks .edge:not(.active) { display: none; }
-#world.nolinks .edge.force { display: inline; }   /* an item set to always show its links */
-.edge.on, #world.nolinks .edge.on { display: inline; stroke: var(--link-stroke, var(--edge-hl)); stroke-width: 1.4; opacity: 0.85; marker-end: var(--link-marker, url(#arr-hl)); }
-.edge.active.on, #world.nolinks .edge.active.on { stroke-width: 1.8; }
+/* Display > Links. All on mouseover: those in use, those set to always show, and those of what is hovered or pinned. */
+#world.links-hover .edge:not(.active) { display: none; }
+#world.links-hover .edge.force { display: inline; }
+.edge.on, #world.links-hover .edge.on { display: inline; stroke: var(--link-stroke, var(--edge-hl)); stroke-width: 1.4; opacity: 0.85; marker-end: var(--link-marker, url(#arr-hl)); }
+.edge.active.on, #world.links-hover .edge.active.on { stroke-width: 1.8; }
 .edge.on.in:not(.active) { stroke-dasharray: 6 4; }
+/* When active: the same without what is hovered or pinned, whose links light up only if they are drawn already. */
+#world.links-active :is(.edge:not(.active, .force), .edge.off) { display: none; }
+#world.links-never .edge { display: none; }   /* Never: not even those */
 
 /* highlight and filter dimming */
 :is(#world, #view-ghost).dim .agent:not(.hl) { opacity: 0.22; }
@@ -780,7 +806,7 @@ body.dragging .agent { pointer-events: none; }
 .screenshot-attachment [role="status"] { min-width: 0; overflow-wrap: anywhere; }
 .send-actions { align-items: center; }
 .send-actions button:disabled { opacity: .55; cursor: default; }
-.send-notice { color: var(--muted); }
+.send-notice { color: var(--ink-2); }
 #tip .t-sub { color: var(--ink-2); margin-bottom: 6px; }
 #tip.has-tabs, #tip.mini-chat {
   width: min(calc(480px * var(--ui-scale, 1)), calc(100vw - 24px));
@@ -802,7 +828,7 @@ body.dragging .agent { pointer-events: none; }
 #tip .tip-tab.t-chat { padding: 4px 9px; }
 #tip .tip-tabs-sep { width: 1px; align-self: stretch; margin: 3px 1px; background: var(--border); flex: none; }
 #tip .tip-tab:hover { color: var(--ink); }
-#tip .tip-tab.t-fyi { color: var(--ack-soft-fg); }
+#tip .tip-tab.t-fyi:not(.closed) { color: var(--ack-soft-fg); }
 #tip .tip-tab.t-now.alert { color: var(--danger-ink); }
 #tip .tip-tab.active {
   background: var(--chip); color: var(--ink); border-color: var(--border);
@@ -856,8 +882,9 @@ body.dragging .agent { pointer-events: none; }
   color: inherit; text-decoration: none; font-weight: 650; white-space: nowrap;
 }
 .mini-chat-wait-open:hover { opacity: 0.85; }
+/* On a short map the messages give way first, down to a strip; then the composer scrolls. */
 .mini-chat-body {
-  flex: 1 1 auto; min-height: 0;
+  flex: 1 1000 auto; min-height: calc(56px * var(--ui-scale, 1));
   max-height: min(calc(300px * var(--ui-scale, 1)), 48vh);
   overflow-y: auto; overscroll-behavior: contain; padding: 10px 11px;
   display: flex; flex-direction: column; gap: 9px;
@@ -903,9 +930,10 @@ a.chat-bubble.in-redacted:hover { background: var(--bubble-in-hover); border-col
 a.chat-bubble:hover .chat-jump { opacity: 1; }
 .chat-meta { font-size: calc(10.5px * var(--ui-scale, 1)); color: var(--muted); padding: 0 3px; font-variant-numeric: tabular-nums; }
 .mini-chat-foot {
-  flex: none; padding: 8px 10px; border-top: 1px solid var(--border);
+  flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 8px 10px; border-top: 1px solid var(--border);
   background: var(--surface); display: flex; flex-direction: column; gap: 6px;
 }
+.mini-chat-foot > * { flex: none; }
 .mini-chat-input-row { display: flex; align-items: flex-end; gap: 6px; }
 .mini-chat-foot textarea {
   flex: 1; min-width: 0; min-height: calc(34px * var(--ui-scale, 1)); max-height: 96px; resize: none;
@@ -915,7 +943,7 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
 .mini-chat-foot textarea:focus { outline: none; border-color: var(--cli-codex); }
 .mini-chat-send {
   flex: none; height: calc(34px * var(--ui-scale, 1)); padding: 0 12px; border-radius: 8px; border: 0;
-  background: var(--cli-codex); color: #fff; font-weight: 600; font-size: var(--text-ui); cursor: pointer;
+  background: light-dark(#1f63b8, #2468bd); color: #fff; font-weight: 600; font-size: var(--text-ui); cursor: pointer;
 }
 .mini-chat-send:hover:not(:disabled) { filter: brightness(1.07); }
 .mini-chat-send:disabled { opacity: 0.45; cursor: default; }
@@ -1010,6 +1038,8 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
 .sr-meta > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sr-meta > span + span::before { content: "\00B7"; margin: 0 4px; }
 .sr-meta > .sr-closed { flex: none; }
+.sr-meta > .host-badge { flex: none; align-self: center; margin-left: 5px; }
+.sr-meta > span + .host-badge::before { content: none; }
 .sr-actions { display: flex; flex: none; gap: 4px; }
 .sr-actions :is(button, a) {
   display: inline-flex; align-items: center; gap: 4px; min-height: calc(24px * var(--ui-scale, 1)); padding: 1px 7px;
@@ -1030,11 +1060,11 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
 #popover[data-kind="saves"] .p-row .p-name { flex: 1 1 auto; max-width: 28ch; }
 #popover .p-row .p-sub { color: var(--ink-2); font-size: var(--text-meta); white-space: nowrap; }
 /* Stale lane-links: an amber alert in the bar, one block per broken owner in the popover. */
-#bar #btn-stale-routes {
+#bar :is(#btn-stale-routes, #btn-t3-alert) {
   flex: none; padding: 3px 9px; border-color: var(--warning); background: light-dark(#fff6e0, #2f2614);
   font-size: var(--text-meta); font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums;
 }
-#bar #btn-stale-routes:hover, #bar #btn-stale-routes[aria-expanded="true"] { border-color: var(--warning); box-shadow: inset 0 0 0 1px var(--warning); }
+#bar :is(#btn-stale-routes, #btn-t3-alert):is(:hover, [aria-expanded="true"]) { border-color: var(--warning); box-shadow: inset 0 0 0 1px var(--warning); }
 #popover[data-kind="routes"] { width: min(calc(360px * var(--ui-scale, 1)), calc(100vw - 16px)); }
 #popover .route { display: grid; gap: 5px; padding: 7px 8px; border-top: 1px solid var(--border); }
 #popover .route-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
@@ -1075,7 +1105,7 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
   display: flex; align-items: flex-start; gap: 8px;
   max-height: calc(100% - 20px); pointer-events: none;
 }
-#index { position: static; width: min(calc(230px * var(--ui-scale, 1)), 38vw); max-height: 100%; pointer-events: auto; display: flex; flex-direction: column; cursor: default; font-size: var(--text-body); }
+#index { position: static; width: min(calc(230px * var(--ui-scale, 1)), 38vw); max-width: calc(100cqi - 20px); max-height: 100%; pointer-events: auto; display: flex; flex-direction: column; cursor: default; font-size: var(--text-body); }
 #index.collapsed { width: auto; }
 #index.collapsed:hover { border-color: var(--muted); }
 #index.collapsed #index-body { display: none; }
@@ -1096,29 +1126,54 @@ a.chat-bubble:hover .chat-jump { opacity: 1; }
 #index button.i-item:hover { background: var(--chip); }
 #index button.i-item .i-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #index button.i-item.group .i-name { font-weight: 650; }
-#index button.i-item .i-n { color: var(--muted); font-variant-numeric: tabular-nums; font-size: var(--text-meta); }
+#index button.i-item .i-n { color: var(--muted); font-size: var(--text-meta); }
 #index button.i-item.gone { color: var(--muted); cursor: default; }
 #index button.tool { padding: 2px 8px; font-size: var(--text-ui); margin-right: 6px; }
 #index.collapsed button.tool { display: none; }
 
 #index button.i-item.subgroup { padding-left: 24px; }
+/* Centred in the room beside the Map panel; long names shorten, the first crumb never does. */
 #focus-title {
-  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 15;
-  display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; max-width: calc(100vw - 32px);
+  --path-left: calc(min(230px * var(--ui-scale, 1), 38vw) + 20px);
+  position: absolute; top: 10px; left: var(--path-left); right: 10px; margin-inline: auto; z-index: 15;
+  display: flex; align-items: center; gap: 6px; padding: 4px 11px; overflow: hidden;
+  width: fit-content; max-width: calc(100% - var(--path-left) - 10px);
   border-radius: 999px; font-size: var(--text-ui); color: var(--ink); white-space: nowrap;
   background: color-mix(in srgb, var(--surface) 92%, transparent);
 }
+@container stage (width > 640px) { #map-corner:has(#index.collapsed) ~ #focus-title { --path-left: calc(90px * var(--ui-scale, 1)); } }
+@container stage (width <= 640px) {   /* too narrow to share the row: the Map panel moves below the path while there is one */
+  #focus-title { --path-left: 10px; }
+  #map-corner:has(~ #focus-title:not([hidden])) { top: calc(28px * var(--ui-scale, 1) + 18px); }
+}
+/* The table leaves too little room beside it, so it starts below the path while there is one. */
+#focus-title:not([hidden]) ~ #table-panel { top: calc(28px * var(--ui-scale, 1) + 18px); border-top-width: 1px; }
 #focus-title[hidden] { display: none; }
 #focus-title .crumb {
   display: inline-flex; align-items: center; gap: 7px; min-width: 0; padding: 0; border: 0; background: none;
   font-weight: 500; color: var(--muted); cursor: pointer;
 }
-#focus-title .crumb:hover { color: var(--ink); }
-#focus-title .crumb:hover .crumb-name { text-decoration: underline; text-underline-offset: 0.15em; }
+#focus-title .crumb:first-child, #focus-title .focus-dot { flex: none; }
+#focus-title span.crumb { cursor: default; }
+#focus-title button.crumb:hover { color: var(--ink); }
+#focus-title button.crumb:hover .crumb-name { text-decoration: underline; text-underline-offset: 0.15em; }
 #focus-title .crumb[aria-current] { color: var(--ink); font-weight: 600; }
 #focus-title .crumb-name { overflow: hidden; text-overflow: ellipsis; }
 #focus-title .crumb-sep { color: var(--muted); }
-#focus-title .n { color: var(--muted); font-weight: 500; }
+@container stage (width <= 240px) {   /* a sliver beside the roadmap drawer: only the way back to Everything */
+  #focus-title { padding-inline: 8px; font-size: clamp(11px, 11cqi, var(--text-ui)); }
+  #focus-title > :not(:first-child) { display: none; }
+  #focus-title .crumb:first-child { flex: 0 1 auto; }
+}
+@container stage (width < 104px) {   /* no room for the word: a back arrow, with the name kept for screen readers */
+  #focus-title { --path-left: 4px; right: 4px; max-width: calc(100% - 8px); padding: 0; }
+  #focus-title .crumb:first-child {
+    flex: none; justify-content: center; width: min(100cqi - 10px, 36px); height: 26px;
+    border-radius: inherit; outline-offset: -2px; font-size: 16px; line-height: 1;
+  }
+  #focus-title .crumb:first-child::before { content: "\2190" / ""; }
+  #focus-title .crumb:first-child .crumb-name { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); }
+}
 .focus-dot { width: calc(8px * var(--ui-scale, 1)); height: calc(8px * var(--ui-scale, 1)); border-radius: 50%; background: var(--muted); border: 1px solid var(--muted); }
 #view { position: absolute; right: 12px; bottom: 12px; z-index: 45; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; cursor: default; }
 body.table-open #view { right: calc(min(960px, 70vw) + 12px); }
@@ -1140,12 +1195,11 @@ body.table-open #view { right: calc(min(960px, 70vw) + 12px); }
 #view-panel label:hover { background: var(--chip); }
 #view-panel input { margin: 0; accent-color: var(--ink); }
 #view-panel .view-select { justify-content: space-between; gap: 12px; }
-#opt-transition {
+#opt-links {
   font: inherit; color: var(--ink); background: var(--surface);
   border: 1px solid var(--border-strong); border-radius: 5px; padding: 2px 4px;
 }
-#view-panel kbd { margin-left: auto; padding-left: 14px; font: inherit; font-size: var(--text-meta); color: var(--muted); }
-:is(#world, #view-ghost).nocounts :is(.win-title, .frame-title) .n, #index.nocounts .i-n.count { display: none; }
+#view-panel kbd { padding-left: 6px; font: inherit; font-size: var(--text-meta); color: var(--muted); }
 
 #table-panel {
   position: absolute; top: 0; right: 0; bottom: 0; width: min(960px, 70vw); z-index: 20;
@@ -1193,6 +1247,9 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 #popover .layout-choice { text-align: left; border-color: transparent; background: none; }
 #popover .layout-choice[aria-current="true"] { background: var(--chip); font-weight: 650; }
 #popover .layout-choice:hover { border-color: var(--border); }
+/* A long path wraps; New beside it keeps its room. */
+#popover .p-row button.p-quick { min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: left; }
+#popover .p-quick + button { flex: none; }
 #index button.i-item.i-hidden { color: var(--muted); }
 #index .i-need { color: var(--warning); font-size: var(--text-meta); }
 
@@ -1218,11 +1275,11 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 }
 #task-lightbox-close:hover { background: var(--hover-row); }
 #task-lightbox-image { display: block; max-width: 100%; max-height: calc(100dvh - 116px); object-fit: contain; }
-/* Top-right FYI, Backlog and Now pills and the ! badge on agent boxes, urgency rising to the right edge; Roadmap lives in .calm-slot top-left. */
+/* Top-left Now, Backlog and FYI pills, then the ! badge; Roadmap lives in .calm-slot top-right. */
 .tier-slot {
-  position: absolute; top: -8px; right: 5px; z-index: 4;
+  position: absolute; top: -14px; left: 5px; z-index: 4;
   display: inline-flex; align-items: center; gap: var(--tier-gap, 4px);
-  transform: scale(min(var(--att-scale, 1), var(--pill-cap, 1.15))); transform-origin: 100% 0%;
+  transform: scale(min(var(--att-scale, 1), var(--pill-cap, 1.15))); transform-origin: 0% 0%;
 }
 .open-chip {
   height: 20px; padding: 0 var(--pill-pad, 7px); border-radius: 10px; box-sizing: border-box;
@@ -1257,7 +1314,7 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
   background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border);
 }
 .open-chip.alert:hover { filter: brightness(0.96); }
-/* ! at the far right: amber while the agent waits for the user, red after a failed run. */
+/* ! after the counts: amber while the agent waits for the user, red after a failed run. */
 .urgency-badge {
   position: relative; width: 20px; height: 20px; padding: 0; border-radius: 50%; box-sizing: border-box;
   display: inline-flex; flex: none; align-items: center; justify-content: center;
@@ -1272,8 +1329,8 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
   background: color-mix(in srgb, var(--err-bg) 88%, black); color: var(--err-fg); border: 1px solid var(--err-border);
 }
 .urgency-badge:hover { border-color: var(--ink); }
-/* Larger text scales these pills less, so ! stays clear of Roadmap and of the hover actions below it. */
-.agent:has(.urgency-badge) { --pill-cap: 1.15; }
+/* Larger text scales these pills less, so the last one stays clear of Roadmap. */
+.agent:is(:has(.urgency-badge), :has(.rm-chip):has(.ack-pill):has(.backlog-chip):has(.now-chip)) { --pill-cap: 1.15; }
 /* All five on one card edge: tighter pills leave room for three-digit counts. */
 .agent:has(.rm-chip):has(.ack-pill):has(.backlog-chip):has(.now-chip):has(.urgency-badge) { --tier-gap: 2px; --pill-pad: 4px; }
 .rm-chip svg { width: 11px; height: 11px; flex: none; }
@@ -1292,16 +1349,41 @@ td .k { display: inline-flex; align-items: center; gap: 5px; }
 #tip .t-rm-sub { font-size: var(--text-meta); color: var(--rm-row-sub, var(--ink-2)); display: block; margin-top: 1px; }
 #tip .t-rm-go { font-size: var(--text-title); font-weight: 700; color: var(--rm-chip-ink, #0f524c); flex: none; }
 
-/* Watched folders: cards without a session, the Folders panel and the first-run offer. */
+/* Settings, and the first-run offer of a watched folder. */
 button.agent-open { border: 0; padding: 0; cursor: pointer; }
 #tip .t-actions { display: flex; flex: none; gap: 6px; }
 #tip button.t-open { cursor: pointer; font-family: inherit; }
-#popover[data-kind="folders"] { width: min(calc(440px * var(--ui-scale, 1)), calc(100vw - 16px)); }
-#popover[data-kind="folders"] .p-row .p-name { white-space: normal; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+#popover[data-kind="settings"] { width: min(calc(440px * var(--ui-scale, 1)), calc(100vw - 16px)); }
+#popover .p-setting { padding: 7px 0 3px; border-top: 1px solid var(--border); }
+#popover .p-setting .p-title { padding-bottom: 4px; font-size: inherit; }
+#popover [data-setting="sent"] .p-name { font-weight: 650; }
+#settings-title:focus { outline: none; }
+#popover .p-setting .p-row button:disabled { opacity: 0.5; cursor: default; }
+#popover [data-setting="folders"] .p-row .p-name { white-space: normal; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 #popover .p-found { padding: 0 8px 6px 16px; color: var(--ink-2); font-size: var(--text-meta); overflow-wrap: anywhere; }
 #popover .p-choose { margin: 2px 8px 4px; }
 #popover .p-status { padding: 2px 8px; color: var(--ink-2); font-size: var(--text-meta); }
 #popover .p-status:empty { display: none; }
+
+/* T3 Code in Settings: its state, and connecting and disconnecting it. */
+#popover .t3-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-right: 8px; }
+.t3-pill { padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--chip); color: var(--ink-2); font-size: var(--text-meta); font-weight: 600; }
+.t3-pill[data-state="connected"] { border-color: var(--good); color: light-dark(#08700a, #6fdc78); }
+.t3-pill[data-state="needs_reconnect"] { border-color: var(--warning); background: var(--warn-bg); color: var(--warn-fg); }
+.t3-confirm { margin: 4px 8px 6px; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--chip); }
+.t3-confirm p { margin: 0 0 7px; line-height: 1.4; overflow-wrap: anywhere; }
+.t3-confirm-title { color: var(--ink); font-weight: 650; }
+.t3-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px 6px; }
+.t3-confirm .t3-actions { padding: 2px 0 0; }
+#popover .t3-actions button:disabled { opacity: 0.5; cursor: default; }
+#popover .t3-actions button.t3-primary { border-color: var(--ink); background: var(--ink); color: var(--surface); font-weight: 600; }
+.t3-link { color: var(--ink); font-size: var(--text-meta); }
+
+/* Before a message that starts a stopped T3 Code thread again. */
+.stopped-note {
+  padding: 5px 9px; border: 1px solid var(--warn-accent); border-radius: 7px; background: var(--warn-bg); color: var(--warn-fg);
+  font-size: var(--text-meta); line-height: 1.35; white-space: normal; overflow-wrap: anywhere;
+}
 #first-run {
   position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 14px; padding: 24px; text-align: center; color: var(--ink-2); cursor: default;
@@ -1331,6 +1413,7 @@ button.agent-open { border: 0; padding: 0; cursor: pointer; }
   position: fixed; inset: 0; z-index: 39;
   background: light-dark(rgba(244, 243, 239, 0.62), rgba(10, 10, 10, 0.62));
 }
+body.focus-stage-open #view { display: none; }   /* Display would cover the card's bottom-right controls */
 body.focus-stage-open #world {
   filter: blur(2.5px);
   opacity: 0.45;
@@ -1454,6 +1537,11 @@ body.focus-stage-open #world {
   padding: 2px 5px; border-radius: 4px; cursor: pointer; text-transform: none; letter-spacing: 0;
 }
 .fs-clear-history:hover { color: var(--ink); background: var(--hover-row); }
+.fs-work-toggle {
+  align-self: flex-start; padding: 5px 10px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--ink-2); font-size: var(--text-meta); font-weight: 600; cursor: pointer;
+}
+.fs-work-toggle:hover { color: var(--ink); background: var(--hover-row); }
 
 .fs-row {
   width: 100%; text-align: left;
@@ -1542,6 +1630,7 @@ body.focus-stage-open #world {
   display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0;
 }
 .fs-agent-name { font-weight: 700; color: var(--ink); font-size: var(--text-ui); }
+.fs-agent-model { font-size: var(--text-meta); color: var(--ink-2); max-width: 100%; overflow-wrap: anywhere; }
 .fs-meta-pill {
   font-size: var(--text-meta); font-weight: 600; color: var(--ink-2);
   padding: 2px 8px; border-radius: 999px;
@@ -1746,6 +1835,7 @@ body.focus-stage-open #world {
   display: inline-flex; align-items: center; justify-content: center;
 }
 .rc-pin-del:hover { color: var(--ink); border-color: var(--muted); }
+.rc-pin-btn:disabled, .rc-pin-del:disabled { opacity: 0.45; cursor: default; }
 
 /* Shared Block 3: KPI Metrics */
 .rc-kpi-grid {
@@ -1835,6 +1925,38 @@ body.focus-stage-open #world {
 .rc-choice-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: var(--text-ui); font-weight: 650; color: var(--ink); }
 .rc-choice-desc { font-size: var(--text-meta); color: var(--ink-2); line-height: 1.38; overflow-wrap: anywhere; }
 
+/* Focus Stage: a question from T3 Code */
+.fs-q { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.fs-q + .fs-q { border-top: 1px solid var(--border-soft); padding-top: 15px; }
+.fs-q-meta { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.fs-q-meta .fs-meta-pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#popover.focus-stage h3.fs-q-text {
+  margin: 0; font-size: calc(15px * var(--ui-scale, 1)); font-weight: 650; line-height: 1.4; color: var(--ink);
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+}
+.fs-q-option :is(.rc-opt-lbl, .rc-choice-desc) { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.fs-q-mark {
+  flex: none; width: calc(15px * var(--ui-scale, 1)); height: calc(15px * var(--ui-scale, 1)); margin-top: 1px;
+  border: 1.5px solid var(--border-strong); border-radius: 50%; background: var(--chip);
+}
+.fs-q-option.multi .fs-q-mark { border-radius: 4px; }
+.fs-q-option.selected .fs-q-mark { border-color: var(--cli-codex); background: var(--cli-codex); box-shadow: inset 0 0 0 2.5px var(--chip); }
+.fs-q-option.unused { border-style: dashed; }   /* chosen earlier; the words are the answer now */
+.fs-q-option.unused .fs-q-mark { background: var(--border-strong); box-shadow: inset 0 0 0 2.5px var(--chip); }
+.fs-q-preview {
+  display: block; max-height: calc(180px * var(--ui-scale, 1)); overflow: auto; margin-top: 3px; padding: 7px 9px;
+  border: 1px solid var(--border-soft); border-radius: 7px; background: var(--page); color: var(--ink-2);
+  font: var(--text-meta)/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+#popover.focus-stage .fs-question-in {
+  width: 100%; min-width: 0; min-height: calc(54px * var(--ui-scale, 1)); padding: 8px 11px; resize: vertical;
+  border: 1.5px solid var(--border); border-radius: 10px; background: var(--chip); color: var(--ink);
+  font: inherit; font-size: var(--text-ui); line-height: 1.4;
+}
+#popover.focus-stage .fs-question-in.selected { border-color: var(--cli-codex); }
+#popover.focus-stage .fs-question-in.unused { border-style: dashed; color: var(--muted); }   /* kept, but a choice is the answer now */
+#popover.focus-stage .fs-question-in:focus { outline: 2px solid var(--cli-codex); border-color: transparent; }
+
 /* Focus Stage Nested Sub-tasks */
 .fs-nested {
   border-top: 1px solid var(--border-soft); padding-top: 10px;
@@ -1900,6 +2022,19 @@ body.focus-stage-open #world {
 }
 #popover.focus-stage .fs-note-in:focus,
 #popover.focus-stage .fs-followup-in:focus { outline: 2px solid var(--cli-codex); border-color: transparent; }
+
+/* Discuss, or the follow-up on an answered item */
+.fs-message { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.fs-message-label { font-size: var(--text-meta); font-weight: 650; color: var(--ink-2); }
+.fs-message-trail {
+  list-style: none; margin: 0; padding: 0; max-height: calc(96px * var(--ui-scale, 1)); overflow-y: auto;
+  display: flex; flex-direction: column-reverse; gap: 5px;   /* newest first in the page, so the end stays in view */
+  font-size: var(--text-ui); color: var(--ink);
+}
+.fs-message-trail[hidden] { display: none; }
+.fs-message-trail li { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.fs-message-meta { flex: none; font-size: var(--text-meta); color: var(--muted); }
+.fs-message-text { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .fs-foot-actions {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
@@ -1988,6 +2123,11 @@ body.focus-stage-open #world {
   display: flex; align-items: center; justify-content: center;
 }
 .fs-clear-title { font-size: calc(18px * var(--ui-scale, 1)); font-weight: 700; color: var(--ink); }
+.fs-clear-agent { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; max-width: 100%; }
+#popover.focus-stage .fs-clear-agent .fs-sec-btn {   /* a long name wraps: it says who */
+  height: auto; min-height: calc(34px * var(--ui-scale, 1)); max-width: 100%; padding-block: 6px;
+  white-space: normal; overflow-wrap: anywhere;
+}
 .fs-clear-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 4px; }
 
 /* Slide-in Toast */

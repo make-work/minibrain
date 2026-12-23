@@ -1,14 +1,14 @@
 // What the map can do, as functions the input handlers call: refresh, record a
 // change, undo, tidy, pin. Each keeps the drawing, the panels and the server in step.
 
-import { app, currentLayout, membership, topLevelIds, visible } from './state.js';
-import { store } from './util.js';
-import { buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames } from './model.js';
+import { app, currentLayout, findSubgroup, membership, topLevelIds, visible } from './state.js';
+import { el, store } from './util.js';
+import { buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
 import { conflicts } from './grid.js';
 import { openMembers, packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, saveReply, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, zoomTransitionMode } from './render.js';
-import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, updateTableVolatile, updateTipVolatile } from './panels.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
+import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { syncFocusPendingAcks } from './focus.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 
@@ -143,12 +143,19 @@ async function saveAcks(items, undo, silent) {
   return {saved: saved.length > 0, failed, savedKeys: saved.map(ackKey)};
 }
 
+let subgroupHome = null;   // {layout, group}: where the subgroup a View shows was at the last redraw
+// Moved to another group, it is somewhere else on the map: the camera goes along.
+function followSubgroup(layout) {
+  const group = findSubgroup(layout.subgroup)?.g.id, was = subgroupHome;
+  subgroupHome = group ? {layout: layout.id, group} : null;
+  if (group && was?.layout === layout.id && was.group !== group) fit(false, canEdit());
+}
+
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
 export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false, allowTransition = false} = {}) {
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
-  const note = document.getElementById('empty');   // left by a start that could not load
-  if (note) note.remove();
+  document.getElementById('empty')?.remove();   // left by a start that could not load, or by a View whose subgroup was gone
   if (applyView()) refresh();   // undo, a restore or another tab changed which agents to fetch (busy: fetched again afterwards)
   const layout = currentLayout();
   app.model = buildModel(app.graph, app.arr, layout, app.shared);
@@ -186,12 +193,18 @@ export function rebuild(focused, {adopted = false, autoPack = false, resetBaseli
     if (packed) writes.push(packed);
     applyFilter();
     refitChangedMap();
+    followSubgroup(layout);
     reconcilePointer();
     refreshTip();
     refreshMenu();
     void world.offsetWidth;   // commit final styles before re-enabling transitions
   } finally {
     world.classList.remove('rebuilding');
+  }
+  if (layout.subgroup && !findSubgroup(layout.subgroup)) {
+    const note = el('div', '', 'Subgroup no longer exists');
+    note.id = 'empty';
+    document.getElementById('stage').appendChild(note);
   }
   renderPanels();
   window.dispatchEvent(new Event('agents-map-rebuilt'));
@@ -227,7 +240,14 @@ function packingGeometry() {
   return { layout: currentLayout().id, key: JSON.stringify([wins, groups]) };
 }
 
-function packSelection(zoom = app.ui.zoom) {
+// What packing keeps to: the zoom, or else the one subgroup this View shows; null for the whole View.
+function packZoom(zoom = app.ui.zoom) {
+  if (zoom) return zoom;
+  const own = findSubgroup(currentLayout().subgroup);
+  return own && {groupId: own.g.id, subgroupId: own.sg.id};
+}
+
+function packSelection(zoom) {
   if (!zoom?.subgroupId) return undefined;
   return { group: () => false, subgroup: id => id === zoom.subgroupId };
 }
@@ -253,14 +273,23 @@ function packAuto({ force = false, manualMove = null, allowTransition = false, r
   const packMap = !respectZoom && (force || pendingGeometryPack || geometryChanged);
   pendingGeometryPack = false;
   if (!shouldPack) return null;
-  const zoom = packMap ? null : app.ui.zoom;
+  const zoom = packZoom(packMap ? null : app.ui.zoom);
   return packPlacement(true, packSelection(zoom), zoom?.groupId || null, pinnedMove);
 }
 export function refitChangedMap() {
   if (app.ui.autofit && !dragging && !transition) fitChangedBounds();
 }
+// A View of one subgroup holds just its windows: when those change, the model has to follow.
+function subgroupViewStale() {
+  const id = currentLayout().subgroup;
+  if (!id) return false;
+  const members = new Set(findSubgroup(id)?.sg.members), {allWins, winById} = app.model;
+  return allWins.some(w => (!w.closed || app.arr.windows[w.id]) && members.has(w.id) !== winById.has(w.id));
+}
+
 export function redraw({ manualMove = null } = {}) {
   if (expireSnoozes()) return;
+  if (subgroupViewStale()) { rebuild(); return; }
   sync();
   refreshSearchNames(app.model, app.arr);
   let handled = false;
@@ -319,10 +348,11 @@ function zoomChanged(moveCamera) {
   cancelViewTransition();
   refreshZoom(moveCamera);   // the camera moves in the same frame as the zoom change
   applyFilter();   // the filter's count and the table cover only what is shown
+  syncLayouts();
 }
 
-// Zoom fits glide the camera only under the Glide transition; None snaps and Fade fades in place.
-const fitZoom = (persist = !app.ui.zoom) => fit(zoomTransitionMode() === 'glide', persist);
+// Zoom fits glide the camera; reduced motion snaps it.
+const fitZoom = (persist = !app.ui.zoom) => fit(!reducedMotion(), persist);
 
 // The camera saved when the first zoom level was entered from the whole View.
 function rootPrevView(z) {
@@ -332,7 +362,7 @@ function rootPrevView(z) {
 
 // Puts back the camera saved before zooming in, or fits when there is none or it was fitting.
 function restoreZoomCamera(saved) {
-  const animate = zoomTransitionMode() === 'glide';
+  const animate = !reducedMotion();
   if (!saved || saved.auto) { fit(animate, !app.ui.zoom); return; }
   Object.assign(app.ui.view, {k: saved.k, tx: saved.tx, ty: saved.ty, auto: false});
   applyCamera(animate);
@@ -343,6 +373,7 @@ function restoreZoomCamera(saved) {
 function autoPackScope(zoom = app.ui.zoom) {
   pinnedMove = null;
   if (!app.ui.autopack || !canEdit() || app.unsaved) return false;
+  zoom = packZoom(zoom);
   const packed = packPlacement(true, packSelection(zoom), zoom?.groupId || null, null);
   if (!packed) return false;
   if (hasFilterQuery()) applyFilter();
@@ -356,6 +387,7 @@ function autoPackScope(zoom = app.ui.zoom) {
 // zoom and camera it came from, so zooming out goes back to exactly that.
 export function zoomTo(groupId, subgroupId = null) {
   if (!canEdit() || !app.arr.groups.some(g => g.id === groupId)) return;
+  if (currentLayout().subgroup) { setHover(null); zoomOutAll(); return; }   // one subgroup is the whole View: fit it
   const cur = app.ui.zoom, baseSolo = cur ? cur.baseSolo : soloView();
   setHover(null);
   if (baseSolo && !subgroupId) {
@@ -402,7 +434,7 @@ export function followZoom(prior, groupId, subgroupId = null) {
   const saved = rootPrevView(prior), g = app.arr.groups.find(g => g.id === groupId);
   const target = subgroupId ? g?.subgroups?.find(sg => sg.id === subgroupId) : g;
   app.ui.zoom = null;   // the redraw may have stepped it up to the group left behind
-  if (target && openMembers(target).length && (subgroupId || !soloView())) {
+  if (target && !currentLayout().subgroup && openMembers(target).length && (subgroupId || !soloView())) {
     zoomTo(groupId, subgroupId);
     app.ui.zoom.prevView = saved;
   } else zoomChanged(() => restoreZoomCamera(saved));
@@ -436,9 +468,15 @@ export function createBoxView(name, id) {
   return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(name), include: [id]});
 }
 
+// A View of one subgroup, kept by its id: it follows the subgroup through renames and moves.
+export function createSubgroupView(found) {
+  return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(subgroupViewName(found)), subgroup: found.sg.id});
+}
+
 export async function setBoxHidden(kind, id, hidden) {
   if (!canEdit() || app.unsaved) return;
   const layout = currentLayout();
+  if (layout.subgroup) return;   // it shows its subgroup and nothing else
   if (visible(layout, id) !== hidden) return;
   if (layout.id === 'main') {
     const include = topLevelIds().filter(key => key !== id);
@@ -799,7 +837,8 @@ export function doFit() {
 export function doPack(auto = false) {
   if (!canEdit() || (auto && app.unsaved)) return false;
   if (!auto) pinnedMove = null;
-  const saved = packPlacement(auto, packSelection(), app.ui.zoom?.groupId || null, auto ? pinnedMove : null);
+  const zoom = packZoom();
+  const saved = packPlacement(auto, packSelection(zoom), zoom?.groupId || null, auto ? pinnedMove : null);
   if (saved && hasFilterQuery()) applyFilter();
   if (!auto) fit(true);
   else if (saved) refitChangedMap();
@@ -867,7 +906,7 @@ export function onLiveChange(fn) { liveListener = fn; }
 
 export function applyView() {
   const recent = app.ui.recent, wasLive = app.ui.live, {live, theme} = app.settings;
-  Object.assign(app.ui, currentView(), {live, transition: app.settings.transition || 'none'});
+  Object.assign(app.ui, currentView(), {live});
   if (app.ui.live !== wasLive && liveListener) liveListener(app.ui.live);
   if (theme) document.documentElement.dataset.theme = theme;
   else delete document.documentElement.dataset.theme;
@@ -879,7 +918,7 @@ export function applyView() {
 function setView(key, value) {
   if (!canEdit()) { renderView(); return; }
   const patch = {[key]: value};
-  const global = key === 'live' || key === 'theme' || key === 'transition';
+  const global = key === 'live' || key === 'theme';
   Object.assign(global ? app.settings : currentLayout().switches, patch);
   const refetch = applyView();
   if (global) { showResult(commitSettings(patch)); redraw(); }
@@ -887,11 +926,8 @@ function setView(key, value) {
   if (refetch) refresh();   // turning Live on polls at once (onLiveChange)
 }
 
-export function setLinks(on) { setView('links', on); }
-export function setCounts(on) { setView('counts', on); }
-export function setWake(on) { setView('wake', on); }
+export function setLinks(mode) { setView('links', mode); }
 export function setLive(on) { setView('live', on); }
-export function setTransition(mode) { setView('transition', mode); }
 export function setRecent(on) { setView('recent', on); }
 export function setAutopack(on) {
   if (!canEdit()) { renderView(); return; }

@@ -5,9 +5,10 @@ Starts a local server on 127.0.0.1 and opens Agents Map in the browser. The page
 the server for fresh data (Refresh) and stores manual arrangements: positions, groups,
 link settings, View settings, undo history and named saves.
 
-Agent state comes from source modules: sources/repoprompt.py reads RepoPrompt CE's saved
-state when it is present, and sources/folders.py finds the brains under the watched folders
-listed in folders.json. Both are read-only and merged into one map. Collections registered
+Agent state comes from source modules: sources/repoprompt.py reads the saved state of RepoPrompt CE
+and of Minibrain Agent, each when it is present, and sources/folders.py finds the brains under the
+watched folders listed in folders.json. All are read-only and merged into one map. sources/t3code.py adds the
+projects and threads of a local T3 Code app once the user connects it. Collections registered
 in collections.json, and those found in watched brains, provide open items, derived
 Attention/Blocked/Overdue states, and Roadmap dependency graphs. The graph never includes
 transcripts or host filesystem paths; only the Watched folders panel shows the folders the
@@ -55,7 +56,7 @@ from weakref import WeakValueDictionary
 
 import branding
 import tasks
-from sources import demo, folders, parse_version, read_version_file, repoprompt, send_screenshots
+from sources import demo, folders, parse_version, read_version_file, repoprompt, send_screenshots, t3code
 from sources.state_io import locked_path, replace_json
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
@@ -77,7 +78,9 @@ def load_json(path):
         return json.load(handle)
 
 
-ID_RE = re.compile(r"^[0-9A-Z][0-9A-Z-]{0,79}$")  # the collector upper-cases every id
+# The RepoPrompt collector upper-cases every id, and prefixes those of Minibrain Agent; T3 Code ids
+# keep their own text after a prefix.
+ID_RE = re.compile(r"^(?:(?:minibrain-agent:)?[0-9A-Z][0-9A-Z-]{0,79}|t3code:[^\x00-\x1f\x7f-\x9f\ud800-\udfff]{1,258})\Z")
 GROUP_ID_RE = re.compile(r"^g[0-9a-z]{4,12}$")
 SUBGROUP_ID_RE = re.compile(r"s[0-9a-f]{12}")
 SAVE_ID_RE = re.compile(r"^s[0-9a-f]{8,20}$")
@@ -87,7 +90,7 @@ HUE_IDS = (
     "red", "orange", "yellow", "lime", "green", "teal", "aqua",
     "blue", "indigo", "violet", "magenta", "pink", "brown", "grey",
 )  # as web/colors.js HUES
-VIEW_SWITCHES = ("links", "counts", "wake", "recent", "live")  # the View panel's switches
+VIEW_SWITCHES = ("links", "recent", "live")  # the View panel's switches in version 1 arrangements
 
 
 class Invalid(ValueError):
@@ -235,10 +238,11 @@ def write_json(path, data):
 
 LAYOUT_ID_RE = re.compile(r"main|l[0-9a-f]{12}")
 CELL_LIMIT = 1_000_000
-SWITCH_DEFAULTS = {"links": True, "counts": False, "wake": False, "recent": True, "autopack": False, "autofit": False}
-REQUIRED_SWITCHES = ("links", "counts", "wake", "recent")
-TRANSITION_CHOICES = ("none", "fade", "glide")
-SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None, "transition": "none"}
+LINK_MODES = ("never", "active", "hover", "always")   # each draws what the one before it does, and more
+SWITCH_DEFAULTS = {"links": "always", "recent": True, "autopack": False, "autofit": False}
+REQUIRED_SWITCHES = ("links", "recent")
+SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None}
+RETIRED_SWITCHES, RETIRED_SETTINGS = ("counts", "wake"), ("transition",)   # dropped when stored state has them
 REQUIRED_SETTINGS = ("current", "live", "theme")
 LINK_KINDS = {"agents": ID_RE, "windows": ID_RE, "groups": GROUP_ID_RE}
 
@@ -247,6 +251,27 @@ def _fields(raw, allowed, field, required=()):
     if not isinstance(raw, dict) or raw.keys() - set(allowed) or set(required) - raw.keys():
         raise Invalid(field)
     return raw
+
+
+def _without(raw, retired):
+    return {key: value for key, value in raw.items() if key not in retired} if isinstance(raw, dict) else raw
+
+
+def _link_mode(value):
+    """Older state stored the Links switch as a boolean."""
+    return ("always" if value else "hover") if isinstance(value, bool) else value
+
+
+def _switches(raw, stored):
+    raw = _fields(_without(raw, RETIRED_SWITCHES) if stored else raw, SWITCH_DEFAULTS, "switches",
+                  REQUIRED_SWITCHES if stored else ())
+    out = dict(SWITCH_DEFAULTS) if stored else {}
+    for key, value in raw.items():
+        if key == "links":
+            out[key] = _choice(_link_mode(value) if stored else value, LINK_MODES, "switches.links")
+        else:
+            out[key] = _bool(value, "switches." + key)
+    return out
 
 
 def _id(value, pattern, field):
@@ -420,10 +445,7 @@ def _layout_patch(raw, stored=False):
         # Null is the initial value and can also appear in a full Retry snapshot.
         out["viewport"] = None if raw["viewport"] is None else _viewport(raw["viewport"])
     if "switches" in raw:
-        switches = _fields(raw["switches"], SWITCH_DEFAULTS, "switches", REQUIRED_SWITCHES if stored else ())
-        base = dict(SWITCH_DEFAULTS) if stored else {}
-        base.update({key: _bool(value, "switches." + key) for key, value in switches.items()})
-        out["switches"] = base
+        out["switches"] = _switches(raw["switches"], stored)
     if "links" in raw:
         links = _fields(raw["links"], LINK_KINDS, "links", LINK_KINDS if stored else ())
         choices = ("show", "hide") if stored else ("show", "hide", None)
@@ -437,13 +459,11 @@ def _layout_patch(raw, stored=False):
 
 
 def _settings_patch(raw):
-    _fields(raw, ("live", "theme", "transition"), "settings")
+    _fields(raw, ("live", "theme"), "settings")
     if "live" in raw:
         _bool(raw["live"], "live")
     if "theme" in raw:
         _choice(raw["theme"], (None, "light", "dark"), "theme")
-    if "transition" in raw:
-        _choice(raw["transition"], TRANSITION_CHOICES, "transition")
     return dict(raw)
 
 
@@ -456,7 +476,8 @@ def _legacy_parts(raw):
     arrangement = clean_arrangement(raw)
     main = _main_layout()
     view = arrangement.get("view", {})
-    main["switches"].update({key: view[key] for key in SWITCH_DEFAULTS if key in view})
+    main["switches"].update({key: _link_mode(view[key]) if key == "links" else view[key]
+                             for key in SWITCH_DEFAULTS if key in view})
     settings = dict(SETTINGS_DEFAULTS)
     settings.update(_settings_patch({key: view[key] for key in ("live", "theme") if key in view}))
 
@@ -568,8 +589,11 @@ def _load_v2(raw):
             raise Invalid("layouts.id")
         ids.add(lid)
         fields = {key: val for key, val in record.items() if key not in ("id", "name")}
+        extra = {}
         if lid == "main":
             fields.pop("include", None)
+        elif "subgroup" in fields:   # a View of one subgroup, wherever that is now; its include stays empty
+            extra["subgroup"] = _id(fields.pop("subgroup"), SUBGROUP_ID_RE, "layouts.subgroup")
         patch = _layout_patch(fields, stored=True)
         if lid == "main":
             name, include = "Everything", None
@@ -581,8 +605,8 @@ def _load_v2(raw):
                 save = history[cursor]["save"] if cursor >= 0 else None
                 include = [key for key in _top_level(save, patch["windows"])
                            if patch["hidden"].get(key) is not True][:INCLUDE_LIMIT]
-        layouts.append(dict(patch, id=lid, name=name, include=include, hidden={}))
-    prefs = _fields(raw.get("settings"), SETTINGS_DEFAULTS, "settings", REQUIRED_SETTINGS)
+        layouts.append(dict(patch, id=lid, name=name, include=include, hidden={}, **extra))
+    prefs = _fields(_without(raw.get("settings"), RETIRED_SETTINGS), SETTINGS_DEFAULTS, "settings", REQUIRED_SETTINGS)
     current = _id(prefs["current"], LAYOUT_ID_RE, "settings.current")
     if current not in ids:
         raise Invalid("settings.current")
@@ -700,7 +724,7 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
             layout["include"] = None
         include = layout.get("include")
         included = (dict.fromkeys(key for key in include if key not in new_members and key not in removed_groups)
-                    if isinstance(include, list) else None)
+                    if isinstance(include, list) and "subgroup" not in layout else None)
         original = set(include or ())
         active_edit = primary and mode == "edit"
         for group in after["groups"]:
@@ -859,10 +883,13 @@ class Store:
             _fields(data, ("op", "patch"), "settings request")
             patch = _settings_patch(data.get("patch"))
         elif op in ("create", "rename"):
-            keys = ("op", "source_id", "name", "include") if op == "create" else ("op", "layout_id", "name")
+            keys = ("op", "source_id", "name", "include", "subgroup") if op == "create" else ("op", "layout_id", "name")
             _fields(data, keys, op)
             name = _text(data.get("name"), 80, "name")
             include = _include(data["include"]) if "include" in data else None
+            subgroup = _id(data["subgroup"], SUBGROUP_ID_RE, "subgroup") if "subgroup" in data else None
+            if include is not None and subgroup is not None:
+                raise Invalid("include/subgroup")
         elif op in ("delete", "select"):
             _fields(data, ("op", "layout_id"), op)
         elif op == "reorder":
@@ -974,11 +1001,19 @@ class Store:
                 new_id = "l" + os.urandom(6).hex()
                 while new_id in ids:
                     new_id = "l" + os.urandom(6).hex()
-                if include is None:
+                item = deepcopy(layout)   # a plain copy of a subgroup View shows that subgroup too
+                if subgroup is not None:
+                    save = self._save(doc) or {"groups": []}
+                    if not any(sg["id"] == subgroup for group in save["groups"] for sg in group.get("subgroups", ())):
+                        raise Conflict()   # another tab removed it
+                    include, item["subgroup"] = [], subgroup
+                elif include is not None:
+                    item.pop("subgroup", None)
+                else:
                     include = layout["include"]
                     if include is None:
                         include = _top_level(self._save(doc), layout["windows"])[:INCLUDE_LIMIT]
-                layouts.append(dict(deepcopy(layout), id=new_id, name=name, include=list(include), hidden={}, viewport=None))
+                layouts.append(dict(item, id=new_id, name=name, include=list(include), hidden={}, viewport=None))
                 settings["current"] = ack["id"] = new_id
             elif op == "rename":
                 layout["name"] = name
@@ -1100,10 +1135,13 @@ def _cap_graph_warnings(warnings):
 
 
 class Sources:
-    """RepoPrompt CE, when its data is present, merged with the brains found in watched folders."""
+    """RepoPrompt CE and Minibrain Agent, each when its data is present, merged with a connected
+    T3 Code app and the brains found in watched folders."""
 
-    def __init__(self, app_support, folders_file, collections_file=None):
+    def __init__(self, app_support, folders_file, collections_file=None, t3_source=None, minibrain_agent_support=None):
+        self.t3 = t3_source
         self.app_support = app_support
+        self.minibrain_agent_support = minibrain_agent_support
         self.folders_file = folders_file
         self.collections_file = collections_file
 
@@ -1114,18 +1152,64 @@ class Sources:
     def __call__(self, recent=False, known=()):
         return self.snapshot(recent=recent, known=known)[0]
 
+    def has_minibrain_agent(self):
+        return bool(self.minibrain_agent_support) and repoprompt.available(self.minibrain_agent_support)
+
+    def _collect_products(self, recent, known, shown, saved_tabs):
+        """One document of RepoPrompt CE and Minibrain Agent. One that cannot be read leaves only a
+        warning beside the other; with nothing else to show, its error is raised."""
+        present = [(product, base) for product, base, here in (
+            (repoprompt.REPOPROMPT_CE, self.app_support, repoprompt.available(self.app_support)),
+            (repoprompt.MINIBRAIN_AGENT, self.minibrain_agent_support, self.has_minibrain_agent())) if here]
+        data = {"schema": 2, "generated": int(time.time()), "windows": [], "agents": [], "links": [],
+                "hidden": {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0, "links": 0},
+                "warnings": []}
+        saved = {"sessions": [], "workspaces": [], "running": [], "complete": False}
+        running, problem = {}, None
+        for product, base in present:
+            roots, tabs = {}, None if saved_tabs is None else {}
+            try:
+                doc = repoprompt.collect(base, recent=recent, known=known, brain_roots=roots, saved_tabs=tabs, product=product,
+                                         other_bases=[b for b in (self.app_support, self.minibrain_agent_support) if b and b != base])
+            except Exception as error:
+                problem = error
+                if len(present) > 1:
+                    print("%s collection failed: %r" % (product.name, error), file=sys.stderr)
+                    data["warnings"].append(product.name + " data is unreadable.")
+                continue
+            for key in ("windows", "agents", "links", "warnings"):
+                data[key] += doc[key]
+            for key, count in doc["hidden"].items():
+                data["hidden"][key] += count
+            running[product.host] = doc["app_running"]
+            for root, window in roots.items():
+                shown.setdefault(root, window)
+            if tabs and tabs["complete"]:   # the links of an app whose tabs are not all known are not judged
+                saved["complete"] = True
+                for key in ("sessions", "workspaces", "running"):
+                    saved[key] += tabs[key]
+        if problem is not None and not running:
+            raise problem
+        if running:
+            data.update(app_running=any(running.values()), apps_running=running)
+            if saved_tabs is not None:
+                saved_tabs.update(saved)
+        return data, bool(present)
+
     def snapshot(self, recent=False, known=(), saved_tabs=None):
         """(graph document, [(brain, has its own cards), ...]). The second part holds paths
         and stays in the server."""
-        shown = {}   # real brain path -> RepoPrompt workspace id
-        has_repoprompt = repoprompt.available(self.app_support)
-        if has_repoprompt:
-            data = repoprompt.collect(self.app_support, recent=recent, known=known, brain_roots=shown,
-                                      **({} if saved_tabs is None else {"saved_tabs": saved_tabs}))
-        else:
-            data = {"schema": 2, "generated": int(time.time()), "windows": [], "agents": [], "links": [],
-                    "hidden": {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0, "links": 0},
-                    "warnings": []}
+        shown = {}   # real brain path -> id of the window that shows it
+        data, has_repoprompt = self._collect_products(recent, known, shown, saved_tabs)
+        if self.t3 is not None:
+            try:
+                extra = self.t3.collect(brain_roots=shown)
+                data["t3"] = self.t3.status()
+            except Exception as error:   # one source must not take the others down; no detail that could hold a reply
+                print("T3 Code collection failed: %s" % type(error).__name__, file=sys.stderr)
+                extra = {"windows": [], "agents": [], "warnings": [t3code.UNREADABLE_WARNING]}
+            for key in ("windows", "agents", "warnings"):
+                data[key] = [*data[key], *extra[key]]
         listed, notes = folders.read_folders(self.folders_file)
         found = self._scan(listed)
         def identity(path):
@@ -1138,7 +1222,7 @@ class Sources:
         shown_ids = {identity(path) for path in shown}
         brains = []
         for brain in found.brains:
-            own = brain.path not in shown and identity(brain.path) not in shown_ids   # a brain RepoPrompt already shows is not drawn twice
+            own = brain.path not in shown and identity(brain.path) not in shown_ids   # a brain another source already shows is not drawn twice
             if own:
                 window, agents = folders.cards(brain)
                 data["windows"].append(window)
@@ -1209,10 +1293,14 @@ def all_entries(registered, brains):
 def _workspace_open_link(agent):
     if not agent or not agent.get("ws") or agent.get("brain"):   # a folder card has no chat to open
         return None
-    params = {"workspace_id": agent["ws"]}
+    if agent.get("host") == t3code.HOST:
+        link = agent.get("open_url")
+        return link if isinstance(link, str) and t3code.THREAD_LINK.fullmatch(link) else None
+    product = repoprompt.MINIBRAIN_AGENT if repoprompt.is_minibrain_agent_id(agent["ws"]) else repoprompt.REPOPROMPT_CE
+    params = {"workspace_id": repoprompt.strip_product_prefix(agent["ws"], product)}
     if agent.get("tab"):
-        params.update(tab_id=agent["tab"], session_id=agent["id"])
-    return "repoprompt-ce://workspace/open?" + urllib.parse.urlencode(params)
+        params.update(tab_id=agent["tab"], session_id=repoprompt.strip_product_prefix(agent["id"], product))
+    return product.scheme + "://workspace/open?" + urllib.parse.urlencode(params)
 
 
 def _open_agents(agents):
@@ -1258,7 +1346,8 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
             names.add(owner_lane)
     if doc["lane"]:
         names.add(doc["lane"])
-    lanes = tasks.resolve_lanes(names, open_agents, exact_only=bool(scope))
+    own_link = "" if scope else entry["lane_link"]
+    lanes = tasks.collection_lanes(names, doc["lane"], own_link, open_agents, exact_only=bool(scope))
     owner_sid = (
         tasks.resolve_lane_link(entry["lane_link"], open_agents)
         or (lanes.get(doc["lane"]) if doc["lane"] else None)
@@ -1266,32 +1355,46 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
     if doc["lane"] and owner_sid:
         lanes[doc["lane"]] = owner_sid
     # Resolve per-node lane-link overrides for both local and cross-collection nodes (never leaking raw URLs).
-    def lane_sid(lane, n_scope):
-        if not lane:
-            return None
-        return lanes.get(lane) if n_scope == scope else tasks.resolve_lanes([lane], pool(n_scope), exact_only=bool(n_scope)).get(lane)
+    def lane_sid(lane, link, n_agents, exact_only):   # `link` is the lane's own
+        return tasks.resolve_lanes([lane], tasks.lane_pool(link, n_agents), exact_only).get(lane)
 
-    node_agents = {}
+    by_id = {a["id"]: a for a in agents}
+    away = tasks.collection_lanes([l for l, sid in lanes.items() if not sid], doc["lane"], own_link, closed_agents)
+    node_agents, nobody = {}, {}
     for n in doc["nodes"]:
         n_lane, n_link, o_lane, o_link, n_scope = node_routing.get(
             n["id"], (n.get("lane", ""), "", doc["lane"], entry["lane_link"], scope))
-        n_agents = open_agents if n_scope == scope else pool(n_scope)
-        n_owner_sid = (None if n_scope else tasks.resolve_lane_link(o_link, n_agents)) or lane_sid(o_lane, n_scope)
+        if n_scope:   # links name no card in a watched brain
+            n_link = o_link = ""
+        n_agents, exact = open_agents if n_scope == scope else pool(n_scope), bool(n_scope)
+        n_owner_sid = tasks.resolve_lane_link(o_link, n_agents) or lane_sid(o_lane, o_link, n_agents, exact)
+        if n_link:
+            named = lane_sid(n_lane, n_link, n_agents, exact)
+        elif not n.get("external"):
+            named = lanes.get(n_lane)
+        else:
+            named = tasks.collection_lanes([n_lane], o_lane, o_link, n_agents, exact).get(n_lane)
         sid = (
-            (tasks.resolve_lane_link(n_link, n_agents) if n_link and not n_scope else None)
-            or lane_sid(n_lane, n_scope)
-            or (n_owner_sid if not n_scope or not n_lane else None)
+            tasks.resolve_lane_link(n_link, n_agents)
+            or named
+            or (tasks.lane_owner(n_link, n_owner_sid, n_agents) if not n_scope or not n_lane else None)
         )
         if sid:
             node_agents[n["id"]] = sid
+            continue
+        # The page goes by the lane's name for a node without an entry. Where that would open another app
+        # than the node's link names, the entry says that nobody has it.
+        lane = n.get("lane") or ("" if n.get("external") else doc["lane"])
+        beside = by_id.get(lanes.get(lane) or away.get(lane))
+        if beside and not (tasks.lane_pool(n_link, [beside]) if n_link else
+                           tasks.collection_lanes([lane], o_lane, o_link, [beside]).get(lane)):
+            nobody[n["id"]] = None
     doc["lanes"] = lanes
-    doc["node_agents"] = node_agents
+    doc["node_agents"] = {**node_agents, **nobody}
     if graph_data.get("demo"):
         doc["open"] = {}
         doc["node_open"] = {}
     else:
-        by_id = {a["id"]: a for a in agents}
-        away = tasks.resolve_lanes([l for l, sid in lanes.items() if not sid], closed_agents)
         links = {}
         for lane, sid in lanes.items():
             agent = by_id.get(sid or away.get(lane))
@@ -1305,7 +1408,7 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
             if href:
                 node_open[nid] = {"href": href, "open": not agent.get("closed"), "name": agent.get("name", "")}
         doc["open"] = links
-        doc["node_open"] = node_open
+        doc["node_open"] = {**node_open, **nobody}
     return doc
 
 
@@ -1324,18 +1427,50 @@ def _journeys_enabled(state_dir):
 
 
 def _stale_routes(data, entries, link_refs, saved):
-    """The page's stale-route groups, or [] whenever RepoPrompt's saved tabs cannot be trusted.
+    """The page's stale-route groups, or [] whenever the apps' saved tabs cannot be trusted. Links of an
+    app that is not running are not judged.
 
     Links are checked against every saved tab (not only the agents shown, which Recent and
     quiet tabs thin out), so a hidden but open session is never called stale."""
     if (data.get("demo") or not data.get("app_running") or not saved
             or not saved.get("complete") or not saved.get("sessions")):
         return []
-    sessions = [a for a in data.get("agents", []) if not a.get("brain")]
+    # Lane links name RepoPrompt CE and Minibrain Agent sessions, so a T3 Code thread is never offered as the replacement.
+    sessions = [a for a in data.get("agents", []) if not a.get("brain") and a.get("host") != t3code.HOST]
     known = [*saved["sessions"], *({"id": a["id"], "ws": a.get("ws"), "tab": a.get("tab")} for a in sessions),
              *({"id": "", "ws": ws, "tab": ""} for ws in saved.get("workspaces", ()))]
     open_sessions = [a for a in sessions if not a.get("closed") and a.get("ws") and a.get("tab")]
-    return tasks.stale_lane_links(entries, link_refs, known, open_sessions)
+    return tasks.stale_lane_links(entries, link_refs, known, open_sessions,
+                                  allowed_schemes=saved.get("running", tasks.ALLOWED_LINK_SCHEMES))
+
+
+def _mark_closed_owners(data, entries, link_refs):
+    """Adds `closed_agent` to items no open agent has, where a lane-link names one closed session.
+
+    The page shows those items on that session's faded box. `agent` stays None, so nothing can be
+    sent there. As in routing, an item's own link or lane comes before its collection's; a lane
+    name alone never picks a closed session."""
+    sessions = [a for a in data.get("agents", []) if not a.get("brain") and a.get("host") != t3code.HOST]
+    if not any(a.get("closed") for a in sessions):
+        return
+    own_links = {(ref["source"], ref["id"]): ref["lane_link"] for ref in link_refs}
+    by_id = {entry["id"]: entry for entry in entries}
+    for block in data.get("collections", []):
+        entry = by_id.get(block["id"])
+        if not entry or entry.get("scope"):
+            continue
+        default = tasks.closed_lane_session(entry["lane_link"], sessions)
+        items = []
+        for item in block["items"]:   # cached: copied, never changed
+            owner = None
+            if not item["agent"]:
+                link = own_links.get((block["id"], item["id"]))
+                if link:
+                    owner = tasks.closed_lane_session(link, sessions)
+                elif item["lane"].lower() == block["lane"].lower():   # no lane of its own, or the same one
+                    owner = default
+            items.append({**item, "closed_agent": owner} if owner else item)
+        block["items"] = items
 
 
 def _prune_route_items(data):
@@ -1358,7 +1493,8 @@ def _prune_route_items(data):
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
                    include_journey=False, warning_scope=None, stale_routes=False):
     """The source's graph document plus registered and discovered collections and warnings.
-    With stale_routes, also lane-links that name no saved RepoPrompt tab (`stale_routes`)."""
+    With stale_routes (the page), also lane-links that name no saved tab (`stale_routes`)
+    and the closed sessions that unassigned items name (`closed_agent`)."""
     saved = {} if stale_routes else None
     data, brains = _snapshot(collect, recent, known, saved_tabs=saved)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
@@ -1397,6 +1533,8 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
         routes = _stale_routes(data, entries, link_refs, saved) if stale_routes else []
         if routes:
             data["stale_routes"] = routes
+        if stale_routes:
+            _mark_closed_owners(data, entries, link_refs)
     data["warnings"] = _cap_graph_warnings(col_notes + data["warnings"])
     return data
 
@@ -1529,6 +1667,7 @@ RESPONSE_HEADERS = (
 ACK_HASH = re.compile(r"[0-9a-f]{64}")
 ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
+QUESTION_REF = re.compile(r"[0-9a-f]{64}")
 TASK_IMAGE_SLOTS = frozenset({"prev", "a", "b", "c", "d"})
 
 
@@ -1819,6 +1958,7 @@ class MapServer(ThreadingHTTPServer):
         self.replies = ReplyStore(store.dir, self.demo_mode)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
+        self.t3 = self.sources.t3 if self.sources else None
         # the only files ever served: names found in the page folder at start
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
         if "index.html" not in self.static:
@@ -1852,10 +1992,31 @@ class MapServer(ThreadingHTTPServer):
                 send_screenshots.expire(self.store.dir, self.screenshot_lock)
             except OSError:
                 pass  # never log screenshot filesystem paths
+        if self.t3 is not None:
+            self.t3.maintain(self.server_address[1])
 
-    def can_send(self):
+    def rpce_can_send(self):
         return self.direct_send is not None and (
             self.custom_send or repoprompt.find_direct_send_cli() is not None)
+
+    def minibrain_agent_can_send(self):
+        return (self.direct_send is not None and (self.sources is None or self.sources.has_minibrain_agent())
+                and (self.custom_send or repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT) is not None))
+
+    def t3_can_send(self):
+        return self.t3 is not None and self.t3.can_send()
+
+    def can_send(self):
+        return self.rpce_can_send() or self.minibrain_agent_can_send() or self.t3_can_send()
+
+    def is_t3_send(self, payload):
+        """Whether a send request is for a T3 Code thread, or asks about a send made to one."""
+        if self.t3 is None:
+            return False
+        if payload["op"] == "receipt":
+            return self.t3.owns_epoch(payload.get("app_epoch"))
+        target = payload.get("target")
+        return isinstance(target, dict) and t3code.is_session_id(target.get("session_id"))
 
     def entries(self):
         """Registered and discovered collection entries, for work that needs no agents."""
@@ -1955,6 +2116,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_message(send_ops[path])
             if method == "POST" and path.startswith("/api/folders/"):
                 return self.folders_change(path[len("/api/folders/"):])
+            if path == "/t3" or path.startswith("/api/t3/"):
+                return self.t3_route(method, path, url.query)
             if method == "POST" and path == "/api/routes/repair":
                 return self.repair_route()
             if method == "POST" and path == "/api/replies":
@@ -2075,6 +2238,61 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(400, {"error": str(error)})
         return self.reply_json(200, sources.watched())
 
+    def t3_route(self, method, path, query):
+        """Connect, disconnect and status of the T3 Code source. Replies hold fixed words and
+        flags; only the approval address carries anything of a sign-in in progress."""
+        t3 = self.server.t3
+        if t3 is None:
+            if method != "GET":
+                self.close_connection = True   # the body was not read
+            return self.reply_json(404, {"error": "not found"})
+        if method == "GET" and path == "/api/t3/status":
+            return self.reply_json(200, t3.status())
+        if path == "/t3" and self.command == "GET":   # a HEAD must not use up the one-time code
+            try:
+                fields = urllib.parse.parse_qs(query, keep_blank_values=True, max_num_fields=20)
+            except ValueError:
+                fields = {}
+            t3.finish_fallback_callback(fields)
+            # The page shows the outcome from its status. A redirect keeps the code out of the history.
+            return self.reply(303, b'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/">'
+                                   b'<title>T3 Code</title><p><a href="/">Back to the map</a></p>',
+                              "text/html; charset=utf-8", headers=(("Location", "/"),))
+        if method == "POST" and path in ("/api/t3/question/read", "/api/t3/question/respond"):
+            return self.t3_question(path.rsplit("/", 1)[1])
+        port = self.server.server_address[1]
+        actions = {"/api/t3/connect": lambda: t3.connect(port),
+                   "/api/t3/connect/fallback": lambda: t3.start_fallback_connect(port),
+                   "/api/t3/connect/cancel": t3.cancel_fallback_connect,
+                   "/api/t3/disconnect": t3.disconnect}
+        if method != "POST" or path not in actions:
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(404, {"error": "not found"})
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        _fields(self.body(strict=True), (), "T3 Code request")
+        return self.reply_json(200, {**actions[path](), "t3": t3.status()})
+
+    def t3_question(self, op):
+        """Read or answer one question of a T3 Code thread. Its text goes only to the page that opened it."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        data = self.body(strict=True)
+        fields = ("ref",) if op == "read" else ("ref", "revision", "answers")
+        _fields(data, fields, "question request", fields)
+        for field in fields[:2]:
+            _id(data[field], QUESTION_REF, field)
+        try:
+            result = (self.server.t3.read_question(data["ref"]) if op == "read" else
+                      self.server.t3.respond_question(data["ref"], data["revision"], data["answers"]))
+        except Exception as error:   # its text could hold a question or an answer
+            print("T3 Code question failed: %s" % type(error).__name__, file=sys.stderr)
+            result = {"status": "error", "error": "unavailable" if op == "read" else "uncertain"}
+        return self.reply_json(200, result)
+
     def repair_route(self):
         """Point the chosen registered collections' lane-link at one open session the user picked.
 
@@ -2134,12 +2352,22 @@ class Handler(BaseHTTPRequestHandler):
         if not self.page_token():
             self.close_connection = True
             return self.reply_json(403, {"error": "refused"})
-        if self.server.demo_mode or not self.server.can_send():
+        ready = {repoprompt.REPOPROMPT_CE.host: self.server.rpce_can_send(),
+                 repoprompt.MINIBRAIN_AGENT.host: self.server.minibrain_agent_can_send()}
+        if self.server.demo_mode or not (any(ready.values()) or self.server.t3):
             self.close_connection = True
             return self.reply_json(400, {"error": "direct send unavailable"})
         data = self.body(strict=True, screenshot_submit=(op == "submit"))
         if data.keys() & {"version", "op"}:
             raise Invalid("send fields")
+        if not self.server.is_t3_send({**data, "op": op}) and not ready[self.send_product({**data, "op": op}).host]:
+            # T3 Code answers for its own targets
+            return self.reply_json(400, {"error": "direct send unavailable"})
+        if "allow_resume" in data:
+            if op != "submit" or type(data["allow_resume"]) is not bool:
+                raise Invalid("send fields")
+            if not self.server.is_t3_send({**data, "op": op}):   # RepoPrompt has no stopped threads
+                del data["allow_resume"]
         # Decode and check everything before the PNG is saved or the CLI is called.
         png = self.read_screenshot(data) if op == "submit" else None
         if "task" in data:
@@ -2227,21 +2455,39 @@ class Handler(BaseHTTPRequestHandler):
             return result
 
     @staticmethod
-    def check_send_payload(payload):
+    def send_product(payload):
         try:
-            repoprompt.encode_direct_send(payload)
+            return repoprompt.send_product(payload)
+        except ValueError:
+            raise Invalid("send payload") from None
+
+    def check_send_payload(self, payload):
+        try:
+            if self.server.is_t3_send(payload):
+                t3code.check_direct_send(payload)
+            else:
+                repoprompt.encode_direct_send(repoprompt.strip_send(payload, repoprompt.send_product(payload)))
         except ValueError:
             raise Invalid("send payload") from None
 
     def deliver_message(self, op, data):
         payload = {**data, "version": 1, "op": op}
         self.check_send_payload(payload)
+        if self.server.is_t3_send(payload):
+            try:
+                response = self.server.t3.direct_send(payload)
+            except Exception as error:   # its text could hold a reply
+                print("T3 Code direct send failed: %s" % type(error).__name__, file=sys.stderr)
+                response = t3code.direct_send_error(payload)
+            return t3code.sanitize_direct_send(payload, response)
+        product = self.send_product(payload)   # its own CLI gets its own ids, and never the other product's
+        payload = repoprompt.strip_send(payload, product)
         try:
-            response = self.server.direct_send(payload)
+            response = self.server.direct_send(payload, **({"product": product} if product.id_prefix else {}))
         except Exception:
-            print("RepoPrompt direct send failed", file=sys.stderr)
+            print("%s direct send failed" % product.name, file=sys.stderr)
             response = repoprompt.direct_send_error(payload)
-        return repoprompt.sanitize_direct_send(payload, response)
+        return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
 
     def static_file(self, name, *, inject_send_token=False, transform=None, headers=()):
         path = self.server.static.get(name)
@@ -2318,7 +2564,11 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print("reply read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
-        data["can_send"] = bool(self.server.can_send() and not data.get("demo"))
+        live = not self.server.demo_mode and not data.get("demo")
+        data["send_hosts"] = {"repoprompt": bool(live and self.server.rpce_can_send()),
+                              "minibrain-agent": bool(live and self.server.minibrain_agent_can_send()),
+                              "t3code": bool(live and self.server.t3_can_send())}
+        data["can_send"] = any(data["send_hosts"].values())
         if self.server.journeys:
             data["journeys"] = True
         # The tag covers everything but the snapshot time, so Live polls of an unchanged
@@ -2400,6 +2650,19 @@ def _run_launchctl(argv):
     return subprocess.run(argv, capture_output=True, text=True, check=False)
 
 
+def _app_folders(app_support, minibrain_agent_support, must_exist=False):
+    """The data folders of RepoPrompt CE and Minibrain Agent: those the user named, else the apps' own.
+    Either app can be missing; with `must_exist`, only a folder the user named is an error then."""
+    found = []
+    for name, named, default in (("RepoPrompt CE", app_support, repoprompt.APP_SUPPORT),
+                                 ("Minibrain Agent", minibrain_agent_support, repoprompt.MINIBRAIN_AGENT.app_support)):
+        folder = os.path.abspath(os.path.expanduser(named or default))
+        if must_exist and named and not os.path.isdir(folder):
+            raise SystemExit("%s data folder not found: %s" % (name, folder))
+        found.append(folder)
+    return tuple(found)
+
+
 def login_item_plist(
     port=DEFAULT_PORT,
     state_dir=None,
@@ -2408,6 +2671,8 @@ def login_item_plist(
     script_path=None,
     python_path=None,
     label=LOGIN_ITEM_LABEL,
+    t3_home=None,
+    minibrain_agent_support=None,
 ):
     """Build the launchd plist dict for starting minibrain app at login."""
     py = sys.executable if python_path is None else python_path
@@ -2425,8 +2690,12 @@ def login_item_plist(
         argv += ["--state-dir", effective_state]
     if app_support:
         argv += ["--app-support", os.path.abspath(os.path.expanduser(app_support))]
+    if minibrain_agent_support:
+        argv += ["--minibrain-agent-support", os.path.abspath(os.path.expanduser(minibrain_agent_support))]
     if collections_file:
         argv += ["--collections", os.path.abspath(os.path.expanduser(collections_file))]
+    if t3_home:
+        argv += ["--t3-home", os.path.abspath(os.path.expanduser(t3_home))]
     return {
         "Label": label,
         "ProgramArguments": argv,
@@ -2476,6 +2745,8 @@ def login_item_on(
     script_path=None,
     python_path=None,
     platform=None,
+    t3_home=None,
+    minibrain_agent_support=None,
 ):
     """Install (or replace) the macOS login item and wait for it to answer."""
     if (platform or sys.platform) != "darwin":
@@ -2486,10 +2757,8 @@ def login_item_on(
     runner = _run_launchctl if runner is None else runner
     use_default_check = running_check is None
     running_check = map_server_running if use_default_check else running_check
-    effective_app_support = os.path.abspath(os.path.expanduser(app_support or repoprompt.APP_SUPPORT))
-    if app_support and not os.path.isdir(effective_app_support):   # only a folder the user named must exist
-        raise SystemExit("RepoPrompt CE data folder not found: " + effective_app_support)
-    effective_state = _check_state_dir(state_dir or STATE_DIR, forbidden=(effective_app_support, HERE))
+    effective_state = _check_state_dir(state_dir or STATE_DIR, forbidden=(
+        *_app_folders(app_support, minibrain_agent_support, must_exist=True), HERE))
     payload = login_item_plist(
         port=port,
         state_dir=state_dir,
@@ -2498,6 +2767,8 @@ def login_item_on(
         script_path=script_path,
         python_path=python_path,
         label=label,
+        t3_home=t3_home,
+        minibrain_agent_support=minibrain_agent_support,
     )
     uid = os.getuid() if uid is None else uid
     domain = "gui/%d" % uid
@@ -2897,6 +3168,8 @@ def main(argv=None):
     parser.add_argument("--demo", action="store_true", help="show sample data without RepoPrompt CE")
     parser.add_argument("--no-open", action="store_true", help="do not open the map in the browser")
     parser.add_argument("--app-support", default=None, help="RepoPrompt CE data folder")
+    parser.add_argument("--minibrain-agent-support", metavar="DIR", help="Minibrain Agent data folder")
+    parser.add_argument("--t3-home", metavar="DIR", help="T3 Code data folder (default: $T3CODE_HOME, else ~/.t3; never used in demo mode)")
     parser.add_argument("--state-dir", help="where layouts and collections.json live (temporary in demo mode)")
     parser.add_argument("--collections", metavar="FILE", help="JSON registry of collections (default: <state-dir>/collections.json)")
     parser.add_argument("--json", action="store_true", help="print one snapshot and exit")
@@ -2936,8 +3209,8 @@ def main(argv=None):
     if args.brand_status:
         if args.add_folder or args.remove_folder or args.list_folders or args.demo or args.json or args.check_collections or args.login_item:
             raise SystemExit("--brand-status cannot be combined with other modes")
-        app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
-        state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(app_support, HERE))
+        state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(
+            *_app_folders(args.app_support, args.minibrain_agent_support), HERE))
         status = branding.load(state_dir).describe(*stock_names(WEB_DIR))
         print(json.dumps(status, ensure_ascii=False, indent=1))
         return
@@ -2959,23 +3232,23 @@ def main(argv=None):
             state_dir=args.state_dir,
             app_support=args.app_support,
             collections_file=args.collections,
+            t3_home=args.t3_home,
+            minibrain_agent_support=args.minibrain_agent_support,
         )
         return
 
-    named_app_support = args.app_support is not None
-    args.app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
     if args.port is None:
         args.port = 47614 if args.demo else DEFAULT_PORT
 
-    # Without RepoPrompt CE the app runs on watched folders alone; only a folder the user named must exist.
-    if not args.demo and named_app_support and not os.path.isdir(args.app_support):
-        raise SystemExit("RepoPrompt CE data folder not found: " + args.app_support)
+    # Without either app the map runs on watched folders alone.
+    app_folders = _app_folders(args.app_support, args.minibrain_agent_support, must_exist=not args.demo)
+    args.app_support, args.minibrain_agent_support = app_folders
     collect = demo.collect
-    forbidden = (args.app_support, HERE)
+    forbidden = (*app_folders, HERE)
     with tempfile.TemporaryDirectory(prefix="agents-map-demo-") if args.demo else nullcontext() as temporary:
         if args.demo:
             args.state_dir = args.state_dir or temporary
-            forbidden += (STATE_DIR, repoprompt.APP_SUPPORT)
+            forbidden += (STATE_DIR, *_app_folders(None, None))
             if args.collections is None:
                 sample_dir = _demo_roadmap_dir()
                 if sample_dir:
@@ -2992,11 +3265,14 @@ def main(argv=None):
             if args.collections is None:
                 args.collections = os.path.join(args.state_dir, "collections.json")
             collect = Sources(args.app_support, os.path.join(os.path.realpath(os.path.expanduser(args.state_dir)), folders.FILE_NAME),
-                              args.collections)
+                              args.collections, t3code.T3Source(args.t3_home or os.environ.get("T3CODE_HOME") or "~/.t3", args.state_dir),
+                              args.minibrain_agent_support)
         if args.json:
-            json.dump(graph_document(collect, False, collections_file=args.collections,
-                                     include_journey=_journeys_enabled(args.state_dir)),
-                      sys.stdout, ensure_ascii=False, indent=1)
+            doc = graph_document(collect, False, collections_file=args.collections,
+                                 include_journey=_journeys_enabled(args.state_dir))
+            for agent in doc["agents"]:
+                agent.pop("t3_questions", None)   # these references work only in the server that made them
+            json.dump(doc, sys.stdout, ensure_ascii=False, indent=1)
             print()
             return
         if args.register is not None:
@@ -3039,8 +3315,8 @@ def main(argv=None):
 def manage_folders(args):
     """--add-folder, --remove-folder and --list-folders: edit or print folders.json, with or without a running app.
     Adding a folder already watched, or removing one that is not, changes nothing and is not an error."""
-    app_support = os.path.expanduser(args.app_support) if args.app_support else repoprompt.APP_SUPPORT
-    state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(app_support, HERE))
+    state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(
+        *_app_folders(args.app_support, args.minibrain_agent_support), HERE))
     path = os.path.join(state_dir, folders.FILE_NAME)
     for raw, add in [(raw, True) for raw in args.add_folder] + [(raw, False) for raw in args.remove_folder]:
         given = os.path.abspath(os.path.expanduser(raw))

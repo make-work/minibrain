@@ -642,16 +642,14 @@ const window = {
 };
 const location = new URL('http://localhost/');
 const app = {ui: {}};
-let roadmapMasked, sentAvailable;
-const {attachSent} = eval(readFileSync(sentFile, 'utf8').replace(/^export /gm, '') + '\n({attachSent})');
-const agentSent = title === 'Agents Map' ? attachSent($('btn-sent'), () => true) : noop;
+let roadmapMasked, sentAvailable, attachSent;
 const deps = {
   $, app, textSize: () => '100',
   store: (_, name, value) => {
     if (name === key && value !== undefined) stored = JSON.stringify(value);
     return JSON.parse(localStorage.getItem(name));
   },
-  boot: async () => {}, refreshSentAvailability: agentSent,
+  boot: async () => {},
   attachSent(button, available) {
     sentAvailable = available;
     return attachSent(button, available);
@@ -661,12 +659,17 @@ const deps = {
     return {setObfuscate: value => { roadmapMasked = value; }};
   },
 };
-const source = readFileSync(file, 'utf8')
-  .replace(/^import \{([^}]+)\} from .*;$/gm, (_, names) => 'const {' + names + '} = deps;')
-  .replace(/^export /gm, '');
-for (const match of source.matchAll(/^const \{([^}]+)\} = deps;$/gm)) {
-  for (const name of match[1].split(',').map(name => name.trim())) deps[name] ??= noop;
-}
+const load = path => {
+  const code = readFileSync(path, 'utf8')
+    .replace(/^import \{([^}]+)\} from .*;$/gm, (_, names) => 'const {' + names + '} = deps;')
+    .replace(/^export /gm, '');
+  for (const match of code.matchAll(/^const \{([^}]+)\} = deps;$/gm)) {
+    for (const name of match[1].split(',').map(name => name.trim())) deps[name] ??= noop;
+  }
+  return code;
+};
+({attachSent} = eval(load(sentFile) + '\n({attachSent})'));
+const source = load(file);
 const ResizeObserver = class { observe() {} };
 const workProbe = title === 'Journeys' ? '\ndoc = {id: "fixture"}; updateWork(); return privateWork;' : '';
 const privateWork = await eval('(async () => {\n' + source + workProbe + '\n})()');
@@ -675,7 +678,7 @@ function assertMasked(masked) {
   assert.equal(document.title, !masked && brand ? title + ' · ' + brand : title);
   if (title === 'Roadmap') assert.equal(roadmapMasked, masked);
   else {
-    assert.equal($('btn-sent').hidden, masked);
+    if (title !== 'Agents Map') assert.equal($('btn-sent').hidden, masked);
     if (brand) assert.equal($('bar-brand').hidden, masked);
   }
   if (title === 'Agents Map') {

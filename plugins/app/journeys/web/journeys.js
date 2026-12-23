@@ -1,11 +1,12 @@
 import {fetchGraph, ackItems, resolveSend, submitSend, receiptSend} from '/static/server.js';
 import {projectCollections, ackPayload, setSnooze} from '/static/attention.js';
-import {appendLinkedText, applyTextSize, textSize, TEXT_SIZE_KEY} from '/static/util.js';
+import {appendLinkedText, applyTextSize, t3ThreadLink, textSize, TEXT_SIZE_KEY, workspaceHref} from '/static/util.js';
+import {acceptedText, isSavedNotStarted, noticeText, sendNotice, sentStatus} from '/static/delivery.js';
 import {attachSent, recordSent} from '/static/sent.js';
 import {clearScreenshot, screenshotControl} from '/static/screenshot.js';
 
 const $ = id => document.getElementById(id);
-const toolsDisabled = r => r?.reason?.code === 'window_tools_disabled' || r?.status === 'window_tools_disabled';
+const refusal = (result, host) => sendNotice(result?.reason?.code, host) || sendNotice(result?.status, host);
 const widths = ['390', '768', '1366'];
 const labels = {
   pass: '✓ Works', polished: '✦ Polished', fail: '✕ Failed', 'dead-end': '⊘ Dead end',
@@ -190,7 +191,7 @@ function select(mode, selection, resetSent = true) {
   if (mode === 'message') {
     const key = keyFor('header', headerContext(getSelection()));
     const draft = drafts.get(key);
-    if (!draft || (resetSent && draft.sent)) drafts.set(key, {text: '', to: defaultRecipient()?.name, open: true});
+    if (!draft || (resetSent && draft.sent)) drafts.set(key, newDraft(defaultRecipient()));
   }
   $('rows').querySelector('[data-anchor][aria-expanded=true]')?.setAttribute('aria-expanded', 'false');
   findAnchor()?.setAttribute('aria-expanded', 'true');
@@ -242,6 +243,8 @@ $('detail').onkeydown = e => {
 function headerContext({journey, step, story}) {
   return step ? {step: step.id, ...story} : {journey: journey.id};
 }
+// A draft is for the session its recipient has when it is chosen: the same name can pass to another one.
+const newDraft = person => ({text: '', to: person?.name, session: person?.session, open: true});
 function defaultRecipient(preferred) {
   return doc.people.find(p => p.name === preferred && p.open) || doc.people.find(p => p.open) || doc.people[0];
 }
@@ -457,7 +460,7 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
   const chosen = () => defaultRecipient(preferred);
   if (!inline) host.append(button('💬 Message', () => {
     if (!drafts.has(key) || (drafts.get(key).sent && !drafts.get(key).open)) {
-      drafts.set(key, {text: '', to: chosen()?.name, open: true});
+      drafts.set(key, newDraft(chosen()));
     }
     else {
       const draft = drafts.get(key);
@@ -472,13 +475,19 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
     mount.replaceChildren();
     const d = drafts.get(key);
     if (!d?.open) return;
-    // Unreadable app data briefly shows everyone as closed; only a different open session drops the image.
-    const sessionOf = () => doc.people.find(p => p.name === d.to)?.session;
-    const attachmentScope = () => keyFor(doc.id, context, note?.hash, d.to, sessionOf() || d.screenshotSession);
+    // Unreadable app data briefly shows everyone as closed; only a different open session is a change.
+    const moved = () => { const now = doc.people.find(p => p.name === d.to); return !!now?.open && now.session !== d.session; };
+    const attachmentScope = () => keyFor(doc.id, context, note?.hash, d.to, d.session);
     if (d.screenshotScope && d.screenshotScope !== attachmentScope()) clearScreenshot(d);
     const box = el('div', 'j-composer'); mount.append(box);
     if (note && d.sent && d.sentHash !== note.hash) { d.sent = ''; d.text = ''; }
-    if (d.sent) { box.setAttribute('role', 'status'); box.textContent = d.sent; return; }
+    if (d.sent) {
+      box.setAttribute('role', 'status'); box.textContent = noticeText(d.sent, !privateWork());
+      if (d.sentOpen && privateWork()) {
+        const open = el('a', '', `Open ${d.to} ↗`); open.href = d.sentOpen; box.append(' ', open);
+      }
+      return;
+    }
     const people = el('div', 'j-people j-inline'), actions = el('div', 'j-actions');
     const input = el('textarea'), status = el('div', 'j-meta');
     input.setAttribute('aria-label', 'Message text'); input.dataset.draft = key;
@@ -488,30 +497,30 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
     const sendClose = note && button('Send and close', () => act('send', true));
     const dismiss = note && button('Close note', () => act('close'));
     const attachment = screenshotControl(input, d, {enabled: privateWork, locked: () => !!d.busy,
-      change: sync, onPaste: () => {
-        d.screenshotSession = sessionOf();
-        d.screenshotScope = attachmentScope();
-      }});
+      change: sync, onPaste: () => { d.screenshotScope = attachmentScope(); }});
     function sync() {
       const recipientOpen = doc.people.some(p => p.name === d.to && p.open);
       input.readOnly = !!d.busy;
       for (const [i, option] of [...people.children].entries()) option.disabled = d.busy || !doc.people[i].open;
-      status.textContent = d.error || (!doc.people.some(p => p.open) ? 'Direct send unavailable' : '');
+      status.textContent = moved() && !d.busy && !d.uncertain ? 'Session changed; reselect recipient'
+        : noticeText(d.error, !privateWork()) || (!doc.people.some(p => p.open) ? 'Direct send unavailable' : '');
       attachment.draw();
-      send.disabled = d.busy || d.uncertain || !recipientOpen || !!d.screenshotPending ||
+      send.disabled = d.busy || d.uncertain || !recipientOpen || moved() || !!d.screenshotPending ||
         (!!d.screenshot && !privateWork()) || (!d.text.trim() && !d.screenshot);
       if (sendClose) sendClose.disabled = send.disabled;
       if (dismiss) dismiss.disabled = !!d.busy;
     }
     for (const p of doc.people) {
       const option = button(p.name, () => {
-        if (d.to !== p.name) clearScreenshot(d);
+        if (d.to !== p.name || d.session !== p.session) clearScreenshot(d);
         d.to = p.name;
+        d.session = p.session;
+        if (!d.uncertain) d.error = '';
         for (const other of people.children) other.setAttribute('aria-pressed', other === option);
         sync();
       }, `${p.name} · ${p.role}`);
       option.disabled = !p.open;
-      option.setAttribute('aria-pressed', p.name === d.to);
+      option.setAttribute('aria-pressed', p.name === d.to && !moved());
       people.append(option);
     }
     input.oninput = () => { d.text = input.value; sync(); };
@@ -524,34 +533,34 @@ function composer(host, context, key, preferred, note, dock = host, inline = fal
       if (d.busy || !input.isConnected || (op === 'send' && (send.disabled ||
           (d.screenshot && (!privateWork() || d.screenshotScope !== attachmentScope()))))) return;
       const screenshot = op === 'send' ? d.screenshot?.base64 : undefined;
-      const {to, text} = d, target = selected;
+      const {to, text} = d, target = selected, app = doc.people.find(p => p.name === to)?.host;
       const {journey, step, node} = getSelection();
       const sentContext = sentTitle(node?.title || step?.title || journey?.title);
       const subject = note?.title || note?.body;
       d.busy = true; d.error = ''; sync();
       try {
         const result = await post(op, op === 'close' ? {note: note.id, hash: note.hash} :
-          {...context, to, text, ...(screenshot ? {screenshot, session: d.screenshotSession} : {}), ...(close ? {close: true, hash: note.hash} : {})});
+          {...context, to, text, session: d.session, ...(screenshot ? {screenshot} : {}), ...(close ? {close: true, hash: note.hash} : {})});
         if (result.accepted === true) {
           if (op === 'send' && privateWork()) await saveSent({id: result.request_id, name: to,
-            target: result.recipient, text, status: result.status, context: sentContext, attached: !!screenshot,
+            target: result.recipient, text, status: sentStatus(result), context: sentContext, attached: !!screenshot,
             ...(subject ? {subject} : {})});
           clearScreenshot(d);
-          d.sent = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + to;
+          d.sent = acceptedText(result, to, app);
           d.sentHash = note?.hash;
+          const {workspace_id, tab_id, session_id} = result.recipient || {};
+          d.sentOpen = isSavedNotStarted(result) && workspace_id ? workspaceHref(workspace_id, tab_id, session_id) : '';
           if (result.close_failed) d.sent += ' · Note could not be closed';
-          if (close && !result.close_failed) { if (selected === target) notice = d.sent; await refresh(); }
+          if (close && !result.close_failed && !isSavedNotStarted(result)) { if (selected === target) notice = d.sent; await refresh(); }
         } else if (result.ok) {
           clearScreenshot(d);
           if (selected === target) notice = 'Note closed';
           await refresh();
         } else if (result.reason?.acceptance_unknown) {
           d.uncertain = true; d.error = 'Delivery uncertain';
-        } else if (toolsDisabled(result)) {
-          d.error = 'Window tools disabled in RepoPrompt';
         } else {
           d.error = result.error === 'direct send unavailable' || result.reason?.code === 'app_unavailable'
-            ? 'Direct send unavailable' : result.error || 'Not sent';
+            ? 'Direct send unavailable' : refusal(result, app) || result.error || 'Not sent';
         }
       } catch {
         if (op === 'send') d.uncertain = true;
@@ -617,7 +626,7 @@ function renderDetail() {
     return;
   }
   if (notice) {
-    const outcome = el('p', 'j-meta', notice); outcome.setAttribute('role', 'status'); panel.append(outcome);
+    const outcome = el('p', 'j-meta', noticeText(notice, !privateWork())); outcome.setAttribute('role', 'status'); panel.append(outcome);
   }
   const evidence = el('details', 'j-evidence');
   evidence.append(el('summary', '', 'Technical evidence'));
@@ -924,32 +933,41 @@ function dropPrivateScreenshots() {
   if (privateWork()) return;
   for (const collection of [drafts, workDrafts]) for (const draft of collection.values()) clearScreenshot(draft);
 }
+function changeObfuscation(next) {
+  applyObfuscation(next);
+  dropPrivateScreenshots();
+  if (panelAnchor || $('viewer').open) render();   // a notice there may name an app
+}
 addEventListener('storage', event => {
   if (event.key === obscureKey || event.key === snoozeKey || event.key === null) {
     if ((event.key === obscureKey || event.key === null) && !obfuscated && readObfuscate()) {
-      applyObfuscation(true);
+      changeObfuscation(true);
     }
     dropPrivateScreenshots();
     updateWork(); refreshWork();
   }
 });
 host?.addEventListener('journeys-obfuscate-change', event => {
-  applyObfuscation(event.detail.obfuscate);
-  dropPrivateScreenshots();
+  changeObfuscation(event.detail.obfuscate);
   updateWork(); refreshWork();
 });
 addEventListener('focus', () => refreshWork());
 
 const ownerOf = it => owners.get(it.agentId);
-const eligible = a => privateWork() && workGraph?.can_send && a?.id && a.ws && a.tab && !a.brain;
-const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
-const ownerIdentity = a => keyFor(...[a?.id, a?.ws, a?.tab].map(id => id?.toLowerCase()));
+// Replies from here go to RepoPrompt and Minibrain Agent; a T3 Code thread is opened by its own link.
+const inT3 = a => a?.host === 't3code';
+const hostSends = a => workGraph?.send_hosts ? workGraph.send_hosts[a?.host || 'repoprompt'] === true : !a?.host && workGraph?.can_send;
+const eligible = a => privateWork() && !inT3(a) && hostSends(a) && a?.id && a.ws && a.tab && !a.brain;
+// T3 Code ids are case-sensitive, and only the link tells its environments apart.
+const foldId = id => typeof id === 'string' && !id.startsWith('t3code:') ? id.toLowerCase() : id;
+const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && foldId(a) === foldId(b);
+const ownerIdentity = a => keyFor(...[a?.id, a?.ws, a?.tab].map(foldId), inT3(a) ? a.open_url || '' : '');
 const signatureFor = id => JSON.stringify(workAt(id).map(it => [it, ownerIdentity(ownerOf(it)), ownerOf(it)?.name, !!eligible(ownerOf(it))]));
 function renderWorkPanel(panel, id, title) {
   workSignature = signatureFor(id);
   const canonical = doc.id + '/' + id;
   const items = workAt(id);
-  const outcome = el('p', 'j-meta', notice); outcome.setAttribute('role', 'status');
+  const outcome = el('p', 'j-meta', noticeText(notice, !privateWork())); outcome.setAttribute('role', 'status');
   outcome.id = 'j-work-outcome'; outcome.hidden = !notice; panel.append(outcome);
   const extra = el('details', 'j-work-extra');
   for (const it of items) {
@@ -957,15 +975,10 @@ function renderWorkPanel(panel, id, title) {
     const label = {now: it.snoozedUntil ? 'Snoozed' : 'Decision', ack: 'FYI', later: 'Backlog', coming: 'Upcoming', team: 'Team'}[it.tier];
     const head = el('div', 'j-inline'); head.append(pill(label), el('h4', '', it.title));
     if (owner?.name) {
-      const a = el(owner.ws && !owner.brain ? 'a' : 'span', 'j-meta', owner.name);
-      if (a.tagName === 'A') {
-        const params = new URLSearchParams({workspace_id: owner.ws});
-        if (owner.tab) {
-          params.set('tab_id', owner.tab);
-          params.set('session_id', owner.id);
-        }
-        a.href = 'repoprompt-ce://workspace/open?' + params;
-      }
+      const t3Link = inT3(owner) && privateWork() ? t3ThreadLink(owner.open_url) : null;
+      const a = el(t3Link || (owner.ws && !owner.brain && !inT3(owner)) ? 'a' : 'span', 'j-meta', owner.name);
+      if (t3Link) a.href = t3Link;
+      else if (a.tagName === 'A') a.href = workspaceHref(owner.ws, owner.tab, owner.id);
       head.append(a);
     }
     entry.append(head);
@@ -1032,7 +1045,7 @@ function workActions(entry, canonical, id, it, owner, title) {
     mount.replaceChildren();
     const changed = () => (!!state.text && state.revision !== revision) ||
       (!!(state.screenshot || state.screenshotPending) && state.screenshotRevision !== revision);
-    status.textContent = !state.request && changed() ? 'Work changed' : state.notice || '';
+    status.textContent = !state.request && changed() ? 'Work changed' : noticeText(state.notice, !privateWork());
     for (const b of controls.children) b.disabled = !!state.busy;
     reply.setAttribute('aria-expanded', !!state.open);
     if (!state.open || !eligible(owner)) return;
@@ -1045,7 +1058,7 @@ function workActions(entry, canonical, id, it, owner, title) {
       onPaste: () => { state.screenshotRevision = revision; }});
     function sync() {
       attachment.draw();
-      status.textContent = !state.request && changed() ? 'Work changed' : state.notice || '';
+      status.textContent = !state.request && changed() ? 'Work changed' : noticeText(state.notice, !privateWork());
       send.disabled = !!state.busy || (!state.request && (changed() || state.screenshotPending || (!input.value.trim() && !state.screenshot) ||
         new TextEncoder().encode(prefix + input.value).length > 8192));
     }
@@ -1077,10 +1090,11 @@ function workActions(entry, canonical, id, it, owner, title) {
   async function accept(result) {
     const {request} = state;
     const saved = saveSent({id: result.request_id || request.id, name: request.name, target: request.target,
-      text: request.words, status: result.status, context: request.context, subject: request.subject,
+      text: request.words, status: sentStatus(result), context: request.context, subject: request.subject,
       attached: request.attached});
-    let outcome = result.status === 'queued' ? 'Queued' : 'Sent';
-    if (request.ack.length) {
+    const notStarted = isSavedNotStarted(result);   // then nobody has read it: the FYI stays
+    let outcome = notStarted ? 'Saved, did not start' : result.status === 'queued' ? 'Queued' : 'Sent';
+    if (request.ack.length && !notStarted) {
       try { await ackItems(request.ack); } catch { outcome += ' · Could not acknowledge'; }
     }
     await saved;
@@ -1102,7 +1116,8 @@ function workActions(entry, canonical, id, it, owner, title) {
       const lookup = {workspace_id: owner.ws, session_id: owner.id, ...(owner.tab ? {tab_id: owner.tab} : {})};
       const resolved = await resolveSend(lookup) || {};
       const {target} = resolved;
-      if (!target && toolsDisabled(resolved)) return 'Window tools disabled in RepoPrompt';
+      const code = resolved.reason?.code || resolved.status;
+      if (!target && code !== 'app_unavailable' && sendNotice(code, owner.host)) return sendNotice(code, owner.host);
       if (!target || !sameId(target.session_id, lookup.session_id) || !sameId(target.workspace_id, lookup.workspace_id) ||
           !sameId(target.tab_id, lookup.tab_id) || !target.app_epoch) return 'Direct send unavailable';
       // Resolve can be slow; check the current record again before submitting.
@@ -1124,7 +1139,7 @@ function workActions(entry, canonical, id, it, owner, title) {
     if (result?.accepted === true) return accept(result);
     if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
       clearRequest();
-      return toolsDisabled(result) ? 'Window tools disabled in RepoPrompt' : 'Not sent';
+      return refusal(result, owner.host) || 'Not sent';
     }
     return 'Delivery uncertain';
   }

@@ -1,24 +1,24 @@
 // Everything around the map: the bar (stats, status, history, saves), the tooltip,
 // the filter, the table, the group index and the legend's notes.
 
-import { app, currentLayout, groupOf, topLevelIds, visible } from './state.js';
-import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, plural, store, svg, uiScale } from './util.js';
+import { app, currentLayout, findSubgroup, groupOf, topLevelIds, visible } from './state.js';
+import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, rawId, store, svg, t3Env, uiScale } from './util.js';
 import { groupByPrefix, openMembers } from './layout.js';
-import { cliOrder, duration, groupName, layoutName, minibrainVersions, stateText, subgroupName, wakingLanes } from './model.js';
-import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, chatIcon, zoomWinIds } from './render.js';
-import { activeBacklogCount, activeNowCount, backlogIcon, bellIcon, infoIcon, formatCalendarDay, formatRecordDay, formatTimeHHMM, hasHighPriorityBacklog, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeLayout, changeReply, changed, createBoxView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { cliOrder, duration, groupName, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
+import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
+import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
+import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, formatCalendarDay, formatRecordDay, formatTimeHHMM, setSnooze, topUserItems } from './attention.js';
+import { canEdit, changeLayout, changeReply, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { attachSent, loadSentForAgent, onSentChange, recordSent, screenshotMark } from './sent.js';
+import { acceptedText, isSavedNotStarted, noticeText, sendNotice, sentStatus, taskStaleNotice } from './delivery.js';
+import { clearSentHistory, hasSentHistory, isT3Target, loadSentForAgent, onSentChange, recordSent, sameSession, screenshotMark, sentTarget } from './sent.js';
 import { clearScreenshot, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
 import {
   clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, holdingFocusStage,
-  isFocusStageOpen, isFocusStageViewWide, openFocusStage, renderFocusStage, syncBarHeight,
+  isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState,
 } from './focus.js';
 
 const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
-export const refreshSentAvailability = attachSent($('btn-sent'), sentAvailable);
 
 const STALE_MINUTES = 15;
 
@@ -38,6 +38,7 @@ let popPointerId = null, popRefreshDeferred = false, popObfuscated = false;
 // The one open snooze picker, in Focus Stage: {trigger, picker}.
 let snoozePicker = null, snoozePickerSeq = 0;
 const composerDrafts = new Map();
+// By delivery key: a choice belongs to one card revision and, for T3 Code, one environment.
 const cardModes = new Map(), cardChoices = new Map(), cardHashes = new Map();
 const lightbox = $('task-lightbox');
 let lightboxTrigger = null;
@@ -91,7 +92,7 @@ lightbox.addEventListener('cancel', e => { e.preventDefault(); closeLightbox(); 
 let sentReceipt = null;
 let miniChat = null;
 onSentChange(sessionId => {
-  if (miniChat && !tip.hidden && (!sessionId || sessionId.toLowerCase() === miniChat.agentId.toLowerCase())) {
+  if (miniChat && !tip.hidden && (!sessionId || sameSession(sessionId, miniChat.agentId))) {
     miniChat.refreshThread(true);
   }
 });
@@ -177,33 +178,66 @@ function updateCopyControls(key) {
   }
 }
 
-const taskStaleNotice = 'Task changed; review before sending';
-const sendNotices = new Map([
-  [taskStaleNotice, ['task_stale']],
-  ['Waiting for approval in RepoPrompt', ['protected_prompt', 'provider_review', 'needs_approval']],
-  ['Session changed', ['target_changed']],
-  ['Session not open in RepoPrompt', ['closed_or_missing', 'target_unavailable', 'target_not_resident',
-    'workspace_not_active', 'ambiguous_target', 'epoch_mismatch']],
-  ['Window tools disabled in RepoPrompt', ['window_tools_disabled']],
-  ['Session busy', ['busy', 'not_sendable', 'ledger_full']],
-  ['RepoPrompt unavailable', ['app_unavailable', 'connection_denied', 'unauthorized']],
-].flatMap(([notice, codes]) => codes.map(code => [code, notice])));
 const pendingSends = new Map();
 let composer = null;
 
 // A direct message can move between the Subagents list and Mini Chat while the
 // request is in flight. Only the currently mounted editor renders its result.
-function composerKey(agent) { return JSON.stringify([agent.ws, agent.id]); }
+function composerKey(agent) { return JSON.stringify([agent.ws, agent.id, t3Env(agent)]); }
 
 function attachDeliveryView(state, render) {
   state.render = render;
   return () => { if (state.render === render) state.render = null; };
 }
 
+// T3 Code cannot be asked about a delivery later, so there an uncertain one leaves the message open to edits.
+const canCheck = state => !!state.uncertain && !isT3Target(state.request?.target);
+const deliveryLocked = state => !!(state.busy || (state.request && (!state.uncertain || canCheck(state))));
+
+// A changed message is a new one: forget the last outcome, so the next send gets a fresh request ID.
+function forgetOutcome(key, state) {
+  if (state.busy || state.marking || !(state.failed || state.uncertain)) return;
+  if (state.uncertain) state.target = null;
+  Object.assign(state, {request: null, failed: false, uncertain: false, notice: ''});
+  releasePending(key, state);
+}
+
+function uncertainNotice(host, result) {
+  if (host !== 't3code') return 'Delivery uncertain';
+  return (result?.reason?.code === 'in_progress' ? 'Still delivering' : 'Delivery uncertain') + '; check in T3 Code before resending';
+}
+
+// Whether a message would start a stopped thread again. A lookup's answer holds until the map reports a change.
+function isStopped(state, agent) {
+  const live = liveAgent(agent).stopped === true;
+  if (state.stoppedLive !== live) Object.assign(state, {stoppedLive: live, stopped: live});
+  return state.stopped;
+}
+function setStopped(state, agent, stopped) {
+  Object.assign(state, {stoppedLive: liveAgent(agent).stopped === true, stopped});
+}
+const stoppedText = 'Thread is stopped. Sending starts it again and releases held messages.';
+function stoppedNote() {
+  const note = el('div', 'stopped-note');
+  note.setAttribute('role', 'status');
+  note.hidden = true;
+  return note;
+}
+// Whether the warning is in front of the user: read as Send is pressed, before anything redraws.
+const stoppedShown = note => note.isConnected && !note.hidden;
+// Shows or clears the warning; true while the send button should say that it resumes the thread.
+function syncStopped(note, state, agent) {
+  const stopped = !!agent && isStopped(state, agent), shown = stopped && !state.busy && !state.uncertain;
+  note.hidden = !shown;
+  note.textContent = shown ? stoppedText : '';
+  return shown;
+}
+
 function clearAcceptedSend(key, state) {
   const request = state.request;
   pendingSends.delete(key);
   composerDrafts.delete(key);
+  if (request) setStopped(state, {id: request.target.session_id}, false);   // the message started it again
   Object.assign(state, {request: null, target: null, failed: false, uncertain: false, notice: '', draft: ''});
   clearScreenshot(state);
   return request;
@@ -220,17 +254,27 @@ function liveAgent(agent) { return app.model?.allById.get(agent.id) || agent; }
 // A cached target serves only the workspace, session and tab it was resolved for.
 function targetFits(state, agent) {
   const target = state.target;
-  const same = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
-  return !!target && state.targetScope === screenshotScope(agent) && same(target.session_id, agent.id) &&
-    same(target.workspace_id, agent.ws) && (!agent.tab || same(target.tab_id, agent.tab));
+  return !!target && state.targetScope === screenshotScope(agent) && sameSession(target.session_id, agent.id) &&
+    sameSession(target.workspace_id, agent.ws) && (!agent.tab || sameSession(target.tab_id, agent.tab));
 }
 
 // Before a submit: reuse a target that still fits, else resolve once more for where the agent is now.
-async function freshTarget(state, agent, resolve, active) {
-  if (targetFits(state, agent())) return true;
+// `warned`: the user pressed Send with the stopped warning on screen. Without it a stopped thread gets
+// nothing: the target is dropped and the warning appears, for a second press.
+async function freshTarget(state, agent, resolve, active, warned) {
+  if (!await findTarget(state, agent, resolve, active)) return false;
+  if (warned || !isStopped(state, agent())) return true;
+  state.target = null;
+  return false;
+}
+
+async function findTarget(state, agent, resolve, active) {
+  // A T3 Code thread can stop at any moment, so it is looked up on every send.
+  const reusable = () => !isT3(agent()) && targetFits(state, agent());
+  if (reusable()) return true;
   state.target = null;
   if (state.resolving) await state.resolving;
-  if (targetFits(state, agent())) return true;
+  if (reusable()) return true;
   state.target = null;
   if (!active()) return false;
   await resolve(agent());
@@ -248,17 +292,12 @@ function dropMovedScreenshot(state, agentId) {
 
 // Staging an image is an edit: it clears an error notice and keeps the draft's state.
 function stageScreenshot(key, state, scope) {
-  if (state.failed && !state.busy && !state.request) {
-    state.failed = false;
-    state.notice = '';
-  }
+  forgetOutcome(key, state);
   state.screenshotScope = scope;
   pendingSends.set(key, state);
 }
 
-function sendEnabled(agent) {
-  return !!(app.model && app.graph?.can_send && !app.graph.demo && !app.ui.obfuscate && agent?.id && agent.ws && !agent.brain);
-}
+const sendEnabled = agent => canSendAgent(agent);
 
 // agentLink returns a URL, with its ids, even while names are masked.
 function unmaskedLink(a) { return app.ui.obfuscate ? null : agentLink(a); }
@@ -337,8 +376,8 @@ function sentReceiptEl(receipt) {
   return box;
 }
 
-function failDelivery(state, result) {
-  state.notice = sendNotices.get(result?.reason?.code) || sendNotices.get(result?.status) ||
+function failDelivery(state, result, host) {
+  state.notice = sendNotice(result?.reason?.code, host) || sendNotice(result?.status, host) ||
     result?.screenshotError || 'Not sent';
   state.failed = true;
   state.target = null;
@@ -351,62 +390,88 @@ function refusedSubmit(error, screenshot) {
     code: error.data?.error === 'direct send unavailable' ? 'app_unavailable' : 'refused'}};
 }
 
-async function resolveDelivery(state, agent) {
+// `silent` looks ahead while the user is still writing: it reports no problem.
+async function resolveDelivery(state, agent, silent = false) {
   const lookup = {session_id: agent.id, workspace_id: agent.ws};
   if (agent.tab) lookup.tab_id = agent.tab;
-  state.notice = 'Checking...';
-  state.failed = false;
-  state.render?.();
+  if (!silent) {
+    state.notice = 'Checking...';
+    state.failed = false;
+    state.render?.();
+  }
   try {
     const result = await resolveSend(lookup);
-    if (result?.target) {
+    if (result?.target && t3Env(result.target) !== t3Env(agent)) {   // T3 Code runs another environment now
+      if (!silent) failDelivery(state, {reason: {code: 'target_changed'}});
+    } else if (result?.target) {
       state.target = result.target;
       state.targetScope = screenshotScope(agent);
-      state.notice = '';
-    }
-    else failDelivery(state, result);
+      setStopped(state, agent, result.stopped === true);
+      if (!silent) state.notice = '';
+    } else if (!silent) failDelivery(state, result, agent.host);
   } catch (error) {
-    failDelivery(state, {status: error?.status === 0 || error?.data?.error === 'direct send unavailable'
-      ? 'app_unavailable' : 'refused'});
+    if (!silent) failDelivery(state, {status: error?.status === 0 || error?.data?.error === 'direct send unavailable'
+      ? 'app_unavailable' : 'refused'}, agent.host);
   }
 }
 
+// For a card's Send, which looks its target up on every press. No target is left when the press must not
+// send; `warned` is as in freshTarget.
+async function resolveForSend(state, agent, warned) {
+  await resolveDelivery(state, agent);
+  if (!warned && isStopped(state, agent)) state.target = null;
+}
+
 function resetDelivery(key, state, result) {
+  const host = hostOfId(state.request?.target.session_id);
   state.uncertain = false;
   state.request = null;
   if (!state.keepFailed || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
-  failDelivery(state, result);
+  failDelivery(state, result, host);
 }
 
+// The thread stopped between the lookup and the submit, and nothing was sent: the warning appears, for a second press.
+function stoppedMeanwhile(key, state, result) {
+  if (result?.accepted !== false || result.reason?.code !== 'thread_stopped' || result.reason.acceptance_unknown) return false;
+  setStopped(state, {id: state.request.target.session_id}, true);
+  Object.assign(state, {request: null, target: null, failed: false, uncertain: false, notice: ''});
+  if (app.ui.obfuscate || state.obfuscated) releasePending(key, state);
+  return true;
+}
+
+// True when the thread turned out to be stopped.
 async function submitDelivery(key, state, text, accept, itemKey, screenshot = null) {
   pendingSends.set(key, state);
   state.notice = 'Sending...';
   state.render?.();
   let result;
-  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot); }
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume); }
   catch (error) {
     if (error.status === 409 && error.data?.code === 'task_stale') {
       result = {accepted: false, reason: {code: 'task_stale'}};
-      cardChoices.delete(itemKey);
+      cardChoices.delete(key);
       flash(taskStaleNotice);
       const active = document.activeElement;
-      if (active?.matches('.card-note-in') && active.dataset.tierControl === 'note:' + itemKey) {
+      if (active?.matches('.card-note-in') && ['note:' + itemKey, 'message:' + itemKey].includes(active.dataset.tierControl)) {
         active.closest('.fs-card')?.focus({preventScroll: true});
       }
       refresh();
     } else result = refusedSubmit(error, screenshot);
   }
-  if (result?.accepted === true) { await accept(result); return; }
+  if (result?.accepted === true) { await accept(result); return false; }
   state.busy = false;
-  if (!result || result.reason?.acceptance_unknown === true) {
+  const stopped = stoppedMeanwhile(key, state, result);
+  if (stopped) { /* The warning says it. */ }
+  else if (!result || result.reason?.acceptance_unknown === true) {
     state.uncertain = true;
-    state.notice = 'Delivery uncertain';
+    state.notice = uncertainNotice(hostOfId(state.request.target.session_id), result);
   } else resetDelivery(key, state, result);
   state.render?.();
+  return stopped;
 }
 
-async function checkDelivery(key, state, accept, uncertainNotice) {
-  if (state.busy || !state.uncertain || !state.request) return;
+async function checkDelivery(key, state, accept, unsettledNotice) {
+  if (state.busy || !canCheck(state) || !state.request) return;
   state.busy = true;
   state.notice = 'Checking...';
   state.render?.();
@@ -419,7 +484,7 @@ async function checkDelivery(key, state, accept, uncertainNotice) {
     resetDelivery(key, state, result);
   } else if (result?.reason?.code === 'in_progress') state.notice = 'Still delivering...';
   else state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
-    ? uncertainNotice : 'Delivery uncertain';
+    ? unsettledNotice : 'Delivery uncertain';
   state.render?.();
 }
 
@@ -441,7 +506,7 @@ function openComposer(agent, container, trigger) {
   cancel.type = 'button';
   cancel.addEventListener('click', () => {
     composerDrafts.delete(key);
-    if (!state.request && !state.busy) {
+    if (!deliveryLocked(state)) {
       clearScreenshot(state);
       pendingSends.delete(key);
     }
@@ -453,13 +518,14 @@ function openComposer(agent, container, trigger) {
   const notice = el('span', 'send-notice');
   notice.setAttribute('role', 'status');
   controls.append(send, check, cancel, open, notice);
+  const stopped = stoppedNote();
   if (!state.busy && !state.request) keepScreenshotFor(state, screenshotScope(agent));
   const attachment = screenshotControl(input, state, {
-    enabled: () => sendEnabled(agent), locked: () => !!(state.busy || state.request),
+    enabled: () => sendEnabled(agent), locked: () => deliveryLocked(state),
     change: () => { if (sendEnabled(agent)) render(); },
     onPaste: () => stageScreenshot(key, state, screenshotScope(liveAgent(agent))),
   });
-  form.append(label, attachment.box, controls);
+  form.append(label, stopped, attachment.box, controls);
   const current = {form, trigger, agentId: agent.id, detach: attachDeliveryView(state, render)};
   composer = current;
   trigger.setAttribute('aria-expanded', 'true');
@@ -469,28 +535,29 @@ function openComposer(agent, container, trigger) {
     if (resetDraft) input.value = '';
     const tooLong = new TextEncoder().encode(input.value).length > 8192;
     const busy = !!state.busy;
-    input.readOnly = busy || !!state.request;
+    input.readOnly = deliveryLocked(state);
+    send.textContent = syncStopped(stopped, state, agent) ? 'Send & resume' : 'Send';
     send.hidden = !!state.uncertain;
     send.disabled = busy || !!state.request || tooLong || !!state.screenshotPending ||
       (!input.value.trim() && !state.screenshot);
     attachment.draw();
-    check.hidden = !state.uncertain;
+    check.hidden = !canCheck(state);
     check.disabled = busy;
     cancel.disabled = busy;
     open.hidden = !openHref || (!state.failed && !state.uncertain);
-    notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
+    notice.textContent = tooLong ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
     if (composer === current && tipTarget) placeTip(tipTarget);
   }
 
   async function accept(result) {
     const request = clearAcceptedSend(key, state);
     if (request && sentAvailable()) {
-      void recordSent({id: request.id, name: request.name, target: request.target, text: request.text,
-        status: result.status, context: request.context, subject: request.subject, attached: request.attached});
+      void recordSent({id: request.id, name: request.name, target: sentTarget(request.target, agent), text: request.text,
+        status: sentStatus(result), context: request.context, subject: request.subject, attached: request.attached});
     }
     state.busy = false;
     state.render?.({resetDraft: true});
-    const text = (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + agent.name;
+    const text = acceptedText(result, agent.name, agent.host);
     const href = agentLink(agent);
     let receipt = null;
     if (composer?.trigger === state.trigger) {
@@ -516,11 +583,7 @@ function openComposer(agent, container, trigger) {
     state.draft = input.value;
     if (input.value) composerDrafts.set(key, input.value);
     else composerDrafts.delete(key);
-    if (state.failed && !state.busy && !state.request) {
-      state.failed = false;
-      state.notice = '';
-      releasePending(key, state);
-    }
+    forgetOutcome(key, state);
     render();
   });
   input.addEventListener('keydown', e => {
@@ -534,17 +597,18 @@ function openComposer(agent, container, trigger) {
     const text = input.value, image = state.screenshot;
     if (!sendEnabled(agent) || state.busy || state.request || state.screenshotPending || (!text.trim() && !image) ||
         new TextEncoder().encode(text).length > 8192) return;
+    const warned = stoppedShown(stopped);
     state.obfuscated = false;
     state.busy = true;
     state.draft = text;
     pendingSends.set(key, state);
     state.render?.();
     const ready = await freshTarget(state, () => liveAgent(agent), a => resolveDelivery(state, a),
-      () => sendEnabled(agent) && !state.obfuscated);
+      () => sendEnabled(agent) && !state.obfuscated && t3Env(liveAgent(agent)) === t3Env(agent), warned);
     dropMovedScreenshot(state, agent.id);
     if (!ready || state.obfuscated || !sendEnabled(agent) || state.screenshot !== image) {
       state.busy = false;
-      if (!state.failed && !state.obfuscated && sendEnabled(agent)) {
+      if (!state.failed && !state.obfuscated && sendEnabled(agent) && !isStopped(state, agent)) {
         state.failed = true;
         if (!state.notice) state.notice = 'Could not send';
       }
@@ -553,12 +617,12 @@ function openComposer(agent, container, trigger) {
       return;
     }
     state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target,
-      name: agent.name, text, subject: '', context: 'Agents Map', attached: !!image};
+      name: agent.name, text, subject: '', context: 'Agents Map', attached: !!image, allowResume: warned};
     await submitDelivery(key, state, text, accept, undefined, image?.base64);
     dropMovedScreenshot(state, agent.id);
   });
   check.addEventListener('click', () => {
-    if (sendEnabled(agent)) checkDelivery(key, state, accept, 'Delivery uncertain; check RepoPrompt')
+    if (sendEnabled(agent)) checkDelivery(key, state, accept, 'Delivery uncertain; check ' + hostName(agent))
       .then(() => dropMovedScreenshot(state, agent.id));
   });
   if (!state.request && !state.busy && !state.resolving && !state.failed) {
@@ -785,14 +849,8 @@ function syncCardRevision(it, key, delivery) {
   if (delivery?.busy || delivery?.request || delivery?.marking) return;
   if (cardHashes.has(key) && cardHashes.get(key) !== it.content_hash) {
     cardChoices.delete(key);
-    const saved = cardModes.get(key);
-    if (saved === 'none' && (it.actions?.length > 0)) {
-      cardModes.set(key, 'ask');
-    } else {
-      const keepMode = saved === 'ask' ||
-        (saved === 'none' && (it.choices?.length > 0) && !(it.actions?.length > 0));
-      if (!keepMode) cardModes.delete(key);
-    }
+    const keepMode = cardModes.get(key) === 'none' && it.choices?.length > 0 && !(it.actions?.length > 0);
+    if (!keepMode) cardModes.delete(key);
   }
   cardHashes.set(key, it.content_hash);
 }
@@ -825,15 +883,16 @@ function resolveAgentTipMode(agent, mode) {
 function tipTabs(agentObj, activeMode, current = null) {
   const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
   const canChat = sendEnabled(agentObj), subs = agentObj.subagents.length, jumps = [];
-  // Urgency rises to the right: FYI, Backlog, then Now.
-  if (agentObj.ackItems.length) jumps.push({tier: 'fyi', label: 'FYI', count: agentObj.ackItems.length});
-  const backlog = activeBacklogCount(topNow, topLater);
-  if (backlog || topLater.length || agentObj.comingItems.length || agentObj.teamItems.length) {
-    jumps.push({tier: 'backlog', label: 'Backlog', count: backlog, high: hasHighPriorityBacklog(topLater)});
-  }
+  // The inbox's own order: Now, Backlog, FYI.
   if (topNow.length) jumps.push({tier: 'now', label: 'Now', count: activeNowCount(topNow)});
+  const backlog = backlogSummary(topNow, topLater, agentObj.teamItems);
+  if (backlog.count || topLater.length || agentObj.comingItems.length || agentObj.teamItems.length) {
+    jumps.push({tier: 'backlog', label: 'Backlog', ...backlog});
+  }
+  if (agentObj.ackItems.length) jumps.push({tier: 'fyi', label: 'FYI', count: agentObj.ackItems.length});
   if (!canChat && !subs && !jumps.length) return null;
-  const signature = JSON.stringify([activeMode, canChat, subs, jumps]);
+  const closed = !!agentObj.closed;   // muted, as its map pills are
+  const signature = JSON.stringify([activeMode, canChat, subs, jumps, closed]);
   if (current?.dataset.signature === signature) return current;
 
   const bar = el('div', 'tip-tabs');
@@ -869,14 +928,14 @@ function tipTabs(agentObj, activeMode, current = null) {
   if (jumps.length) {
     const sep = bar.appendChild(el('span', 'tip-tabs-sep'));
     sep.setAttribute('aria-hidden', 'true');
-    const icons = {fyi: infoIcon, backlog: backlogIcon, now: bellIcon};
-    for (const {tier, label, count, high} of jumps) {
-      const btn = el('button', 'tip-tab t-tier t-' + tier + (tier === 'now' && count > 0 ? ' alert' : '') + (high ? ' prio-high' : ''));
+    const icons = {now: bellIcon, backlog: backlogIcon, fyi: infoIcon};
+    for (const {tier, label, count, cue} of jumps) {
+      const btn = el('button', 'tip-tab t-tier t-' + tier + (closed ? ' closed' : (tier === 'now' && count > 0 ? ' alert' : '') + (cue ? ' prio-high' : '')));
       btn.type = 'button';
       btn.dataset.tipJump = tier;
       btn.title = label;
       btn.setAttribute('aria-haspopup', 'dialog');
-      btn.setAttribute('aria-label', label + ' (' + count + ')' + (high ? ', high priority' : ''));
+      btn.setAttribute('aria-label', label + ' (' + count + ')' + (cue ? ', ' + cue : ''));
       btn.append(icons[tier](), el('span', 'tip-tab-n', String(count)));
       btn.addEventListener('click', () => openFocusStage(tier, {agentId: agentObj.id}));
       bar.appendChild(btn);
@@ -935,6 +994,7 @@ function buildChatTimeline(sentEntries, replyTimestamps, runState) {
 
 function renderMiniChat(agent) {
   tipVolatile.clear();
+  if (miniChat?.agentId === agent.id) miniChat.leave(agent);
   miniChat?.detach?.();
   tip.textContent = '';
   tip.classList.add('mini-chat');
@@ -992,7 +1052,7 @@ function renderMiniChat(agent) {
   failOpen.draggable = false;
   statusRow.append(notice, checkBtn, failOpen);
   const attachment = screenshotControl(input, state, {
-    enabled: () => sendEnabled(cur), locked: () => !!(state.busy || state.request),
+    enabled: () => sendEnabled(cur), locked: () => deliveryLocked(state),
     change: () => {
       if (!sendEnabled(cur)) return;
       renderControls();
@@ -1000,7 +1060,8 @@ function renderMiniChat(agent) {
     },
     onPaste: () => stageScreenshot(key, state, screenshotScope(liveAgent(cur))),
   });
-  form.append(attachment.box, inputRow, statusRow);
+  const stopped = stoppedNote();
+  form.append(stopped, attachment.box, inputRow, statusRow);
   tip.appendChild(form);
 
   let generation = 0, lastSignature = '';
@@ -1013,7 +1074,9 @@ function renderMiniChat(agent) {
       input.focus({ preventScroll: true });
     }
   }
-  const current = { agentId: agent.id, form, input, sync, refreshThread, detach: attachDeliveryView(state, syncView) };
+  const current = { agentId: agent.id, env: t3Env(agent), form, input, sync, refreshThread, detach: attachDeliveryView(state, syncView),
+    // Its image does not follow the thread's id into another T3 Code environment.
+    leave: next => { if (!state.request) keepScreenshotFor(state, screenshotScope(next)); } };
   miniChat = current;
 
   function placeIfLive() {
@@ -1057,7 +1120,7 @@ function renderMiniChat(agent) {
     waitBanner.hidden = !waiting;
     if (waiting) {
       const msg = stateText(a);
-      waitText.textContent = msg ? msg[0].toUpperCase() + msg.slice(1) : 'Waiting in RepoPrompt';
+      waitText.textContent = msg ? msg[0].toUpperCase() + msg.slice(1) : 'Waiting in ' + hostName(a);
       waitOpen.hidden = !href;
       if (href) waitOpen.href = href;
     }
@@ -1071,43 +1134,19 @@ function renderMiniChat(agent) {
     const tooLong = new TextEncoder().encode(input.value).length > 8192;
     const busy = !!state.busy;
     const href = agentLink(cur);
-    const wasHidden = statusRow.hidden;
-    input.readOnly = busy || !!state.request;
+    const wasHidden = statusRow.hidden, wasStopped = !stopped.hidden;
+    input.readOnly = deliveryLocked(state);
+    sendBtn.textContent = syncStopped(stopped, state, cur) ? 'Send & resume' : 'Send';
     sendBtn.hidden = !!state.uncertain;
     sendBtn.disabled = busy || !!state.request || tooLong || !!state.screenshotPending ||
       (!input.value.trim() && !state.screenshot);
     attachment.draw();
-    checkBtn.hidden = !state.uncertain;
+    checkBtn.hidden = !canCheck(state);
     checkBtn.disabled = busy;
     failOpen.hidden = !href || (!state.failed && !state.uncertain);
-    notice.textContent = tooLong ? 'Over 8192 bytes' : state.notice || '';
+    notice.textContent = tooLong ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
     statusRow.hidden = !notice.textContent && checkBtn.hidden && failOpen.hidden;
-    if (wasHidden !== statusRow.hidden) placeIfLive();
-  }
-
-  async function resolve(silent = false, agent = cur) {
-    if (!silent) {
-      state.notice = 'Checking...';
-      state.failed = false;
-      state.render?.();
-    }
-    const lookup = { session_id: agent.id, workspace_id: agent.ws };
-    if (agent.tab) lookup.tab_id = agent.tab;
-    try {
-      const result = await resolveSend(lookup);
-      if (result?.target) {
-        state.target = result.target;
-        state.targetScope = screenshotScope(agent);
-        if (!silent) { state.notice = ''; state.failed = false; }
-      } else if (!silent) {
-        failDelivery(state, result);
-      }
-    } catch (error) {
-      if (!silent) {
-        if (error?.status === 0 || error?.data?.error === 'direct send unavailable') failDelivery(state, { status: 'app_unavailable' });
-        else failDelivery(state, { reason: { code: 'refused' } });
-      }
-    }
+    if (wasHidden !== statusRow.hidden || wasStopped === stopped.hidden) placeIfLive();
   }
 
   async function accept(result) {
@@ -1116,8 +1155,8 @@ function renderMiniChat(agent) {
     try {
       if (request && sentAvailable()) {
         await recordSent({
-          id: request.id, name: request.name, target: request.target,
-          text: request.text, status: result.status, context: request.context,
+          id: request.id, name: request.name, target: sentTarget(request.target, cur),
+          text: request.text, status: sentStatus(result), context: request.context,
           at: request.at, attached: request.attached,
         });
       }
@@ -1125,12 +1164,16 @@ function renderMiniChat(agent) {
       state.busy = false;
     }
     state.render?.({resetDraft: true});
+    if (request && isSavedNotStarted(result) && !app.ui.obfuscate) {
+      const href = agentLink(cur);
+      flash(acceptedText(result, request.name, cur.host), href ? {label: 'Open ' + request.name + ' ↗', href} : null, 15000, {sensitive: true});
+    }
     setTimeout(refresh, 400);
   }
 
   async function refreshThread(scrollToBottom = false) {
     const turn = ++generation;
-    const entries = await loadSentForAgent(cur.id);
+    const entries = await loadSentForAgent(cur.id, t3Env(cur));
     if (turn !== generation || miniChat !== current || tip.hidden || !sendEnabled(cur)) return;
     const timeline = buildChatTimeline(entries, cur.replies, cur.run);
     const href = agentLink(cur);
@@ -1164,7 +1207,8 @@ function renderMiniChat(agent) {
           }
           bubble.appendChild(text);
           group.appendChild(bubble);
-          const meta = [formatChatTime(entry.at), entry.status === 'queued' ? 'Queued' : 'Sent'].filter(Boolean).join(' · ');
+          const outcome = {queued: 'Queued', not_started: 'Saved · did not start'}[entry.status] || 'Sent';
+          const meta = [formatChatTime(entry.at), outcome].filter(Boolean).join(' · ');
           group.appendChild(el('div', 'chat-meta', meta));
         } else {
           const typing = item.type === 'typing';
@@ -1172,7 +1216,7 @@ function renderMiniChat(agent) {
           if (href) {
             bubble.href = href;
             bubble.draggable = false;
-            bubble.setAttribute('aria-label', typing ? 'Running in RepoPrompt' : 'Open reply in RepoPrompt');
+            bubble.setAttribute('aria-label', (typing ? 'Running in ' : 'Open reply in ') + hostName(cur));
           }
           const dots = el('span', 'chat-dots');
           dots.setAttribute('aria-hidden', 'true');
@@ -1200,11 +1244,7 @@ function renderMiniChat(agent) {
     state.draft = input.value;
     if (input.value) composerDrafts.set(key, input.value);
     else composerDrafts.delete(key);
-    if (state.failed) {
-      state.failed = false;
-      state.notice = '';
-      if (!state.request && !state.busy) releasePending(key, state);
-    }
+    forgetOutcome(key, state);
     autosize();
     renderControls();
   });
@@ -1220,11 +1260,12 @@ function renderMiniChat(agent) {
     const words = input.value, image = state.screenshot;
     if (!sendEnabled(cur) || state.busy || state.request || state.screenshotPending || (!words.trim() && !image) ||
         new TextEncoder().encode(words).length > 8192) return;
+    const warned = stoppedShown(stopped);
     state.obfuscated = false;
     state.busy = true;
     state.render?.();
-    const ready = await freshTarget(state, () => liveAgent(cur), a => resolve(false, a),
-      () => miniChat === current && sendEnabled(cur));
+    const ready = await freshTarget(state, () => liveAgent(cur), a => resolveDelivery(state, a),
+      () => miniChat === current && sendEnabled(cur) && t3Env(liveAgent(cur)) === current.env, warned);
     dropMovedScreenshot(state, cur.id);
     if (miniChat !== current || !ready || !sendEnabled(cur) || state.screenshot !== image) {
       state.busy = false;
@@ -1240,23 +1281,24 @@ function renderMiniChat(agent) {
     state.notice = 'Sending...';
     state.render?.();
     let result;
-    try { result = await submitSend(state.request.id, state.request.target, words, null, image?.base64); }
+    try { result = await submitSend(state.request.id, state.request.target, words, null, image?.base64, warned); }
     catch (error) { result = refusedSubmit(error, image); }
     if (result?.accepted === true) { await accept(result); return; }
     state.busy = false;
-    if (!result || result.reason?.acceptance_unknown === true) {
+    if (stoppedMeanwhile(key, state, result)) dropMovedScreenshot(state, cur.id);
+    else if (!result || result.reason?.acceptance_unknown === true) {
       state.uncertain = true;
-      state.notice = 'Delivery uncertain';
+      state.notice = uncertainNotice(cur.host, result);
     } else {
       state.request = null;
-      failDelivery(state, result);
+      failDelivery(state, result, cur.host);
       dropMovedScreenshot(state, cur.id);
       if (state.render || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
     }
     state.render?.();
   });
   checkBtn.addEventListener('click', async () => {
-    if (state.busy || !state.uncertain || !state.request || !sendEnabled(cur)) return;
+    if (state.busy || !canCheck(state) || !state.request || !sendEnabled(cur)) return;
     state.busy = true;
     state.notice = 'Checking...';
     state.render?.();
@@ -1268,21 +1310,23 @@ function renderMiniChat(agent) {
     if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
       state.uncertain = false;
       state.request = null;
-      failDelivery(state, result);
+      failDelivery(state, result, cur.host);
       dropMovedScreenshot(state, cur.id);
       if (state.render || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
     } else if (result?.reason?.code === 'in_progress') {
       state.notice = 'Still delivering...';
     } else {
       state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
-        ? 'Delivery uncertain; check RepoPrompt' : 'Delivery uncertain';
+        ? 'Delivery uncertain; check ' + hostName(cur) : 'Delivery uncertain';
     }
     state.render?.();
   });
 
   applyAgentHeader(agent);
   renderControls();
-  if (!state.request && !state.target) state.resolving = resolve(true).finally(() => { state.resolving = null; });
+  if (!state.request && !state.target) {
+    state.resolving = resolveDelivery(state, cur, true).finally(() => { state.resolving = null; state.render?.(); });
+  }
   void refreshThread(true);
   requestAnimationFrame(() => {
     if (miniChat !== current || tip.hidden) return;
@@ -1354,6 +1398,7 @@ function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentO
     const open = el('a', 't-open', 'Open ↗');
     open.href = laneHref;
     open.draggable = false;
+    if (agentObj && !app.ui.obfuscate) open.title = 'Open in ' + hostName(agentObj);
     head.appendChild(open);
   }
   tip.appendChild(head);
@@ -1394,7 +1439,9 @@ export function updateTipVolatile() {
   const a = tipAgent(tipTarget.id);
   if (!a) return;
   if (tipTarget.mode === 'chat') {
-    if (miniChat?.agentId === a.id && tip.contains(miniChat.form)) miniChat.sync(a);
+    if (miniChat?.agentId !== a.id || !tip.contains(miniChat.form)) return;
+    if (miniChat.env === t3Env(a)) miniChat.sync(a);
+    else refreshTip();
     return;
   }
   if (tipTarget.mode === 'subagents') {
@@ -1614,7 +1661,8 @@ export function showTip(target) {
   if (agent) target = {...target, mode: resolveAgentTipMode(agent, target.mode)};
   if (target.mode === 'subagents') target.query = filterQuery();
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
-  if (target.kind === 'agent' && target.mode === 'chat' && sameTarget && miniChat?.agentId === target.id && tip.contains(miniChat.form)) {
+  if (target.kind === 'agent' && target.mode === 'chat' && sameTarget && miniChat?.agentId === target.id &&
+      miniChat.env === t3Env(agent) && tip.contains(miniChat.form)) {
     // Keep the focused Mini Chat textarea intact during live refreshes.
     miniChat.sync(agent);
     placeTip(target);
@@ -1622,7 +1670,7 @@ export function showTip(target) {
   }
   if (composer) {
     // Do not detach a focused textarea during live refresh.
-    if (sameTarget && app.graph?.can_send && !app.ui.obfuscate &&
+    if (sameTarget && sendEnabled(app.model.allById.get(composer.agentId)) &&
         (target.mode !== 'subagents' || app.model.allById.get(composer.agentId)?.subagentParent === agent)) {
       if (target.mode === 'subagents') tipRefreshDeferred = true;
       placeTip(target); return;
@@ -1717,16 +1765,12 @@ function filterQuery() { return search.value.trim().toLowerCase(); }
 export function hasFilterQuery() { return !!search.value.trim(); }
 export function queryKey() { return app.ui.obfuscate ? 'agents-map.obfuscated-query.v1' : 'agents-map.query.v2'; }
 
-// What the bar count filters to: every agent it counts. "N attention · M running" -> 'active' (both kinds),
-// "N attention" -> 'attention', "M running" -> 'running'. It reads the same on-screen agents the count shows (renderBarTiers).
-export function activeQuery() {
-  const agents = scopeReady ? scopeAgents : app.model?.agents || [];   // before the first count, the whole map
-  const needs = agents.some(a => a.needs), running = agents.some(a => a.run === 'running');
-  return needs && running ? 'active' : needs ? 'attention' : 'running';
-}
+// What the bar's "N running" button filters to.
+export function activeQuery() { return 'running'; }
 
-// The button's own filters: a click sets one or clears whichever is on, and it counts as pressed while one is.
-export function isActiveQuery(q) { return q === 'attention' || q === 'running' || q === 'active'; }
+// The button's own filter: a click sets or clears it, and the button counts as pressed while it is on.
+// 'attention', 'waiting', 'failed' and 'active' still work when typed, without pressing the button.
+export function isActiveQuery(q) { return q === 'running'; }
 
 // The agents the filter and the table cover: while zoomed in, only those shown.
 function shownAgents() {
@@ -1741,7 +1785,9 @@ export function applyFilter() {
   const terms = q ? q.split(/\s+/) : [];
   const shown = new Set(shownAgents());
   const active = terms.length > 0, only = zoomWinIds();
-  const matches = a => terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
+  // The bar's running filter goes by run state: a name that contains "running" is not a match.
+  const runOnly = isActiveQuery(q), byText = active && !runOnly;
+  const matches = a => runOnly ? a.run === 'running' : terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
   let hits = 0, winHits = 0;
   m.agents.forEach(function (a) {
     // All terms must match the same session (or its window), never two different children.
@@ -1751,7 +1797,7 @@ export function applyFilter() {
     if (a.match && shown.has(a)) hits++;
   });
   for (const w of m.wins) {
-    w.titleMatch = active && terms.every(t => w.hay.includes(t));
+    w.titleMatch = byText && terms.every(t => w.hay.includes(t));
     w.match = !active || w.titleMatch || w.agents.some(a => a.match);
     for (const node of [w.bg, w.fg]) {
       node.classList.toggle('nomatch', active && !w.match);
@@ -1759,7 +1805,7 @@ export function applyFilter() {
     }
     if (w.titleMatch && (!only || only.has(w.id))) winHits++;
   }
-  const labelHit = f => active && terms.every(t => (f.sg ? subgroupName(f.sg) : groupName(f.g)).toLowerCase().includes(t));
+  const labelHit = f => byText && terms.every(t => (f.sg ? subgroupName(f.sg) : groupName(f.g)).toLowerCase().includes(t));
   // A group whose subgroup matches keeps full strength around it, like a group whose window matches.
   const subHit = new Set(subframes.filter(labelHit).map(f => f.g.id));
   for (const f of [...frames, ...subframes]) {
@@ -1828,6 +1874,8 @@ function resultRow(a, index) {
     line.appendChild(dot);
   }
   meta.appendChild(el('span', '', a.win.name));
+  const badge = hostBadge(a);
+  if (badge) meta.appendChild(badge);
   if (a.subagentCompacted) meta.appendChild(el('span', '', '↳ ' + a.subagentParent.name));
   if (a.closed) meta.appendChild(el('span', 'sr-closed', 'closed'));
   text.append(line, meta);
@@ -1848,7 +1896,7 @@ function resultRow(a, index) {
     const open = el('a', 'sr-open', 'Open ↗');
     open.href = href;
     open.draggable = false;
-    open.setAttribute('aria-label', 'Open ' + a.name + ' in RepoPrompt');
+    open.setAttribute('aria-label', 'Open ' + a.name + ' in ' + hostName(a));
     actions.appendChild(open);
   }
   if (actions.childElementCount) row.appendChild(actions);
@@ -1888,7 +1936,7 @@ function renderSearchResults() {
   const found = resultLayoutId === currentLayout()?.id && $('table-panel').hidden ? searchMatches() : [];
   if (!found.length) { closeSearchResults(); return; }
   if (!found.some(a => a.id === resultActiveId)) resultActiveId = found[0].id;
-  const signature = JSON.stringify(found.map(a => [a.id, a.name, a.win.name, a.abbr, a.cliClass, a.run, a.state, a.closed,
+  const signature = JSON.stringify(found.map(a => [a.id, a.name, a.win.name, a.abbr, a.cliClass, a.run, stateText(a, true), a.closed,
     a.subagentCompacted && a.subagentParent.name, sendEnabled(a), unmaskedLink(a)]));
   searchResults.hidden = false;
   search.setAttribute('aria-expanded', 'true');
@@ -1949,6 +1997,25 @@ function openResult(id, mode) {
   keptId = id;
   showTip({kind: 'agent', id, mode});
   if (mode === 'chat') miniChat?.input.focus({preventScroll: true});
+}
+
+// Leaves Focus Stage for one agent: its chat, or its details where it takes no messages.
+// The camera moves only when the agent is out of sight.
+function openAgentOnMap(a) {
+  closePopover();
+  const only = zoomWinIds(), card = a.el ? a : a.subagentParent;   // a compacted subagent is inside its parent
+  if (only && !only.has(a.win.id)) zoomOutAll(false);
+  if (card?.el) {
+    const box = card.el.getBoundingClientRect(), stage = $('stage').getBoundingClientRect(), area = visibleArea();
+    const left = stage.left + area.left;
+    if (box.left < left || box.right > left + area.w || box.top < stage.top || box.bottom > stage.top + area.h) {
+      centerOn(card);
+      $('world').classList.remove('anim');   // at once: the card is placed by where the agent is now
+    }
+  }
+  const mode = resolveAgentTipMode(a, 'chat');
+  openResult(a.id, mode);
+  if (mode !== 'chat') card?.el?.focus({preventScroll: true});
 }
 
 // A window that regains focus focuses its box again; that is not the user going back to it.
@@ -2124,7 +2191,6 @@ export function toggleTable(show) {
 /* ---------- bar: stats, status, history, snapshot age ---------- */
 let lastStatus;
 export function renderStatus() {
-  refreshSentAvailability();
   const s = $('status');
   let text = null, action = null;
   const flashed = app.flash?.sensitive && app.ui.obfuscate ? null : app.flash;
@@ -2194,34 +2260,30 @@ export function renderAge() {
 // The View panel's switches mirror the state they control.
 export function renderView() {
   $('opt-obfuscate').checked = app.ui.obfuscate;
-  $('opt-links').checked = app.ui.links;
-  $('opt-counts').checked = app.ui.counts;
-  $('opt-wake').checked = app.ui.wake;
+  $('opt-links').value = app.ui.links;
   $('opt-recent').checked = app.ui.recent;
   $('opt-autopack').checked = !!app.ui.autopack;
   $('opt-autofit').checked = !!app.ui.autofit;
   $('opt-live').checked = app.ui.live;
-  $('opt-transition').value = app.ui.transition || 'none';
   $('opt-dark').checked = document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-// The Live capsule's first pill: agents on screen needing Attention, and those at work.
+// The bar's running filter: agents on screen that are at work.
 function renderActiveCount(agents) {
   const running = agents.filter(a => a.run === 'running').length;
-  const needing = agents.filter(a => a.needs).length;
   const active = $('btn-active');
-  active.hidden = !running && !needing;
-  active.textContent = [needing ? needing + ' attention' : '', running ? running + ' running' : ''].filter(Boolean).join(' · ');
-  active.classList.toggle('waiting', needing > 0);
+  active.hidden = !running;
+  active.textContent = running ? running + ' running' : '';
 }
 
 export function renderPanels() {
   clearObfuscatedAcks();
   $('sample-data').hidden = !app.graph?.demo;
   const watch = app.graph?.watch;   // absent in the demo, which watches no folders
-  $('btn-folders').hidden = !watch;
   $('first-run').hidden = !watch || watch.repoprompt || watch.folders > 0 || app.graph.windows.length > 0;   // nothing to draw yet: offer the first folder
+  syncSettings();
+  renderT3();
   const m = app.model;
   if (!m) { renderAge(); return; }
 
@@ -2230,10 +2292,15 @@ export function renderPanels() {
 
   renderCliLegend(m.agents);
   const notes = [];   // only what is wrong now; the counts of hidden agents are in the table's data, not the footer
-  if (!m.appRunning) notes.push('run states (RepoPrompt CE is not running)');
+  // An app that is not there has no entry: its not running says nothing about the other cards.
+  const running = app.graph.apps_running || {};
+  for (const [host, name] of [['repoprompt', 'RepoPrompt CE'], ['minibrain-agent', 'Minibrain Agent']]) {
+    if (running[host] === false) notes.push('run states (' + (app.ui.obfuscate ? 'an app' : name) + ' is not running)');
+  }
   m.warnings.forEach(function (w) { notes.push(String(w).replace(/\.$/, '')); });
   $('notes').textContent = notes.length ? notes.join('; ') + '.' : '';
 
+  syncLayouts();
   const undo = $('btn-undo'), redo = $('btn-redo');
   const pending = app.unsaved;   // a change the server does not have: Undo takes it back, Redo has to wait
   undo.disabled = !app.undo && !pending;
@@ -2270,7 +2337,7 @@ function renderCliLegend(agents) {
 }
 
 /* ---------- group index ---------- */
-function indexItem(cls, name, count, target, onClick, needs = false) {
+function indexItem(cls, name, note, target, onClick, needs = false) {
   const b = el('button', 'i-item ' + cls);
   b.type = 'button';
   b.appendChild(el('span', 'i-name', name));
@@ -2280,7 +2347,7 @@ function indexItem(cls, name, count, target, onClick, needs = false) {
     mark.setAttribute('aria-label', 'Attention');
     b.appendChild(mark);
   }
-  if (count != null) b.appendChild(el('span', typeof count === 'number' ? 'i-n count' : 'i-n', String(count)));
+  if (note) b.appendChild(el('span', 'i-n', note));
   b.addEventListener('click', onClick);
   if (target) {
     b.addEventListener('pointerenter', function () { setHover(target); });
@@ -2295,37 +2362,38 @@ export function renderIndex() {
   $('index-toggle').querySelector('.i-arrow').textContent = app.ui.indexCollapsed ? '▸' : '◂';
   $('index-toggle').setAttribute('aria-expanded', String(!app.ui.indexCollapsed));
   body.textContent = '';
-  body.appendChild(indexItem('all', 'Whole map', m.wins.length, null, () => zoomOutAll()));
+  body.appendChild(indexItem('all', 'Whole map', '', null, () => zoomOutAll()));
   const layout = currentLayout();
   const shown = (kind, id) => visible(layout, id, kind === 'group' ? id : null);
-  function box(kind, id, name, count, wins, fitBox) {
+  function box(kind, id, name, note, wins, fitBox) {
     const off = !shown(kind, id), closed = !wins.length;
     const target = off || closed ? null : {kind, id};
-    const row = indexItem(kind + (off ? ' i-hidden' : closed ? ' gone' : ''), name, count, target,
+    const row = indexItem(kind + (off ? ' i-hidden' : closed ? ' gone' : ''), name, note, target,
       () => off ? setBoxHidden(kind, id, false) : !closed && fitBox(),
       off && wins.some(w => w.agents.some(a => a.needs)));
     if (off) row.appendChild(el('span', 'i-n', 'hidden'));
     row.dataset.id = id;
     body.appendChild(row);
   }
-  const groups = app.arr.groups.slice().sort(byName);
+  // A View of one subgroup lists that one alone, under its group's name; there is nothing to show or hide.
+  const single = !!layout.subgroup;
+  const groups = app.arr.groups.filter(g => !single || shown('group', g.id)).sort(byName);
   if (groups.length) body.appendChild(el('div', 'i-head', 'Groups'));
   for (const g of groups) {
-    const wins = g.members.map(id => m.allWinById.get(id)).filter(Boolean);
-    box('group', g.id, groupName(g), wins.length || (shown('group', g.id) ? 'closed' : null), wins, () => zoomToGroup(g.id));
+    const wins = single ? openMembers(g) : g.members.map(id => m.allWinById.get(id)).filter(Boolean);
+    box('group', g.id, groupName(g), shown('group', g.id) && !wins.length ? 'closed' : '', wins, () => zoomToGroup(g.id));
     if (!shown('group', g.id)) continue;
     for (const sg of g.subgroups || []) {
-      const count = openMembers(sg).filter(w => !w.closed && app.arr.windows[w.id]).length;
-      if (!count) continue;
-      const row = indexItem('subgroup', subgroupName(sg), count, {kind: 'subgroup', gid: g.id, id: sg.id},
+      if (!openMembers(sg).some(w => !w.closed && app.arr.windows[w.id])) continue;
+      const row = indexItem('subgroup', subgroupName(sg), '', {kind: 'subgroup', gid: g.id, id: sg.id},
         () => zoomToSubgroup(g.id, sg.id));
       row.dataset.id = sg.id;
       body.appendChild(row);
     }
   }
-  const loose = m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
+  const loose = single ? [] : m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
-  for (const w of loose) box('window', w.id, w.title, w.agents.length, [w], () => { zoomOutAll(false); fitWindow(w, true); });
+  for (const w of loose) box('window', w.id, w.title, '', [w], () => { zoomOutAll(false); fitWindow(w, true); });
   $('btn-group-prefix').hidden = loose.filter(w => shown('window', w.id)).length < 2;
 }
 
@@ -2336,12 +2404,12 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: Focus Stage (Backlog, FYI, Now, Activity), Save, Saves and Layouts ---------- */
+/* ---------- popover: Focus Stage (Now, Backlog, FYI, Activity), Save, Saves, Layouts and Settings ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
-const tierButtons = { fyi: $('bar-fyi'), backlog: $('bar-backlog'), now: $('bar-now') };   // in visual order
+const tierButtons = { now: $('bar-now'), backlog: $('bar-backlog'), fyi: $('bar-fyi') };   // in visual order
 const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity');
-let scopeLater = [], scopeAck = [], scopeNow = [], scopeAgents = [], scopeReady = false;
+let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [];
 
 configureFocus({
   openLightbox,
@@ -2352,9 +2420,16 @@ configureFocus({
   updateCopyControls,
   sendEnabled,
   sentAvailable,
-  resolveDelivery,
+  resolveForSend,
   submitDelivery,
   checkDelivery,
+  canCheck,
+  deliveryLocked,
+  forgetOutcome,
+  isStopped,
+  stoppedNote,
+  stoppedShown,
+  syncStopped,
   clearAcceptedSend,
   requestId,
   pendingSends,
@@ -2376,10 +2451,12 @@ configureFocus({
   tierButtons,
   tierFocusTarget,
   agentInView: tipAgent,
-  getScopes: () => ({scopeNow, scopeLater, scopeAck}),
+  openAgentOnMap,
+  getScopes: () => ({scopeNow, scopeLater, scopeAck, scopeTeam}),
   syncSeenAcks,
   syncDueCountdown,
   dueChip,
+  modelLabel,
   ackSourceLink,
   taskLink,
   openRef,
@@ -2391,10 +2468,11 @@ tip.addEventListener('pointerdown', e => {
   if (e.button === 0 && tipPointerId === null) tipPointerId = e.pointerId;
 });
 popover.addEventListener('pointerdown', e => {
-  if (e.button === 0 && popPointerId === null && isTierPopoverKind(popover.dataset.kind)) popPointerId = e.pointerId;
+  if (e.button === 0 && popPointerId === null &&
+      (isTierPopoverKind(popover.dataset.kind) || popover.dataset.kind === 'settings')) popPointerId = e.pointerId;
 });
 popover.addEventListener('focusout', e => {
-  if (!e.target.matches('.card-note-in, .rc-pin-in, .fs-followup-in')) return;
+  if (!e.target.matches('.card-note-in, .rc-pin-in, .fs-followup-in, .fs-question-in')) return;
   setTimeout(() => { if (popRefreshDeferred) fillTierPopover(); }, 0);
 });
 for (const type of ['pointerup', 'pointercancel', 'blur']) {
@@ -2411,6 +2489,7 @@ for (const type of ['pointerup', 'pointercancel', 'blur']) {
       if (popRefreshDeferred) setTimeout(() => {
         if (popRefreshDeferred && popPointerId === null) fillTierPopover();
       }, 0);
+      if (t3DrawDeferred) setTimeout(() => { if (t3DrawDeferred && popPointerId === null) drawT3(); }, 0);
     }
   });
 }
@@ -2431,7 +2510,7 @@ function topBarItems(nowItems, laterItems) {
   // Cards nest only within one agent. Unassigned tasks share their own bucket.
   const owners = new Map();
   for (const it of [...nowItems, ...laterItems]) {
-    const owner = it.agentId || '';
+    const owner = it.agentId || it.closedAgentId || '';   // a closed box counts its own, as an open one does
     if (!owners.has(owner)) owners.set(owner, {now: [], later: []});
     owners.get(owner)[it.tier].push(it);
   }
@@ -2468,26 +2547,28 @@ export function renderBarTiers() {
         .filter(it => names.has((it.lane || '').toLowerCase())).map(it => it.id)));
     }
   }
-  const inScope = it => it.agentId ? agentIds.has(it.agentId) : !scoped ||
-    (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase()));
-  scopeAgents = m.agents.filter(a => agentIds.has(a.id));
-  scopeReady = true;
-  renderActiveCount(scopeAgents);
+  // A box this View draws, open or closed, counts its items while it is on screen. A closed owner without a box
+  // counts on the whole main map alone; only items with no known owner go by lane name.
+  const inScope = it => it.agentId ? agentIds.has(it.agentId)
+    : it.closedAgentId && m.byId.has(it.closedAgentId) ? agentIds.has(it.closedAgentId)
+    : !scoped || (!it.closedAgentId &&
+      (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase())));
+  renderActiveCount(m.agents.filter(a => agentIds.has(a.id)));
   scopeAck = m.attention.allAck.filter(inScope);
+  scopeTeam = m.attention.allTeam.filter(inScope);
   const {topNow, topLater} = topBarItems(m.attention.allNow.filter(inScope), m.attention.allLater.filter(inScope));
   scopeNow = topNow;
   scopeLater = topLater;
   const {backlog, fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
-  const activeNow = activeNowCount(scopeNow), backlogHigh = hasHighPriorityBacklog(scopeLater);
-  const activeBacklog = activeBacklogCount(scopeNow, scopeLater);
-  renderTierPill(backlog, backlogIcon, activeBacklog, backlogHigh ? 'backlog, high priority' : 'backlog');
+  const activeNow = activeNowCount(scopeNow), {count, cue} = backlogSummary(scopeNow, scopeLater, scopeTeam);
+  renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
   renderTierPill(fyi, infoIcon, scopeAck.length, 'FYI');
   renderTierPill(now, bellIcon, activeNow, 'now');
   syncUnseenBar();
   now.classList.toggle('alert', activeNow > 0);
-  backlog.classList.toggle('prio-high', backlogHigh);
-  backlog.hidden = !scopeLater.length && !activeBacklog;
+  backlog.classList.toggle('prio-high', !!cue);
+  backlog.hidden = !scopeLater.length && !count;
   fyi.hidden = !scopeAck.length;
   now.hidden = !scopeNow.length;
   $('bar-tiers').hidden = backlog.hidden && fyi.hidden && now.hidden;
@@ -2507,7 +2588,6 @@ function syncUnseenBar() {
 function syncSeenAcks(agents) {
   for (const a of agents) a.el?.querySelector('.ack-pill')?.classList.remove('unseen');
   syncUnseenBar();
-  renderActiveCount(scopeAgents);
 }
 
 export function closePopover(restoreFocus = false) {
@@ -2515,39 +2595,45 @@ export function closePopover(restoreFocus = false) {
   const returnTo = restoreFocus && isFocusStageOpen() ? focusReturnTarget() : null;
   closeFocusStage();
   popPointerId = null;
-  popRefreshDeferred = false;
+  popRefreshDeferred = t3DrawDeferred = false;
   const kind = popover.dataset.kind;
   popoverTurn++;
   popover.hidden = true;
   closeSnoozePicker(false);
   popover.textContent = '';
+  popover.style.maxHeight = '';
   popover.classList.remove('reordering');
   delete popover.dataset.kind;
   popover.removeAttribute('role');
   popover.removeAttribute('aria-labelledby');
   $('btn-layouts').setAttribute('aria-expanded', 'false');
-  $('btn-stale-routes').setAttribute('aria-expanded', 'false');
+  for (const id of ['btn-stale-routes', 'btn-settings', 'btn-t3-alert', 'btn-add-folder']) $(id).setAttribute('aria-expanded', 'false');
   for (const button of Object.values(tierButtons)) button.setAttribute('aria-expanded', 'false');
   if (restoreFocus && kind === 'layouts') $('btn-layouts').focus();
   if (restoreFocus && kind === 'routes') returnFocus($('btn-stale-routes').hidden ? search : $('btn-stale-routes'));
+  if (restoreFocus && kind === 'settings') returnFocus([popoverAnchor, $('btn-settings')].find(rendered) || search);
   returnFocus(returnTo);
 }
 
-// Below its button: centred under a Live capsule pill (the capsule sits mid-bar), else left-aligned.
+// Below its button (above Display, at the foot of the map): centred under a pill in the middle of the bar, else left-aligned.
 let popoverAnchor = null;
+const rendered = node => !!node?.getClientRects().length;
 function placePopover(anchor) {
   syncBarHeight();
   popoverAnchor = anchor;
   const rect = anchor.getBoundingClientRect(), width = popover.offsetWidth;
   const want = anchor.closest('#bar-live') ? rect.left + rect.width / 2 - width / 2 : rect.left;
   popover.style.left = clamp(want, 8, window.innerWidth - width - 8) + 'px';
-  popover.style.top = (rect.bottom + 6) + 'px';
+  // The bar paints over the menu, and on a narrow screen it goes on for rows below these buttons.
+  const below = Math.max(rect.bottom + 6, ['btn-layouts', 'btn-settings', 'btn-t3-alert'].includes(anchor.id) ? $('bar').getBoundingClientRect().bottom + 4 : 0);
+  popover.style.top = (anchor.closest('#view') ? Math.max(8, rect.top - 6 - popover.offsetHeight) : below) + 'px';
 }
 
 // Text-size and viewport changes can move the open panels.
 export function replacePopover() {
   syncBarHeight();
-  if (!popover.hidden && !isFocusStageOpen() && popoverAnchor?.isConnected && !popoverAnchor.hidden) placePopover(popoverAnchor);
+  if (popover.dataset.kind === 'settings') placeSettings();
+  else if (!popover.hidden && !isFocusStageOpen() && popoverAnchor?.isConnected && !popoverAnchor.hidden) placePopover(popoverAnchor);
   if (!tip.hidden && tipTarget) placeTip(tipTarget);
   placeSearchResults();
 }
@@ -2560,9 +2646,10 @@ function openPopover(anchor) {
 }
 
 function fillTierPopover() {
-  const revised = dropRevisedScreenshots();
+  const revised = dropRevisedScreenshots() || questionCardGone();
   if (!(app.ui.obfuscate && !popObfuscated) && (popPointerId !== null || (!revised && holdingFocusStage())) && isFocusStageOpen()) {
     popRefreshDeferred = true;
+    syncFocusRunState();
     return;
   }
   popRefreshDeferred = false;
@@ -2591,6 +2678,10 @@ export function openTierPopover(kind, anchor) {
   else if (!anchor?.hidden) openFocusStage(kind);
 }
 
+// The zoom can change under the open Views menu (the wheel, another tab): what it offers to save follows.
+let syncViewTools = null;
+export function syncLayouts() { if (popover.dataset.kind === 'layouts') syncViewTools?.(); }
+
 export function openLayouts(focusGrip = null) {
   const anchor = $('btn-layouts'), current = currentLayout();
   openPopover(anchor);
@@ -2615,6 +2706,7 @@ export function openLayouts(focusGrip = null) {
     if (popoverTurn === turn + 1 && document.activeElement === document.body) anchor.focus();
   }
 
+  // `fields` is read on submit.
   function nameForm(op, value, fields) {
     popover.querySelector('form')?.remove();
     const form = el('form'), input = el('input'), submit = el('button', '', op === 'create' ? 'Create' : 'Rename');
@@ -2628,11 +2720,12 @@ export function openLayouts(focusGrip = null) {
     form.addEventListener('submit', e => {
       e.preventDefault();
       const name = cleanName(input.value);
-      if (name) run(op, {...fields, name});
+      if (name) run(op, {...fields(), name});
     });
     popover.appendChild(form);
     input.focus();
     input.select();
+    return input;
   }
 
   // Custom Views reorder by their grip (drag, or Alt+Up/Down); Everything stays first.
@@ -2719,7 +2812,7 @@ export function openLayouts(focusGrip = null) {
     row.appendChild(select);
     row.appendChild(el('span', 'p-key', index < 9 ? '⌘' + (index + 1) : ''));
     if (layout.id === current.id && layout.id !== 'main') {
-      row.appendChild(button('Rename', () => nameForm('rename', app.ui.obfuscate ? '' : layout.name, {layout_id: layout.id})));
+      row.appendChild(button('Rename', () => nameForm('rename', app.ui.obfuscate ? '' : layout.name, () => ({layout_id: layout.id}))));
       const del = button('Delete', () => {
         if (del.textContent === 'Delete') {
           del.textContent = 'Really delete?';
@@ -2731,16 +2824,45 @@ export function openLayouts(focusGrip = null) {
     popover.appendChild(row);
   }
   const tools = el('div', 'p-row');
-  const zoomed = app.ui.zoom && !app.ui.zoom.baseSolo && app.arr.groups.find(g => g.id === app.ui.zoom.groupId);
-  if (zoomed) tools.appendChild(button('Save "' + groupName(zoomed) + '" as view', () => createBoxView(zoomed.name, zoomed.id), 'p-quick'));
-  tools.appendChild(button('New', () => {
+  const focusedSubgroup = () => findSubgroup(app.ui.zoom?.subgroupId || current.subgroup);
+  function quickSave() {
+    const z = app.ui.zoom, focused = focusedSubgroup();
+    if (focused) return current.subgroup ? null
+      : button('Save "' + subgroupPath(focused) + '" as view', () => createSubgroupView(focused), 'p-quick');
+    const zoomed = z && !z.baseSolo && app.arr.groups.find(g => g.id === z.groupId);
+    return zoomed ? button('Save "' + groupName(zoomed) + '" as view', () => createBoxView(zoomed.name, zoomed.id), 'p-quick') : null;
+  }
+  // What New makes a View of, and the name it suggests.
+  function newView() {
+    const focused = focusedSubgroup();
+    if (focused) return {name: app.ui.obfuscate ? '' : subgroupViewName(focused), fields: {source_id: current.id, subgroup: focused.sg.id}};
     const {winIds} = viewportScope();
     const captured = [...new Set([...winIds].map(id => groupOf(id)?.id || id))];
     if (!captured.length) captured.push(...topLevelIds().filter(id => visible(current, id)));
     const group = captured.length === 1 && !app.ui.obfuscate && app.arr.groups.find(g => g.id === captured[0]);
-    nameForm('create', group ? group.name : '', {source_id: current.id, include: captured});
-  }));
+    return {name: group ? group.name : '', fields: {source_id: current.id, include: captured}};
+  }
+  const zoomKey = () => JSON.stringify([app.ui.zoom?.groupId, focusedSubgroup()?.sg.id, quickSave()?.textContent]);
+  let quick = quickSave(), key = zoomKey(), made = null, input = null;
+  const create = button('New', () => {
+    made = newView();
+    input = nameForm('create', made.name, () => made.fields);
+  });
+  tools.append(...[quick, create].filter(Boolean));
   popover.appendChild(tools);
+  syncViewTools = () => {
+    if (key === zoomKey()) return;
+    key = zoomKey();
+    const held = document.activeElement === quick, next = quickSave();
+    quick?.remove();
+    if (next) create.before(next);
+    quick = next;
+    if (held) (quick || create).focus();
+    if (!input?.isConnected) return;
+    const untouched = input.value === made.name;
+    made = newView();
+    if (untouched) input.value = made.name;   // a name typed by the user stays
+  };
   const moved = focusGrip && popover.querySelector('.p-row[data-layout="' + focusGrip + '"] .p-grip');
   (moved || selected)?.focus();
 }
@@ -2767,31 +2889,128 @@ export function openSaveForm() {
   input.focus(); input.select();
 }
 
-/* ---------- watched folders ---------- */
+/* ---------- Settings: T3 Code, watched folders and the sent history ---------- */
+// Each section has a box of its own and redraws only that: what arrives for one leaves the text being
+// typed and the step being confirmed in another alone.
+const settingSections = {
+  t3: {shown: () => !!t3State(), mount: mountT3},
+  folders: {shown: () => !!app.graph?.watch, mount: mountFolders},
+  sent: {shown: sentAvailable, mount: mountSent},
+};
+const settingBox = id => popover.querySelector('[data-setting="' + id + '"]');
+let settingInUse = '';   // the section that has the focus, or had it when a redraw removed the focused control
+popover.addEventListener('focusin', e => { settingInUse = e.target.closest('[data-setting]')?.dataset.setting || settingInUse; });
+const settingFocused = id => settingBox(id)?.contains(document.activeElement) ||
+  (settingInUse === id && [document.body, $('settings-title')].includes(document.activeElement));
+
+// Opened from the bar, or from a button that needs one section: focus names it.
+export function openSettings(anchor = $('btn-settings'), {focus = '', choose = false} = {}) {
+  if (!Object.values(settingSections).some(s => s.shown())) return;
+  if (popover.dataset.kind === 'settings' && focus === 't3' && t3Open()) {   // open already: only the focus moves
+    settingInUse = 't3';
+    (settingBox('t3').querySelector('button:not(:disabled)') || $('settings-title')).focus();
+    return;
+  }
+  openPopover(anchor);
+  popover.dataset.kind = 'settings';
+  popover.setAttribute('role', 'dialog');
+  popover.setAttribute('aria-labelledby', 'settings-title');
+  for (const id of new Set(['btn-settings', anchor.id])) {
+    if ($(id).getAttribute('aria-controls') === 'popover') $(id).setAttribute('aria-expanded', 'true');
+  }
+  const title = el('div', 'p-title', 'Settings');
+  title.id = 'settings-title';
+  title.tabIndex = -1;
+  popover.appendChild(title);
+  syncSettings({focus, choose});
+  const button = focus !== 'folders' && settingBox('t3')?.querySelector('button:not(:disabled)');
+  settingInUse = button || focus === 't3' || !settingBox('folders') ? 't3' : 'folders';
+  (button || title).focus({preventScroll: true});   // the folder path takes it over once the folders are listed
+}
+
+// The sections follow what the map has to set up; without any, Settings goes away.
+export function syncSettings(options = {}) {
+  const shown = Object.keys(settingSections).filter(id => settingSections[id].shown());
+  $('btn-settings').hidden = !shown.length;
+  if (popover.dataset.kind !== 'settings') return;
+  if (!shown.length) { closePopover(true); return; }
+  let last = $('settings-title');
+  for (const id of Object.keys(settingSections)) {
+    let box = settingBox(id);
+    if (!shown.includes(id)) {
+      const held = box?.contains(document.activeElement);
+      box?.remove();
+      if (held) $('settings-title').focus({preventScroll: true});
+      continue;
+    }
+    if (!box) {
+      box = el('section', 'p-setting');
+      box.dataset.setting = id;
+      box.setAttribute('aria-labelledby', id + '-title');
+      last.after(box);
+      settingSections[id].mount(box, options);
+    }
+    last = box;
+  }
+  placeSettings();
+}
+
+// The button it was opened from can go away while it is open: reconnected, or the first folder added.
+// Opened from the middle of the page it moves up as far as it takes to fit the window.
+// It never goes behind the bar, which paints over it, and scrolls when the rest of the window is too short.
+function placeSettings() {
+  const minTop = Math.ceil($('bar').getBoundingClientRect().bottom) + 6;
+  popover.style.maxHeight = Math.max(120, window.innerHeight - minTop - 8) + 'px';
+  placePopover(rendered(popoverAnchor) ? popoverAnchor : $('btn-settings'));
+  popover.style.top = Math.max(minTop, Math.min(parseFloat(popover.style.top), window.innerHeight - popover.offsetHeight - 8)) + 'px';
+}
+// A held Enter must not answer the question its first press asked.
+popover.addEventListener('keydown', e => {
+  if (e.repeat && e.key === 'Enter' && popover.dataset.kind === 'settings' && e.target.closest('button')) e.preventDefault();
+});
+
+function settingTitle(id, text) {
+  const title = el('div', 'p-title', text);
+  title.id = id + '-title';
+  return title;
+}
+
+let syncFolders = null;   // reloads the list on screen, after a change asked for in an earlier opening
 // Each watched folder with the brains found in it, and the controls to add, rescan and remove.
 // A change reloads the map: brains appear and disappear with their folders.
-export function openFolders(anchor = $('btn-folders'), { choose = false } = {}) {
-  openPopover(anchor);
-  popover.dataset.kind = 'folders';
-  const turn = popoverTurn, hide = app.ui.obfuscate;
-  const status = el('div', 'p-status');
+function mountFolders(box, {focus = '', choose = false} = {}) {
+  const hide = app.ui.obfuscate;
+  const list = el('div'), form = el('form'), input = el('input'), add = el('button', '', 'Add');
+  const pick = el('button', 'p-choose', 'Choose folder…'), status = el('div', 'p-status');
   status.setAttribute('role', 'status');
+  input.type = 'text'; input.maxLength = 1024; input.placeholder = 'Paste a folder path'; input.setAttribute('aria-label', 'Folder path');
+  input.spellcheck = false;
+  add.type = 'submit';
+  form.append(input, add);
+  pick.type = 'button';
+  form.hidden = pick.hidden = true;   // until the folders are listed
+  box.append(settingTitle('folders', 'Folders'), list, form, pick, status);
 
   function run(op, body, waiting = '') {
     status.textContent = waiting;
     return changeFolders(op, body).then(function (doc) {
       refresh();
-      if (turn !== popoverTurn) return;
+      if (!box.isConnected) { syncFolders?.(); return; }
       status.textContent = '';
-      if (!doc.cancelled) draw(doc);
-    }, function (err) { if (turn === popoverTurn) status.textContent = 'Not changed: ' + err.message; });
+      if (doc.cancelled) return;
+      if (op === 'add' && input.value.trim() === body.path) input.value = '';
+      draw(doc);
+    }, function (err) {
+      const problem = 'Not changed: ' + err.message;
+      if (box.isConnected) status.textContent = problem; else syncFolders?.(problem);
+    });
   }
 
   function draw(doc) {
-    if (turn !== popoverTurn) return;
-    popover.replaceChildren(el('div', 'p-title', 'Watched folders'));
-    if (doc.notes?.length) popover.appendChild(el('div', 'p-status', hide ? 'Some watched folders could not be read fully.' : doc.notes.join(' ')));
-    if (!doc.folders.length && !doc.notes?.length) popover.appendChild(el('div', 'p-empty', document.getElementById('bar-brand')   // a brand profile is active
+    const held = settingFocused('folders');
+    list.replaceChildren();
+    if (doc.notes?.length) list.appendChild(el('div', 'p-status', hide ? 'Some watched folders could not be read fully.' : doc.notes.join(' ')));
+    if (!doc.folders.length && !doc.notes?.length) list.appendChild(el('div', 'p-empty', document.getElementById('bar-brand')   // a brand profile is active
       ? 'No folders yet. Add the folder where your agents work.' : 'No folders yet. Add one that holds your minibrains.'));
     doc.folders.forEach(function (f, i) {
       const row = el('div', 'p-row'), rescan = el('button', '', 'Rescan'), remove = el('button', '', 'Remove');
@@ -2803,41 +3022,325 @@ export function openFolders(anchor = $('btn-folders'), { choose = false } = {}) 
         if (remove.textContent === 'Remove') { remove.textContent = 'Really remove?'; return; }
         run('remove', { path: f.path });
       });
-      popover.appendChild(row);
+      list.appendChild(row);
       const names = f.brains.map(b => b.name + (b.version ? ' ' + b.version : '')).join(', ');
-      popover.appendChild(el('div', 'p-found', hide ? plural(f.brains.length, 'brain', 'brains')
+      list.appendChild(el('div', 'p-found', hide ? plural(f.brains.length, 'brain', 'brains')
         : f.note || (f.brains.length ? plural(f.brains.length, 'brain', 'brains') + ': ' + names : 'No brains found yet')));
     });
-    const form = el('form'), input = el('input'), add = el('button', '', 'Add');
-    input.type = 'text'; input.maxLength = 1024; input.placeholder = 'Paste a folder path'; input.setAttribute('aria-label', 'Folder path');
-    input.spellcheck = false;
-    add.type = 'submit';
-    form.appendChild(input); form.appendChild(add);
-    form.addEventListener('submit', function (e) {
-      e.preventDefault();
-      if (input.value.trim()) run('add', { path: input.value.trim() });
-      else input.focus();
-    });
-    if (!hide) popover.appendChild(form);
-    if (doc.choose) {
-      const pick = el('button', 'p-choose', 'Choose folder…');
-      pick.type = 'button';
-      pick.addEventListener('click', startChooser);
-      popover.appendChild(pick);
-    }
-    popover.appendChild(status);
-    placePopover(anchor);
-    if (!hide) input.focus({ preventScroll: true });
+    form.hidden = hide;
+    pick.hidden = !doc.choose;
+    placeSettings();
+    if (held && !hide) input.focus({ preventScroll: focus !== 'folders' });
   }
 
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (input.value.trim()) run('add', { path: input.value.trim() });
+    else input.focus();
+  });
   function startChooser() { run('choose', {}, 'Choose a folder in the window that opened'); }
+  pick.addEventListener('click', startChooser);
 
-  listFolders().then(function (doc) {
-    draw(doc);
-    if (choose && doc.choose && turn === popoverTurn) startChooser();
-  }, function (err) {
-    if (turn !== popoverTurn) return;
-    popover.replaceChildren(el('div', 'p-title', 'Watched folders'), el('div', 'p-empty', 'Could not load: ' + err.message));
+  function load(problem = '') {
+    if (!box.isConnected) return Promise.resolve(null);
+    status.textContent = problem;
+    return listFolders().then(function (doc) {
+      if (box.isConnected) draw(doc);
+      return doc;
+    }, function (err) {
+      list.replaceChildren(el('div', 'p-empty', 'Could not load: ' + err.message));
+      return null;
+    });
+  }
+  syncFolders = load;
+  load().then(function (doc) { if (choose && doc?.choose && box.isConnected) startChooser(); });
+}
+
+// What Mini Chat keeps in this browser of the messages sent. Activity has a history and a Clear of its own.
+let syncSent = null;
+onSentChange(() => syncSent?.());
+function mountSent(box) {
+  const row = el('div', 'p-row'), clear = el('button', '', 'Clear history'), status = el('div', 'p-status');
+  const label = el('span', 'p-name', 'Sent history');
+  label.id = 'sent-title';
+  status.setAttribute('role', 'status');
+  clear.type = 'button';
+  clear.disabled = true;   // until there is known to be something to clear
+  row.append(label, clear);
+  box.append(row, status);
+  let turn = 0;
+  function reset() { clear.textContent = 'Clear history'; clear.classList.remove('confirm'); }
+  async function sync() {
+    if (!box.isConnected) return;
+    const mine = ++turn, any = await hasSentHistory();
+    if (mine !== turn || !box.isConnected) return;
+    const held = document.activeElement === clear;
+    if (!any) reset();
+    clear.disabled = !any;
+    if (held && !any) $('settings-title').focus({preventScroll: true});
+  }
+  clear.addEventListener('click', async () => {
+    status.textContent = '';
+    if (!clear.classList.contains('confirm')) {
+      clear.textContent = 'Really clear?';
+      clear.classList.add('confirm');
+      return;
+    }
+    reset();
+    if (!await clearSentHistory()) status.textContent = 'Not cleared';
+  });
+  syncSent = sync;
+  void sync();
+}
+
+/* ---------- T3 Code ---------- */
+// Its state, and the map's own sign-in to it: connect, approve in T3 Code when it asks for that, disconnect.
+const t3States = {
+  not_installed: 'Not installed', not_running: 'Not running', disconnected: 'Not connected',
+  connected: 'Connected', needs_reconnect: 'Needs reconnect',
+};
+const t3Problems = {
+  busy: 'Another T3 Code sign-in is in progress.',
+  not_running: 'T3 Code is not running.',
+  not_installed: 'T3 Code is not installed.',
+  protocol_mismatch: 'T3 Code version is not supported.',
+  cli_unavailable: 'T3 Code CLI launcher not found.',
+  cli_failed: 'The T3 Code CLI launcher reported an error.',
+  read_signin_failed: 'T3 Code did not grant read access.',
+  insufficient_scope: 'T3 Code did not grant full access.',
+  denied: 'Access was denied in T3 Code.',
+  not_saved: 'The connection could not be saved.',
+  not_deleted: 'The saved connection could not be deleted.',
+  signin_expired: 'Approval timed out; try connecting again.',
+  code_refused: 'T3 Code rejected the sign-in code.',
+  app_closed: 'Open T3 Code to disconnect.',
+  app_unresponsive: 'T3 Code is not responding.',
+  signin_failed: 'T3 Code sign-in failed.',
+};
+const t3NotConnected = 'T3 Code could not be connected.';
+// T3 Code's own approval page on this computer, or null.
+function t3AuthorizeUrl(value) {
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  // Read from the text: URL drops a port that is the default one.
+  const port = Number(/^http:\/\/[^/?#\\@]+:(\d{1,5})\//.exec(value)?.[1]);
+  return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && port >= 1 && port <= 65535 &&
+    url.pathname === '/oauth/mcp/authorize' && [...url.searchParams].some(([key, text]) => key && text) ? url.href : null;
+}
+const t3Note = el('div', 'p-status');
+t3Note.setAttribute('role', 'status');
+// Kept while Settings is closed, so a step in progress is still shown when it opens again.
+// step: the confirmation on screen; busy: the step now running; fallback: only T3 Code's own page can approve.
+const t3 = {doc: null, turn: 0, step: '', busy: '', notice: '', fallback: false, waiting: false, approveUrl: ''};
+const t3Reset = {step: '', notice: '', fallback: false, approveUrl: ''};
+const t3Renewal = {on: 'Renews automatically', paused: 'Automatic renewal paused', manual: 'Does not renew automatically'};
+let t3DrawDeferred = false;   // a redraw is waiting for the pointer to be released
+
+let t3Box = null;   // its section of Settings
+const t3Open = () => !!t3Box?.isConnected;
+function t3State() {
+  const state = app.ui.obfuscate || app.graph?.demo ? '' : app.graph?.t3?.state;
+  return state && Object.hasOwn(t3States, state) ? state : '';
+}
+
+function renderT3() {
+  const state = t3State(), doc = app.graph?.t3;
+  $('btn-t3-alert').hidden = state !== 'needs_reconnect';
+  if (!state) { t3.waiting = false; return; }
+  if (t3Open() ? JSON.stringify(doc) !== JSON.stringify(t3.doc) : t3.waiting && doc.pending_fallback === false) void loadT3();
+}
+
+// Asked again rather than taken from the map: a poll that began before a sign-in step can end after it.
+// Never during a step of its own, whose outcome says more than the state halfway through it.
+async function loadT3() {
+  if (t3.busy) return;
+  const turn = ++t3.turn;
+  let doc;
+  try { doc = await t3Status(); } catch { return; }   // the state from the map stays on screen
+  if (t3.busy || turn !== t3.turn || !Object.hasOwn(t3States, doc?.state)) return;
+  const settled = t3.waiting && doc.pending_fallback === false;   // approved, refused or timed out
+  const changed = settled || JSON.stringify(doc) !== JSON.stringify(t3.doc);
+  // An approval still open outlasts any other news.
+  if (settled || (doc.state !== t3.doc?.state && !(t3.waiting && doc.pending_fallback))) Object.assign(t3, t3Reset);
+  if (settled) {
+    t3.waiting = false;
+    if (doc.fallback_error) t3.notice = t3Problems[doc.fallback_error] || t3NotConnected;
+  }
+  t3.doc = doc;
+  if (changed) drawT3();
+  if (settled && t3.notice && !t3Open()) flash(t3.notice, null, null, {sensitive: true});
+  if (doc.state !== app.graph?.t3?.state) refresh();
+}
+// Back from T3 Code's approval page.
+window.addEventListener('focus', () => {
+  if (app.ui.obfuscate || app.graph?.demo || !app.graph?.t3) return;
+  if (t3.waiting || t3Open()) void loadT3();
+});
+
+function mountT3(box) {
+  t3Box = box;
+  if (!t3.busy) Object.assign(t3, t3.waiting ? {step: ''} : t3Reset);
+  t3.doc = app.graph.t3;
+  drawT3();
+  void loadT3();
+}
+
+function t3Button(part, label, run, cls = '') {
+  const button = el('button', cls, label);
+  button.type = 'button';
+  button.dataset.part = part;
+  button.disabled = !!t3.busy;
+  button.addEventListener('click', run);
+  return button;
+}
+
+function showT3Step(step) {
+  Object.assign(t3, {step, notice: t3.waiting ? t3.notice : ''});
+  drawT3();
+}
+
+function t3Confirm(title, lines, yes) {
+  const card = el('div', 't3-confirm'), actions = el('div', 't3-actions');
+  card.appendChild(el('p', 't3-confirm-title', title));
+  for (const line of lines) card.appendChild(el('p', '', line));
+  actions.append(yes, t3Button('cancel', 'Cancel', () => showT3Step('')));
+  card.appendChild(actions);
+  return card;
+}
+
+function drawT3() {
+  if (!t3Open()) return;
+  // A button being pressed stays in place until its click has arrived.
+  t3DrawDeferred = popPointerId !== null && !t3.busy;
+  if (t3DrawDeferred) return;
+  const {doc, step, busy} = t3, active = document.activeElement;
+  const held = settingFocused('t3'), part = t3Box.contains(active) && active.dataset.part;
+  const head = el('div', 't3-head'), title = settingTitle('t3', 'T3 Code'), pill = el('span', 't3-pill', t3States[doc.state]);
+  pill.dataset.state = doc.state;
+  head.append(title, pill);
+  const rows = [head], actions = el('div', 't3-actions');
+  const say = text => rows.push(el('div', 'p-empty', text));
+  const blocked = !doc.installed ? t3Problems.not_installed : !doc.running ? t3Problems.not_running
+    : !doc.protocol_ok ? t3Problems.protocol_mismatch
+    : !doc.cli_available ? 'T3 Code CLI launcher not found; install the T3 Code desktop app to connect.' : '';
+  const connected = doc.state === 'connected';
+  if (connected) {
+    say('Connected · Full access');
+    say(plural(doc.projects, 'project', 'projects') + ' · ' + plural(doc.threads, 'thread', 'threads'));
+    const expires = new Date(doc.expires_at || NaN);
+    say([t3Renewal[doc.auto_renew], Number.isFinite(expires.getTime()) && 'expires ' + formatCalendarDay(localDate(expires))]
+      .filter(Boolean).join(' · '));
+  } else if (blocked) say(blocked);
+  if (doc.old_access) say('T3 Code did not confirm that earlier access was removed.');
+  if (doc.connected && step === 'disconnect') {
+    rows.push(t3Confirm('Disconnect T3 Code?', [],
+      t3Button('confirm-disconnect', busy ? 'Disconnecting...' : 'Disconnect', disconnectT3, 'confirm')));
+  } else if (!blocked && step === 'connect') {
+    rows.push(t3Confirm('Connect the map to T3 Code?', [
+      'The map will show your T3 Code agents, send them the messages you write and submit your answers to their questions.',
+      'T3 Code calls this Full access. It also allows starting and stopping agents, letting them run commands and edit files without asking, and changing T3 Code settings and source control. The map does not use any of that.',
+      'The sign-in is saved in a private file on this Mac and renewed automatically. Disconnect removes it here and in T3 Code.',
+    ], t3Button('confirm-connect', busy ? 'Connecting...' : 'Confirm & Connect', connectT3, 't3-primary')));
+  } else {
+    if (!blocked && t3.fallback) {
+      actions.appendChild(t3Button('approve', busy === 'approve' ? 'Opening...' : 'Approve in T3 Code ↗', approveT3, 't3-primary'));
+      if (t3.approveUrl) {
+        const link = taskLink(t3.approveUrl, 'Open approval page ↗', 't3-link');
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        actions.appendChild(link);
+      }
+    } else if (!blocked && (!connected || doc.auto_renew === 'manual')) {
+      actions.appendChild(t3Button('connect', doc.connected ? 'Reconnect T3 Code' : 'Connect T3 Code',
+        () => showT3Step('connect'), connected ? '' : 't3-primary'));
+    }
+    // Whatever else is wrong, an open approval can be cancelled and a saved sign-in removed.
+    if (t3.waiting || doc.pending_fallback) {
+      actions.appendChild(t3Button('cancel-approval', busy === 'cancel' ? 'Cancelling...' : 'Cancel approval', cancelApproval));
+    }
+    if (doc.connected) actions.appendChild(t3Button('disconnect', 'Disconnect', () => showT3Step('disconnect')));
+  }
+  if (actions.childElementCount) rows.push(actions);
+  t3Note.textContent = t3.notice;
+  t3Box.replaceChildren(...rows, t3Note);
+  placeSettings();
+  if (!held) return;
+  // A new confirmation starts on Cancel: a held Enter must not grant or remove access.
+  const next = (part && t3Box.querySelector('[data-part="' + part + '"]:not(:disabled)')) ||
+    t3Box.querySelector('[data-part="cancel"]:not(:disabled)') || t3Box.querySelector('button:not(:disabled)');
+  (next || $('settings-title')).focus({preventScroll: true});
+}
+
+// Runs one sign-in step. `settle` turns the reply into what to show, or returns null for a problem.
+async function runT3(step, call, settle) {
+  if (t3.busy) return;
+  Object.assign(t3, {busy: step, notice: ''});
+  drawT3();
+  let result = null, shown = null, notice = '';
+  try {
+    result = await call();
+    shown = await settle(result);
+  } catch (error) { if (error.status === 0) notice = 'The map server is not running.'; }
+  t3.turn++;   // a status asked for during the step is out of date
+  Object.assign(t3, t3Reset, {busy: ''}, shown || {notice: notice || t3Problems[result?.error] ||
+    (step === 'disconnect' ? 'T3 Code could not be disconnected.' : t3NotConnected)});
+  if (!shown?.doc && result?.t3) t3.doc = result.t3;
+  if (t3Open()) drawT3();
+  else if (t3.notice) flash(t3.notice, null, null, {sensitive: true});
+  refresh();
+}
+
+function connectT3() {
+  if (!t3.busy) t3.waiting = false;   // connecting again ends an approval still open
+  return runT3('connect', t3Connect, async result => {
+    if (result.status === 'fallback_available') return {fallback: true, notice: 'T3 Code asks for your approval.'};
+    if (result.status !== 'connected') return null;
+    await refresh();   // its first read fills in the counts
+    return {doc: await t3Status().catch(() => result.t3)};
+  });
+}
+
+function approveT3() {
+  if (t3.busy) return;
+  // Opened within the click: after the wait for the address a browser may block it.
+  const tab = window.open('', '_blank');
+  if (tab) tab.opener = null;
+  t3.waiting = false;   // a new address replaces the last one
+  return runT3('approve', t3ConnectFallback, result => {
+    const url = result.status === 'authorize' ? t3AuthorizeUrl(result.authorize_url) : null;
+    if (!url) return null;
+    t3.waiting = true;
+    const opened = tab && !tab.closed;
+    if (opened) tab.location.replace(url);
+    return {fallback: true, notice: 'Waiting for approval in T3 Code.', approveUrl: opened ? '' : url};
+  }).finally(() => { if (!t3.waiting) tab?.close(); });
+}
+
+// Until the server has forgotten it, the approval can still connect: it stays on screen.
+function cancelApproval() {
+  const {fallback, approveUrl} = t3;
+  return runT3('cancel', () => t3CancelFallback().catch(error => ({offline: error.status === 0})), result => {
+    if (result.status !== 'cancelled') {
+      return {fallback, approveUrl, notice: result.offline ? 'The map server is not running.'
+        : t3Problems[result.error] || 'The approval could not be cancelled.'};
+    }
+    t3.waiting = false;
+    return {notice: result.confirmed === false
+      ? 'Sign-in cancelled; T3 Code did not confirm that temporary read access was removed.' : ''};
+  });
+}
+
+function disconnectT3() {
+  // Read now: the saved sign-in goes first, so later answers already say no.
+  const hadAccess = !!(t3.doc?.connected || t3.waiting || t3.doc?.pending_fallback);
+  const {fallback, approveUrl} = t3;
+  return runT3('disconnect', t3Disconnect, result => {
+    if (['app_closed', 'app_unresponsive'].includes(result.error)) {   // nothing changed
+      return {fallback, approveUrl, notice: t3Problems[result.error]};
+    }
+    if (result.status !== 'disconnected') return null;
+    t3.waiting = false;
+    return {notice: result.confirmed || !hadAccess ? 'Disconnected' : 'Disconnected; T3 Code did not confirm that access was removed.'};
   });
 }
 
@@ -2854,17 +3357,17 @@ function staleRoutes() {
 
 function routeSessions() {
   const spaces = new Map((app.graph?.windows || []).map(w => [w.id, w.name]));
-  const sessions = (app.graph?.agents || []).filter(a => !a.closed && !a.brain && a.ws && a.tab)
-    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace')}))
+  const sessions = (app.graph?.agents || []).filter(a => !a.closed && !a.brain && !isT3(a) && a.ws && a.tab)
+    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isMinibrainAgent(a) ? ' · Minibrain Agent' : '')}))
     .sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byLabel = new Map();
   for (const s of sessions) byLabel.set(s.label, [...(byLabel.get(s.label) || []), s]);
   for (const same of byLabel.values()) {
     if (same.length < 2) continue;
-    const longest = Math.max(...same.map(s => s.id.length));
+    const longest = Math.max(...same.map(s => rawId(s.id).length));
     let n = 8;   // more only when the short IDs match too
-    while (n < longest && new Set(same.map(s => s.id.slice(0, n))).size < same.length) n++;
-    for (const s of same) s.label += ' (' + s.id.slice(0, n) + ')';
+    while (n < longest && new Set(same.map(s => rawId(s.id).slice(0, n))).size < same.length) n++;
+    for (const s of same) s.label += ' (' + rawId(s.id).slice(0, n) + ')';
   }
   return sessions;
 }

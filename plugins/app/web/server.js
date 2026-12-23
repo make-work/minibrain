@@ -66,14 +66,26 @@ function send(path, body) { return guarded('/api/send' + path, body); }
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
 
+// T3 Code: its state, and the map's own sign-in to it. Every reply but the status holds the new status as `t3`.
+export function t3Status() { return guarded('/api/t3/status', null, 'GET'); }
+export function t3Connect() { return guarded('/api/t3/connect', {}); }
+export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback', {}); }
+export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
+export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
+// A question a T3 Code agent waits on, by its opaque ref. `answers`: one {choices: [option index], text} per question.
+export function readQuestion(ref) { return guarded('/api/t3/question/read', {ref}); }
+export function respondQuestion(ref, revision, answers) { return guarded('/api/t3/question/respond', {ref, revision, answers}); }
+
 // Stale lane-links: point these registered collections at one open session (the server builds the link).
 export function repairRoute(collections, expected_digest, target_agent_id) {
   return guarded('/api/routes/repair', {collections, expected_digest, target_agent_id});
 }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
-export function submitSend(request_id, target, text, task = null, screenshot = null) {
-  return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {})});
+// `allowResume`: the user was told that the T3 Code thread is stopped, and that this starts it again.
+export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false) {
+  return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {}),
+    ...(allowResume ? {allow_resume: true} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
 
@@ -224,6 +236,7 @@ export function retryUnsaved() {
   const save = structuredClone(captureSave());
   const {id, name, ...patch} = structuredClone(currentLayout());
   delete patch.hidden;
+  delete patch.subgroup;   // set when the View is created, never changed
   if (id === 'main') delete patch.include;
   const settings = Object.fromEntries([...dirtySettings.keys()].map(k => [k, app.settings[k]]));
   const settingsSaved = captureSettings(settings);

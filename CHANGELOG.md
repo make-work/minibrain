@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.21](https://github.com/make-work/minibrain/compare/v0.10.20...v0.10.21) | `AGENTS.md`: Memory rules (Timing, Delivery, Waiting on others and Updates) and Resume (Session name). Review the [RepoPrompt profile](hosts/repoprompt.md) for NAME and HANDOFF if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for active work in Backlog, subgroup views, optional T3 Code and Minibrain Agent support, and the matching `TASKS.md` reference. |
 | [0.10.20](https://github.com/make-work/minibrain/compare/v0.10.19...v0.10.20) | `AGENTS.md`: Memory rules (Tasks visual formats pointer). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for Focus Stage, rich decision cards, pasted screenshots and the matching `TASKS.md` reference. |
 | [0.10.19](https://github.com/make-work/minibrain/compare/v0.10.18...v0.10.19) | `AGENTS.md`: Memory rules (Tasks, Timing and Delivery). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for the matching `TASKS.md` reference. |
 | [0.10.18](https://github.com/make-work/minibrain/compare/v0.10.17...v0.10.18) | `spaces/Project.md` (repository URL only; no brain upgrade needed). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -56,6 +57,17 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.21
+
+- `starter/AGENTS.md` keeps one open task per active commitment across stages (`in-progress`, `blocked`, `awaiting-user`) until delivery succeeds or the user agrees to stop, uses `due:` on `blocked` waits for the real follow-up date, keeps failed or queued handoffs open until delivery succeeds, and sets a primary session's name to the exact agent name only whenever it starts, changes or is assigned. `hosts/repoprompt.md` updates `NAME` and adds `HANDOFF` to match.
+- Agents Map places explicit `blocked` and `in-progress` tasks at the top of Backlog with total and late counts, showing up to three items with inline expansion when later decisions follow and counting `serves:` dependencies once per view.
+- You can save a focused subgroup as a named View, return to `Everything` from its breadcrumb, or scroll out from a saved View back to `Everything`. Saving a subgroup View writes a `subgroup` layout field that older app releases cannot read, so keep a copy of your state folder or remove subgroup Views before downgrading.
+- Task and FYI cards add a `Discuss` composer, `reply: chat-only` cards show a `Chat only` badge with read-only choices, Focus Stage headers show live model, effort and run state, and `All clear` offers a one-click jump back to the agent you last messaged.
+- Agents Map adds optional local T3 Code support (`~/.t3`, `--t3-home` or `T3CODE_HOME`) with `T3` project badges, confirmation before resuming stopped threads, blocking T3 questions answered from Now, automatic sign-in renewal with an expiry notice for unconfirmed older sign-ins in `<state-dir>/t3code-old-access.json`, and full obfuscation support.
+- On macOS, Agents Map reads RepoPrompt CE and Minibrain Agent (`--minibrain-agent-support`) concurrently without colliding session IDs, adds an `MA` badge hidden under obfuscation, and routes CLI sends and deep links per app.
+- Direct send maps nine more refusal codes from the host and treats a saved message whose agent did not start (`dispatch_failed`) as `not_started` in Sent history without closing open tasks or FYIs.
+- **Display** replaces the links toggle with four modes (`Never`, `When active`, `All on mouseover`, `All`, cycled with `L`) and uses Glide transitions while respecting reduced motion. **Settings** in the top-right corner replaces the top-bar Sent button and holds **T3 Code**, **Folders** and **Sent history** clearing separately from **Activity**. Cards place Now, Backlog and FYI badges at the top left while Roadmap appears at the top right, alongside calm FYI pills and a standalone filter pill for running agents.
 
 ## 0.10.20
 

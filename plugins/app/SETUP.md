@@ -1,14 +1,14 @@
 # Set up the minibrain app (alpha)
 
-Python 3.9+. Agents Map supports watched folders on macOS and Linux and RepoPrompt CE sessions on macOS. Standalone Roadmap runs on any OS.
+Python 3.9+. Agents Map supports watched folders on macOS and Linux, RepoPrompt CE and Minibrain Agent sessions on macOS, and optional local sessions from T3 Code. Standalone Roadmap runs on any OS.
 
-## Full setup (macOS, RepoPrompt CE)
+## Full setup (macOS, RepoPrompt CE or Minibrain Agent)
 
 If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find the installed app folder, follow `TASKS.md` in that folder (not a pinned release copy) and skip to step 6. If the app folder or recorded paths are missing or stale, report the mismatch to the user instead of reinstalling.
 
 1. If a requirement is missing, tell the user which and stop.
 2. Copy `plugins/app/` whole and unchanged to `~/Library/Application Support/minibrain/app/`, or to a folder the user names outside every brain. Copy from a temporary checkout; never clone into the destination.
-3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py --no-open` (runs until the process ends; say so). Options: `--help`. If it fails, report the output and stop.
+3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py --no-open` (runs until the process ends; say so). Optional data-folder flags include `--app-support DIR` for RepoPrompt CE, `--minibrain-agent-support DIR` for Minibrain Agent, and `--t3-home DIR` for local T3 Code (defaulting to `T3CODE_HOME` or `~/.t3`). Run `--help` for all options. In the app, the upper-right **Settings** cog manages **Folders**, **T3 Code** and **Sent history**. If startup fails, report the output and stop.
 4. Write `~/Library/Application Support/minibrain/INSTALL.md`, at that path even with another `--state-dir`. Open it with, verbatim:
    "The minibrain app is the user's view of their agents' tasks and priorities. Point them to its address when useful; in Chrome, the install icon in the address bar adds it as an app. Open it yourself only when the user asks."
    Include:
@@ -26,7 +26,7 @@ If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find 
 Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear automatically. Other collections, including a separate roadmap, require user approval and registration.
 
 1. Install the app: steps 1 to 5 of the full setup. `--login-item on` is macOS only; elsewhere start it with `python3 -B agents_map.py --no-open`.
-2. Add the folder that holds the user's brains, with their approval: `python3 -B agents_map.py --add-folder <folder>` (pass any `--state-dir` from `INSTALL.md`), or the user clicks **Add folder** on the map. Repeating the command is harmless, and a running app sees the change at its next refresh. `--list-folders` prints the watched folders and the brains found; `--remove-folder <folder>` stops watching one.
+2. Add the folder that holds the user's brains, with their approval: `python3 -B agents_map.py --add-folder <folder>` (pass any `--state-dir` from `INSTALL.md`), or the user opens **Settings** (or clicks **Add folder** on an empty map). Repeating the command is harmless, and a running app sees the change at its next refresh. `--list-folders` prints the watched folders and the brains found; `--remove-folder <folder>` stops watching one.
 3. Report the brains found (up to four levels below the folder). See [Brains in watched folders](TASKS.md#brains-in-watched-folders) for discovery markers and routing.
 
 The home folder itself, the folders above it and a disk's top folder cannot be watched. On macOS the map's **Add folder** opens the system's folder chooser; on either supported system the user can paste a path.
@@ -58,7 +58,7 @@ With a valid profile the served manifest carries the new name, short name and ic
 
 ### Update
 
-1. **Before stopping.** Check the login item and running process against the latest startup choice and `INSTALL.md`. The recorded command may be stale after `--login-item off` and never authorizes startup. Record the startup mode and running state. Save the exact command, interpreter and any custom `--port`, `--state-dir`, `--collections` and `--app-support` values.
+1. **Before stopping.** Check the login item and running process against the latest startup choice and `INSTALL.md`. The recorded command may be stale after `--login-item off` and never authorizes startup. Record the startup mode and running state. Save the exact command, interpreter and any custom `--port`, `--state-dir`, `--collections`, `--app-support`, `--minibrain-agent-support` and `--t3-home` values.
    - **Unclear or conflicting intent or settings.** Ask before proceeding.
    - **Login enabled, app stopped.** Restoring login startup launches the app immediately. Ask whether to launch now or defer the upgrade. Wait for an answer before changing anything.
 2. Check the replacement app's `VERSION` against the intended release and verify the whole bundle against that release's `MANIFEST.sha256`. Halt on any mismatch.
@@ -72,7 +72,7 @@ With a valid profile the served manifest carries the new name, short name and ic
 ### Stop and remove
 
 - Stop a manual run by ending the process. To disable login startup, run `python3 -B agents_map.py --login-item off`, verify removal and record the choice in `INSTALL.md`.
-- Removing the app folder leaves [Sent history](README.md) in the browser. To erase it before stopping the app, open the non-demo map with obfuscation off and choose **Sent → Clear history** in each browser profile you used.
+- Removing the app folder leaves [Sent and Activity history](README.md) in the browser. To erase both before stopping the app, open the non-demo map with obfuscation off, open **Settings** and choose **Clear history** under **Sent history**, then choose **Clear** in **Activity** (**Show all** first if scoped to one agent) in each browser profile you used.
 - Remove: stop it, then delete the app folder and `INSTALL.md`; keep saved layouts unless the user asks. App folder already gone (login install)? Run the cleanup commands in `INSTALL.md`.
 
 ## Roadmap only (any OS)

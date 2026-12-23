@@ -2,7 +2,7 @@
 // Shared state-free helpers work standalone and inside Agents Map.
 // Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
 
-import { appendLinkedText, deliveryDay, deliveryLabel, formatSnoozeUntil, matchesLegacyNowSnooze } from './util.js';
+import { appendLinkedText, deliveryDay, deliveryLabel, dueWord, formatSnoozeUntil, matchesLegacyNowSnooze, t3ThreadLink } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -778,7 +778,7 @@ export function mountRoadmap(container, opts = {}) {
       const targetLane = effectiveLane(n);
       if (n.external && n.source_title) kv('Collection', mask(n.source_title, 'Collection'));
       kv('Lane', displayLane(targetLane));
-      if (n.due) kv('Due', formatCalendarDay(n.due) + (Number.isFinite(n.due_at) ? ' · ' + formatTimeHHMM(n.due_at) : '') +
+      if (n.due) kv(dueWord(n.state) === 'due' ? 'Due' : 'Follow-up', formatCalendarDay(n.due) + (Number.isFinite(n.due_at) ? ' · ' + formatTimeHHMM(n.due_at) : '') +
         (n.overdue ? ' (overdue)' : ''));
       if (n.delivery) {
         const time = Number.isFinite(n.delivery_at) ? ' · ' + formatTimeHHMM(n.delivery_at) : '';
@@ -808,9 +808,11 @@ export function mountRoadmap(container, opts = {}) {
         };
         acts.append(b);
       }
-      const sid = (st.doc.node_agents && st.doc.node_agents[n.id]) || agentIdOf(targetLane);
-      const openInfo = (st.doc.node_open && st.doc.node_open[n.id])
-        || (st.doc.open && targetLane && Object.prototype.hasOwnProperty.call(st.doc.open, targetLane) ? st.doc.open[targetLane] : null);
+      // A node's own entry stands even when it is null: then its lane's name would lead to another app.
+      const has = (map, key) => !!map && Object.prototype.hasOwnProperty.call(map, key);
+      const sid = has(st.doc.node_agents, n.id) ? st.doc.node_agents[n.id] : agentIdOf(targetLane);
+      const openInfo = has(st.doc.node_open, n.id) ? st.doc.node_open[n.id]
+        : targetLane && has(st.doc.open, targetLane) ? st.doc.open[targetLane] : null;
       const laneLabel = (openInfo && openInfo.name) || targetLane;
       if (sid && opts.onShowAgent) {
         const b = h('button', 'primary', st.obfuscate ? 'Show on map' : `Show ${laneLabel}`);
@@ -822,7 +824,9 @@ export function mountRoadmap(container, opts = {}) {
         a.href = opts.mapHref + '?agent=' + encodeURIComponent(sid);
         acts.append(a);
       }
-      if (openInfo && openInfo.href) {
+      // A T3 Code link holds that app's own ids: never drawn while names are masked.
+      const inT3 = /^t3code:/i.test(openInfo?.href || '');
+      if (openInfo && openInfo.href && (!inT3 || (!st.obfuscate && t3ThreadLink(openInfo.href)))) {
         const openLabel = openInfo.open
           ? ((st.obfuscate || !laneLabel) ? 'Open agent ↗' : `Open ${laneLabel} ↗`)
           : 'Open workspace ↗';

@@ -1,3 +1,5 @@
+import { t3Env } from './util.js';
+
 // In-memory only. A draft owns its attachment, not the textarea that displays it.
 const maxBytes = 8 * 1024 * 1024;
 const unsaved = new Set();
@@ -23,7 +25,7 @@ function update(draft) {
 }
 
 // An image is staged for one session (and, on a task card, one revision). Anywhere else it is dropped.
-export const screenshotScope = (agent, ...parts) => JSON.stringify([agent?.ws, agent?.id, agent?.tab, ...parts]);
+export const screenshotScope = (agent, ...parts) => JSON.stringify([agent?.ws, agent?.id, agent?.tab, t3Env(agent), ...parts]);
 export function keepScreenshotFor(draft, scope) {
   if (draft.screenshotScope && draft.screenshotScope !== scope) clearScreenshot(draft);
 }

@@ -36,7 +36,8 @@ WEB_DIR = HERE / "web"
 DEFAULT_PORT = 47615
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_COLLECTIONS = 500
-ALLOWED_LINK_SCHEMES = ("repoprompt-ce",)
+ALLOWED_LINK_SCHEMES = ("repoprompt-ce", "minibrain-agent")
+MINIBRAIN_AGENT_PREFIX = "minibrain-agent:"   # on the ids of its windows and agents (sources/repoprompt.py)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
 SEMANTIC_FIELDS = frozenset({
@@ -1402,15 +1403,17 @@ def resolve_lanes(lanes, agents, exact_only=False):
 
 
 def _link_parts(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """(route, session, workspace, tab), lower-cased, from a RepoPrompt CE deep link, or None."""
+    """(scheme, route, session, workspace, tab), lower-cased, from a deep link of RepoPrompt CE or
+    Minibrain Agent, or None."""
     text = (raw_link or "").strip()
     if not text:
         return None
-    parsed = urllib.parse.urlsplit(text)
-    scheme = (parsed.scheme or "").lower()
-    if not scheme or scheme not in allowed_schemes:
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:   # such as an unclosed [ in its host
         return None
-    if scheme != "repoprompt-ce":
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_LINK_SCHEMES or scheme not in allowed_schemes:
         return None
     route = (parsed.netloc.lower(), parsed.path.rstrip("/"))
     if route not in (("workspace", "/open"), ("agent", "/session")):
@@ -1419,20 +1422,20 @@ def _link_parts(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
     for key in ("session_id", "workspace_id", "tab_id"):
         if len(qs.get(key) or ()) > 1:
             return None
-    return (route,) + tuple((qs.get(key) or [""])[0].strip().lower()
-                            for key in ("session_id", "workspace_id", "tab_id"))
+    return (scheme, route) + tuple((qs.get(key) or [""])[0].strip().lower()
+                                   for key in ("session_id", "workspace_id", "tab_id"))
 
 
 def _link_identity(parts):
-    """What a parsed link names: a session (with the workspace it must sit in, when given), else
-    a tab, else a workspace. Tab IDs and parameter order beside a session ID do not count."""
-    route, sid, ws, tab = parts
+    """What a parsed link names, in which app: a session (with the workspace it must sit in, when given),
+    else a tab, else a workspace. Tab IDs and parameter order beside a session ID do not count."""
+    scheme, route, sid, ws, tab = parts
     if sid:
-        return ("session", sid, ws)
+        return (scheme, "session", sid, ws)
     if ws and tab:
-        return ("tab", ws, tab)
+        return (scheme, "tab", ws, tab)
     if route == ("workspace", "/open") and ws:
-        return ("workspace", ws)
+        return (scheme, "workspace", ws)
     return None
 
 
@@ -1445,8 +1448,48 @@ def lane_link_digest(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
     return hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:16]
 
 
+def _link_target(item):
+    """(scheme, session, workspace, tab), lower-cased, as a deep link to this agent or saved tab names
+    them. The scheme is None where no such link leads. The two apps can hold copies of one session under
+    the same UUIDs, so ids compare only within one scheme."""
+    sid, ws, tab = ((item.get(key) or "").strip().lower() for key in ("id", "ws", "tab"))
+    if item.get("host") == "minibrain-agent" or (ws or sid).startswith(MINIBRAIN_AGENT_PREFIX):
+        cut = len(MINIBRAIN_AGENT_PREFIX)
+        return ("minibrain-agent", *(v[cut:] if v.startswith(MINIBRAIN_AGENT_PREFIX) else v for v in (sid, ws)), tab)
+    other = item.get("host") == "t3code" or (ws or sid).startswith("t3code:")
+    return None if other else "repoprompt-ce", sid, ws, tab
+
+
+def link_scheme(raw_link):
+    """The app a deep link belongs to, by its scheme alone, or None for anything else. A link that is malformed
+    beyond its scheme leads nowhere, but still not to another app."""
+    scheme = (raw_link or "").strip().partition(":")[0].lower()
+    return scheme if scheme in ALLOWED_LINK_SCHEMES else None
+
+
+def lane_pool(raw_link, agents):
+    """The agents a lane name may mean beside its own link: those of the app the link names."""
+    scheme = link_scheme(raw_link)
+    return [a for a in agents if _link_target(a)[0] == scheme] if scheme else agents
+
+
+def collection_lanes(lanes, owner_lane, raw_link, agents, exact_only=False):
+    """resolve_lanes within one collection. Its link names the app of its own lane. Another lane there may also
+    be a T3 Code thread, but never a session of the other app, whose copy has the same name."""
+    scheme = link_scheme(raw_link)
+    others = [a for a in agents if _link_target(a)[0] in (scheme, None)] if scheme else agents
+    own = {lane for lane in lanes if lane and lane.strip().lower() == owner_lane.strip().lower()} | {owner_lane}
+    return {**resolve_lanes(lanes, others, exact_only),
+            **resolve_lanes(own, lane_pool(raw_link, agents), exact_only)}
+
+
+def lane_owner(raw_link, owner_id, agents):
+    """The collection's owner for an item that resolves to nobody else, unless its link names the other app."""
+    return owner_id if any(a["id"] == owner_id for a in lane_pool(raw_link, agents)) else None
+
+
 def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """Resolve a harness deep link to a unique open agent id, or None.
+    """Resolve a harness deep link to a unique open agent id of the app it belongs to, or None.
 
     Only link schemes in `allowed_schemes` are accepted so a record can never inject an
     arbitrary URL into the browser.
@@ -1456,48 +1499,53 @@ def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
     parts = _link_parts(raw_link, allowed_schemes)
     if parts is None:
         return None
-    route, sid_q, ws_q, tab_q = parts
-    if sid_q:
-        matches = [
-            a["id"] for a in agents
-            if (a.get("id") or "").strip().lower() == sid_q
-            and (not ws_q or (a.get("ws") or "").strip().lower() == ws_q)
-        ]
-        return matches[0] if len(matches) == 1 else None
-    if ws_q and tab_q:
-        matches = [
-            a["id"] for a in agents
-            if (a.get("ws") or "").strip().lower() == ws_q
-            and (a.get("tab") or "").strip().lower() == tab_q
-        ]
-        return matches[0] if len(matches) == 1 else None
-    if route == ("workspace", "/open") and ws_q:
-        matches = [a["id"] for a in agents if (a.get("ws") or "").strip().lower() == ws_q]
-        return matches[0] if len(matches) == 1 else None
-    return None
+    scheme, route, sid_q, ws_q, tab_q = parts
+    if not sid_q and not (ws_q and (tab_q or route == ("workspace", "/open"))):
+        return None
+    matches = []
+    for agent in agents:
+        app, sid, ws, tab = _link_target(agent)
+        if (app == scheme and (not ws_q or ws == ws_q)
+                and (sid == sid_q if sid_q else not tab_q or tab == tab_q)):
+            matches.append(agent["id"])
+    return matches[0] if len(matches) == 1 else None
+
+
+def closed_lane_session(raw_link, sessions, allowed_schemes=ALLOWED_LINK_SCHEMES):
+    """The one closed session a deep link names by session ID, or None. For display only, never a destination.
+
+    sessions: every session known, open or closed. A link that names only a tab or
+    a workspace does not count: another session may have taken its place.
+    """
+    parts = _link_parts(raw_link, allowed_schemes)
+    if not parts or not parts[2]:
+        return None
+    scheme, _, sid, ws, _ = parts
+    named = [s for s in sessions if _link_target(s)[:2] == (scheme, sid)]
+    if len(named) != 1 or not named[0].get("closed") or (ws and _link_target(named[0])[2] != ws):
+        return None
+    return named[0]["id"]
 
 
 def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """Explicit lane-links that name no saved RepoPrompt tab, one group per owner.
+    """Explicit lane-links that name no saved tab of their own app, one group per owner.
 
     entries: registry entries (watched-folder `scope` entries ignore lane-links and are skipped);
     item_links: open record overrides from load_collections(link_refs=...); saved: every saved
     tab and window as {id, ws, tab} (ws alone for a window); agents: open non-folder sessions,
-    which may name one unambiguous suggestion. Returns path-free dicts for the page.
+    which may name one unambiguous suggestion, in the link's own app. Returns path-free dicts for the page.
     """
-    def low(value):
-        return (value or "").strip().lower()
-
-    ids = {low(s.get("id")) for s in saved} - {""}
-    pairs = {(low(s.get("id")), low(s.get("ws"))) for s in saved}
-    tabs = {(low(s.get("ws")), low(s.get("tab"))) for s in saved}
-    spaces = {low(s.get("ws")) for s in saved} - {""}
+    saved = [_link_target(s) for s in saved]
+    ids = {(app, sid) for app, sid, _, _ in saved}
+    pairs = {(app, sid, ws) for app, sid, ws, _ in saved}
+    tabs = {(app, ws, tab) for app, _, ws, tab in saved}
+    spaces = {(app, ws) for app, _, ws, _ in saved}
 
     def dead(parts):   # parts with an identity: a session, a workspace tab or a workspace
-        _, sid, ws, tab = parts
+        app, _, sid, ws, tab = parts
         if sid:
-            return (sid, ws) not in pairs if ws else sid not in ids
-        return (ws, tab) not in tabs if tab else ws not in spaces
+            return (app, sid, ws) not in pairs if ws else (app, sid) not in ids
+        return (app, ws, tab) not in tabs if tab else (app, ws) not in spaces
 
     groups = {}
 
@@ -1509,10 +1557,10 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
         lane = (lane or "").strip()
         key = hashlib.sha256("\0".join((*identity, lane.lower())).encode("utf-8")).hexdigest()[:12]
         if key not in groups:
-            _, sid, ws, tab = parts
+            app, _, sid, ws, tab = parts
             groups[key] = {"key": key, "lane": _redact_host_paths(lane), "old_target": (sid or tab or ws)[:8].upper(),
                            "old_link_digest": lane_link_digest(raw_link, allowed_schemes),
-                           "collections": [], "items": [], "_ws": ws, "_lane": lane.lower()}
+                           "collections": [], "items": [], "_app": app, "_ws": ws, "_lane": lane.lower()}
         groups[key][kind].append(value)
 
     for entry in entries:
@@ -1528,9 +1576,9 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
 
     out = []
     for group in sorted(groups.values(), key=lambda g: (g["_lane"], g["key"])):
-        ws, lane = group.pop("_ws"), group.pop("_lane")
-        named = [a for a in agents if lane and low(a.get("name")) == lane]
-        here = [a for a in named if ws and low(a.get("ws")) == ws]
+        app, ws, lane = group.pop("_app"), group.pop("_ws"), group.pop("_lane")
+        named = [a for a in agents if lane and (a.get("name") or "").strip().lower() == lane and _link_target(a)[0] == app]
+        here = [a for a in named if ws and _link_target(a)[2] == ws]
         pick = here if len(here) == 1 else named if len(named) == 1 else []
         if pick:
             group["suggested_id"] = pick[0]["id"]
@@ -1588,7 +1636,14 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
     lanes_needed = {it["lane"] for it in items.values() if it["open"] and it["lane"]}
     if entry["lane"]:
         lanes_needed.add(entry["lane"])
-    resolved = resolve_lanes(lanes_needed, agents, exact_only=is_ack or bool(scope))
+    resolved = collection_lanes(lanes_needed, entry["lane"], "" if scope else entry["lane_link"], agents,
+                                exact_only=is_ack or bool(scope))
+
+    def named(it):   # a record's own link comes before its collection's
+        if not it["lane"] or scope or not it["lane_link"]:
+            return resolved.get(it["lane"])
+        return resolve_lanes([it["lane"]], lane_pool(it["lane_link"], agents)).get(it["lane"])
+
     if is_ack:
         if entry["lane_link"]:
             owner_id = linked(entry["lane_link"])
@@ -1614,8 +1669,8 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
         else:
             agent_id = (
                 linked(it["lane_link"])
-                or (resolved.get(it["lane"]) if it["lane"] else None)
-                or (owner_id if not scope or not it["lane"] else None)
+                or named(it)
+                or (lane_owner("" if scope else it["lane_link"], owner_id, agents) if not scope or not it["lane"] else None)
             )
         eff_lane = it["lane"] or entry["lane"]
         if agent_id:

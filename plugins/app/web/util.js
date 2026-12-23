@@ -12,6 +12,39 @@ export function el(tag, cls, text) {
   return e;
 }
 
+// Minibrain Agent can hold copies of RepoPrompt CE's workspaces and sessions under the same UUIDs: the map's
+// ids for its windows and agents carry this prefix, and only its links and its CLI get the bare UUID.
+const MINIBRAIN_AGENT = 'minibrain-agent:';
+export const isMinibrainAgentId = id => typeof id === 'string' && id.startsWith(MINIBRAIN_AGENT);
+export const rawId = id => isMinibrainAgentId(id) ? id.slice(MINIBRAIN_AGENT.length) : id;
+// The app an id belongs to, as `host` names it, and that app's name.
+export const hostOfId = id => isMinibrainAgentId(id) ? 'minibrain-agent' : String(id).startsWith('t3code:') ? 't3code' : 'repoprompt';
+const HOST_TITLES = { t3code: 'T3 Code', 'minibrain-agent': 'Minibrain Agent' };
+export const hostTitle = host => HOST_TITLES[host] || 'RepoPrompt';
+
+// The link that opens a workspace, or one chat in it, in the app the workspace belongs to.
+export function workspaceHref(ws, tab, session) {
+  const params = new URLSearchParams({workspace_id: rawId(ws)});
+  if (tab) {
+    params.set('tab_id', tab);
+    if (session) params.set('session_id', rawId(session));
+  }
+  return (isMinibrainAgentId(ws) ? 'minibrain-agent' : 'repoprompt-ce') + '://workspace/open?' + params;
+}
+
+// The address if it opens one T3 Code thread (an environment id and a thread id, nothing else), or null.
+const T3_THREAD = /^t3code:\/\/threads\/[^/?#\s]+\/[^/?#\s]+$/;
+export function t3ThreadLink(value) { return typeof value === 'string' && T3_THREAD.test(value) ? value : null; }
+// The T3 Code environment of an agent, a send target or a thread's address; '' for anything else.
+// Two environments can use the same project and thread ids.
+export function t3Env(value) {
+  if (typeof value?.env === 'string') return value.env;
+  const link = t3ThreadLink(typeof value === 'string' ? value : value?.open_url);
+  if (!link) return String(value?.session_id).startsWith('t3code:') && value.persistent_binding_generation || '';
+  const env = link.split('/')[3];
+  try { return decodeURIComponent(env); } catch { return env; }
+}
+
 export function validHttpsUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.startsWith('https://') ||
       rawUrl.length > 2048 || /[\s\x00-\x1f\x7f-\x9f\\]/.test(rawUrl) ||
@@ -120,6 +153,9 @@ export function formatSnoozeUntil(untilMs, now = new Date()) {
   }
   return d.getDate() + ' ' + SNOOZE_MONTHS[d.getMonth()] + (sameYear ? '' : ' ' + d.getFullYear());
 }
+
+// What a task's `due` date means: when to check on a blocked task, else its deadline.
+export const dueWord = state => state === 'blocked' ? 'follow-up' : 'due';
 
 // The date that may open a `delivery:` value: the same pattern as tasks.py _DELIVERY_DATE.
 const DELIVERY_DATE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[Tt][^\s.,;()\[\]}]+(?:[.,][0-9][^\s.,;()\[\]}]*)?)?(?=$|[\s;(\[]|[.,](?![0-9]))/;

@@ -2,7 +2,7 @@
 
 Use Markdown collections even without the app or collection helper. Keep compatible existing paths. Create each collection on first use within permissions. Update the same ID on change and before asking, handing off or pausing. Agents Map shows discovered or registered records on their owners' cards.
 
-- **Task** (`collection.tasks/`): Check prior answers and authority. Raise a ready request promptly, and continue independent work, including authorised preparation, while waiting. Don't pause for an optional question. Before pausing on a needed one, save it as `awaiting-user` rather than leaving it only in chat. Open one task per independent ask, not per step. If a teammate or external party must act first, record your wait as `blocked`.
+- **Task** (`collection.tasks/`): Check prior answers and authority. Raise a ready request promptly, and continue independent work, including authorised preparation, while waiting. Don't pause for an optional question. Before pausing on a needed one, save it as `awaiting-user` rather than leaving it only in chat. Keep one task open per active commitment across stages (`in-progress`, `blocked`, `awaiting-user`) until the outcome is delivered or the user agrees to stop, updating it instead of closing intermediate prep steps to `done`. Open separate `awaiting-user` tasks only for independent user asks. If a teammate or external party must act first, record your wait as `blocked` with a real follow-up `due:` date. Mark a handoff `done` only after delivery succeeds. If delivery fails or stays queued, keep it open with a follow-up `due:` time and retry or escalate.
 - **FYI** (`collection.awaiting-acknowledgment/`): noteworthy news without an ask. Here `awaiting-user` means awaiting awareness only. Update one record per outcome, never both collections. Keep routine progress quiet.
 
 Write only your own collections. Open the app or another agent's collections only when the user asks.
@@ -18,12 +18,12 @@ Write only your own collections. Open the app or another agent's collections onl
   - `awaiting-user`: the user can act now, even if the decision can wait.
   - Anything else, or none: open.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Map can display unresolved references, but local checks may reject them. Use only IDs that resolve locally and in Map. Otherwise describe the prerequisite, owner and ID in the body instead, especially across brains.
-- `due`: the real cutoff for this decision, separate from `delivery`. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real dates. After a cutoff passes, reassess what the user can still do.
-- `delivery`: the user-agreed delivery date or trigger (up to 160 characters), e.g. `YYYY-MM-DD (by the weekend)` or `after legal signs off`. Shown on tasks only (omitted on FYIs), with no effect on tier, overdue status or ranking. When a leading date has passed, Focus Stage and Roadmap show a past-delivery cue. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
+- `due`: the real cutoff, separate from `delivery`. On `awaiting-user` it is the decision cutoff, and on `blocked` waits it is the real follow-up or chase date (before `delivery` when a dated commitment exists). Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Clear or update a chase `due` when returning to `awaiting-user` unless it is the actual user cutoff. Preserve real dates and never invent dates to game rank. After a cutoff passes, reassess what the user can still do.
+- `delivery`: the user-agreed delivery date or trigger (up to 160 characters), e.g. `YYYY-MM-DD (by the weekend)` or `after legal signs off`. Move a missed `delivery` date only when the user agrees. Shown on tasks only (omitted on FYIs), with no effect on tier or overdue status. When a leading date has passed, Focus Stage and Roadmap flag a past delivery. Backlog lists late active work first. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
 - `summary`: plain-text context under the title. Link relevant evidence with `https://`, `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. Bare paths aren't clickable.
 - `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter. Optional `choice-a-note` through `choice-d-note` add a short note of up to 240 characters to the matching choice.
 - `impact` highlights what the decision changes or blocks in up to 300 characters. It supports clickable `https://` and loopback URLs.
-- `reply: chat-only`: direct the user to respond in chat.
+- `reply: chat-only`: direct the user to respond in chat. The card displays a `Chat only` badge, keeps any listed choices read-only and provides a discussion composer.
 - `image`: inline visual for a decision, e.g. `work/preview.png`. Use a path inside the brain, relative to its root (collection folder only if no root is found). PNG, JPEG, GIF or WebP, lowercase extension, at most 10 MB.
 - `choice-a-image` through `choice-d-image` and `prev-image`: brain-local raster images attached to a choice or shown as a previous version, using the same path, format and 10 MB rules as `image:`. Choice images appear in a picture grid automatically. Use either choice images or `image:` on a given task.
 - `effort`: optional short effort hint of up to 32 characters, e.g. `~1 min`.
@@ -45,10 +45,10 @@ Only the accountable agent asks. Reassess when inputs change. The launching agen
 
 - Now: an open `awaiting-user` task with no unmet needs that is overdue, due within its lead window, or flagged with `now`.
 - FYI: an open notification, listed newest to oldest.
-- Backlog: other open `awaiting-user` tasks with no unmet needs. Undated tasks with a known record age of at least 21 days are stale.
+- Backlog: explicit `blocked` and `in-progress` tasks plus other open `awaiting-user` tasks with no unmet needs. In Agents Map, Active work (`blocked` and `in-progress`) appears first with total and late counts (past deliveries and overdue checks first, previewing up to three items with inline expand when Backlog decisions follow, or showing all when none follow). Undated `awaiting-user` Backlog tasks with a known record age of at least 21 days are stale.
 - Coming once others deliver: an open `awaiting-user` task with unmet or unresolved needs.
 
-Other open work, including `blocked` tasks with `needs`, appears under Team open and does not count toward Now, FYI, or Backlog. Any non-acknowledgment collection with outgoing or incoming `needs`/`serves` links is also graphed in Roadmap and labelled `(roadmap, ...)` in `--check-collections`. The label reflects graph participation, not whether items reach your agent card.
+In `tasks.py` and `--json`, non-`awaiting-user` open tasks keep the `team` tier, while `--check-collections` reports their routes and counts. Other non-explicit open states remain reachable under Team open and Roadmap without counting toward Now, FYI or Backlog. Any non-acknowledgment collection with outgoing or incoming `needs`/`serves` links is also graphed in Roadmap and labelled `(roadmap, ...)` in `--check-collections`. The label reflects graph participation, not whether items reach your agent card.
 
 ## Example: undated decision
 
@@ -70,7 +70,7 @@ Write `approve-preview.md` when a landing page is ready for review.
 - [ ] Mobile layout checked
 ```
 
-After a partial answer, update the remaining request. On resolution or supersession, set `state: done` and remove `now` in the same file. A reply receipt isn't resolution.
+After a partial answer or stage change, update the same file and remove `now` when leaving `awaiting-user`. Set `state: done` only when the commitment or independent ask is resolved or superseded. A reply receipt isn't resolution.
 
 ## Example: FYI
 

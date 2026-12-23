@@ -2,14 +2,14 @@
 // the right-click menu.
 
 import { groupName, subgroupName } from './model.js';
-import { app, groupOf, subgroupOf, LINK_COLORS } from './state.js';
+import { app, currentLayout, findSubgroup, groupOf, subgroupOf, LINK_COLORS } from './state.js';
 import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
-import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, sync, zoomAt, zoomTransitionMode } from './render.js';
-import { canEdit, changed, createBoxView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
+import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { openFocusStage } from './focus.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
@@ -197,10 +197,18 @@ stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 // While zoomed in, the first wheel tick out of the zoomed group's fit steps out one level and
 // puts back the camera from before zooming in. The rest of that flick (and a trackpad's momentum
 // tail) is absorbed so it lands on the restored view; a pause or a stronger new flick goes on.
+// Out of a saved View's own fit, the same tick opens Everything.
 const WHEEL_GAP_MS = 140, WHEEL_SMOOTH_GAP_MS = 68;
 let settleUntil = 0, absorbTail = false, lastWheelAt = 0, lastWheelDelta = 0;
+const settleTime = () => Date.now() + (reducedMotion() ? 180 : 340);
 stage.addEventListener('wheel', function (e) {
-  if (!canEdit() || drag || e.target.closest('#table-panel, #index')) return;
+  if (drag || e.target.closest('#table-panel, #index')) return;
+  if (!canEdit()) {   // the View is still switching: its flick must not reach the browser's own zoom
+    if (!absorbTail) return;
+    e.preventDefault();
+    if (e.deltaY > 0) { lastWheelAt = Date.now(); lastWheelDelta = e.deltaY; }
+    return;
+  }
   e.preventDefault();
   const now = Date.now(), dy = e.deltaY, gap = now - lastWheelAt;
   if (dy === 0) return;   // horizontal trackpad scroll
@@ -219,11 +227,19 @@ stage.addEventListener('wheel', function (e) {
   const nextK = clamp(app.ui.view.k * factor, 0.12, 2.6);
   const z = app.ui.zoom;
   if (z && dy > 0 && (app.ui.view.k <= z.fitK + 1e-4 || nextK < z.fitK)) {
-    const mode = zoomTransitionMode();
     zoomStepOut(true);
-    settleUntil = now + (mode === 'glide' ? 340 : mode === 'fade' ? 280 : 180);
+    settleUntil = settleTime();
     absorbTail = true;
     return;
+  }
+  if (!z && dy > 0 && currentLayout().id !== 'main' && !app.unsaved) {
+    const fitK = viewFitScale();
+    if (app.ui.view.k <= fitK + 1e-4 || nextK < fitK) {
+      absorbTail = true;
+      settleUntil = Infinity;   // until the server has answered; then the Glide plays
+      Promise.resolve(selectNumberedView(app.layouts[0])).finally(() => { settleUntil = settleTime(); });
+      return;
+    }
   }
   zoomAt(e.clientX - box.left, e.clientY - box.top, factor, !e.ctrlKey && gap < WHEEL_SMOOTH_GAP_MS);
 }, { passive: false });
@@ -330,9 +346,13 @@ function hoverTarget(node) {
   if (chip) return { kind: 'agent', id: chip.dataset.id };
   const winEl = node.closest('.win');
   if (winEl) return { kind: 'window', id: winEl.dataset.id };
-  const crumb = node.closest('#focus-title .crumb[data-sgid]');
-  if (crumb && groupById(crumb.dataset.gid)) return {kind: 'subgroup', gid: crumb.dataset.gid, id: crumb.dataset.sgid};
-  const title = node.closest('.frame-title, #focus-title');
+  // In the zoom path only a group's or subgroup's own crumb stands for it, not Everything or the View.
+  const crumb = node.closest('#focus-title .crumb[data-gid]');
+  if (crumb && groupById(crumb.dataset.gid)) {
+    const {gid, sgid} = crumb.dataset;
+    return sgid ? {kind: 'subgroup', gid, id: sgid} : {kind: 'group', id: gid};
+  }
+  const title = node.closest('.frame-title');
   if (title && groupById(title.dataset.gid)) {
     const {gid, sgid} = title.dataset;
     if (sgid) return title.closest(LIVE_SUBFRAME) ? {kind: 'subgroup', gid, id: sgid} : null;
@@ -550,7 +570,7 @@ function setSetting(kind, id, key, value, label) {
   else changed(label);
 }
 
-// Links: Default follows the All links switch; Show and Hide override it.
+// Links: Default follows Display > Links; Show and Hide override it, except under Never.
 function linksRow(current, set) {
   mRow('Links', [
     ['Default', !current, function () { if (current) set(null, 'default'); }, null],
@@ -747,7 +767,7 @@ function groupMenu(g) {
     });
   }
   mSep();
-  mItem('Hide group', () => setBoxHidden('group', id, true));
+  if (!currentLayout().subgroup) mItem('Hide group', () => setBoxHidden('group', id, true));
   mItem('New view', () => createBoxView(g.name, id));
   mItem('Zoom to group', () => zoomToGroup(id));
   mItem('Ungroup', function () {
@@ -797,6 +817,7 @@ function subgroupMenu(parent, sg) {
     followZoom(zoom, dest.id, res.subgroup.id);
   });
   if (menu.childElementCount > above) mSep();
+  if (!currentLayout().subgroup) mItem('New view', () => { const found = findSubgroup(sg.id); if (found) createSubgroupView(found); });
   mItem('Zoom to subgroup', () => zoomToSubgroup(parent.id, sg.id));
   mItem('Ungroup', () => {
     const cur = resolve();
@@ -826,5 +847,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-folders, #btn-add-folder, #btn-stale-routes, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover(e.target?.id === 'focus-backdrop');
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover(e.target?.id === 'focus-backdrop');
 }, true);

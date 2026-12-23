@@ -37,7 +37,12 @@ def agents_for(server, people):
                  server.collect(recent=False, known=known))
     except Exception:
         return {}
-    windows = {w['id']: w['name'] for w in graph['windows'] if not w.get('closed')}
+    # A copy of a workspace in an app that takes no messages, or that is not running while the other one is,
+    # does not make its name ambiguous.
+    up = graph.get('apps_running') or {}
+    sends = {host: can() and (up.get(host or 'repoprompt', True) or not any(up.values()))
+             for host, can in ((None, server.rpce_can_send), ('minibrain-agent', server.minibrain_agent_can_send))}
+    windows = {w['id']: w['name'] for w in graph['windows'] if not w.get('closed') and sends.get(w.get('host'))}
     wanted = {(p['name'], p['workspace']) for p in people}
     counts = Counter(windows.values())
     matches = {}
@@ -102,7 +107,8 @@ class Routes:
                 for p in people:
                     agent = agents.get((p['name'], p['workspace']))
                     doc['people'].append(dict(name=p['name'], role=p['role'], open=agent is not None,
-                                              **({'session': session_token(handler.server, agent)} if agent else {})))
+                                              **({'session': session_token(handler.server, agent)} if agent else {}),
+                                              **({'host': agent['host']} if agent and agent.get('host') else {})))
                 body = json.dumps(doc, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
                 etag = '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()
                 headers = (('ETag', etag),)
@@ -266,19 +272,18 @@ class Routes:
         result = handler.deliver_message('resolve', {'target': lookup})
         target = result.get('target')
         reason = result.get('reason')
-        if not target and (result.get('status') == 'window_tools_disabled' or
-                           (isinstance(reason, dict) and reason.get('code') == 'window_tools_disabled')):
-            return handler.reply_json(200, {
-                'status': 'window_tools_disabled',
-                'accepted': False,
-                'reason': {'code': 'window_tools_disabled', 'acceptance_unknown': False},
-            })
+        code = isinstance(reason, dict) and reason.get('code') or result.get('status')
+        if not target and code and code != 'app_unavailable':   # the page names the reason
+            return handler.reply_json(200, {'status': code, 'accepted': False,
+                                            'reason': {'code': code, 'acceptance_unknown': False}})
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
         payload = dict(target=target, request_id=str(uuid.uuid4()), text=message)
         result = (handler.deliver_screenshot(payload, pasted) if pasted is not None
                   else handler.deliver_message('submit', payload))
-        if result.get('accepted') is True and data.get('close'):
+        # Saved, but its agent did not start on it: then the note is not settled either.
+        idle = result.get('persisted') is True and result.get('dispatched') is False and result.get('status') != 'queued'
+        if result.get('accepted') is True and not idle and data.get('close'):
             try:
                 if not self.store.close(data['map'], note, data['hash'], path):
                     result['close_failed'] = True

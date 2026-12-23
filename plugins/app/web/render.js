@@ -2,11 +2,11 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 // Everything drawn on the map: boxes, chips, group frames, links, the view transform
 // and the highlight. The only module that creates map DOM.
 
-import { groupName, layoutName, minibrainVersions, subgroupName } from './model.js';
-import { app, currentLayout, groupOf, subgroupOf } from './state.js';
+import { groupName, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, subgroupName } from './model.js';
+import { app, currentLayout, findSubgroup, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeBacklogCount, activeNowCount, backlogIcon, bellIcon, hasHighPriorityBacklog, infoIcon, phaseDelay, topUserItems } from './attention.js';
-import { $, el, svg, clamp, plural, store, uiScale } from './util.js';
+import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
+import { $, el, svg, clamp, plural, store, t3ThreadLink, uiScale, workspaceHref } from './util.js';
 import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
 import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
@@ -45,7 +45,7 @@ export function updateChipContext(a, before) {
   node.setAttribute('aria-label', chipLabel(a, a.chipCounts));
 }
 
-const SYNCED_ANIMATIONS = new Set(['pill-glow', 'urgency-blink', 'live-march', 'live-snap-wait', 'live-snap-err']);
+const SYNCED_ANIMATIONS = new Set(['urgency-blink', 'live-march', 'live-snap-wait', 'live-snap-err']);
 
 // A Journeys pause freezes elapsed time. Rejoin the redraw clock before painting again.
 export function resyncPillGlows() {
@@ -110,14 +110,13 @@ function buildChip(a, bandY = 0) {
   if (a.subagents.length) meta.appendChild(subagentPill(a));
   if (!a.brain && !strip) {
     meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
-    if (a.wakeText) { meta.appendChild(el('span', 'wake', a.wakeText)); node.classList.add('has-wake'); }
   }
   if (!a.brain) meta.appendChild(el('span', 'pct', contextText(a.pct, '%', '–')));
   if (meta.childElementCount) txt.appendChild(meta);
   node.appendChild(txt);
 
   const actions = el('span', 'agent-actions');
-  if (app.graph?.can_send && !app.ui.obfuscate && !a.brain && a.id && a.ws) {
+  if (canSendAgent(a)) {
     const chat = el('button', 'agent-chat');
     chat.type = 'button';
     chat.setAttribute('aria-label', 'Message ' + a.name);
@@ -129,7 +128,7 @@ function buildChip(a, bandY = 0) {
     const open = el('a', 'agent-open');
     open.href = href;
     open.draggable = false;
-    open.setAttribute('aria-label', 'Open in RepoPrompt');
+    open.setAttribute('aria-label', app.ui.obfuscate && isMinibrainAgent(a) ? 'Open agent' : 'Open in ' + hostName(a));
     open.appendChild(openIcon());
     actions.appendChild(open);
   } else if (a.brain && app.graph?.watch?.reveal && !app.ui.obfuscate) {
@@ -144,9 +143,47 @@ function buildChip(a, bandY = 0) {
   }
   if (actions.childElementCount) node.appendChild(actions);
 
-  // Urgency rises to the right: Roadmap alone top-left; FYI, Backlog, red Now, then ! top-right.
+  // Top-left the inbox's own order, Now, Backlog, FYI, then !; Roadmap alone top-right. On a closed
+  // workspace's faded box the pills keep their counts without the alert, priority and unseen cues.
   const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
-  const left = el('div', 'calm-slot'), right = el('div', 'tier-slot'), counts = [];
+  const tiers = el('div', 'tier-slot'), calm = el('div', 'calm-slot'), counts = [];
+  if (topNow.length) {
+    const count = activeNowCount(topNow);
+    const text = count + ' now';
+    counts.push(text);
+    const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(bellIcon(), el('span', 'pill-n', String(count)));
+    tiers.appendChild(chip);
+  }
+  const {count: backlog, cue} = backlogSummary(topNow, topLater, a.teamItems);
+  if (topLater.length || backlog) {
+    const text = backlog + ' backlog' + (cue ? ', ' + cue : '');
+    counts.push(text);
+    const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
+    tiers.appendChild(chip);
+  }
+  if (a.ackItems && a.ackItems.length) {
+    const ack = el('button', 'ack-pill' + (a.unseenAcks && !a.closed ? ' unseen' : ''));
+    ack.type = 'button';
+    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
+    ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
+    tiers.appendChild(ack);
+  }
+  if (a.run === 'waiting' || a.run === 'failed') {   // the card's own label already names the state
+    const badge = el('button', 'urgency-badge ' + a.run, '!');
+    badge.type = 'button';
+    badge.style.animationDelay = phaseDelay(1600);   // matches urgency-blink in map.css
+    badge.setAttribute('aria-controls', 'tip');
+    badge.setAttribute('aria-label', a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
+    tiers.appendChild(badge);
+  }
+  if (tiers.childElementCount) node.appendChild(tiers);
+
   if (a.roadmaps?.length) {
     const first = a.roadmaps.find(r => r.mode === 'owner') || a.roadmaps[0];
     const chip = el('button', 'rm-chip');
@@ -160,48 +197,9 @@ function buildChip(a, bandY = 0) {
     ic.appendChild(svg('circle', { cx: 9.2, cy: 9.2, r: 1.4, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35 }));
     ic.appendChild(svg('path', { d: 'M3.8 5.3 7.9 3.4M3.8 6.7 7.9 8.6', stroke: 'currentColor', 'stroke-width': 1.35, fill: 'none' }));
     chip.appendChild(ic);
-    left.appendChild(chip);
+    calm.appendChild(chip);
   }
-  if (left.childElementCount) node.appendChild(left);
-
-  if (a.ackItems && a.ackItems.length) {
-    const ack = el('button', 'ack-pill' + (a.unseenAcks ? ' unseen' : ''));
-    ack.type = 'button';
-    if (a.unseenAcks) ack.style.animationDelay = phaseDelay(1800);   // a redraw keeps the glow's phase (map.css)
-    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
-    ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
-    right.appendChild(ack);
-  }
-  const backlog = activeBacklogCount(topNow, topLater);
-  if (topLater.length || backlog) {
-    const high = hasHighPriorityBacklog(topLater);
-    const text = backlog + ' backlog' + (high ? ', high priority' : '');
-    counts.push(text);
-    const chip = el('button', 'open-chip backlog-chip' + (high ? ' prio-high' : ''));
-    chip.type = 'button';
-    chip.setAttribute('aria-label', text);
-    chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
-    right.appendChild(chip);
-  }
-  if (topNow.length) {
-    const count = activeNowCount(topNow);
-    const text = count + ' now';
-    counts.push(text);
-    const chip = el('button', 'open-chip now-chip' + (count > 0 ? ' alert' : ''));
-    chip.type = 'button';
-    chip.setAttribute('aria-label', text);
-    chip.append(bellIcon(), el('span', 'pill-n', String(count)));
-    right.appendChild(chip);
-  }
-  if (a.run === 'waiting' || a.run === 'failed') {   // the card's own label already names the state
-    const badge = el('button', 'urgency-badge ' + a.run, '!');
-    badge.type = 'button';
-    badge.style.animationDelay = phaseDelay(1600);   // matches urgency-blink in map.css
-    badge.setAttribute('aria-controls', 'tip');
-    badge.setAttribute('aria-label', a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
-    right.appendChild(badge);
-  }
-  if (right.childElementCount) node.appendChild(right);
+  if (calm.childElementCount) node.appendChild(calm);
 
   if (a.run === 'running' || a.run === 'waiting' || a.run === 'failed') {
     node.appendChild(liveBorder(a.run, strip));
@@ -245,17 +243,33 @@ function liveBorder(run, strip) {
 }
 
 export function workspaceLink(ws, tab, session) {
-  if (app.graph?.demo) return null;
-  const params = new URLSearchParams({workspace_id: ws});
-  if (tab) {
-    params.set('tab_id', tab);
-    if (session) params.set('session_id', session);
-  }
-  return 'repoprompt-ce://workspace/open?' + params;
+  return app.graph?.demo ? null : workspaceHref(ws, tab, session);
 }
 
 // The link that opens an agent's chat; a card from a watched folder has none.
-export function agentLink(a) { return a.brain ? null : workspaceLink(a.ws, a.tab, a.id); }
+export function agentLink(a) {
+  if (a.brain || app.graph?.demo) return null;
+  if (isT3(a)) return app.ui.obfuscate ? null : t3ThreadLink(a.open_url);
+  return workspaceLink(a.ws, a.tab, a.id);
+}
+
+// Each app takes messages on its own terms: one can be ready while the other is not.
+export function canSendAgent(a) {
+  if (!app.model || !app.graph || app.graph.demo || app.ui.obfuscate || !a?.id || !a.ws || a.brain) return false;
+  const hosts = app.graph.send_hosts;
+  if (isT3(a)) return hosts?.t3code === true;
+  if (isMinibrainAgent(a)) return hosts?.['minibrain-agent'] === true;
+  return hosts ? hosts.repoprompt === true : app.graph.can_send === true;
+}
+
+// Marks what comes from T3 Code or Minibrain Agent; null for anything else, and while names are masked.
+export function hostBadge(it) {
+  const mark = app.ui.obfuscate ? '' : isT3(it) ? 'T3' : isMinibrainAgent(it) ? 'MA' : '';
+  if (!mark) return null;
+  const badge = el('span', 'host-badge ' + mark.toLowerCase(), mark);
+  badge.title = hostName(it);
+  return badge;
+}
 
 export function pinMark() {
   const s = svg('svg', { 'class': 'pin', viewBox: '0 0 12 12', 'aria-hidden': 'true' });
@@ -277,16 +291,18 @@ function minibrainBadge(win) {
   return badge;
 }
 
-let viewTransition, zoomFadeTimer = 0;
+export function reducedMotion() { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; }
+
+let viewTransition, zoomGlideTimer = 0;
 const frameKey = f => JSON.stringify([f.g.id, f.sg?.id]);
 const visibleFrames = () => [...frames.filter(f => !f.el.classList.contains('dissolved')),
   ...subframes.filter(f => f.el.classList.contains('visible'))]
   .filter(f => !f.el.classList.contains('zoom-hidden'));
 
-function clearZoomFade() {
-  clearTimeout(zoomFadeTimer);
-  zoomFadeTimer = 0;
-  world.classList.remove('zoom-fade', 'zoom-glide');
+function clearZoomGlide() {
+  clearTimeout(zoomGlideTimer);
+  zoomGlideTimer = 0;
+  world.classList.remove('zoom-glide');
 }
 
 export function cancelViewTransition() {
@@ -303,9 +319,8 @@ export function cancelViewTransition() {
 }
 
 export function captureViewTransition() {
-  clearZoomFade();
-  const mode = app.ui.transition || 'none';
-  if (mode === 'none' || !app.model?.wins.length || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  clearZoomGlide();
+  if (!app.model?.wins.length || reducedMotion()) return;
   const oldView = {...app.ui.view};
   const oldWins = new Map(app.model.wins.map(({id, px, py, w, h, bg, fg}) => [id, {px, py, w, h, bg, fg}]));
   const oldFrames = new Map(visibleFrames().map(f => [frameKey(f), f]));
@@ -325,7 +340,7 @@ export function captureViewTransition() {
   const outgoingFg = Array.from(layerFg.children);
   for (const {bg, fg} of oldWins.values()) { bg.remove(); fg.remove(); }
   for (const f of oldFrames.values()) f.el.remove();
-  return {mode, oldView, oldWins, oldFrames, outgoingFg, ghost, focused};
+  return {oldView, oldWins, oldFrames, outgoingFg, ghost, focused};
 }
 
 export function playViewTransition(snapshot) {
@@ -343,24 +358,6 @@ export function playViewTransition(snapshot) {
   }
   function fade(node, timing = '190ms ease-out') {
     prepare(node, 'opacity ' + timing, () => { node.style.opacity = '0'; }, () => { node.style.opacity = ''; });
-  }
-  function start(duration) {
-    void world.offsetWidth;
-    for (const end of finish) end();
-    ghost.style.opacity = '0';
-    viewTransition = {ghost, nodes, timer: setTimeout(cancelViewTransition, duration)};
-  }
-  const title = $('focus-title');
-  if (snapshot.mode === 'fade') {
-    for (const f of oldFrames.values()) ghost.append(f.el);
-    for (const {bg} of oldWins.values()) ghost.append(bg);
-    ghost.append(...outgoingFg);
-    ghost.style.transition = 'opacity 160ms ease-out';
-    world.before(ghost);
-    fade(world, '160ms ease-out');
-    if (!title.hidden) fade(title, '160ms ease-out');
-    start(220);
-    return;
   }
   function flip(elements, x, y, sx, sy, place) {
     const startX = (oldView.tx + x * oldView.k - tx) / k;
@@ -394,19 +391,25 @@ export function playViewTransition(snapshot) {
   }
   for (const fg of outgoingFg) if (leavingFg.has(fg)) ghost.append(fg);
   if (ghost.childElementCount) world.before(ghost);
+  const title = $('focus-title');
   if (!title.hidden) fade(title);
   fade($('edges'), '180ms ease-out 80ms');
-  start(320);
+  void world.offsetWidth;
+  for (const end of finish) end();
+  ghost.style.opacity = '0';
+  viewTransition = {ghost, nodes, timer: setTimeout(cancelViewTransition, 320)};
 }
 
 // Rebuilds the map's DOM from app.model. Used at start and by every Refresh, so there
 // is one drawing path.
 export function renderAll(focused = document.activeElement) {
   cancelViewTransition();
-  clearZoomFade();
+  clearZoomGlide();
   const m = app.model;
   const focusedChip = focused.closest('.agent');
+  clearing = true;
   layerBg.textContent = ''; layerFg.textContent = ''; edgeG.textContent = '';
+  clearing = false;
   lit = [];
   m.wins.forEach(function (w) {
     w.bg = el('div', 'win-bg');
@@ -414,7 +417,7 @@ export function renderAll(focused = document.activeElement) {
     w.fg.dataset.id = w.id;
     if (w.closed) { w.bg.classList.add('closed'); w.fg.classList.add('closed'); }
     const title = el('a', 'win-title');
-    const href = w.brain ? null : workspaceLink(w.id, w.tab, w.session);
+    const href = w.brain || isT3(w) ? null : workspaceLink(w.id, w.tab, w.session);
     if (href) title.href = href;
     title.draggable = false;
     if (w.workspaceColor) {
@@ -423,10 +426,11 @@ export function renderAll(focused = document.activeElement) {
       title.appendChild(dot);
     }
     title.appendChild(el('span', '', w.title));
-    if (w.agents.length) title.appendChild(el('span', 'n', String(w.agents.length)));
     const header = el('div', 'win-header');
     w.mbEl = w.minibrain?.length ? minibrainBadge(w) : null;
     if (w.mbEl) header.appendChild(w.mbEl);
+    const badge = hostBadge(w);
+    if (badge) header.appendChild(badge);
     header.appendChild(title);
     w.fg.appendChild(header);
     if (!w.agents.length) w.fg.appendChild(el('div', 'none', 'no agents shown'));
@@ -481,7 +485,7 @@ export function renderAll(focused = document.activeElement) {
 // links; coloured by the first colour set among overseer, overseen, overseer's window,
 // overseen's window.
 // What an agent, window or group asks for its links: 'show' or 'hide' regardless of the
-// All links switch, or null to follow it.
+// Links setting (except Never), or null to follow it.
 export function linksSetting(e) {
   if (!e) return null;
   return e.links === 'show' || e.links === 'hide' ? e.links : e.hide ? 'hide' : null;
@@ -494,7 +498,7 @@ function endSetting(a) {
 }
 
 // A link is shown if either end asks to show its links (asking to see something's links
-// means all of them), hidden if an end asks to hide them, and otherwise follows the button.
+// means all of them), hidden if an end asks to hide them, and otherwise follows the setting.
 function linkStyle(l) {
   const A = app.arr.agents, W = app.arr.windows;
   const ends = [endSetting(l.src), endSetting(l.dst)], show = ends.indexOf('show') >= 0;
@@ -524,7 +528,6 @@ export function sync() {
     node.dataset.gid = g.id; title.dataset.gid = g.id;
     if (sg) node.dataset.sgid = title.dataset.sgid = sg.id;
     title.appendChild(el('span', '', sg ? subgroupName(sg) : groupName(g)));
-    title.appendChild(el('span', 'n', String(members.length)));
     node.appendChild(title);
     node.style.width = r.w + 'px'; node.style.height = r.h + 'px';
     layerFrames.appendChild(node);
@@ -561,10 +564,7 @@ export function sync() {
     ['c1', 'c2', 'c3'].forEach(function (slot) { l.path.classList.toggle(slot, s.color === slot); });
   });
   applyZoom();
-  world.classList.toggle('nolinks', !app.ui.links);
-  world.classList.toggle('wake', app.ui.wake);
-  world.classList.toggle('nocounts', !app.ui.counts);
-  $('index').classList.toggle('nocounts', !app.ui.counts);
+  for (const mode of ['never', 'active', 'hover']) world.classList.toggle('links-' + mode, app.ui.links === mode);
   place();
   refreshHighlight();
   updateViewportScope(true);
@@ -663,27 +663,21 @@ export function zoomWinIds() { return zoomIds; }
 // A View that shows one group and nothing else: its group is already the whole View.
 export function soloView() { return frames.length === 1 && app.model.wins.every(w => groupOf(w.id)); }
 
-// Display > View transition also drives zooming in and out; reduced motion means 'none'.
-export function zoomTransitionMode() {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'none' : app.ui.transition || 'none';
-}
-
-// After app.ui.zoom changed: hide or show the neighbours (fading or gliding, per the View
-// transition setting) and redraw the breadcrumb. Opacity and `scale` only, so nothing re-lays out.
+// After app.ui.zoom changed: glide the neighbours in or out (reduced motion snaps) and
+// redraw the breadcrumb. Opacity and `scale` only, so nothing re-lays out.
 // `moveCamera` runs in the same frame, so the camera, frames and focus change together.
 export function refreshZoom(moveCamera) {
   if (!app.model) return;
-  const mode = zoomTransitionMode(), title = $('focus-title'), titleWasHidden = title.hidden;
-  clearTimeout(zoomFadeTimer);
-  world.classList.remove('zoom-fade', 'zoom-glide');
-  if (mode === 'fade' || mode === 'glide') {
-    world.classList.add(mode === 'glide' ? 'zoom-glide' : 'zoom-fade');
+  const title = $('focus-title'), titleWasHidden = title.hidden;
+  clearZoomGlide();
+  if (!reducedMotion()) {
+    world.classList.add('zoom-glide');
     void world.offsetWidth;   // commit the hidden neighbours' start state with the transition rule active
     applyZoom();
     moveCamera?.();
     finishWheelZoom();
     updateViewportScope(true);
-    zoomFadeTimer = setTimeout(() => world.classList.remove('zoom-fade', 'zoom-glide'), 380);
+    zoomGlideTimer = setTimeout(clearZoomGlide, 380);
     if (titleWasHidden && !title.hidden) title.animate([{opacity: 0}, {opacity: 1}], {duration: 240, easing: 'ease-out'});
   } else {
     world.classList.add('zoom-snap');   // no frame fade either: everything changes at once
@@ -711,29 +705,56 @@ let scopeListener;
 export function viewportScope() { return scope; }
 export function onViewportScopeChange(listener) { scopeListener = listener; }
 
-function crumb(act, label, hue, count, current, gid, sgid) {
+function crumb(act, label, hue, current, gid, sgid) {
   const b = el('button', 'crumb');
   b.type = 'button';
   b.dataset.act = act;
   if (gid) b.dataset.gid = gid;
   if (sgid) b.dataset.sgid = sgid;
-  if (act !== 'view') {
+  if (gid) {
     const dot = el('span', 'focus-dot'), tint = hue && scheme(fillId(hue, 1), theme());
     if (tint) { dot.style.background = tint.frameBg; dot.style.borderColor = tint.frameBorder; }
     b.appendChild(dot);
   }
   b.appendChild(el('span', 'crumb-name', label));
-  if (current) {
-    b.setAttribute('aria-current', 'location');
-    if (app.ui.counts) b.appendChild(el('span', 'n', String(count)));
-  }
+  if (current) b.setAttribute('aria-current', 'location');
   return b;
+}
+
+// The path from Everything to what is shown. A custom View always has one, focused or not, so
+// Everything is one click away; Everything itself has one only while a group is alone on screen.
+function focusPath(focused, zoomedSg) {
+  const layout = currentLayout(), custom = layout.id !== 'main', z = app.ui.zoom;
+  if (!focused && !custom) return [];
+  const g = focused?.g, sg = zoomedSg && g?.subgroups?.find(s => s.id === zoomedSg);
+  const crumbs = [];
+  if (custom) crumbs.push(crumb('everything', layoutName(app.layouts[0])));
+  // A View that is one group of the same name is named once, by its group.
+  const sameAsGroup = custom && g && (z ? z.baseSolo : soloView()) && layoutName(layout) === groupName(g);
+  // A View of one subgroup is named by that subgroup's path as it is now. Its group is not in the
+  // View, so its name there is not a button.
+  const single = !!layout.subgroup && !!sg;
+  if (!sameAsGroup && !single) crumbs.push(crumb('view', layoutName(layout), null, !g));
+  if (single) {
+    const parent = el('span', 'crumb');
+    parent.appendChild(el('span', 'crumb-name', groupName(g)));
+    crumbs.push(parent);
+  } else if (g) crumbs.push(crumb('group', groupName(g), groupHue(g), !sg, g.id));
+  if (sg) crumbs.push(crumb('subgroup', subgroupName(sg), subgroupHue(g, sg), true, g.id, sg.id));
+  return crumbs.flatMap((c, i) => {
+    if (!i) return [c];
+    const sep = el('span', 'crumb-sep', '›');
+    sep.setAttribute('aria-hidden', 'true');
+    return [sep, c];
+  });
 }
 
 function applyFocusState() {
   const id = scope.focusedGroupId, mode = theme(), title = $('focus-title'), z = app.ui.zoom;
   const focused = frames.find(f => f.g.id === id);
-  const zoomedSg = z?.subgroupId && z.groupId === id ? z.subgroupId : null;
+  // The subgroup shown alone: zoomed into, or all there is in this View.
+  const own = findSubgroup(currentLayout().subgroup);
+  const zoomedSg = own ? own.sg.id : z?.subgroupId && z.groupId === id ? z.subgroupId : null;
   for (const f of frames) f.el.classList.toggle('dissolved', f === focused);
   // Subgroups show inside their group in every view; only the one zoomed into dissolves.
   for (const f of subframes) {
@@ -741,21 +762,15 @@ function applyFocusState() {
     f.el.classList.toggle('visible', !zoomed);
     f.el.classList.toggle('dissolved', zoomed);
   }
-  title.hidden = !focused;
-  title.replaceChildren();
-  delete title.dataset.sgid;
-  if (focused) {
-    title.dataset.gid = id;
-    const g = focused.g, sg = zoomedSg && g.subgroups?.find(s => s.id === zoomedSg);
-    const crumbs = [];
-    if (z && !z.baseSolo) crumbs.push(crumb('view', layoutName(currentLayout())));
-    crumbs.push(crumb('group', groupName(g), groupHue(g), focused.members.length, !sg, g.id));
-    if (sg) crumbs.push(crumb('subgroup', subgroupName(sg), subgroupHue(g, sg), shownMembers(sg).length, true, g.id, sg.id));
-    crumbs.forEach((c, i) => {
-      if (i) title.appendChild(el('span', 'crumb-sep', '›')).setAttribute('aria-hidden', 'true');
-      title.appendChild(c);
-    });
-  } else delete title.dataset.gid;
+  const path = focusPath(focused, zoomedSg);
+  title.hidden = !path.length;
+  // Unchanged crumbs stay in place: a Live redraw must not swallow a click or drop keyboard focus.
+  path.forEach((node, i) => {
+    const old = title.childNodes[i];
+    if (!old) title.appendChild(node);
+    else if (!old.isEqualNode(node)) old.replaceWith(node);
+  });
+  while (title.childNodes.length > path.length) title.lastChild.remove();
   for (const w of app.model.wins) {
     const g = groupOf(w.id), sg = g ? subgroupOf(w.id, g) : null;
     const hue = subgroupHue(g, sg);
@@ -788,6 +803,7 @@ function updateViewportScope(force = false, width, height) {
   const prev = frames.find(f => f.g.id === scope.focusedGroupId);
   let focusedGroupId = null;
   if (app.ui.zoom) focusedGroupId = app.ui.zoom.groupId;
+  else if (currentLayout().subgroup) focusedGroupId = findSubgroup(currentLayout().subgroup)?.g.id ?? null;
   else if (!empty && prev && hits(prev, 24 / k) && !hasLoose(-24 / k)
       && !frames.some(f => f !== prev && hits(f, -24 / k))) {
     focusedGroupId = prev.g.id;
@@ -946,6 +962,7 @@ export function restoreView() {
       && [saved.tx, saved.ty].every(n => Number.isFinite(n) && Math.abs(n) <= 1e9)) {
     app.ui.view = {k: saved.k, tx: saved.tx, ty: saved.ty, auto: false};
     applyView(false);
+    if (layout.subgroup && !scope.winIds.size) fit(false, false);   // its subgroup has moved since
   } else fit(false, false);
   if (!viewport && !app.ui.autofit) persistViewport();
   if (layout.id === 'main') store('session', VIEW_KEY, null);
@@ -1037,12 +1054,17 @@ export function fitGroup(g, animate, persist = true) {
   if (f) fitRect({ x0: f.x, y0: f.y - CH, x1: f.x + f.w, y1: f.y + f.h }, animate, persist, FOCUS_TITLE_TOP);
 }
 
+// The scale at which the current View is fitted. An empty custom View has none: any zoom out leaves it.
+export function viewFitScale() {
+  if (!app.model?.wins?.length) return Infinity;
+  return fitGeometry(mapBounds(), soloView() ? FOCUS_TITLE_TOP : 0).k;
+}
+
 // The zoom-out floor: about 85% of the fitted View, so the map keeps some breathing room but
 // never shrinks to a speck. Tiny Views cap at 0.85 rather than locking above 1.0.
 function minZoomScale() {
   if (!app.model?.wins?.length) return 0.12;
-  const fitK = fitGeometry(mapBounds(), soloView() ? FOCUS_TITLE_TOP : 0).k;
-  return clamp(Math.min(1.0, fitK) * 0.85, 0.12, 0.85);
+  return clamp(Math.min(1.0, viewFitScale()) * 0.85, 0.12, 0.85);
 }
 
 export function zoomAt(px, py, factor, smooth = false) {
@@ -1086,6 +1108,9 @@ export function centerOn(a) {
 
 /* ---------- highlight: what is lit for the thing hovered or pinned ---------- */
 let lit = [];
+// Removing the focused chip sends a focusout, which changes the hover before the new model has any chips.
+// The redraw under way lights what is hovered by then, once it has drawn them.
+let clearing = false;
 
 export function targetAgents(t) {
   const m = app.model;
@@ -1098,6 +1123,7 @@ export function targetAgents(t) {
 }
 
 export function refreshHighlight() {
+  if (clearing) return;
   const m = app.model;
   lit.forEach(function (x) { x.classList.remove('hl', 'hl-self', 'on', 'in'); });
   lit = [];

@@ -1,6 +1,6 @@
 // Tier routing, sorting and browser-local Seen and Snooze state.
 
-import { matchesLegacyNowSnooze, svg, store, validHttpsUrl } from './util.js';
+import { deliveryDay, dueWord, matchesLegacyNowSnooze, svg, store, validHttpsUrl } from './util.js';
 import { groupOf } from './state.js';
 
 const KEY = 'agents-map.seen.v1';
@@ -23,11 +23,23 @@ const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(has
 export const activeNowCount = items => items.filter(hasActiveNow).length;
 // Unanswered Backlog cards as Focus Stage lists them: an answered parent hands its open children up a level.
 const openRoots = items => items.flatMap(it => isResolvedReply(it) ? openRoots(it.nestedChildren || []) : [it]);
-export const activeBacklogCount = (topNow, topLater) =>
+const activeBacklogCount = (topNow, topLater) =>
   openRoots([...topNow, ...topLater]).filter(it => it.tier === 'later').length;
 // An unanswered high-priority Backlog task, at any nesting depth, tints the Backlog pill and tab.
-export const hasHighPriorityBacklog = items => (items || []).some(it =>
+const hasHighPriorityBacklog = items => (items || []).some(it =>
   (it.tier === 'later' && it.priority === 'high' && !isResolvedReply(it)) || hasHighPriorityBacklog(it.nestedChildren));
+// Team work whose own state says it is under way or stuck. An unmet need alone does not make a task active.
+export const isActiveWork = it => it.tier === 'team' && (it.state === 'in-progress' || it.state === 'blocked');
+export const isLateWork = it => Boolean(it.pastDelivery || it.overdue);
+// What every Backlog pill and tab shows: decisions plus active work, and the words behind an amber tint ('' for none).
+export function backlogSummary(topNow, topLater, teamItems) {
+  const work = teamItems.filter(isActiveWork), late = work.filter(isLateWork).length;
+  const high = hasHighPriorityBacklog(topLater) || work.some(it => it.priority === 'high');
+  return {
+    count: activeBacklogCount(topNow, topLater) + work.length,
+    cue: [high && 'high priority', late && late + ' late'].filter(Boolean).join(', '),
+  };
+}
 
 export function ackPayload(items) {
   return items.filter(it => it.role === 'acknowledgment' && it.content_hash)
@@ -104,7 +116,7 @@ const prioRank = it => PRIO_RANK[it.priority || ''] ?? 1;
 // Mirror tasks._item_sort_key, including Python's lexical order for ASCII record IDs.
 const nowRank = it => isResolvedReply(it) ? 2 : it.snoozedUntil ? 1 : 0;
 const compareNow = (a, b) => nowRank(a) - nowRank(b) ||
-  a.now_bucket - b.now_bucket || ([2, 4, 6].includes(a.now_bucket)
+  a.now_bucket - b.now_bucket || (a.question && b.question && (a.recordAt ?? 0) - (b.recordAt ?? 0)) || ([2, 4, 6].includes(a.now_bucket)
     ? byRecordDate(a, b)
     : (a.due || '').localeCompare(b.due || '') ||
       (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || prioRank(a) - prioRank(b)) ||
@@ -159,6 +171,17 @@ const compareLater = (a, b) => Number(isResolvedReply(a)) - Number(isResolvedRep
   ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
   : prioRank(a) - prioRank(b) || newestFirst(a, b));
 
+// Past delivery first, then overdue, then today's; within each by priority, then the nearest date.
+export function activeWork(items, now = new Date()) {
+  const today = localDay(now), delivery = it => deliveryDay(it.deliveryDate, it.deliveryAt);
+  const rank = it => it.pastDelivery ? 0 : it.overdue ? 1 : it.due === today || delivery(it) === today ? 2 : 3;
+  const day = it => [it.due, delivery(it)].filter(Boolean).sort()[0] || '9999';
+  const time = it => Math.min(it.dueAt ?? Infinity, it.deliveryAt ?? Infinity);
+  const key = it => it.source + '/' + it.id;
+  return items.filter(isActiveWork).sort((a, b) => rank(a) - rank(b) || prioRank(a) - prioRank(b) ||
+    day(a).localeCompare(day(b)) || time(a) - time(b) || (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+}
+
 export function nestServedItems(items) {
   const keyOf = it => it.source + '/' + it.id;
   const nodes = new Map(items.map(it => {
@@ -190,6 +213,23 @@ export function nestServedItems(items) {
 export function topUserItems(nowItems, laterItems) {
   const roots = nestServedItems([...nowItems, ...laterItems]);
   return {topNow: roots.filter(it => it.tier === 'now'), topLater: roots.filter(it => it.tier === 'later')};
+}
+
+// A question a T3 Code agent waits on, as a Now item. It holds no words of the question, and it is no task:
+// it has no content hash, Seen mark or snooze, and Focus Stage gives it a card of its own (questions.js).
+const QUESTION_SOURCE = 't3:question';   // no collection id can hold a colon
+// Between the buckets of tasks._now_band: after overdue (0), imminent (1) and high-priority (2) tasks, before all others.
+const QUESTION_BUCKET = 2.5;
+function questionItem(agent, {ref, created_at}, obscure) {
+  return {
+    id: ref, source: QUESTION_SOURCE, question: true, tier: 'now', now_bucket: QUESTION_BUCKET, attention: true, role: '',
+    title: obscure ? '•••' : 'Question from T3 Code', sourceTitle: '', lane: '', kind: '', state: '', stateDetail: '',
+    projectName: obscure ? '' : (groupOf(agent.win.id)?.name || agent.win.name || ''),
+    nowReason: '', summary: '', next: '', due: '', dueAt: null, priority: '', serves: [], waitingOn: [], choices: [], reply: null,
+    recordDate: '', recordAt: Number.isFinite(created_at) ? created_at : null, snoozedUntil: null,
+    agentId: agent.id, agentName: agent.name, agentCliName: agent.cliName, agentAbbr: agent.abbr, agentCliClass: agent.cliClass,
+    agentModel: agent.model, agentEffort: agent.effort ?? '', groupId: groupOf(agent.win.id)?.id ?? null,
+  };
 }
 
 const tiers = ['now', 'ack', 'later', 'coming', 'team'];
@@ -228,7 +268,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         record_source, source_url, waiting_on, source_title, journey,
         choices, impact, chat_only, image, prev_image, reply,
         layout, effort, gate, stakes, actions, metrics, checks, table, continuing,
-        delivery, delivery_date, delivery_at, past_delivery,
+        delivery, delivery_date, delivery_at, past_delivery, closed_agent,
         ...item
       } = raw;
       const it = {
@@ -280,6 +320,8 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         priority: raw.priority || '',
         serves: raw.serves || [],
         agentId: target?.id ?? null,
+        // The closed session it belongs to, for display alone: whatever sends goes by agentId.
+        closedAgentId: !target && allById.get(closed_agent)?.closed ? closed_agent : null,
         agentName: target?.name ?? '',
         agentCliName: target?.brain ? '' : (target?.cliName ?? ''),
         agentAbbr: target?.brain ? '' : (target?.abbr ?? ''),
@@ -320,9 +362,19 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
     }
   }
 
+  if (!readOnly) for (const a of agents) {
+    if (a.host !== 't3code' || a.stale || !a.win || !Array.isArray(a.t3_questions)) continue;
+    const refs = new Set();
+    for (const q of a.t3_questions) {
+      if (typeof q?.ref !== 'string' || !/^[0-9a-f]{1,256}$/.test(q.ref) || refs.has(q.ref)) continue;
+      refs.add(q.ref);
+      buckets.now.push(questionItem(a, q, obscure));
+    }
+  }
+
   for (const tier of tiers) {
     if (comparators[tier]) buckets[tier].sort(comparators[tier]);
-    if (!readOnly) for (const it of buckets[tier]) allById.get(it.agentId)?.[itemField(tier)].push(it);
+    if (!readOnly) for (const it of buckets[tier]) allById.get(it.agentId || it.closedAgentId)?.[itemField(tier)].push(it);
   }
   const all = { allNow: buckets.now, allAck: buckets.ack, allLater: buckets.later,
     allComing: buckets.coming, allTeam: buckets.team };
@@ -453,7 +505,7 @@ export function itemMeta(it) {
     (it.state === 'awaiting-user' || it.state === 'open');
   if (st && !bareAckState) parts.push(st);
   if (it.overdue) parts.push('overdue');
-  if (it.due) parts.push('due ' + formatCalendarDay(it.due) + (Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : ''));
+  if (it.due) parts.push(dueWord(it.state) + ' ' + formatCalendarDay(it.due) + (Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : ''));
   if (it.priority === 'high' || it.priority === 'low') parts.push(it.priority + ' priority');
   if (it.blocked && it.state !== 'blocked') parts.push('blocked');
   if (it.kind) parts.push(it.kind);

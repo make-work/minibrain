@@ -400,6 +400,38 @@ print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
                 self.assertEqual(items['decision']['delivery'], future)
                 self.assertIs(items['decision']['past_delivery'], False)
 
+    def test_blocked_chase_due_sets_overdue_without_entering_now(self):
+        script = '''
+import datetime, json, sys, tasks
+now = datetime.datetime(2026, 6, 1, 12, tzinfo=datetime.timezone.utc)
+block, warnings = tasks.collection_summary(sys.argv[1], [], 'work', now=now)
+assert not warnings, warnings
+doc = tasks.document(sys.argv[1], now=now)
+print(json.dumps({'map': block['items'], 'roadmap': doc['nodes']}))
+'''
+        delivery = '2026-06-15 (by Friday)'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'collection.work'
+            root.mkdir()
+            (root / 'proof.md').write_text(
+                f'# Wait for proof\n- state: blocked\n- due: 2026-05-20\n- delivery: {delivery}\n')
+            check = subprocess.run([sys.executable, '-B', 'tasks.py', '--collection', str(root), 'check'],
+                                   cwd=APP, text=True, capture_output=True, timeout=30)
+            self.assertEqual((check.returncode, check.stdout.strip(), check.stderr), (0, 'clean: 1 tasks', ''))
+            result = subprocess.run([sys.executable, '-B', '-c', script, str(root)], cwd=APP,
+                                    text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for view, rows in json.loads(result.stdout).items():
+            with self.subTest(view=view):
+                item, = rows
+                self.assertEqual(item['tier'], 'team')
+                self.assertIsNone(item['now_bucket'])
+                self.assertIs(item['overdue'], True)
+                self.assertIs(item['past_delivery'], False)
+                self.assertEqual(item['delivery'], delivery)
+                self.assertIs(item['attention'], False)
+
     def test_now_switches_and_precedence_in_map_and_roadmap(self):
         script = '''
 import datetime, json, sys, tasks
