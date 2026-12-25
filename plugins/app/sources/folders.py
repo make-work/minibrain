@@ -38,7 +38,7 @@ MAX_COLLECTIONS = 24   # per brain
 MAX_LANES = 24         # cards per brain, besides its own
 SKIP_NAMES = frozenset({"node_modules"})
 COLLECTION_PREFIX = "collection."
-AUTO_COLLECTIONS = frozenset({tasks.TASK_COLLECTION_FOLDER, tasks.ACK_COLLECTION_FOLDER})
+AUTO_COLLECTIONS = frozenset({tasks.TASK_COLLECTION_FOLDER, *tasks.ACK_COLLECTION_FOLDERS})
 OSASCRIPT = "/usr/bin/osascript"
 OPEN = "/usr/bin/open"
 
@@ -472,7 +472,7 @@ def entries(found, taken_ids=(), taken_paths=()):
                 serial += 1
                 cid = "%s-%d" % (base[:59], serial)
             used.add(cid)
-            is_ack = COLLECTION_PREFIX + cname == tasks.ACK_COLLECTION_FOLDER
+            is_ack = COLLECTION_PREFIX + cname in tasks.ACK_COLLECTION_FOLDERS
             entry = {"id": cid, "collection": folder, "brain_path": brain.path, "auto_discovered": True,
                      "lane": "", "lane_link": "",
                      "title": ("%s %s" % (brain.name, "FYIs" if is_ack else cname))[:80]}

@@ -4096,6 +4096,20 @@ def _repair_registry(path, ids, expected, live_link):
     return list(ids)
 
 
+def _has_both_ack_folders(parent):
+    return all(os.path.lexists(os.path.join(parent, folder)) for folder in tasks.ACK_COLLECTION_FOLDERS)
+
+
+def _legacy_repoint_matches(entries, collection):
+    if os.path.basename(collection) != tasks.ACK_COLLECTION_FOLDER:
+        return []
+    legacy = os.path.join(os.path.dirname(collection), tasks.LEGACY_ACK_COLLECTION_FOLDER)
+    if os.path.lexists(legacy):
+        return []
+    return [i for i, e in enumerate(entries)
+            if os.path.realpath(e["collection"]) == legacy and not os.path.lexists(e["collection"])]
+
+
 def _merge_registration(path, collection, cid, title, lane, link, target_sid, owner, *, explicit_id, explicit_title, local=False):
     """Merge only an exact match or a new entry, under a stable sidecar lock. `owner(entry)`: where a registered
     collection leads now (see routing.Route)."""
@@ -4123,8 +4137,21 @@ def _merge_registration(path, collection, cid, title, lane, link, target_sid, ow
             raise Invalid("Collections registry ignored: bad header.")
         if len(raw_entries) != len(entries):
             raise Invalid("Collections registry contains invalid entries.")
+        if os.path.basename(collection) in tasks.ACK_COLLECTION_FOLDERS and _has_both_ack_folders(os.path.dirname(collection)):
+            raise Invalid("Both %s and %s exist in the same folder; consolidate both into %s first." % (
+                tasks.ACK_COLLECTION_FOLDER, tasks.LEGACY_ACK_COLLECTION_FOLDER, tasks.ACK_COLLECTION_FOLDER))
         match = next((i for i, e in enumerate(entries)
                       if os.path.realpath(e["collection"]) == collection), None)
+        repointing = False
+        if match is None:
+            legacy_matches = _legacy_repoint_matches(entries, collection)
+            if len(legacy_matches) == 1:
+                match, repointing = legacy_matches[0], True
+        pure_repoint = repointing and not local and lane is None and link is None
+        if local and os.path.basename(collection) in folders.AUTO_COLLECTIONS and not repointing:
+            raise Invalid("This collection is discovered in a watched folder and routes to folder cards; no registration is needed. Use --check-collections --brain to verify its route.")
+        if not local and lane is None and link is None and not pure_repoint:
+            raise Invalid("Provide a non-empty --lane or --lane-link.")
         if match is not None:
             existing = entries[match]
             if os.path.islink(existing["collection"]):
@@ -4138,18 +4165,24 @@ def _merge_registration(path, collection, cid, title, lane, link, target_sid, ow
                     " New session of the same agent? Run --relink %s --lane-link %s --brain DIR." % (
                         shlex.quote(existing["lane_link"]), shlex.quote(link))
                     if moved and owner(existing).agent in (None, target_sid) else ""))
-            if not local:
+            if not local and not pure_repoint:
                 now = owner(existing)
                 # The one agent of that name may be in a window that doesn't show this brain: its link settles that.
                 settles = link is not None and not existing["lane_link"] and now.fits == (target_sid,)
                 if now.agent != target_sid and not settles:
                     raise Invalid("Existing collection destination is different or unresolved; refusing to retarget.")
-            if link is not None and not existing["lane_link"]:
-                raw_entries[match]["lane-link"] = link
+            fill_link = link is not None and not existing["lane_link"]
+            if repointing or fill_link:
+                if repointing:
+                    raw_entries[match]["collection"] = collection
+                if fill_link:
+                    raw_entries[match]["lane-link"] = link
                 _replace_registry(path, raw)
-                existing = dict(existing, lane_link=link)
+                existing = dict(existing,
+                                **({"collection": collection} if repointing else {}),
+                                **({"lane_link": link} if fill_link else {}))
                 entries[match] = existing
-                return "updated", existing, entries
+                return ("repointed" if repointing else "updated"), existing, entries
             return "already registered", existing, entries
         if not tasks.SLUG.fullmatch(cid) or cid in tasks.RESERVED_IDS:
             raise Invalid("Invalid collection id; pass --id with a unique slug.")
@@ -4182,9 +4215,13 @@ def register_collection(args, collect):
         raise SystemExit("--register must be a collection.<name> directory inside --brain or a non-brain folder directly inside it")
     suffix = name[len("collection."):]
     brain_name = os.path.basename(brain)
-    is_ack = name == tasks.ACK_COLLECTION_FOLDER
+    is_ack = name in tasks.ACK_COLLECTION_FOLDERS
+    if is_ack and _has_both_ack_folders(os.path.dirname(collection)):
+        raise SystemExit("Both %s and %s exist in the same folder; consolidate both into %s first." % (
+            tasks.ACK_COLLECTION_FOLDER, tasks.LEGACY_ACK_COLLECTION_FOLDER, tasks.ACK_COLLECTION_FOLDER))
     cid = args.id if args.id is not None else "%s-%s" % (
-        _registration_slug(brain_name), "acknowledgments" if is_ack else _registration_slug(suffix))
+        _registration_slug(brain_name),
+        "acknowledgments" if name == tasks.LEGACY_ACK_COLLECTION_FOLDER else _registration_slug(suffix))
     if args.id is not None and (not tasks.SLUG.fullmatch(cid) or cid in tasks.RESERVED_IDS):
         raise SystemExit("Invalid --id; use a unique slug other than default.")
     title = tasks._clean_text(args.title if args.title is not None else
@@ -4212,8 +4249,13 @@ def register_collection(args, collect):
     try:
         active_recent, _ = _saved_recent_setting(args.state_dir)
         snapshot, brains, roster, target_sid = look(active_recent)
+        registered_entries, reg_warnings = tasks.read_registry_result(args.collections, missing_ok=True)
+        if registered_entries is None or reg_warnings:
+            raise Invalid("; ".join(reg_warnings))
+        exact_registered = any(os.path.realpath(e["collection"]) == collection for e in registered_entries)
+        repoint_ready = not exact_registered and len(_legacy_repoint_matches(registered_entries, collection)) == 1
         if any(found.path == brain and own for found, own in brains):
-            if name in folders.AUTO_COLLECTIONS:
+            if name in folders.AUTO_COLLECTIONS and not repoint_ready:
                 raise Invalid("This collection is discovered in a watched folder and routes to folder cards; no registration is needed. Use --check-collections --brain to verify its route.")
             if lane is not None or link is not None:
                 raise Invalid("This watched brain routes by each record's lane. Omit --lane and --lane-link when registering its collection.")
@@ -4225,9 +4267,22 @@ def register_collection(args, collect):
             print("%s: %s" % (status, entry["id"]))
             print(format_collection_routes(data))
             return
-        if not (lane or link):
-            raise Invalid("Provide a non-empty --lane or --lane-link.")
         agents = roster.open
+        if not (lane or link):
+            if not repoint_ready:
+                raise Invalid("Provide a non-empty --lane or --lane-link.")
+            status, entry, entries = _merge_registration(
+                args.collections, collection, cid, title, None, None, None, None,
+                explicit_id=args.id is not None, explicit_title=args.title is not None)
+            blocks, warnings = tasks.load_collections(entries, roster)
+            matching = [b for b in blocks if b["id"] == entry["id"]]
+            routes = format_collection_routes({"collections": matching, "agents": agents, "warnings": warnings})
+            owner_sid = matching[0].get("owner_id") if matching else None
+            owner_agent = next((a for a in agents if a["id"] == owner_sid), None) if owner_sid else None
+            print("%s: %s -> %s (%s)" % (status, entry["id"], owner_agent.get("name") or owner_sid, owner_sid)
+                  if owner_agent else "%s: %s" % (status, entry["id"]))
+            print(routes)
+            return
         if target_sid is None:
             if not active_recent:
                 alternate_sid = look(True)[3]
@@ -4323,11 +4378,12 @@ def relink_collections(args, collect):
 
 def _brain_paths(brain, entries, owned):
     owned = set(owned)
+    parents = {brain, *(os.path.dirname(p) for p in owned)}
     paths = {}
     for entry in entries:
         path = tasks._canonical_path(entry["collection"])
         owner = entry.get("brain_path")
-        if owner == brain or (owner is None and (path in owned or os.path.dirname(path) == brain)):
+        if owner == brain or (owner is None and (path in owned or os.path.dirname(path) in parents)):
             paths[path] = entry["id"]
     return paths
 
@@ -4335,7 +4391,7 @@ def _brain_paths(brain, entries, owned):
 def report_scoped_acks(blocks, paths, state_dir):
     # A registry ID alone can give a non-inbox collection the acknowledgment role.
     inboxes = {cid for path, cid in paths.items()
-               if os.path.basename(path) == tasks.ACK_COLLECTION_FOLDER and tasks.SLUG.fullmatch(cid)}
+               if os.path.basename(path) in tasks.ACK_COLLECTION_FOLDERS and tasks.SLUG.fullmatch(cid)}
     if not inboxes:
         return
     try:
@@ -4454,15 +4510,35 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
                             *, state_dir=None):
     owned, invalid, cut = inspection
     paths = _brain_paths(brain, entries, owned)
+    registered_entries = [e for e in entries if not e.get("auto_discovered")]
+    registered_paths = {tasks._canonical_path(e["collection"]) for e in registered_entries}
     missing = list(invalid)
+    ack_parents = sorted({
+        os.path.dirname(path) for path in (*owned, *invalid)
+        if os.path.basename(path) in tasks.ACK_COLLECTION_FOLDERS
+    })
+    conflicts = [parent for parent in ack_parents if _has_both_ack_folders(parent)]
     for path in sorted(invalid):
         print("INVALID: %s (symlink)" % os.path.relpath(path, brain))
+    for parent in conflicts:
+        place = "brain root" if parent == brain else os.path.relpath(parent, brain)
+        print("CONFLICT: both %s and %s exist in %s; consolidate into %s" % (
+            tasks.ACK_COLLECTION_FOLDER, tasks.LEGACY_ACK_COLLECTION_FOLDER, place, tasks.ACK_COLLECTION_FOLDER))
     for path in sorted(set(owned) - paths.keys()):
         missing.append(path)
         print("UNREGISTERED: " + os.path.relpath(path, brain))
+    repoint_needed = [
+        path for path in sorted(set(owned) - registered_paths)
+        if os.path.basename(path) == tasks.ACK_COLLECTION_FOLDER
+        and len(_legacy_repoint_matches(registered_entries, path)) == 1
+    ]
+    for path in repoint_needed:
+        print("hint: %s was renamed to %s; run --register %s --brain %s" % (
+            tasks.LEGACY_ACK_COLLECTION_FOLDER, tasks.ACK_COLLECTION_FOLDER,
+            shlex.quote(path), shlex.quote(brain)))
     if cut:
         print("Could not inspect all collections in brain.")
-    if not paths and not missing and not cut:
+    if not paths and not missing and not conflicts and not repoint_needed and not cut:
         print("No collections found in brain.")
         return
     ids = set(paths.values())
@@ -4477,7 +4553,7 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
     for line in (*hard_to_read(blocks), *lanes_unlike_names(cur_data)):
         print(line)
     discovered = {e["id"] for e in entries if e.get("auto_discovered")}
-    failed = cut or missing or ids - {b["id"] for b in blocks} or any(
+    failed = cut or missing or conflicts or repoint_needed or ids - {b["id"] for b in blocks} or any(
         any(not item.get("agent") for item in b["items"]) if b["items"] else b["id"] not in discovered and not b.get("owner_id")
         for b in blocks)
     if failed:

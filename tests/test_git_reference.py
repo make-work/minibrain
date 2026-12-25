@@ -23,6 +23,8 @@ import urllib.error
 import urllib.request
 
 HELPER = Path(__file__).resolve().parents[1] / "starter/tools/minibrain.py"
+FYI = "collection.fyi"
+LEGACY_FYI = "collection.awaiting-acknowledgment"
 
 
 @unittest.skipUnless(shutil.which("git"), "Git is required for the Git reference")
@@ -124,12 +126,12 @@ class GitReferenceTests(unittest.TestCase):
         self.assertEqual(self.git("status", "--porcelain").stdout, before)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout, head)
 
-    def acknowledgment_fixture(self, *, registry=None, version=1):
+    def acknowledgment_fixture(self, *, registry=None, version=1, folder=FYI):
         """Write only synthetic app state and return the inbox and state directories."""
         if (not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"))
                 or os.open not in os.supports_dir_fd or os.listdir not in os.supports_fd):
             self.skipTest("safe acknowledgment reads require POSIX directory operations")
-        inbox = self.root / "collection.awaiting-acknowledgment"
+        inbox = self.root / folder
         inbox.mkdir(exist_ok=True)
         state = self.home / "Library" / "Application Support" / "minibrain"
         state.mkdir(parents=True, exist_ok=True)
@@ -159,6 +161,30 @@ class GitReferenceTests(unittest.TestCase):
         self.assertEqual(out.count(notice), 1, out)
         self.assertLess(out.index("working-tree check follows"), out.index(notice))
         self.assertEqual({path: path.read_bytes() for path in snapshot}, snapshot)
+
+    def test_fyi_receipt_follows_preserved_registration_id_after_rename(self):
+        inbox, state = self.acknowledgment_fixture(folder=LEGACY_FYI)
+        notice = self.tool("acknowledgments")
+        self.assertIn("app acknowledgment for brain-inbox/outcome", notice)
+        self.assertIn(notice, self.tool("check"))
+        inbox.rename(self.root / FYI)
+        self.assertEqual(self.tool("acknowledgments"), "")  # Stale registry path.
+        registry = state / "collections.json"
+        document = json.loads(registry.read_text())
+        document["collections"][0]["collection"] = str(self.root / FYI)
+        registry.write_text(json.dumps(document))
+        self.assertEqual(self.tool("acknowledgments"), notice)
+        self.assertIn(notice, self.tool("check"))
+
+    def test_fyi_receipts_skip_symlink_inboxes_under_either_name(self):
+        for name in (FYI, LEGACY_FYI):
+            with self.subTest(folder=name):
+                inbox, _ = self.acknowledgment_fixture(folder=name)
+                target = self.home / name
+                inbox.rename(target)
+                self.symlink(inbox, target, is_directory=True)
+                self.assertEqual(self.tool("acknowledgments"), "")
+                inbox.unlink()
 
     def test_app_acknowledgment_snapshot_needs_no_git_or_brain_map(self):
         inbox, state = self.acknowledgment_fixture()
@@ -210,7 +236,7 @@ class GitReferenceTests(unittest.TestCase):
             self.assertNotIn("app acknowledgment", self.tool("check"))
 
     def test_app_acknowledgment_ignores_foreign_and_optional_state(self):
-        foreign = self.home / "collection.awaiting-acknowledgment"
+        foreign = self.home / FYI
         foreign.mkdir()
         inbox, state = self.acknowledgment_fixture(registry=[
             {"id": "brain-inbox", "collection": str(foreign)},
@@ -1190,6 +1216,137 @@ class GitReferenceTests(unittest.TestCase):
         self.write("tools/collection.py", source)
         self.git("add", "--", "tools/collection.py")
         self.git("commit", "-qm", "Install collection helper")
+
+    def fyi_records(self, folder=LEGACY_FYI):
+        self.install_collection(governed=False)
+        self.git("config", "core.autocrlf", "false")
+        for item in ("first", "second"):
+            self.write(f"{folder}/{item}.md", f"# {item}\n- state: done\n\nOriginal {item}.")
+        self.git("add", "--", folder)
+        self.git("commit", "-qm", "Save original notices")
+
+    def test_fyi_rename_preserves_records_and_refuses_reverse_move(self):
+        self.fyi_records()
+        self.git("mv", LEGACY_FYI, FYI)
+        self.tool("check", "--staged")
+        self.tool("commit", "-m", "Rename FYI collection")
+        for item in ("first", "second"):
+            self.assertEqual(self.git("rev-parse", f"HEAD:{FYI}/{item}.md").stdout,
+                             self.git("rev-parse", f"HEAD^:{LEGACY_FYI}/{item}.md").stdout)
+        self.git("mv", FYI, LEGACY_FYI)
+        self.assertIn("committed record deleted", self.tool("check", "--staged", expected=1))
+
+    def test_fyi_rename_requires_same_parent_and_filename(self):
+        self.fyi_records()
+        (self.root / "project").mkdir()
+        self.git("mv", LEGACY_FYI, "collection.other")
+        self.assertIn("committed record deleted", self.tool("check", "--staged", expected=1))
+        self.git("mv", "collection.other", f"project/{FYI}")
+        self.assertIn("committed record deleted", self.tool("check", "--staged", expected=1))
+        self.git("mv", f"project/{FYI}", FYI)
+        self.git("mv", f"{FYI}/first.md", f"{FYI}/renamed.md")
+        self.assertIn("committed record deleted", self.tool("check", "--staged", expected=1))
+
+    def test_fyi_rename_refuses_edits_or_missing_records(self):
+        self.fyi_records()
+        self.git("mv", LEGACY_FYI, FYI)
+        record = self.root / FYI / "first.md"
+        original = record.read_bytes()
+        for content in (original + b" edited", original.replace(b"\n", b"\r\n")):
+            with self.subTest(content=content):
+                record.write_bytes(content)
+                self.git("add", "--", str(record))
+                self.assertIn(f"committed record deleted: {LEGACY_FYI}/first.md",
+                              self.tool("check", "--staged", expected=1))
+        record.unlink()
+        self.git("add", "--", FYI)
+        before = self.commits()
+        self.assertIn(f"committed record deleted: {LEGACY_FYI}/first.md",
+                      self.tool("check", "--staged", expected=1))
+        self.tool("commit", "-m", "Incomplete migration", expected=1)
+        self.assertEqual(self.commits(), before)
+
+    def test_fyi_collections_cannot_coexist(self):
+        self.install_collection(governed=False)
+        self.write(f"{LEGACY_FYI}/old.md", "# Earlier\n")
+        self.write(f"project/{FYI}/new.md", "# Later\n")
+        self.git("add", "--", LEGACY_FYI, "project")
+        for args in ((), ("--staged",)):
+            with self.subTest(args=args):
+                self.assertIn("both collection.fyi and legacy collection.awaiting-acknowledgment",
+                              self.tool("check", *args, expected=1))
+
+    def test_fyi_empty_folder_conflict_respects_the_checked_view(self):
+        self.install_collection(governed=False)
+        self.write(f"{FYI}/notice.md", "# Notice\n")
+        self.git("add", "--", FYI)
+        (self.root / LEGACY_FYI).mkdir()
+        self.assertIn("both collection.fyi", self.tool("check", expected=1))
+        self.tool("check", "--staged")  # Git has no entry for the empty directory.
+        self.write(f"{LEGACY_FYI}/.gitkeep", "")
+        self.git("add", "--", LEGACY_FYI)
+        self.assertIn("both collection.fyi", self.tool("check", "--staged", expected=1))
+
+    def collection_command(self, *args):
+        result = subprocess.run([sys.executable, "tools/collection.py", *args], cwd=self.root,
+                                env=self.env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fyi_rename_with_active_and_archived_records_requires_updated_links(self):
+        self.fyi_records()
+        self.collection_command("archive", "awaiting-acknowledgment", "first")
+        old, new = LEGACY_FYI + ".archive.md", FYI + ".archive.md"
+        memory = f"## Focus\n## Open threads\n[[{LEGACY_FYI}/first]] and [[{LEGACY_FYI}/second]]\n"
+        self.write("MEMORY.md", memory)
+        self.git("add", "--", LEGACY_FYI, old, "MEMORY.md")
+        self.tool("commit", "-m", "Archive one linked FYI")
+        self.git("mv", LEGACY_FYI, FYI)
+        self.git("mv", old, new)
+        archive = self.root / new
+        data = archive.read_bytes().replace(b"collection.awaiting-acknowledgment records", b"collection.fyi records", 1)
+        archive.write_bytes(data.replace(b"restore awaiting-acknowledgment ID", b"restore fyi ID", 1))
+        self.git("add", "--", new)
+        self.assertIn("broken wikilink", self.tool("check", "--staged", expected=1))
+        self.write("MEMORY.md", memory.replace(LEGACY_FYI, FYI))
+        self.git("add", "--", "MEMORY.md")
+        self.tool("check", "--staged")
+        self.tool("commit", "-m", "Rename both FYI paths and update links")
+        self.tool("check")
+        self.git("mv", FYI, LEGACY_FYI)
+        self.git("mv", new, old)
+        self.assertIn("archived record removed", self.tool("check", "--staged", expected=1))
+
+    def test_fyi_archive_migration_preserves_exact_ids_and_bodies(self):
+        folder = f"project/{LEGACY_FYI}"
+        self.fyi_records(folder)
+        first = (self.root / folder / "first.md").read_bytes()
+        old, new = folder + ".archive.md", f"project/{FYI}.archive.md"
+        self.collection_command("archive", "awaiting-acknowledgment", "first", "second")
+        self.git("add", "--", folder, old)
+        self.tool("commit", "-m", "Archive original notices")
+        (self.root / folder).rmdir()  # A clone has only the archive.
+        self.git("mv", old, new)
+        archive = self.root / new
+        migrated = archive.read_bytes().replace(b"# Archived collection.awaiting-acknowledgment records",
+                                                b"# Archived collection.fyi records", 1)
+        self.assertTrue(migrated.startswith(b"# Archived collection.fyi records\n"))
+        for kind, content in (
+            ("edited", migrated.replace(first, first + b" edited")),
+            ("newlines", migrated.replace(first, first.replace(b"\n", b"\r\n"))),
+            ("changed ID", migrated.replace(b"archived: first", b"archived: third")),
+            ("missing", migrated[:migrated.index(b"<!-- archived: second")]),
+            ("extra", migrated + b"<!-- archived: extra 2026-01-02 -->\n# Extra\n\n<!-- end archived: extra -->\n"),
+        ):
+            with self.subTest(kind=kind):
+                archive.write_bytes(content)
+                self.git("add", "--", new)
+                self.assertIn("FYI migration changed archived IDs or record content", self.tool("check", "--staged", expected=1))
+        archive.write_bytes(migrated)
+        self.git("add", "--", new)
+        self.tool("check", "--staged")
+        self.tool("commit", "-m", "Move archive to FYIs")
+        self.collection_command("restore", "fyi", "first")
+        self.assertEqual((self.root / "project" / FYI / "first.md").read_bytes(), first)
 
     def test_staged_extension_must_match_index_before_any_import(self):
         self.install_collection()

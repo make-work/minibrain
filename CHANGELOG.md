@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.26](https://github.com/make-work/minibrain/compare/v0.10.25...v0.10.26) | `AGENTS.md` (This brain and Memory rules), `tools/minibrain.py` and `tools/collection.py` if installed. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Follow [Rename the FYI collection](SETUP.md#rename-the-fyi-collection) to check receipts before moving records and repoint any registration afterwards. |
 | [0.10.25](https://github.com/make-work/minibrain/compare/v0.10.24...v0.10.25) | `AGENTS.md`: This brain, Memory rules, Resume and Checkpoint. Also move the truncation check to line 1 by hand, because `upgrade_diff.py` shows it as `have`, and name your own last heading there if it differs. `tools/minibrain.py`: take the helper whole. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance, because map card fields, registration rules and map checks are no longer in `AGENTS.md`. |
 | [0.10.24](https://github.com/make-work/minibrain/compare/v0.10.23...v0.10.24) | `AGENTS.md`: This brain, Memory rules (default collections) and Checkpoint (default `--add-folder` map setup). `SETUP.md`, `plugins/app/SETUP.md` and `plugins/app/TASKS.md` now make collections and adding the brain folder to Agents Map default during setup, and offer priority migration from other memory formats or older brains. |
 | [0.10.23](https://github.com/make-work/minibrain/compare/v0.10.22...v0.10.23) | Nothing. Setup guides and `README.md` now include Minibrain Agent install links (latest DMG and Homebrew cask). |
@@ -61,6 +62,13 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.26
+
+- `collection.fyi/` replaces `collection.awaiting-acknowledgment/` as the default folder for FYIs. Agents Map and `tools/minibrain.py` still recognise the old name. Keep only one FYI folder per brain.
+- If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Follow [Rename the FYI collection](SETUP.md#rename-the-fyi-collection) to close acknowledged FYIs before the folder change. `tools/collection.py` accepts the rename in the same parent directory when record IDs and contents stay unchanged, including archived records.
+- For registered inboxes, `--check-collections` prints the `--register` command to repoint a missing legacy path. It preserves the collection ID, title, routing and history. New registrations use `<brain-slug>-fyi`.
+- `starter/AGENTS.md` shows agents how to make decisions visual and scannable. `plugins/app/TASKS.md` is half its previous size and includes examples of a decision card and a message to another agent.
 
 ## 0.10.25
 

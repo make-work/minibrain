@@ -162,6 +162,8 @@ def index_entries(problems, staged=False):
 
 def working_markdown(problems):
     files = {relative(p) for p in ROOT.glob("*.md")}
+    collections = set()
+
     def walk_error(error):
         problems.append(f"cannot inspect managed directory: {error}")
     # Check all names, not only records: host entrypoints are case-insensitive
@@ -171,9 +173,11 @@ def working_markdown(problems):
         for folder in [name for name in dirs if name.startswith("collection.")]:
             dirs.remove(folder)
             if not (Path(current) / folder).is_symlink():
+                collections.add(folder)
                 for inner, subdirs, names in os.walk(Path(current) / folder, followlinks=False, onerror=walk_error):
                     for name in subdirs + names:
                         check_collection_control_path(relative(Path(inner) / name), problems)
+    check_ack_folders(collections, problems)
     for dirname in sorted(MANAGED_DIRS):
         folder = ROOT / dirname
         if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
@@ -272,11 +276,11 @@ def load_markdown(staged, problems, records=None, entries=None):
                 if mode not in ("100644", "100755"):
                     problems.append(f"Markdown is not a regular file in index: {rel}")
                     continue
-                result = git("cat-file", "blob", oid)
+                # Preserve line endings so a staged collection move can compare exact content.
+                result = git("cat-file", "blob", oid, binary=True)
                 if result.returncode:
-                    raise OSError(result.stderr.strip())
-                # Paths may contain arbitrary bytes; document content must be UTF-8.
-                content = result.stdout.encode("utf-8", "surrogateescape").decode("utf-8")
+                    raise OSError(result.stderr.decode("utf-8", "replace").strip())
+                content = result.stdout.decode("utf-8")
             else:
                 if not regular_working_file(rel):
                     problems.append(f"Markdown is not a regular file: {rel}")
@@ -572,10 +576,21 @@ def extension(staged=False):
     return module
 
 
-ACK_FOLDER = "collection.awaiting-acknowledgment"
+ACK_FOLDERS = ("collection.fyi", "collection.awaiting-acknowledgment")
 ACK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 ACK_FIELD = re.compile(r"- ([A-Za-z][\w-]*):(?:[ \t](.*)|$)")
 ACK_FIELDLIKE = re.compile(r"^\s*[-*+][ \t]+[^\s:]+[ \t]*:(?!//)")
+
+
+def check_ack_folders(directories, problems):
+    # Empty inboxes and folders with only a placeholder have no Markdown records.
+    names = {path.rpartition("/")[2] for path in directories
+             if path.endswith(ACK_FOLDERS) and is_collection_entry(path)}
+    current, legacy = ACK_FOLDERS
+    if current in names and legacy in names:
+        message = f"both {current} and legacy {legacy} exist; consolidate into {current}"
+        if message not in problems:
+            problems.append(message)
 
 
 def read_ack_file(path, *, dir_fd=None, limit=-1):
@@ -623,7 +638,7 @@ def ack_collection_id(registry, inbox):
             continue
         seen_ids.add(cid)
         seen_paths.add(canonical)
-        if path.name != ACK_FOLDER or path.is_symlink():
+        if path.name not in ACK_FOLDERS or path.is_symlink():
             continue
         try:
             # realpath need not normalize ancestor casing on a case-insensitive volume.
@@ -657,7 +672,10 @@ def app_acknowledgments():
     if (not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_DIRECTORY"))
             or os.open not in os.supports_dir_fd or os.listdir not in os.supports_fd):
         return []
-    inbox = ROOT / ACK_FOLDER
+    return [ref for name in ACK_FOLDERS for ref in inbox_acknowledgments(ROOT / name)]
+
+
+def inbox_acknowledgments(inbox):
     try:
         if not stat.S_ISDIR(inbox.lstat().st_mode):
             return []
@@ -887,6 +905,7 @@ def check(staged_view=False, allow_unborn=False, base="HEAD"):
                 # Inspect only absent-index candidates, including ignored recreated deletions.
                 indexed = set(filter(None, tracked.stdout.split("\0")))
                 directories = {str(parent) for p in entries for parent in PurePosixPath(p).parents}
+                check_ack_folders(directories, problems)
                 recreated = {p for p in candidates - indexed if os.path.lexists(ROOT / p)
                              and not (p in directories and (ROOT / p).is_dir() and not (ROOT / p).is_symlink())}
                 edited = sorted((set(stale.stdout.split("\0")) | recreated) & candidates)

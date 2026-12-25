@@ -33,11 +33,11 @@ Leave a short setup note in the destination folder with the brain's purpose, the
 | `.gitignore` | Default local exclusions; review them and preserve existing policy. |
 | `licenses/minibrain.txt` | Retain this notice for copied minibrain material; never replace the destination's own license. |
 
-Use `collection.tasks/` and `collection.awaiting-acknowledgment/` by default in every minibrain, even without Agents Map or `collection.py`. Create both folders during setup, or keep compatible existing paths. Empty collections are valid, so leave them empty until real items arrive. See **Memory rules** in `AGENTS.md` for defaults and examples.
+Use `collection.tasks/` and `collection.fyi/` by default in every minibrain, even without Agents Map or `collection.py`. On upgrades, [rename the FYI collection](#rename-the-fyi-collection) before creating missing folders. Keep compatible local paths. Leave the folders empty until real items arrive. See **Memory rules** in `AGENTS.md` for examples.
 
 - **Location:** Default to the brain root for tasks and FYIs. Agents Map checks only the root and one folder down, excluding nested brains. For other collections, use the owning space or the root if shared. Names are unique across the brain. Keep path-linked collections in place. List each in `AGENTS.md` under This brain.
 - **Evidence:** Record known dates separately from `source: <location> @ <observation>` or `source: unknown`. Preview records without the helper: `grep -H -i -E '^- (state|owner|due):' collection.tasks/*.md`.
-- **Migration:** When installing from scratch into an existing memory folder of another type, or upgrading an older minibrain, offer to migrate pre-existing priorities, active tasks, user waits and pending outcomes into `collection.tasks/` and `collection.awaiting-acknowledgment/` so they appear on Agents Map. Apply the migration once the user agrees: preserve the request, recommendation, deadlines, dependencies and sources, verify each record before retiring or replacing the old entry with a pointer, and leave routine work and closed history in place.
+- **Existing work.** When adopting or upgrading a brain, offer to move existing priorities, active tasks, user waits and pending outcomes into `collection.tasks/` and `collection.fyi/` for Agents Map. Once the user agrees, preserve the request, recommendation, deadlines, dependencies and sources. Verify each record before retiring the old entry or replacing it with a pointer. Leave routine work and closed history in place.
 - **Optional helper:** If adopting `collection.py`, include matching core changes. Preserve local names and configuration. For `kb.py`, set the extension's `CORE_HELPER` to `"kb.py"`. Configure `GOVERNED_FIELDS` for recorded authority and `NUMERIC_FIELDS` for confirmed numeric fields. `SATISFIED_STATES` (e.g. `{"tasks": {"done"}}`) affects prerequisite queries only. Agents Map routes independently. Run `python3 tools/collection.py` for syntax.
 
 When an authorised governance change makes an existing header field governed, manually move its value into a dated `## History` entry with reason and authority, removing the header assignment in the same save. Preserve prior History entries and record the approved instruction change.
@@ -52,7 +52,7 @@ Keep `## Open threads` in `MEMORY.md`, even if empty. Link to active collection 
 
 - **Discovery (any host):** Read `~/Library/Application Support/minibrain/INSTALL.md` and `TASKS.md` in the app folder it names for tasks, route checks, recorded answers and cross-host peer messaging. If Agents Map is not installed yet, offer to set it up ([plugins/app/SETUP.md](plugins/app/SETUP.md)) alongside Minibrain Agent so the user gets structured tasks, Agents Map and the host app together. Report stale paths or missing files. Reinstallation requires approval.
 - **Local guidance:** Keep discovery, routing and bridge pointer instructions in `AGENTS.md` outside host blocks. For tasks and FYIs record path, expected owner destination and status: discovered, registered, awaiting approval or intentionally absent.
-- **Default map setup:** When Agents Map is installed, add this brain's folder to the map by default during setup, within local permissions and without asking: run `python3 -B "<app-folder>/agents_map.py" --add-folder "<brain-dir>"` (passing any `--state-dir` from `INSTALL.md`) unless `--list-folders` already covers it. Its `collection.tasks/` and `collection.awaiting-acknowledgment/` appear on Agents Map automatically. When host-session routing needs explicit registration or a session move, run `--register` for this brain's default collections or `--relink` without asking. Respect intentional omissions, and update the app before relying on newer commands.
+- **Default map setup.** When Agents Map is installed, add this brain's folder within local permissions without asking. Unless `--list-folders` covers it, run `python3 -B "<app-folder>/agents_map.py" --add-folder "<brain-dir>"` with any `--state-dir` from `INSTALL.md`. Map discovers `collection.tasks/` and `collection.fyi/` automatically. When host sessions need explicit routing, run `--register` for this brain's defaults or `--relink` for a session move without asking. Respect intentional omissions and update the app before relying on newer commands.
 - **Consent:** Private, custom or other brains' collections, direct edits to `collections.json` (including `lane` renames) and adding unrelated watched folders outside this brain require explicit approval. If map config writes are denied, ask only the registered overseer within their authority or report the gap. Report verified changes once, with an FYI only if notable.
 
 ### Host and writer rules
@@ -113,11 +113,11 @@ The core install never requires plugins, and you can pair any brain with the [mi
 
 To see whether a newer starter release exists, run `python3 tools/minibrain.py check-update` in the brain (helper from 0.10.25 or later). It makes one request to GitHub, only when you run it, and never upgrades anything.
 
-1. Read the destination's instructions and adoption record: note the adopted ref and its local adaptations. Obtain upgrade authority; preserve unfinished work and keep other writers read-only during protocol changes.
+1. Read the destination's instructions and adoption record. Note the adopted ref and local adaptations. Obtain upgrade authority, preserve unfinished work and keep other writers read-only during protocol changes. Upgrades must [rename the FYI collection](#rename-the-fyi-collection) if `collection.awaiting-acknowledgment/` or its archive exists. Follow that sequence before replacing helpers or creating `collection.fyi/`.
 2. Outside the brain, inspect `git diff <adopted-ref> <target-ref> -- starter hosts plugins` or the GitHub comparison. Read changed files. From a separate minibrain clone at the target, run `python3 tools/upgrade_diff.py HEAD <brain-dir> [--from <adopted-ref>]`. Use the recorded commit, even if untagged. Disclose missing baselines. Never substitute an estimated release for the recorded ref. For pre-0.3.0 or unrecorded installations, use the adaptation process above and preserve local memory and rules.
 3. Reconcile each change against the local file, including every line not marked `have`. Skip only changes fully present. Apply where local text matches the adopted ref. Merge where adapted. For conflicts, ask the user and keep local rules pending resolution. Report unapplied changes. Preserve user knowledge, standing rules and adaptations. Check [legacy migrations](#legacy-migrations) before applying older changes. Inspect newly managed paths before replacing the helper. Update installed plugins by their SETUP's Update steps. A new release grants no authority to migrate, install or publish.
 4. Check references to changed sections, commands and skills. Verify each recorded local adaptation against the merged files. Changes or removals require approval. Verify helper configuration and coverage match the installed layout. Keep Agents Map discovery guidance outside host-specific blocks, as in [Adapt the starter](#2-adapt-the-starter).
-5. Preserve collection names and locations, or create `collection.tasks/` and `collection.awaiting-acknowledgment/` if missing. If pre-existing priorities, active tasks, user waits or pending outcomes still live outside collections, offer to migrate them into collections (per [Adapt the starter](#2-adapt-the-starter)) so they appear on Agents Map. If Agents Map is installed, add this brain's folder by default within local permissions (`--add-folder "<brain-dir>"` when not already covered) and verify Map routing per [Save and verify](#3-save-and-verify). Run [acceptance checks](#verify-the-installation). Record the target ref, local adaptations, unapplied changes and verification gaps. Even for docs-only upgrades, copy the target `VERSION` to `.minibrain-version` last and only on success. All writers reload before overlap resumes.
+5. After the FYI migration, create missing `collection.tasks/` and `collection.fyi/` folders. Preserve other collection names and locations. Offer to [move existing work](#2-adapt-the-starter) still outside collections. If Agents Map is installed, add this brain's folder within local permissions (`--add-folder "<brain-dir>"` when uncovered) and [verify routing](#3-save-and-verify). Run [acceptance checks](#verify-the-installation). Record the target ref, local adaptations, unapplied changes and verification gaps. Even for docs-only upgrades, copy the target `VERSION` to `.minibrain-version` last and only on success. All writers reload before overlap resumes.
 
 ## Legacy migrations
 
@@ -126,6 +126,17 @@ Apply only authorised changes. Preserve local overrides pending agreement. Use t
 - [Earlier layouts, helpers and principles](#earlier-layouts-helpers-and-principles)
 - [Upgrading from before 0.9: changelog](#changelog-migration)
 - [Upgrading from before 0.10: pending acknowledgments](#migrating-acknowledgments)
+- [Rename the FYI collection](#rename-the-fyi-collection)
+
+### Rename the FYI collection
+
+Keep the same parent directory. If both folder names exist, reconcile them with the user before moving anything. Skip Map steps where the app is absent.
+
+1. [Update Agents Map](plugins/app/SETUP.md#update) first so it recognises `collection.fyi/`. Use the options in `INSTALL.md` for every Map command.
+2. Run `python3 -B "<app folder>/agents_map.py" --check-collections --brain "<brain-dir>"`. Verify current receipts, mark acknowledged open FYIs `state: done` and commit those changes before renaming. Watched folders derive collection IDs from paths, so the rename can orphan receipts.
+3. Replace `tools/minibrain.py` and, if installed, `tools/collection.py`. Preserve local names and configuration.
+4. Run `git mv collection.awaiting-acknowledgment collection.fyi` if the tracked folder exists. Rename an empty folder directly. If present, run `git mv collection.awaiting-acknowledgment.archive.md collection.fyi.archive.md` and change its heading to `# Archived collection.fyi records`. Update its restore example to `python3 tools/collection.py restore fyi ID`. Keep every record ID and body byte-identical, including archived records. Update `AGENTS.md`, Markdown links and `[[collection.awaiting-acknowledgment/...]]` references in notes to use `collection.fyi/`. Stage the changed files by name and commit per Checkpoint.
+5. For a registered inbox, follow the `--check-collections` hint and run `python3 -B "<app folder>/agents_map.py" --register "<brain-dir>/collection.fyi" --brain "<brain-dir>"`. This repoints the existing `collections.json` entry in place, preserving its ID and history. For both watched and registered inboxes, rerun `--check-collections --brain <brain-dir>` and verify the new path and owner.
 
 ### Changelog migration
 
@@ -139,9 +150,9 @@ Legacy root notes and `topics/` remain supported; folder-space features apply on
 
 ### Migrating acknowledgments
 
-Move pending entries from the old Awaiting acknowledgment list in `MEMORY.md` into `collection.awaiting-acknowledgment/<id>.md`, keeping their original dates and evidence. An unexpected production rollback merits a notice; moving notices belongs in the migration report. An empty inbox is valid.
+Move pending entries from the old Awaiting acknowledgment list in `MEMORY.md` into `collection.fyi/<id>.md`, keeping original dates and evidence. An unexpected production rollback merits a notice. Mention the move itself in the migration report. An empty inbox is valid.
 
-Example: `collection.awaiting-acknowledgment/production-rollback.md`
+For example, save the following notice as `collection.fyi/production-rollback.md`.
 
 ```markdown
 # Production release rolled back
@@ -151,7 +162,7 @@ Example: `collection.awaiting-acknowledgment/production-rollback.md`
 - source: releases.md#rollback @ previous release restored in production
 ```
 
-If records migrated, validate the committed destination inbox from the target clone: `python3 -B plugins/app/tasks.py --collection "<brain-dir>/collection.awaiting-acknowledgment" check`. Reconcile its pending outcomes with the original list.
+If you migrated records, run `python3 -B plugins/app/tasks.py --collection "<brain-dir>/collection.fyi" check` from the target clone after committing. Reconcile pending outcomes with the original list.
 
 ## Implementation limits
 

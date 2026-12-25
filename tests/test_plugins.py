@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -149,6 +150,111 @@ class PluginTests(unittest.TestCase):
             return result.stdout
 
         return root, check
+
+    def map_cli(self, root, *args, status=0):
+        result = subprocess.run(
+            [sys.executable, '-B', str(APP / 'agents_map.py'), '--state-dir', str(root / 'state'),
+             '--app-support', str(root / 'support'), *map(str, args)],
+            env={**os.environ, 'HOME': str(root), 'T3CODE_HOME': str(root / '.t3')},
+            text=True, capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result.stdout + result.stderr if status else result.stdout
+
+    def test_watched_fyi_and_legacy_inboxes_are_acknowledgments(self):
+        root, _ = self.scoped_fixture()
+        for brain, name in (('Good', 'collection.fyi'), ('Bad', 'collection.awaiting-acknowledgment')):
+            inbox = root / brain / name
+            inbox.mkdir()
+            (inbox / 'news.md').write_text('# News\n- state: awaiting-user\n')
+        blocks = json.loads(self.map_cli(root, '--json'))['collections']
+        self.assertEqual(len(blocks), 2)
+        for block in blocks:
+            with self.subTest(collection=block['id']):
+                self.assertEqual(block['role'], 'acknowledgment')
+                self.assertEqual([(it['id'], it['tier']) for it in block['items']], [('news', 'ack')])
+
+    def test_both_fyi_folders_refuse_check_and_registration(self):
+        root, _ = self.scoped_fixture()
+        brain = root / 'Good'
+        inbox = brain / 'collection.fyi'
+        inbox.mkdir()
+        (brain / 'collection.awaiting-acknowledgment').mkdir()
+        out = self.map_cli(root, '--check-collections', '--brain', brain, status=1)
+        self.assertIn('CONFLICT:', out)
+        out = self.map_cli(root, '--register', inbox, '--brain', brain, status=1)
+        self.assertIn('collection.fyi', out)
+        self.assertIn('collection.awaiting-acknowledgment', out)
+        self.assertFalse((root / 'state/collections.json').exists())
+
+    def test_repoint_renamed_fyi_keeps_registration_and_receipt_offline(self):
+        root, _ = self.scoped_fixture()
+        root = root.resolve()
+        brain = root / 'Good'
+        old = brain / 'collection.awaiting-acknowledgment'
+        new = brain / 'collection.fyi'
+        old.mkdir()
+        body = '# News\n- state: awaiting-user\n'
+        (old / 'news.md').write_text(body)
+        entry = {'id': 'original', 'collection': str(old), 'title': 'Release updates', 'lane': 'Owner',
+                 'lane-link': 'repoprompt-ce://agent/session?workspace_id=W1&session_id=A1'}
+        registry = root / 'state/collections.json'
+        registry.write_text(json.dumps({'version': 1, 'collections': [entry]}))
+        receipt = {'acked_at': '2026-12-01T12:00:00Z', 'hash': hashlib.sha256(body.strip().encode()).hexdigest()}
+        (root / 'state/acks.json').write_text(json.dumps({'version': 1, 'acks': {'original/news': receipt}}))
+        old.rename(new)
+        before = registry.read_bytes()
+        out = self.map_cli(root, '--check-collections', '--brain', brain, status=1)
+        self.assertIn(f'--register {shlex.quote(str(new))} --brain {shlex.quote(str(brain))}', out)
+        self.assertEqual(registry.read_bytes(), before)
+        self.assertIn('repointed: original', self.map_cli(root, '--register', new, '--brain', brain))
+        self.assertEqual(json.loads(registry.read_text()),
+                         {'version': 1, 'collections': [dict(entry, collection=str(new))]})
+        out = self.map_cli(root, '--check-collections', '--brain', brain)
+        self.assertIn('notice: app acknowledgment for original/news', out)
+        self.assertNotIn('--register', out)
+
+    def test_fyi_offline_host_repoint_requires_the_missing_sibling(self):
+        root, _ = self.scoped_fixture()
+        root = root.resolve()
+        (root / 'state/folders.json').unlink()  # No folder card or open host session.
+        brain = root / 'Good'
+        inbox = brain / 'sub/collection.fyi'
+        inbox.mkdir(parents=True)
+        registry = root / 'state/collections.json'
+        legacy = 'collection.awaiting-acknowledgment'
+        entry = {'id': 'news', 'collection': str(brain / legacy), 'lane': 'Offline owner'}
+        registry.write_text(json.dumps([entry]))
+        self.map_cli(root, '--register', inbox, '--brain', brain, status=1)
+        self.assertEqual(json.loads(registry.read_text()), [entry])
+        entry['collection'] = str(inbox.with_name(legacy))
+        registry.write_text(json.dumps([entry]))
+        self.assertIn('repointed: news', self.map_cli(root, '--register', inbox, '--brain', brain))
+        self.assertEqual(json.loads(registry.read_text()), [dict(entry, collection=str(inbox))])
+
+    def test_fyi_registration_defaults_for_new_and_legacy_names(self):
+        for name, expected in (('collection.fyi', 'good-fyi'),
+                               ('collection.awaiting-acknowledgment', 'good-acknowledgments')):
+            with self.subTest(folder=name):
+                root, _ = self.scoped_fixture()
+                brain = root / 'Good'
+                inbox = brain / name
+                inbox.mkdir()
+                # One pinned host session, so this is a new registration, outside watched folders.
+                (root / 'state/folders.json').unlink()
+                support = root / 'support'
+                workspace = support / 'Workspaces/W1'
+                sessions = workspace / 'AgentSessions'
+                sessions.mkdir(parents=True)
+                window = {'workspaceID': 'W1', 'primaryRepoPath': str(brain)}
+                (support / 'windowSessions.json').write_text(json.dumps({'windows': [window]}))
+                tab = {'id': 'T1', 'activeAgentSessionID': 'A1', 'isPinned': True}
+                (workspace / 'workspace.json').write_text(json.dumps({'composeTabs': [tab]}))
+                (sessions / 'AgentSessionIndex.json').write_text(json.dumps({'entries': [{'id': 'A1', 'name': 'Owner'}]}))
+                (sessions / 'AgentSession-A1.json').write_text('{}')
+                out = self.map_cli(root, '--register', inbox, '--brain', brain, '--lane', 'Owner')
+                self.assertIn('registered: ' + expected, out)
+                entry, = json.loads((root / 'state/collections.json').read_text())['collections']
+                self.assertEqual((entry['id'], entry['title']), (expected, 'Good FYIs'))
 
     def test_scoped_fyi_receipts_use_current_watched_and_registered_items(self):
         root, check = self.scoped_fixture()

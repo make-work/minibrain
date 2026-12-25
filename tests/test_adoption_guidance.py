@@ -40,6 +40,27 @@ class AdoptionGuidanceTests(unittest.TestCase):
         self.assertTrue(section(setup, "## Upgrading").strip())
         self.assertTrue(section(setup, "## Implementation limits").strip())
 
+    def test_fyi_default_and_upgrade_order(self):
+        legacy = "collection.awaiting-acknowledgment"
+        self.assertIn("**FYIs** (`collection.fyi/`)", section(self.core, "## Memory rules"))
+        self.assertNotIn(legacy, self.core)
+        for path in ("README.md", "SETUP.md", "plugins/app/SETUP.md", "plugins/app/TASKS.md"):
+            with self.subTest(path=path):
+                text = (ROOT / path).read_text(encoding="utf-8")
+                self.assertIn("`collection.fyi/`", text)
+                self.assertIn(legacy, text)
+        setup = (ROOT / "SETUP.md").read_text(encoding="utf-8")
+        self.assertIn("#rename-the-fyi-collection", section(setup, "## Upgrading"))
+        migration = section(section(setup, "## Legacy migrations"), "### Rename the FYI collection")
+        steps = ("plugins/app/SETUP.md#update", "--check-collections --brain", "state: done",
+                 "tools/minibrain.py", "tools/collection.py", f"git mv {legacy} collection.fyi",
+                 f"git mv {legacy}.archive.md collection.fyi.archive.md", "# Archived collection.fyi records",
+                 f"[[{legacy}/", "--register", "--check-collections --brain")
+        after = 0
+        for step in steps:
+            self.assertIn(step, migration[after:])
+            after = migration.index(step, after) + len(step)
+
     def test_starter_separates_adoption_fields_from_operating_rules(self):
         self.assertIn("Purpose: [user's intended outcomes and scope].", self.core)
         self.assertIn("May: [delegated actions and conditions]. Ask first: [decisions requiring approval].", self.core)

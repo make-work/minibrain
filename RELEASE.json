@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "starter": {
-    "version": "0.10.25",
-    "summary": "Leaner AGENTS.md with its truncation check on line 1, clearer task states, priorities and closing rules, and a manual check-update command."
+    "version": "0.10.26",
+    "summary": "Renames the default FYI folder to collection.fyi with safe upgrade migration and adds a visual decision-card guide to AGENTS.md."
   },
   "app": {
-    "version": "0.10.25",
-    "summary": "TASKS.md is now the only guide to map card fields and checks, with clearer states, timing, priorities, closing and interactive previews."
+    "version": "0.10.26",
+    "summary": "Supports collection.fyi alongside legacy FYI folders with in-place --register repointing, and cuts TASKS.md in half."
   }
 }

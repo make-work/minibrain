@@ -28,7 +28,9 @@ DESKTOP_SCHEMES = ("repoprompt-ce", "minibrain-agent")
 T3_SCHEME = "t3code"
 ALLOWED_LINK_SCHEMES = (*DESKTOP_SCHEMES, T3_SCHEME)
 MINIBRAIN_AGENT_PREFIX = "minibrain-agent:"
-ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
+ACK_COLLECTION_FOLDER = "collection.fyi"
+LEGACY_ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
+ACK_COLLECTION_FOLDERS = frozenset({ACK_COLLECTION_FOLDER, LEGACY_ACK_COLLECTION_FOLDER})
 SEPARATORS = frozenset("\u2014\u2013-:(")   # what may follow the short form of a name
 
 # Why nobody has a record.
@@ -47,8 +49,8 @@ Route = namedtuple("Route", "agent why fits offer closed", defaults=(None, None,
 def is_ack_entry(entry):
     """Whether this collection holds FYIs. They route by whole names only."""
     folder = entry.get("collection", "")
-    return (bool(folder) and os.path.basename(os.path.normpath(str(folder))) == ACK_COLLECTION_FOLDER
-            or entry.get("id") == "awaiting-acknowledgment")
+    return (bool(folder) and os.path.basename(os.path.normpath(str(folder))) in ACK_COLLECTION_FOLDERS
+            or entry.get("id") in ("fyi", "awaiting-acknowledgment"))
 
 
 # ---------------------------------------------------------------- names

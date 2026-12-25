@@ -25,7 +25,7 @@ If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find 
 
 ## Without RepoPrompt (watched folders)
 
-Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear automatically. Other collections, including a separate roadmap, require user approval and registration.
+Agents Map automatically discovers `collection.tasks/` and `collection.fyi/`. It still recognises the legacy `collection.awaiting-acknowledgment/` name. Keep only one FYI folder per brain. Other collections, including a separate roadmap, require user approval and registration.
 
 1. Install the app: steps 1 to 5 of the full setup. `--login-item on` is macOS only; elsewhere start it with `python3 -B agents_map.py --no-open`.
 2. Add the brain folder being set up (or the folder the user asked to set up in) by default, within local permissions and without asking again: `python3 -B agents_map.py --add-folder <folder>` (pass any `--state-dir` from `INSTALL.md`). Ask before adding unrelated parent folders containing other projects, or let the user add them in **Settings** (or click **Add folder** on an empty map). Repeating the command is harmless, and a running app sees the change at its next refresh. `--list-folders` prints the watched folders and the brains found. `--remove-folder <folder>` stops watching one.

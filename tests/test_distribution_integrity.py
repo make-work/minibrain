@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from urllib.parse import unquote, urlsplit
 
@@ -213,6 +214,16 @@ class CopiedTemplateSmokeTests(unittest.TestCase):
                 (source / "AGENTS.md").read_text().split("# Agent instructions", 1)[0],
                 "Adoption must preserve the starter's operating instructions",
             )
+
+            # Exercise the installed FYI example as a real record in the copied brain.
+            instructions = (brain / "AGENTS.md").read_text(encoding="utf-8")
+            example = re.search(r"^- \*\*FYIs\*\* \(`collection\.fyi/`\).*?^  ```markdown\n(.*?)^  ```",
+                                instructions, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(example)
+            notice = Path("collection.fyi/rollback.md")
+            (brain / notice.parent).mkdir(exist_ok=True)
+            (brain / notice).write_text(textwrap.dedent(example[1]), encoding="utf-8")
+            files.append(notice.as_posix())
 
             run("git", "init", "-q")
             run("git", "config", "user.name", "Synthetic Test")

@@ -79,6 +79,7 @@ import sys
 
 COLLECTION_PREFIX = "collection."
 ARCHIVE_SUFFIX = ".archive.md"
+LEGACY_FYI = "awaiting-acknowledgment"
 GOVERNED_FIELDS = set()
 NUMERIC_FIELDS = {}       # collection name -> set of numeric field names
 SATISFIED_STATES = {}     # target collection name -> set of satisfying state values
@@ -142,6 +143,14 @@ def folder_of(rel):
 
 def name_of(folder):
     return folder.rpartition("/")[2][len(COLLECTION_PREFIX):]
+
+
+def fyi_destination(rel):
+    """The only collection rename that preserves a committed record or archive."""
+    folder = folder_of(rel)
+    if name_of(folder) == LEGACY_FYI:
+        return folder[:-len(LEGACY_FYI)] + "fyi" + rel[len(folder):]
+    return None
 
 
 def ref_of(rel):
@@ -236,10 +245,13 @@ def conflicts(folders, records, archived):
     # An archive is named only when its folder is absent.
     places = {name: {p for p in paths if not (is_archive(p) and folder_of(p) in paths)}
               for name, paths in folders.items()}
-    return ([f"duplicate collection name {name}: {', '.join(sorted(paths))}"
-             for name, paths in sorted(places.items()) if len(paths) > 1]
-            + [f"archived ID reused by an active record: {records[ref].rel}"
-               for ref in sorted(records.keys() & archived.keys())])
+    problems = [f"duplicate collection name {name}: {', '.join(sorted(paths))}"
+                for name, paths in sorted(places.items()) if len(paths) > 1]
+    if "fyi" in places and LEGACY_FYI in places:
+        problems.append(f"both collection.fyi and legacy collection.{LEGACY_FYI} exist; consolidate into collection.fyi")
+    problems.extend(f"archived ID reused by an active record: {records[ref].rel}"
+                    for ref in sorted(records.keys() & archived.keys()))
+    return problems
 
 
 def read_bytes(rel, expected):
@@ -506,7 +518,9 @@ def check(staged_view, documents, problems, warnings, git, base="HEAD"):
         for path, body in found.items():
             r = Record(path, body)
             archived[r.ref], contents[r.ref], origin[r.ref] = r, body, rel
-    problems.extend(conflicts(folders, records, archived))
+    for problem in conflicts(folders, records, archived):
+        if problem not in problems:
+            problems.append(problem)
     problems.extend(Network({**archived, **records}).errors)
     if not staged_view:
         return
@@ -520,22 +534,38 @@ def check(staged_view, documents, problems, warnings, git, base="HEAD"):
         return [p for p in result.stdout.split("\0") if test(p)]
 
     def committed(rel):
-        result = git("show", f"{base}:{rel}")
+        result = git("show", f"{base}:{rel}", binary=True)
         if result.returncode:
-            problems.append(f"cannot read {base}:{rel}: {result.stderr.strip()}")
+            problems.append(f"cannot read {base}:{rel}: {result.stderr.decode('utf-8', 'replace').strip()}")
             return None
-        return result.stdout
+        return result.stdout.decode("utf-8")
 
     # Archiving is a pure move of committed content, and archived content is frozen.
     previous = {}
+    rewritten = set(changed("AMT", is_archive))
     for rel in changed("DMT", is_archive):
+        original = committed(rel)
+        if original is None:
+            continue
+        target = fyi_destination(rel)
+        if rel not in documents and target in documents:
+            # Compare the complete set of records under the new name. The archive heading may change.
+            try:
+                if stored(target, original) != stored(target, documents[target]):
+                    problems.append(f"FYI migration changed archived IDs or record content: {rel}")
+            except ValueError as error:
+                problems.append(str(error))
+            rewritten.discard(target)
+            continue
         try:
-            previous.update((ref_of(p), (p, body)) for p, body in stored(rel, committed(rel) or "").items())
+            previous.update((ref_of(p), (p, body)) for p, body in stored(rel, original).items())
         except ValueError:
             pass  # a malformed committed archive was reported when it was committed
-    rewritten = set(changed("AMT", is_archive))
     deleted = changed("D")
     for rel in deleted:
+        target = fyi_destination(rel)
+        if target in documents and documents[target] == committed(rel):
+            continue
         ref = ref_of(rel)
         if ref in contents:
             if ref not in previous and contents[ref] != committed(rel):

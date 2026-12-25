@@ -31,7 +31,8 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from routing import (ACK_COLLECTION_FOLDER, ALLOWED_LINK_SCHEMES, T3_SCHEME, Roster, address, lane_link_digest,
+from routing import (ACK_COLLECTION_FOLDER, ACK_COLLECTION_FOLDERS, ALLOWED_LINK_SCHEMES,
+                     LEGACY_ACK_COLLECTION_FOLDER, T3_SCHEME, Roster, address, lane_link_digest,
                      link_identity, link_parts)
 from routing import is_ack_entry as _is_ack_entry
 

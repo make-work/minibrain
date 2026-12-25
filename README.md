@@ -32,7 +32,7 @@ You set the purpose of a brain and decide what its agents can do without asking.
 - **Local files, Git history.** Uses a local Git repository to track changes, inspect history and recover earlier saved versions. GitHub is not required.
 - **Portable across tools and models.** Identity, rules and memory stay in the folder rather than inside one provider or harness.
 - **Built-in memory rituals.** Session resume keeps startup context lean, checkpoint verifies structure and commits durable changes, and reflect stores new rules and corrections where they apply.
-- **Collections by default.** Every brain uses plain-Markdown `collection.tasks/` and `collection.awaiting-acknowledgment/` folders for tasks, priorities and updates (plus optional custom collections and cross-brain roadmaps), so items appear straight on Agents Map.
+- **Collections by default.** Each brain uses plain Markdown for tasks and priorities in `collection.tasks/` and notable updates in `collection.fyi/`. Agents Map discovers both automatically and still recognises the legacy `collection.awaiting-acknowledgment/` folder. You can also register custom collections and cross-brain roadmaps.
 - **Human judgment where it matters.** Tracks decisions waiting on you and notable outcomes awaiting your acknowledgment.
 - **[Minibrain Agent](https://github.com/make-work/agent) and [RepoPrompt CE](https://github.com/repoprompt/repoprompt-ce) support.** Optional overseer guidance helps coordinate multiple agent lanes while preserving responsibilities, progress and pending decisions across sessions. On Apple Silicon macOS, install Minibrain Agent from the [latest DMG](https://github.com/make-work/agent/releases/latest) or with `brew install --cask make-work/tap/minibrain-agent`.
 
