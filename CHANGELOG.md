@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.24](https://github.com/make-work/minibrain/compare/v0.10.23...v0.10.24) | `AGENTS.md`: This brain, Memory rules (default collections) and Checkpoint (default `--add-folder` map setup). `SETUP.md`, `plugins/app/SETUP.md` and `plugins/app/TASKS.md` now make collections and adding the brain folder to Agents Map default during setup, and offer priority migration from other memory formats or older brains. |
 | [0.10.23](https://github.com/make-work/minibrain/compare/v0.10.22...v0.10.23) | Nothing. Setup guides and `README.md` now include Minibrain Agent install links (latest DMG and Homebrew cask). |
 | [0.10.22](https://github.com/make-work/minibrain/compare/v0.10.21...v0.10.22) | `AGENTS.md`: truncation check, Memory rules (self-contained cards, `preview:`, `impact:`, `stakes: high`, `--answers` verification) and Resume (app answer notices). Review [hosts/repoprompt.md](hosts/repoprompt.md) (Minibrain Agent + `--json` `deep_link`) and the new [hosts/t3-code.md](hosts/t3-code.md) if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and rerun `python3 -B agents_map.py --login-item on` on existing macOS login-item installs so launchd applies interactive scheduling. |
 | [0.10.21](https://github.com/make-work/minibrain/compare/v0.10.20...v0.10.21) | `AGENTS.md`: Memory rules (Timing, Delivery, Waiting on others and Updates) and Resume (Session name). Review the [RepoPrompt profile](hosts/repoprompt.md) for NAME and HANDOFF if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) for active work in Backlog, subgroup views, optional T3 Code and Minibrain Agent support, and the matching `TASKS.md` reference. |
@@ -59,6 +60,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.24
+
+- Makes `collection.tasks/` and `collection.awaiting-acknowledgment/` default in every minibrain across `starter/AGENTS.md`, `SETUP.md`, `plugins/app/TASKS.md` and `README.md`, with both folders created during setup.
+- Updates `SETUP.md` (fresh adoption and Upgrading) so agents offer to migrate pre-existing priorities, active tasks, user waits and pending outcomes from other memory formats or older minibrains into collections so they appear on Agents Map.
+- Updates `SETUP.md`, `starter/AGENTS.md`, `plugins/app/SETUP.md` and `plugins/app/TASKS.md` so adding the brain folder being set up to Agents Map (`--add-folder <brain-dir>`) happens by default during setup without asking, while unrelated folders and non-default collections still require explicit approval.
 
 ## 0.10.23
 

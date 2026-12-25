@@ -1,6 +1,6 @@
 # Tasks
 
-Use Markdown collections even without the app or collection helper. Keep compatible existing paths. Create each collection on first use within permissions. Update the same ID on change and before asking, handing off or pausing. Agents Map shows discovered or registered records on their owners' cards.
+Use `collection.tasks/` and `collection.awaiting-acknowledgment/` by default in every minibrain, even without the app or collection helper. Keep compatible existing paths. Create both during setup (or on first use within permissions). Update the same ID on change and before asking, handing off or pausing. Agents Map shows discovered or registered records on their owners' cards.
 
 - **Task** (`collection.tasks/`): Keep one live record per commitment, with the same ID through every stage, until the result is delivered or the user agrees to stop. Check prior answers and authority. Raise a ready request promptly, and continue independent work, including authorised preparation, while waiting. Don't pause for an optional question. Before pausing on a needed one, save it as `awaiting-user` rather than leaving it only in chat. Open one task per independent ask, not per step. If a teammate or external party must act first, record your wait as `blocked`. See [Stage changes](#stage-changes).
 - **FYI** (`collection.awaiting-acknowledgment/`): noteworthy news without an ask. Here `awaiting-user` means awaiting awareness only. Update one record per outcome, never both collections. Keep routine progress quiet.
@@ -130,7 +130,7 @@ Use `source: <location> @ <observation>` or `source: unknown`. Sending a notice 
 
 ## Brains in watched folders
 
-In user-approved watched folders, Map discovers brains by `.minibrain-version` or the combination of `AGENTS.md`, `MEMORY.md` and `MAP.md`. It excludes the distribution's starter template.
+In watched folders, Map discovers brains by `.minibrain-version` or the combination of `AGENTS.md`, `MEMORY.md` and `MAP.md`. It excludes the distribution's starter template.
 
 - Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear on their own, at the brain root or one folder down (excluding another brain's root). Other collections, including a separate roadmap, need user approval and registration. Discovered collections get the lower-case ID `<brain-folder>-<name>-<stable-suffix>`; registered collections keep their IDs and titles.
 - Folder cards: one per `lane` within each brain. Records without `lane` use the brain's card. `lane-link` is ignored.
@@ -139,9 +139,9 @@ In user-approved watched folders, Map discovers brains by `.minibrain-version` o
 
 ## Register a collection
 
-Check discovery first. Auto-register only your own undiscovered `collection.tasks/` and `collection.awaiting-acknowledgment/` when present or first created. Respect local permissions and intentional omissions. Report sandbox or policy restrictions through a registered owner.
+Check discovery first. During brain setup, add this brain's folder with `--add-folder <brain-dir>` (if not already covered by `--list-folders`) and auto-register your own undiscovered `collection.tasks/` and `collection.awaiting-acknowledgment/` without asking. Respect local permissions and intentional omissions. Report sandbox or policy restrictions through a registered owner.
 
-Get explicit user approval for private or custom collections, changes to another brain's entries, renames, removals and new watched folders.
+Get explicit user approval for private or custom collections, changes to another brain's entries, renames, removals and adding unrelated watched folders.
 
 `python3 -B "<app folder>/agents_map.py" --register <collection-dir> --brain <brain-dir> --lane "<Agent>" [--lane-link "<deep-link>"]`
 
