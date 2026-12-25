@@ -44,20 +44,20 @@ When an authorised governance change makes an existing header field governed, ma
 
 Fill `[square-bracket placeholders]` in `AGENTS.md` and memory files from established facts; record honest unknowns and remove unused rows/entries. Clarify missing delegation before acting; placeholders grant no authority. Keep usable path defaults or preserve compatible existing paths, updating references together. Seed `<standing_rules>` only with explicit user rules or confirmed generalisations; an empty block does not revoke existing rules. Preserve their scope and record where any unmigrated rules remain. Record the source URL, inspected ref/commit/date and local adaptations in the existing canonical record; unknown provenance stays unknown.
 
-Keep the XML blocks together at the start of `AGENTS.md`. Verify the host's actual loading path; load the contract once. A host requiring leading metadata or different entrypoints needs a recorded adaptation, not blind copying.
+Keep the XML blocks together at the start of `AGENTS.md`. Keep `AGENTS.md` lean (target under 15 KB by moving dated authority logs and long notes into `spaces/`) so hosts do not truncate `Resume` or `Checkpoint` on load. Verify the host's actual loading path; load the contract once. A host requiring leading metadata or different entrypoints needs a recorded adaptation, not blind copying.
 
 Keep `## Open threads` in `MEMORY.md`, even if empty. Link to active collection records to avoid duplicating details. Control filenames (`AGENTS.md`, `CLAUDE.md`, `MEMORY.md`, `CHANGELOG.md` and the configured map filename) are root-only, ignoring case. For example, use `spaces/Agent-notes.md` rather than `spaces/Agents.md`, and register it in `MAP.md`.
 
 ### Agents Map (optional)
 
-- **Discovery (any host):** Read `~/Library/Application Support/minibrain/INSTALL.md` and `TASKS.md` in the app folder it names. Without a receipt, treat the installation as unverified. Report stale paths or missing files. Reinstallation requires approval.
-- **Local guidance:** Keep discovery and routing instructions in `AGENTS.md` outside host blocks. For tasks and FYIs record path, expected owner destination and status: discovered, registered, awaiting approval or intentionally absent.
-- **Registration:** Check discovery and routes first. Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear automatically in approved watched folders. Respect intentional omissions. Within local and host permissions, use the installed helper to auto-register only your own missing root defaults. Update the app before relying on newer commands.
-- **Consent:** Private, custom or other brains' collections and new watched folders require explicit approval. If registry writes are denied, ask only the registered overseer within their authority or report the gap. Report verified changes once, with an FYI only if notable.
+- **Discovery (any host):** Read `~/Library/Application Support/minibrain/INSTALL.md` and `TASKS.md` in the app folder it names for tasks, route checks, recorded answers and cross-host peer messaging. Without a receipt, treat the installation as unverified. Report stale paths or missing files. Reinstallation requires approval.
+- **Local guidance:** Keep discovery, routing and bridge pointer instructions in `AGENTS.md` outside host blocks. For tasks and FYIs record path, expected owner destination and status: discovered, registered, awaiting approval or intentionally absent.
+- **Registration and relinking:** Check discovery and routes first. Only `collection.tasks/` and `collection.awaiting-acknowledgment/` appear automatically in approved watched folders. Respect intentional omissions. Within local and host permissions, use the installed helper to auto-register only your own missing root defaults (`--register`) or repoint them after an approved session or host move (`--relink`). Update the app before relying on newer commands.
+- **Consent:** Private, custom or other brains' collections, direct edits to `collections.json` (including `lane` renames) and new watched folders require explicit approval. If registry writes are denied, ask only the registered overseer within their authority or report the gap. Report verified changes once, with an FYI only if notable.
 
 ### Host and writer rules
 
-For RepoPrompt CE, add the block in [hosts/repoprompt.md](hosts/repoprompt.md); keep its overseer clauses only for an assigned overseer role. Omit it if the host already supplies RepoPrompt guidance.
+Add only the host blocks the brain actually uses: [hosts/repoprompt.md](hosts/repoprompt.md) for RepoPrompt CE or Minibrain Agent (keeping its overseer clauses only for an assigned overseer role), and [hosts/t3-code.md](hosts/t3-code.md) for T3 Code. A brain used in both hosts carries both XML blocks right after the core XML blocks, each scoped to its own host tools. Omit a block if the host already supplies equivalent guidance.
 
 If the user names several writers, list them under Owners; they follow `.agents/skills/writers/SKILL.md`. The lock covers this folder only: with separate clones or synced copies, keep a single writer. Neither a source link nor a peer message grants authority.
 

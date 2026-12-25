@@ -5,10 +5,12 @@ them apart. They can hold copies of the same workspaces and sessions under the s
 Minibrain Agent id leaves here with that product's prefix, and RepoPrompt CE ids stay as they are.
 
 Graph collection is read-only and does not call MCP or the network. Graph data
-contains no transcripts or host paths. Direct send invokes the bundled CLI only
-in response to an explicit user action.
+contains no transcripts or host paths. `read_messages` reads one conversation, only
+when the user opens it. Direct send invokes the bundled CLI only in response to an
+explicit user action.
 
 Files read (under ~/Library/Application Support/<RepoPrompt CE or Minibrain Agent>):
+  AgentsMap/live-state.json                  live workspaces and session states (when running app matches pid)
   windowSessions.json                        open windows, one workspace each
   Overseer/continuity.sqlite                 oversight links (observer -> target)
   Overseer/link-activity.sqlite              last activity times per link
@@ -16,15 +18,18 @@ Files read (under ~/Library/Application Support/<RepoPrompt CE or Minibrain Agen
   <workspace>/workspace.json                 open tabs and archived (stashed) tabs
   <workspace>/AgentSessions/                 session index and per-session files
 
-Shown: open windows and known closed windows. Within each, show agents in saved tabs
+Shown: open windows, windowless loaded workspaces, and known closed windows. Within each, show agents in saved tabs
 if they are linked, pinned or (optionally) active in the last 24 hours. Archived agents
-are counted, not drawn.
+are counted, not drawn. The app can add a tab without saving the tab list, so a session
+that began after the last save has the tab its index entry names.
 """
+import datetime
 import json
 import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -32,7 +37,11 @@ import time
 import urllib.parse
 import uuid
 from collections import namedtuple
+from functools import lru_cache
 from typing import NamedTuple
+
+import tasks
+import threads
 
 from . import brain_version
 
@@ -40,7 +49,10 @@ APP_SUPPORT = os.path.expanduser("~/Library/Application Support/RepoPrompt CE")
 APPLE_EPOCH = 978307200  # the app stores dates as seconds since 2001-01-01
 EFFORTS = {"minimal", "low", "medium", "high", "xhigh", "max"}
 RECENT_SECONDS = 24 * 3600  # "recently used" for agents without links
+CLOSED_SECONDS = 7 * 24 * 3600  # how far back closed_sessions looks
 ACTIVE = {"running", "waitingForUser", "waitingForQuestion", "waitingForApproval"}
+# While one of these works, both apps keep a message until its turn ends. Codex and Claude read it during the turn.
+QUEUED_CLIS = frozenset({"openCode", "cursor", "grokBuild", "antigravity", "devin"})
 WORKSPACE_COLORS = {"red", "orange", "yellow", "lime", "green", "teal", "aqua",
                     "blue", "indigo", "violet", "magenta", "pink", "brown", "grey"}
 APP_BINARY = "/RepoPrompt CE.app/Contents/MacOS/RepoPrompt"
@@ -175,6 +187,14 @@ def _get_app_process(product=REPOPROMPT_CE):
 def _clear_app_process_cache():
     with _app_lock:
         _app_process.clear()
+        _live_state_seen.clear()
+        _live_state_reprobed.clear()
+
+
+def _refresh_app_process(product):
+    with _app_lock:
+        _app_process.pop(product.host, None)
+    return _get_app_process(product)
 
 
 def _belongs_elsewhere(path, product):
@@ -428,6 +448,183 @@ def entries_of(path):
 
 def upper(value):
     return value.upper() if isinstance(value, str) else None
+
+
+def _upper_id(value):
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
+def _opt_str(entry, key):
+    value = entry.get(key)
+    return value.strip() or None if isinstance(value, str) else None
+
+
+_ISO_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?([Zz]|[+-]\d\d:?\d\d)", re.ASCII)
+_PENDING_KIND_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+MAX_LIVE_STATE_FILE = 8 << 20   # 8 MiB bound for AgentsMap/live-state.json
+_live_state_cache = {}          # path -> ((ino, mtime_ns, size), parsed_dict_or_None)
+_live_state_seen = {}           # product host -> (pid, app_epoch)
+_live_state_reprobed = {}       # product host -> (ino, mtime_ns, size) already reprobed once
+LIVE_WORKING_STATES = frozenset({"running", "working", "waitingForQuestion", "waitingForApproval"})
+
+
+def _clean_live_text(value, limit=120):
+    """One-line display text from live-state.json without control characters or host paths."""
+    if not isinstance(value, str):
+        return None
+    one_line = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
+    cleaned = tasks._clean_text(tasks._redact_host_paths(tasks._redact_chat_paths(one_line)), limit)
+    return cleaned or None
+
+
+def _iso_unix_time(value):
+    """Unix seconds from an ISO-8601 timestamp with a timezone, or None."""
+    match = _ISO_TIME.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not match:
+        return None
+    tz = match.group(2)
+    if tz in ("Z", "z"):
+        tz = "+00:00"
+    elif ":" not in tz:
+        tz = tz[:3] + ":" + tz[3:]
+    try:
+        at = datetime.datetime.fromisoformat(match.group(1) + tz).timestamp()
+    except (ValueError, OverflowError):
+        return None
+    return int(at) if math.isfinite(at) and at > 0 else None
+
+
+def _safe_pending_kind(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if _PENDING_KIND_RE.fullmatch(text) else None
+
+
+def _live_run_state(entry):
+    """(state, has_pending_interaction, safe_pending_kind) from one live-state session entry."""
+    state = _clean_live_text(entry.get("run_state"), 40)
+    pending = entry.get("has_pending_interaction") is True
+    raw_kind = _opt_str(entry, "pending_kind")
+    kind = _safe_pending_kind(raw_kind)
+    if pending and (not state or not state.startswith("waitingFor") or state == "waitingForUser"):
+        low = (raw_kind or "").lower()
+        if "approval" in low or "permission" in low:
+            state = "waitingForApproval"
+        elif "question" in low or "ask" in low:
+            state = "waitingForQuestion"
+        elif not state or not state.startswith("waitingFor"):
+            state = "waitingForUser"
+    is_waiting = pending or (isinstance(state, str) and state.startswith("waitingFor"))
+    return state, pending, (kind if is_waiting else None)
+
+
+def _parse_live_state(raw, mtime):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version = data.get("version")
+    pid = data.get("pid")
+    windows = data.get("windows")
+    sessions = data.get("sessions")
+    if (type(version) is not int or version != 1
+            or type(pid) is not int or pid <= 0
+            or not isinstance(windows, list)
+            or not isinstance(sessions, dict)):
+        return None
+    clean_windows = [w for w in windows if isinstance(w, dict)]
+    clean_sessions = {}
+    for raw_sid, entry in sessions.items():
+        sid = _upper_id(raw_sid)
+        if sid and isinstance(entry, dict):
+            clean_sessions[sid] = entry
+    updated = _iso_unix_time(data.get("updated_at")) or int(mtime)
+    return {
+        "version": 1,
+        "app_epoch": _opt_str(data, "app_epoch"),
+        "pid": pid,
+        "updated_at": data.get("updated_at") if isinstance(data.get("updated_at"), str) else None,
+        "updated": updated,
+        "windows": clean_windows,
+        "sessions": clean_sessions,
+    }
+
+
+def _load_live_state_with_proc(base, product, other_bases=(), *, proc=None):
+    """(parsed_or_None, proc) for <base>/AgentsMap/live-state.json against one consistent AppProcess snapshot.
+
+    Refuses symlinks, non-regular files, cross-app links, oversized/malformed files, pre-launch mtimes,
+    and stale PIDs. Cached by (ino, mtime_ns, size); forces at most one bounded process re-probe when a
+    freshly written file reports a different PID or a new app_epoch for the same PID.
+    """
+    current_proc = proc
+    if not base:
+        return None, current_proc
+    agents_dir = os.path.join(base, "AgentsMap")
+    path = os.path.join(agents_dir, "live-state.json")
+    foreign = _foreign_folders(base, other_bases)
+    if _in_other_app(agents_dir, base, foreign) or _in_other_app(path, base, foreign):
+        return None, current_proc
+    dir_fd = -1
+    try:
+        dir_fd = os.open(agents_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open("live-state.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError:
+        return None, current_proc
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None, current_proc
+            key = (info.st_ino, info.st_mtime_ns, info.st_size)
+            with _cache_lock:
+                hit = _live_state_cache.get(path)
+            if hit is not None and hit[0] == key:
+                parsed = hit[1]
+            else:
+                if info.st_size > MAX_LIVE_STATE_FILE:
+                    parsed = None
+                else:
+                    raw = handle.read(MAX_LIVE_STATE_FILE + 1)
+                    parsed = None if len(raw) > MAX_LIVE_STATE_FILE else _parse_live_state(raw, info.st_mtime)
+                with _cache_lock:
+                    if len(_live_state_cache) >= 256:
+                        _live_state_cache.clear()
+                    _live_state_cache[path] = (key, parsed)
+    except OSError:
+        return None, current_proc
+    if parsed is None:
+        return None, current_proc
+    if current_proc is None:
+        current_proc = _get_app_process(product)
+    with _app_lock:
+        last_seen = _live_state_seen.get(product.host)
+        already_reprobed = _live_state_reprobed.get(product.host) == key
+    epoch_changed = (last_seen is not None and last_seen[0] == parsed["pid"]
+                     and last_seen[1] != parsed["app_epoch"])
+    if (not already_reprobed and info.st_mtime >= current_proc.probed_wall
+            and (current_proc.pid != parsed["pid"] or epoch_changed)):
+        with _app_lock:
+            _live_state_reprobed[product.host] = key
+        current_proc = _refresh_app_process(product)
+    if current_proc.pid is None or current_proc.pid != parsed["pid"]:
+        return None, current_proc
+    if current_proc.started_at is not None and info.st_mtime + 1 < current_proc.started_at:
+        return None, current_proc
+    with _app_lock:
+        _live_state_seen[product.host] = (parsed["pid"], parsed["app_epoch"])
+    return parsed, current_proc
+
+
+def _load_live_state(base, product, other_bases=()):
+    """Read and validate <base>/AgentsMap/live-state.json when written by the currently running app."""
+    return _load_live_state_with_proc(base, product, other_bases)[0]
 
 
 def unix_time(apple_seconds):
@@ -701,6 +898,22 @@ def session_dirs(base, ws_files, wids):
     return pairs.keys()
 
 
+def indexed_session_ids(base, ws_files, other_bases=()):
+    """Every session id in the session indexes of these workspaces, with or without a tab. An index that cannot
+    be read is left out."""
+    foreign, found = _foreign_folders(base, other_bases), set()
+    for _, ws_dir in session_dirs(base, ws_files, ws_files.keys()):
+        index_path = os.path.join(ws_dir, "AgentSessions", "AgentSessionIndex.json")
+        if _in_other_app(index_path, base, foreign):
+            continue
+        try:
+            entries = entries_of(index_path)
+        except (OSError, ValueError):
+            continue
+        found.update(filter(None, (upper(entry.get("id")) for entry in entries)))
+    return found
+
+
 def entry_freshness(entry, index_mtime):
     timestamps = (entry.get(key) for key in ("savedAt", "observedFileModificationDate", "lastActivityAt", "lastIndexedAt"))
     return max((at for at in timestamps if isinstance(at, (int, float)) and not isinstance(at, bool)),
@@ -758,7 +971,27 @@ def app_started(product=REPOPROMPT_CE):
     return _get_app_process(product).started_at
 
 
+_REAL_APP_STARTED = app_started
+
+
+def _live_state_snapshot(base, product, other_bases=(), *, load=True):
+    """(started_at, live_or_None) from one consistent AppProcess snapshot, while still honoring patched app_started."""
+    if app_started is _REAL_APP_STARTED:
+        proc = _get_app_process(product)
+        if not load:
+            return proc.started_at, None
+        live, proc = _load_live_state_with_proc(base, product, other_bases, proc=proc)
+        return proc.started_at, live
+    started = app_started(product)
+    if not load or started is None:
+        return started, None
+    return started, _load_live_state(base, product, other_bases)
+
+
 _session_cache = {}  # session file path -> ((ino, mtime_ns), size, facts); only changed files are parsed again
+_outlines = {}  # agent id -> threads.outline() of its session, as of the last collect that showed it
+_outline_paths = {}  # agent id -> session file path, for open sessions whose outline may be read on demand
+_outline_wanted = set()  # session file paths asked for by outline(); kept fresh on collect while open
 
 
 def sent_times(session):
@@ -805,8 +1038,40 @@ def reply_times(session):
     return tuple(sorted(set(replies))[-100:])
 
 
+def outline(agent_id, read):
+    """What collect() last saw of an agent's conversation, without its words: see threads.outline. One that it has not seen
+    since this server started, as its tab is closed, is read once: `read()` gives it as read_messages() does with `since`."""
+    with _cache_lock:
+        path = _outline_paths.get(agent_id)
+        if path is not None:
+            if len(_outline_wanted) >= 4096:
+                _outline_wanted.clear()
+            _outline_wanted.add(path)
+    if path is not None:
+        try:
+            said = session_facts(path)[9]
+            with _cache_lock:
+                _outlines[agent_id] = said
+            return said
+        except FileNotFoundError:
+            with _cache_lock:
+                _outline_paths.pop(agent_id, None)
+                _outline_wanted.discard(path)
+        except (OSError, ValueError):
+            pass
+    with _cache_lock:
+        if agent_id in _outlines:
+            return _outlines[agent_id]
+    found = read()
+    said = threads.outline(found["turns"]) if found["ok"] else ()
+    with _cache_lock:
+        _outlines[agent_id] = said
+    return said
+
+
 def session_facts(path):
-    """Usage, run state, message times, reply times, display metadata and save time from one session file."""
+    """Usage, run state, message times, reply times, display metadata, the conversation without its words and the save time
+    from one session file."""
     info = os.stat(path)
     key = (info.st_ino, info.st_mtime_ns)
     with _cache_lock:
@@ -818,11 +1083,414 @@ def session_facts(path):
         state = session.get("lastRunState")
         metadata = tuple((value.strip() or None) if isinstance(value, str) else None
                          for value in (session.get(key) for key in ("name", "agentKind", "agentModel", "agentReasoningEffort")))
-        facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session), reply_times(session)) + metadata
+        facts = context_usage(session) + (state if isinstance(state, str) else None, sent_times(session), reply_times(session)) + metadata + (
+            threads.outline(turns(session)),)
         hit = (key, info.st_size, facts)
         with _cache_lock:
             _session_cache[path] = hit
     return hit[2] + (info.st_mtime,)
+
+
+# ---------------------------------------------------------------- one conversation
+
+MAX_CHAT_FILE = 128 << 20   # a session file larger than this is not opened as a conversation
+_NOISE = re.compile(
+    r"<operator_presence\b[^>]*/>|<operator_presence\b[^>]*>.*?</operator_presence>"
+    r"|<(repoprompt_session_oversight(?:_status_changes)?)\b[^>]*(?:/>|>.*?</\1>)", re.DOTALL)
+_CROSS_SESSION = re.compile(r"<cross_session_message\b[^>]*>(.*?)</cross_session_message>", re.DOTALL)
+_CROSS_CONTEXT = re.compile(r"<context\b[^>]*>.*?</context>", re.DOTALL)
+_WRAPPER_TAG = re.compile(r"</?(?:client_message|cross_session_message)\b[^>]*>")
+_MESSAGE_TAG = re.compile(r"</?message\b[^>]*>")
+
+
+def clean_request(text):
+    """What a person or another agent wrote, without what the app put around it."""
+    if not isinstance(text, str):
+        return ""
+    text = _CROSS_SESSION.sub(lambda match: _MESSAGE_TAG.sub("", _CROSS_CONTEXT.sub("", match.group(1))), _NOISE.sub("", text))
+    return _WRAPPER_TAG.sub("", text).strip()
+
+
+def _chat_message(row, role, text, fallback_id):
+    return {"id": str(row.get("id") or fallback_id), "role": role, "text": text, "at": unix_time(row.get("timestamp"))}
+
+
+def _items(value):
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _marked(message, **marks):
+    return {**message, **{name: True for name, value in marks.items() if value}}
+
+
+def _old_messages(session):
+    """The messages of a session saved before there were turns."""
+    messages = []
+    for number, item in enumerate(_items(session.get("items"))):
+        said_by = {item[key] for key in ("role", "itemKind", "kind") if isinstance(item.get(key), str)}
+        role = next(iter(said_by)) if said_by in ({"user"}, {"assistant"}) else None   # a tool call has a kind of its own
+        text = clean_request(item.get("text")) if role == "user" else item.get("text")
+        if role and isinstance(text, str) and text.strip():
+            messages.append(_chat_message(item, role, text.strip(), "item-%d" % number))
+    return messages
+
+
+CUT_OFF = 120   # seconds: a message this soon after an agent's last words may have come before it was done
+
+
+def turns(session):
+    """A saved session as threads.place() takes it: who wrote what, turn by turn, without tool calls."""
+    transcript, found, taken, follows = session.get("transcript"), [], False, None
+    saved = _items(transcript.get("turns")) if isinstance(transcript, dict) else []
+    at_work = session.get("lastRunState") in ("running", "waitingForQuestion", "waitingForApproval")   # in waitingForUser it has had its say
+    for number in reversed(range(len(saved))):
+        turn, last = saved[number], number == len(saved) - 1
+        request = turn.get("request") if isinstance(turn.get("request"), dict) else {}
+        acts = [act for span in _items(turn.get("responseSpans")) for act in _items(span.get("activities"))]
+        # A message can be saved before a busy agent takes it: only what the agent does afterwards shows that it did.
+        short = turn.get("retentionTier") not in (None, "full")
+        taken = taken or short or any(act.get("role") not in ("system", "note", "error") for act in acts)
+        text, messages = clean_request(request.get("text")), []
+        if text:
+            messages.append(_marked(_chat_message(request, "user", text, "turn-%d" % number), unread=not taken,
+                                    other=request.get("crossSessionAttribution") or text.startswith(threads.BRIDGE_MARK)))
+        for step, act in enumerate(acts):
+            said = act.get("text")
+            said = said.strip() if act.get("role") == act.get("itemKind") == "assistant" and isinstance(said, str) else ""
+            if said:
+                messages.append(_marked(_chat_message(act, "assistant", said, "turn-%d-%d" % (number, step)),
+                                        quiet=act.get("quietCheckInWakeID"), partial=act.get("isStreaming") is True))
+        ended = unix_time(turn.get("completedAt")) or unix_time(turn.get("lastActivityAt")) or max((m["at"] or 0 for m in messages), default=0)
+        # A turn that ends in anything but whole words was cut off by the next message. One that ends in them may have been: the
+        # app saves it like one that was done.
+        whole = (turn.get("conclusionActivityID") or (acts and said)) and not (acts and acts[-1].get("isStreaming") is True)
+        cut = not last and (not whole or (follows is not None and follows - ended < CUT_OFF and "maybe"))
+        found.append({**_marked({"messages": messages, "ended": None if last and at_work else ended}, short=short), **({"cut": cut} if cut else {})})
+        follows = messages[0]["at"] if text else None
+    return found[::-1] or [{"messages": _old_messages(session), "ended": 0}]
+
+
+def conversation(session):
+    """Every message of a saved session, oldest first. What the app itself does not show is left out."""
+    return [message for turn in turns(session) for message in turn["messages"] if not message.get("quiet")]
+
+
+def _session_file(base, sid, ws_id, other_bases):
+    """The file of one session from the app's own indexes, or None."""
+    foreign, best = _foreign_folders(base, other_bases), None
+    ws_files, _ = workspace_files(base, other_bases)
+    for wid, ws_dir in session_dirs(base, ws_files, ws_files.keys()):
+        folder = os.path.join(ws_dir, "AgentSessions")
+        index_path = os.path.join(folder, "AgentSessionIndex.json")
+        if _in_other_app(index_path, base, foreign):
+            continue
+        try:
+            entries, index_mtime = _entries_with_mtime(index_path, invalidate=False)
+        except (OSError, ValueError):
+            continue
+        for entry in entries:
+            if upper(entry.get("id")) != sid or (ws_id and (upper(entry.get("workspaceID")) or wid) != ws_id):
+                continue
+            path = os.path.join(folder, os.path.basename(str(entry.get("filename") or "AgentSession-%s.json" % sid)))
+            rank = entry_freshness(entry, index_mtime)
+            if (best is None or rank > best[0]) and not _in_other_app(path, base, foreign):
+                best = rank, path
+    return best and best[1]
+
+
+def _read_session(path):
+    """One session file: a regular file of a sane size; links are not followed."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        raw = handle.read(MAX_CHAT_FILE + 1)
+    if len(raw) > MAX_CHAT_FILE:
+        raise ValueError("too large")
+    session = json.loads(raw.decode("utf-8"))
+    if not isinstance(session, dict):
+        raise ValueError("not an object")
+    return session
+
+
+PROGRESS_STATES = frozenset({"running", "working"})
+_RUNNING_STATUSES = frozenset({"running", "in_progress", "inprogress", "pending", "executing", "streaming", "working"})
+_EDIT_TOOLS = frozenset({"apply_edits", "edit_file", "write_file", "replace_file_content", "multi_replace_file_content",
+                         "file_edit", "str_replace", "patch_file", "create_file", "file_actions", "edit", "write"})
+_READ_TOOLS = frozenset({"read_file", "view_file", "view_file_outline", "view_code_item", "get_file_tree", "list_dir", "read"})
+_SEARCH_TOOLS = frozenset({"file_search", "grep_search", "find_by_name", "glob", "ripgrep", "search", "grep"})
+_SHELL_TOOLS = frozenset({"run_command", "bash", "shell", "exec", "terminal", "command_execution", "run_shell"})
+_WEB_TOOLS = frozenset({"search_web", "web_search", "read_url", "fetch", "web_fetch"})
+_ORACLE_TOOLS = frozenset({"ask_oracle", "context_builder"})
+_SUBAGENT_TOOLS = frozenset({"agent_run", "invoke_subagent", "task", "delegate", "subagent"})
+_GIT_TOOLS = frozenset({"git"})
+
+
+def _clean_progress_step(value, limit=120):
+    return _clean_live_text(value, limit) or ""
+
+
+def _safe_basename(value):
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    cleaned = value.strip().rstrip("/\\")
+    base = os.path.basename(cleaned)
+    if (not base or base in (".", "..") or "/" in base or "\\" in base or len(base) > 60
+            or not base.isprintable() or tasks._redact_host_paths(base) != base):
+        return ""
+    return base
+
+
+def _safe_turn_id(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if (not 1 <= len(text) <= 256 or not text.isprintable() or text[:1] in ("/", "\\", "~")
+            or tasks._redact_host_paths(tasks._redact_chat_paths(text)) != text):
+        return None
+    return text
+
+
+def _activity_tool_name(act):
+    for container in (act, act.get("toolExecution"), act.get("toolCall")):
+        if not isinstance(container, dict):
+            continue
+        for key in ("toolName", "tool", "name"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
+
+
+def _activity_path(act):
+    containers = [act]
+    for key in ("toolExecution", "toolCall", "arguments", "input", "params"):
+        nested = act.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+            for sub in ("arguments", "input", "params"):
+                if isinstance(nested.get(sub), dict):
+                    containers.append(nested[sub])
+    for container in containers:
+        for key in ("filePath", "file_path", "path", "Path", "target_file", "TargetFile", "file"):
+            base = _safe_basename(container.get(key))
+            if base:
+                return base
+    return ""
+
+
+def _act_is_running(act):
+    if act.get("isStreaming") is True or act.get("isComplete") is False or act.get("completed") is False:
+        return True
+    status = act.get("status")
+    return isinstance(status, str) and status.strip().lower() in _RUNNING_STATUSES
+
+
+def _act_kind(act):
+    for key in ("itemKind", "kind"):
+        raw = act.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return ""
+
+
+def _act_is_tool(act):
+    role = act.get("role").strip() if isinstance(act.get("role"), str) else ""
+    kind = _act_kind(act)
+    if role == "assistant" and kind == "assistant":
+        return False
+    return kind not in ("toolResult", "tool_result")
+
+
+def _format_activity_step(act):
+    role = act.get("role").strip() if isinstance(act.get("role"), str) else ""
+    kind = _act_kind(act)
+    if role == "assistant" and kind == "assistant":
+        return "Writing reply" if _act_is_running(act) else ""
+    title = ""
+    for key in ("title", "label", "summary", "description"):
+        raw = act.get(key)
+        if isinstance(raw, str) and raw.strip():
+            title = raw.strip().splitlines()[0]
+            break
+    if kind.lower() in ("thinking", "reasoning") or role.lower() in ("thinking", "reasoning"):
+        return _clean_progress_step(title) or "Thinking"
+    tool = _activity_tool_name(act)
+    base = _activity_path(act)
+    if title:
+        cleaned = _clean_progress_step(title)
+        if cleaned and cleaned != "[path]":
+            return cleaned
+    if tool:
+        norm = tool.rsplit("__", 1)[-1].rsplit(".", 1)[-1].strip().lower()
+        if norm in _EDIT_TOOLS:
+            return _clean_progress_step(("Editing " + base) if base else "Editing file")
+        if norm in _READ_TOOLS:
+            return _clean_progress_step(("Reading " + base) if base else "Reading files")
+        if norm in _SEARCH_TOOLS:
+            return "Searching files"
+        if norm in _SHELL_TOOLS:
+            return "Running shell command"
+        if norm in _WEB_TOOLS:
+            return "Searching the web"
+        if norm in _ORACLE_TOOLS:
+            return "Consulting Oracle"
+        if norm in _SUBAGENT_TOOLS:
+            return "Running subagent"
+        if norm in _GIT_TOOLS:
+            return "Checking git"
+        return _clean_progress_step((tool + " " + base) if base else tool)
+    if kind not in ("toolResult", "tool_result"):
+        text = act.get("text")
+        if isinstance(text, str):
+            for line in text.splitlines():
+                if line.strip():
+                    return _clean_progress_step(line)
+    return ""
+
+
+def turn_progress(session):
+    """Current live step of an active turn in a saved session, or None when not running."""
+    state = session.get("lastRunState") if isinstance(session, dict) else None
+    if not isinstance(state, str) or state not in PROGRESS_STATES:
+        return None
+    transcript = session.get("transcript")
+    saved = _items(transcript.get("turns")) if isinstance(transcript, dict) else []
+    if not saved:
+        return {"step": "", "since": None, "turn_id": None, "can_stop": False}
+    turn = saved[-1]
+    if turn.get("completedAt") is not None:
+        return {"step": "", "since": unix_time(turn.get("completedAt")), "turn_id": None, "can_stop": False}
+    request = turn.get("request") if isinstance(turn.get("request"), dict) else {}
+    turn_id = _safe_turn_id(turn.get("id") or request.get("id"))
+
+    def usable(act):
+        if act.get("quietCheckInWakeID"):
+            return False
+        role = act.get("role").strip() if isinstance(act.get("role"), str) else ""
+        kind = _act_kind(act)
+        return role not in ("user", "system", "note", "error") and kind not in ("user", "note", "system", "error")
+
+    acts = [act for span in _items(turn.get("responseSpans")) for act in _items(span.get("activities")) if usable(act)]
+    chosen = (next((act for act in reversed(acts) if _act_is_running(act) and _act_is_tool(act)), None)
+              or next((act for act in reversed(acts) if _act_is_running(act)), None)
+              or next((act for act in reversed(acts) if _act_is_tool(act)), None))
+    step = _format_activity_step(chosen) if chosen else ""
+    since = ((unix_time(chosen.get("timestamp")) if chosen else None)
+             or unix_time(turn.get("lastActivityAt")) or unix_time(request.get("timestamp")))
+    return {"step": step, "since": since, "turn_id": turn_id, "can_stop": False}
+
+
+def _live_progress(live, sid, session):
+    """(progress, live_working_override) from live-state.json for one session, or (None, None) to fall back."""
+    lentry = live["sessions"].get(sid) if live else None
+    if not lentry:
+        return None, None
+    live_state, _, live_pending_kind = _live_run_state(lentry)
+    if live_state is None:
+        return None, None
+    if live_state not in LIVE_WORKING_STATES:
+        return None, False
+    raw_turn_id = lentry.get("last_turn_id")
+    turn_id_absent = raw_turn_id is None or (isinstance(raw_turn_id, str) and not raw_turn_id.strip())
+    live_turn_id = _safe_turn_id(raw_turn_id)
+    raw_step = lentry.get("current_step")
+    step = _clean_progress_step(raw_step) if isinstance(raw_step, str) else ""
+    safe_pk = _safe_pending_kind(live_pending_kind)
+    fallback = turn_progress(session)
+    same_turn = (isinstance(fallback, dict)
+                 and (live_turn_id is None or fallback.get("turn_id") in (None, live_turn_id)))
+    # Never inherit a disk turn_id/step when live last_turn_id was provided but rejected as unsafe.
+    can_reuse_fallback = same_turn and (live_turn_id is not None or turn_id_absent)
+    if step:
+        turn_id = live_turn_id if live_turn_id is not None else (
+            fallback.get("turn_id") if (turn_id_absent and can_reuse_fallback) else None
+        )
+        since = (fallback.get("since") if can_reuse_fallback else None) or live["updated"]
+        prog = {"step": step, "since": since, "turn_id": turn_id, "can_stop": False}
+        if safe_pk:
+            prog["pending_kind"] = safe_pk
+        return prog, True
+    if can_reuse_fallback:
+        prog = dict(fallback)
+        if live_turn_id is not None and prog.get("turn_id") is None:
+            prog["turn_id"] = live_turn_id
+        if safe_pk:
+            prog["pending_kind"] = safe_pk
+        return prog, True
+    prog = {"step": "", "since": live["updated"], "turn_id": live_turn_id, "can_stop": False}
+    if safe_pk:
+        prog["pending_kind"] = safe_pk
+    return prog, True
+
+
+def _live_session_file(base, sid, lws, other_bases):
+    """Best-effort session file lookup for a brand-new live session before AgentSessionIndex updates."""
+    if not lws or not sid or "/" in sid or "\\" in sid or ".." in sid:
+        return None
+    foreign = _foreign_folders(base, other_bases)
+    ws_files, _ = workspace_files(base, other_bases)
+    filename = os.path.basename("AgentSession-%s.json" % sid)
+    for wid, ws_dir in session_dirs(base, ws_files, {lws}):
+        if wid != lws:
+            continue
+        candidate = os.path.join(ws_dir, "AgentSessions", filename)
+        if not _in_other_app(candidate, base, foreign) and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def read_messages(base, session_id, ws_id=None, limit=24, before=None, *, since=None, product=REPOPROMPT_CE, other_bases=()):
+    """One page of a session's conversation, oldest first. `before` is an earlier page's `earlier`: how many
+    messages come before that page. With `since`, all its `turns` instead, and whether the agent can be at work on the
+    last. Errors are fixed codes; nothing read here is kept."""
+    sid = upper(strip_product_prefix(session_id, product))
+    wanted_ws = upper(strip_product_prefix(ws_id, product))
+    try:
+        path = _session_file(base, sid, wanted_ws, other_bases)
+        session = file_mtime = None
+        if path is not None:
+            try:
+                session = _read_session(path)
+                file_mtime = os.stat(path).st_mtime
+            except FileNotFoundError:
+                session = None
+        need_live = session is None or before is None or since is not None
+        started, live = _live_state_snapshot(base, product, other_bases, load=need_live)
+        if session is None:
+            lentry = live["sessions"].get(sid) if live is not None else None
+            lws = _upper_id(lentry.get("workspace_id")) if lentry else None
+            if lentry is None or (wanted_ws and lws != wanted_ws):
+                return {"ok": False, "error": "closed_or_missing"}
+            direct = _live_session_file(base, sid, lws, other_bases)
+            if direct is not None:
+                try:
+                    session = _read_session(direct)
+                    file_mtime = os.stat(direct).st_mtime
+                except FileNotFoundError:
+                    session = {}
+            else:
+                session = {}
+        working = file_mtime is not None and file_mtime >= (started or math.inf)
+        live_prog, live_working = _live_progress(live, sid, session) if live is not None else (None, None)
+        if live_working is not None:
+            working = live_working
+        if before is None and working:
+            progress = live_prog if live_working is not None else turn_progress(session)
+        else:
+            progress = None
+        if since is not None:   # a crash leaves the last state behind: see collect
+            return {"ok": True, "host": product.host, "turns": turns(session), "working": working,
+                    **({"progress": progress} if progress is not None else {})}
+        messages = conversation(session)
+    except FileNotFoundError:
+        return {"ok": False, "error": "closed_or_missing"}
+    except (OSError, ValueError, RecursionError):   # the text can hold a path
+        return {"ok": False, "error": "unavailable"}
+    end = len(messages) if before is None else min(int(before), len(messages))
+    start = max(0, end - limit)
+    return {"ok": True, "host": product.host, "messages": messages[start:end], "earlier": start or None,
+            **({"progress": progress} if progress is not None else {})}
 
 
 _GENERIC_REPO_PARENTS = frozenset(
@@ -864,9 +1532,72 @@ def minibrain_roots(paths, found=None):
     return entries
 
 
+@lru_cache(maxsize=1024)
+def _saved_roots(path, mtime, size):
+    """The folders that a workspace's file names. No more is kept of it, as it can be large."""
+    workspace = read_json(path)
+    roots = workspace.get("repoPaths") if isinstance(workspace, dict) else None
+    return tuple(root for root in roots if isinstance(root, str)) if isinstance(roots, list) else ()
+
+
+def _saved_brain(path, known):
+    """[the real path of the one brain that a closed workspace shows]. Empty if it shows none, or if its file can't be
+    read. Several count as none, as nothing tells to which of them an old session there belongs. `known` {folder: the
+    same for it} is filled here, as many workspaces name the same folders."""
+    try:
+        info = os.stat(path)
+        roots = _saved_roots(path, info.st_mtime_ns, info.st_size)
+    except (OSError, ValueError, RecursionError):
+        return []
+    for root in roots:
+        if root not in known:
+            known[root] = []
+            minibrain_roots([root], known[root])
+    found = {brain for root in roots for brain in known[root]}
+    return list(found) if len(found) == 1 else []
+
+
 def available(base):
     """Whether the app has saved state to read here."""
     return os.path.isfile(os.path.join(base, "windowSessions.json"))
+
+
+def workspace_roots(base, other_bases=(), product=None):
+    """Known workspace folder paths from open windows, live windowless workspaces, and saved workspaces."""
+    found, seen = [], set()
+
+    def add(path):
+        if isinstance(path, str) and path and path not in seen:
+            seen.add(path)
+            found.append(path)
+
+    products = (product,) if product is not None else (MINIBRAIN_AGENT, REPOPROMPT_CE)
+    for prod in products:
+        live = _load_live_state(base, prod, other_bases)
+        if live is not None:
+            for entry in live["windows"]:
+                add(entry.get("primary_repo_path"))
+            break
+    try:
+        sessions = load_json(os.path.join(base, "windowSessions.json")).get("windows", [])
+    except (OSError, ValueError):
+        sessions = []
+    for entry in sessions if isinstance(sessions, list) else ():
+        if isinstance(entry, dict):
+            add(entry.get("primaryRepoPath"))
+    try:
+        ws_files, _ = workspace_files(base, other_bases)
+    except OSError:
+        ws_files = {}
+    for path in ws_files.values():
+        try:
+            info = os.stat(path)
+            roots = _saved_roots(path, info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError, RecursionError):
+            continue
+        for root in roots:
+            add(root)
+    return found
 
 
 def _validate_subagents(agents):
@@ -911,56 +1642,105 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
 
     `known` holds window ids as the map knows them; another product's are ignored.
 
-    `brain_roots`, when given, is filled with {real brain path: workspace id} so the server
-    can tell which watched-folder brains this source already shows. It is not part of the document.
-    `saved_tabs`, when given, receives every saved tab of the windows read, shown or not:
-    {"sessions": [{id, ws, tab}], "workspaces": [id], "complete": False when a window's tabs
-    were unreadable, "running": [the link scheme] while the app runs}. The server checks deep
-    links against it; it is not part of the document."""
+    `brain_roots`, when given, is filled with {real brain path: [ids of the windows that show it]}, so the
+    server can tell which watched-folder brains this source already shows. It is not part of the document.
+    `saved_tabs`, when given, receives every open tab of the windows read, shown or not:
+    {"sessions": [{id, ws, tab}, `closed` in a closed window, `recent` if active in the last 24 hours], "workspaces":
+    [id], "complete": False when a window's tabs were unreadable, "running": [the link scheme] while the app runs,
+    "names": {session id: (workspace id, name)} of every session the app remembers, with or without a tab, and None as
+    the name of a subagent, "brains": like `brain_roots`, with those closed workspaces of the sessions that show one
+    brain}. The server checks deep links against it (see routing.Roster); it is not part of the document."""
     known = {strip_product_prefix(wid, product) for wid in known if wid.startswith(product.id_prefix)}
     warnings = []
     windows, seen, primary_paths = [], {}, {}
     ws_brains = {}  # workspace id -> real paths of its brains
     system_ws = set()  # RepoPrompt's own workspaces (e.g. Default): hidden unless they hold a shown agent
-    for entry in load_json(os.path.join(base, "windowSessions.json")).get("windows", []):
-        wid = upper(entry.get("workspaceID")) if isinstance(entry, dict) else None
-        if not wid:
-            continue
-        primary_paths.setdefault(wid, []).append(entry.get("primaryRepoPath"))
-        if entry.get("isSystemWorkspace") is True:
-            system_ws.add(wid)
-        if wid in seen:  # two windows on one workspace share its tabs: one box
-            seen[wid]["count"] += 1
-            continue
-        seen[wid] = {"id": wid, "name": str(entry.get("workspaceName") or "Untitled workspace"), "count": 1,
-                     "tab": None, "session": None}
-        folder = repo_folder(entry.get("primaryRepoPath"))
-        if folder is not None:
-            seen[wid]["folder"] = folder
-        windows.append(seen[wid])
+    started, live = _live_state_snapshot(base, product, other_bases, load=True)
+    live_sessions = live["sessions"] if live is not None else {}
+    live_window_tabs = {}       # wid -> active_tab_id from live-state.json when present
+    live_window_sessions = {}   # wid -> active_session_id from live-state.json when present
+    if live is not None:
+        for entry in live["windows"]:
+            wid = _upper_id(entry.get("workspace_id"))
+            if not wid:
+                continue
+            primary_path = entry.get("primary_repo_path")
+            primary_paths.setdefault(wid, []).append(primary_path)
+            if entry.get("is_system_workspace") is True:
+                system_ws.add(wid)
+            is_windowless = entry.get("is_windowless") is True
+            active_tab = _upper_id(entry.get("active_tab_id"))
+            active_session = _upper_id(entry.get("active_session_id"))
+            if active_tab and wid not in live_window_tabs:
+                live_window_tabs[wid] = active_tab
+            if active_session and wid not in live_window_sessions:
+                live_window_sessions[wid] = active_session
+            if wid in seen:
+                if not is_windowless:
+                    if not seen[wid].pop("windowless", None):
+                        seen[wid]["count"] += 1
+                if "folder" not in seen[wid]:
+                    folder = repo_folder(primary_path)
+                    if folder is not None:
+                        seen[wid]["folder"] = folder
+                if seen[wid]["tab"] is None and active_tab:
+                    seen[wid]["tab"] = active_tab
+                if seen[wid]["session"] is None and active_session:
+                    seen[wid]["session"] = active_session
+                continue
+            raw_name = _clean_live_text(entry.get("workspace_name"), 120)
+            seen[wid] = {"id": wid, "name": raw_name or "Untitled workspace", "count": 1,
+                         "tab": active_tab, "session": active_session}
+            if is_windowless:
+                seen[wid]["windowless"] = True
+            folder = repo_folder(primary_path)
+            if folder is not None:
+                seen[wid]["folder"] = folder
+            windows.append(seen[wid])
+    else:
+        for entry in load_json(os.path.join(base, "windowSessions.json")).get("windows", []):
+            wid = upper(entry.get("workspaceID")) if isinstance(entry, dict) else None
+            if not wid:
+                continue
+            primary_paths.setdefault(wid, []).append(entry.get("primaryRepoPath"))
+            if entry.get("isSystemWorkspace") is True:
+                system_ws.add(wid)
+            if wid in seen:  # two windows on one workspace share its tabs: one box
+                seen[wid]["count"] += 1
+                continue
+            seen[wid] = {"id": wid, "name": str(entry.get("workspaceName") or "Untitled workspace"), "count": 1,
+                         "tab": None, "session": None}
+            folder = repo_folder(entry.get("primaryRepoPath"))
+            if folder is not None:
+                seen[wid]["folder"] = folder
+            windows.append(seen[wid])
 
-    started = app_started(product)
     links = sorted(set(read_links(os.path.join(base, "Overseer", "continuity.sqlite"))))
     linked = {sid for pair in links for sid in pair}
-    recent_after = time.time() - APPLE_EPOCH - RECENT_SECONDS
+    link_targets = {target for _, target in links}
+    now_unix = time.time()
+    recent_after = now_unix - APPLE_EPOCH - RECENT_SECONDS
+    recent_after_unix = now_unix - RECENT_SECONDS
 
     ws_files, names = workspace_files(base, other_bases)
     # Read saved tabs for open windows and known closed workspaces.
     open_tab, pinned, stashed = {}, set(), set()
-    tab_ws, tabs_complete = {}, True   # session id -> the workspace whose saved tabs hold it
+    tab_ws, tabs_complete = {}, True   # session id -> the workspace whose tabs hold it
+    tabs_saved = {}   # workspace id -> when its tab list was last saved, in the app's seconds
+    taken = set()   # (workspace id, tab) that already has its session
     for wid in [*seen, *sorted(known & ws_files.keys() - seen.keys())]:
         path = ws_files.get(wid)
         if not path:
             tabs_complete = False   # an open window whose saved tabs cannot be found
         try:
-            workspace = load_json(path) if path else {}
+            workspace, info = _load_json_info(path) if path else ({}, None)
             if not isinstance(workspace, dict):
                 raise ValueError("not an object")
         except (OSError, ValueError):
             tabs_complete = False
             if wid not in seen:
                 continue
-            workspace = {}
+            workspace, info = {}, None
             warnings.append("Tabs unreadable for window '%s'." % seen[wid]["name"])
         if workspace.get("isSystemWorkspace") is True:
             system_ws.add(wid)
@@ -987,15 +1767,21 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             color = color.strip().lower()
             if color in WORKSPACE_COLORS:
                 seen[wid]["color"] = color
-        active = seen[wid]["tab"] = upper(workspace.get("activeComposeTabID"))
+        if info:
+            # The file's time, not its dateModified: the app also rewrites the file without moving that,
+            # and a session closed in between would come back.
+            tabs_saved[wid] = info.st_mtime - APPLE_EPOCH
+        active = live_window_tabs.get(wid) or upper(workspace.get("activeComposeTabID"))
+        seen[wid]["tab"] = active
         for tab in workspace.get("composeTabs") or []:
             sid = upper(tab.get("activeAgentSessionID")) if isinstance(tab, dict) else None
             if sid and isinstance(tab.get("id"), str):
                 open_tab[sid] = upper(tab["id"])
                 tab_ws[sid] = wid
+                taken.add((wid, open_tab[sid]))
                 if tab.get("isPinned") is True:
                     pinned.add(sid)
-                if open_tab[sid] == active:  # the chat the window shows: a link to it just brings the window forward
+                if open_tab[sid] == active and wid not in live_window_sessions:  # the chat the window shows: a link to it just brings the window forward
                     seen[wid]["session"] = sid
         for stash in workspace.get("stashedTabs") or []:
             tab = stash.get("tab") if isinstance(stash, dict) else None
@@ -1003,9 +1789,30 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             if sid:
                 stashed.add(sid)
 
+    live_recent = set()
+    for sid, lentry in live_sessions.items():
+        lws = _upper_id(lentry.get("workspace_id"))
+        ltab = _upper_id(lentry.get("tab_id"))
+        lws_open = lws in seen and not seen[lws].get("closed")
+        if lws_open and ltab:
+            open_tab[sid] = ltab
+            tab_ws[sid] = lws
+            taken.add((lws, ltab))
+            stashed.discard(sid)
+            if lws not in live_window_sessions and seen[lws]["tab"] == ltab:
+                seen[lws]["session"] = sid
+        if lws_open:
+            lstate, lpending, _ = _live_run_state(lentry)
+            lreply = _iso_unix_time(lentry.get("last_reply_at"))
+            if lstate in ACTIVE or lpending or (lreply is not None and lreply >= recent_after_unix):
+                live_recent.add(sid)
+
     received = {}  # session id -> {sender id: unix seconds of its last message to it}
     records = {}  # session id -> (workspace id, index entry, workspace dir)
+    remembered = {}  # session id -> (workspace id, name)
+    fresh = set(live_recent)  # session ids with activity in the last 24 hours
     record_freshness = {}
+    unsaved = []   # (first activity, session id, workspace id, tab) of sessions newer than their tab list
     warned_indexes = set()
     foreign = _foreign_folders(base, other_bases)
     for wid, ws_dir in session_dirs(base, ws_files, seen.keys() | ws_files.keys()):
@@ -1025,17 +1832,51 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             sid = upper(entry.get("id"))
             if not sid:
                 continue
-            owner = upper(entry.get("workspaceID")) or wid
+            lentry = live_sessions.get(sid)
+            lws = _upper_id(lentry.get("workspace_id")) if lentry else None
+            lws_open = lws in seen and not seen[lws].get("closed")
+            owner = lws if lws_open else (upper(entry.get("workspaceID")) or wid)
+            began = entry.get("firstActivityAt")
+            if (owner in tabs_saved and isinstance(began, (int, float)) and began > tabs_saved[owner]
+                    and sid not in stashed and isinstance(entry.get("composeTabID"), str)):
+                unsaved.append((began, sid, owner, upper(entry["composeTabID"])))
+            if isinstance(entry.get("name"), str) and (owner in seen or sid not in remembered):
+                remembered[sid] = owner, None if entry.get("ownedSubagentOf") else entry["name"]
             last = entry.get("lastActivityAt")
-            is_recent = recent and isinstance(last, (int, float)) and last >= recent_after
-            if sid in linked or (owner in seen and (sid in pinned or is_recent)):
+            is_recent = (isinstance(last, (int, float)) and last >= recent_after) or sid in live_recent
+            if is_recent:
+                fresh.add(sid)
+            if sid in linked or (owner in seen and (sid in pinned or recent and is_recent)):
                 freshness = entry_freshness(entry, index_mtime)
                 if sid not in records or freshness > record_freshness[sid]:
                     records[sid] = (owner, entry, ws_dir)
                     record_freshness[sid] = freshness
 
+    for sid, lentry in live_sessions.items():
+        lws = _upper_id(lentry.get("workspace_id"))
+        lws_open = lws in seen and not seen[lws].get("closed")
+        lname = _clean_live_text(lentry.get("name"), 120)
+        if lws and lname:
+            if sid not in remembered:
+                remembered[sid] = (lws, lname)
+            elif remembered[sid][1] is not None and lws_open:
+                remembered[sid] = (lws, lname)
+        if sid not in records:
+            if lws_open and (sid in linked or sid in pinned or (recent and sid in live_recent)):
+                ws_dir = _norm_dir(ws_files[lws]) if lws in ws_files else None
+                records[sid] = (lws, {}, ws_dir)
+
+    for _, sid, wid, tab in sorted(unsaved, reverse=True):   # a tab has one session: the saved one, else the newest
+        if sid not in open_tab and (wid, tab) not in taken:
+            open_tab[sid] = tab
+            tab_ws[sid] = wid
+            taken.add((wid, tab))
+            if tab == seen[wid]["tab"] and wid not in live_window_sessions:   # it began in the empty tab the window shows
+                seen[wid]["session"] = sid
+
     hidden = {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0}
     agents = {}
+    current_paths = {}  # prefixed agent id -> session file path, for open sessions
     for sid in sorted(set(records) | linked):
         is_linked = sid in linked
         if sid not in records:
@@ -1050,6 +1891,8 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             if is_linked:
                 hidden["archived" if sid in stashed else "no_tab"] += 1
             continue
+        prefixed_sid = prefix_product_id(sid, product)
+        lentry = None if seen[wid].get("closed") else live_sessions.get(sid)
         kind = str(entry.get("agentKindRaw") or "unknown")
         model_raw = entry.get("agentModelRaw")
         effort_raw = entry.get("agentReasoningEffortRaw")
@@ -1058,23 +1901,119 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
         sent = {}
         replies = ()
         state = entry.get("lastRunStateRaw")
-        filename = os.path.basename(str(entry.get("filename") or ("AgentSession-%s.json" % sid)))
-        path = os.path.join(ws_dir, "AgentSessions", filename)
-        try:
-            if _in_other_app(path, base, foreign):
-                raise OSError("a file of the other app")
-            (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort, saved) = session_facts(path)
-            state = file_state or state
-            name = file_name or name
-            if file_kind or file_model:
-                kind = file_kind or kind
-                model_raw = file_model or model_raw
-                effort_raw = file_effort  # do not carry over effort from a previous model
+        path = None
+        if ws_dir:
+            filename = os.path.basename(str(entry.get("filename") or ("AgentSession-%s.json" % sid)))
+            candidate = os.path.join(ws_dir, "AgentSessions", filename)
+            if not _in_other_app(candidate, base, foreign):
+                path = candidate
+        if path and not seen[wid].get("closed"):
+            current_paths[prefixed_sid] = path
+        if lentry is None:
+            try:
+                if path is None:
+                    raise OSError("a file of the other app")
+                (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort,
+                 said, saved) = session_facts(path)
+                with _cache_lock:
+                    _outlines[prefixed_sid] = said
+                state = file_state or state
+                name = file_name or name
+                if file_kind or file_model:
+                    kind = file_kind or kind
+                    model_raw = file_model or model_raw
+                    effort_raw = file_effort  # do not carry over effort from a previous model
+                else:
+                    effort_raw = file_effort or effort_raw
+            except (OSError, ValueError):
+                warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+        else:
+            with _cache_lock:
+                want_outline = path is not None and path in _outline_wanted
+            needs_facts = path is not None and (sid in link_targets or want_outline)
+            if needs_facts:
+                try:
+                    (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort,
+                     said, saved) = session_facts(path)
+                    with _cache_lock:
+                        _outlines[prefixed_sid] = said
+                    state = file_state or state
+                    name = file_name or name
+                    if file_kind or file_model:
+                        kind = file_kind or kind
+                        model_raw = file_model or model_raw
+                        effort_raw = file_effort
+                    else:
+                        effort_raw = file_effort or effort_raw
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError):
+                    if entry:
+                        warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+            elif path is not None:
+                try:
+                    info = os.stat(path)
+                    saved = info.st_mtime
+                    key = (info.st_ino, info.st_mtime_ns)
+                    with _cache_lock:
+                        hit = _session_cache.get(path)
+                    if hit and hit[:2] == (key, info.st_size):
+                        (used, window, file_state, sent, replies, file_name, file_kind, file_model, file_effort,
+                         said) = hit[2]
+                        with _cache_lock:
+                            _outlines[prefixed_sid] = said
+                        state = file_state or state
+                        name = file_name or name
+                        if file_kind or file_model:
+                            kind = file_kind or kind
+                            model_raw = file_model or model_raw
+                            effort_raw = file_effort
+                        else:
+                            effort_raw = file_effort or effort_raw
+                    elif hit:
+                        used, window, replies = hit[2][0], hit[2][1], hit[2][4]
+                except OSError:
+                    pass
+            live_state, _, live_pending_kind = _live_run_state(lentry)
+            if live_state:
+                state = live_state
+            live_used = lentry.get("context_used")
+            if type(live_used) is int and live_used > 0:
+                used = live_used
+            live_limit = lentry.get("context_limit")
+            if type(live_limit) is int and live_limit > 0:
+                window = live_limit
+            live_name = _clean_live_text(lentry.get("name"), 120)
+            if live_name:
+                name = live_name
+            live_kind = _clean_live_text(lentry.get("agent_kind"), 80)
+            live_model = _clean_live_text(lentry.get("agent_model"), 120)
+            live_effort = _clean_live_text(lentry.get("agent_reasoning_effort"), 40)
+            if live_kind or live_model:
+                kind = live_kind or kind
+                model_raw = live_model or model_raw
+                effort_raw = live_effort
             else:
-                effort_raw = file_effort or effort_raw
-        except (OSError, ValueError):
-            warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+                effort_raw = live_effort or effort_raw
+            live_reply_at = _iso_unix_time(lentry.get("last_reply_at"))
+            if live_reply_at is not None:
+                replies = tuple(sorted(set(replies) | {live_reply_at})[-100:])
         model, effort = split_model(kind, model_raw, effort_raw)
+        file_saved = int(saved) if saved else None
+        if lentry is not None:
+            is_stale = False if live_state is not None else (
+                state in ACTIVE and (started is None or saved is None or saved < started))
+            best_at = max((t for t in (file_saved, live_reply_at) if t), default=None)
+            if state in ACTIVE:
+                state_at = best_at if (best_at is not None and (started is None or best_at >= int(started))) else None
+            else:
+                state_at = best_at
+            base_last = unix_time(entry.get("lastActivityAt")) or file_saved
+            last_at = max(base_last, live_reply_at) if (base_last and live_reply_at) else (live_reply_at or base_last)
+        else:
+            is_stale = state in ACTIVE and (started is None or saved is None or saved < started)
+            state_at = file_saved
+            last_at = unix_time(entry.get("lastActivityAt")) or file_saved
         agents[sid] = {
             "id": sid,
             "ws": wid,
@@ -1088,12 +2027,12 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             "state": state if isinstance(state, str) and state else "unknown",
             # The app saves a state about a second after it changes, but a crash leaves the last
             # one behind: a running or waiting state from before this launch is not confirmed.
-            "stale": state in ACTIVE and (started is None or saved is None or saved < started),
-            "state_at": int(saved) if saved else None,
+            "stale": is_stale,
+            "state_at": state_at,
             # The index often leaves lastActivityAt out (most entries): fall back to when the session
             # file was last saved, which tracks real activity where it exists. A save time can also
             # move without the agent doing anything (rare), so it is a fallback, not the truth.
-            "last": unix_time(entry.get("lastActivityAt")) or (int(saved) if saved else None),
+            "last": last_at,
             "lane_of": upper(entry.get("createdByOverseerSessionID")),
             "subagent_of": upper(entry.get("ownedSubagentOf")) or None,
             "wake": wake_settings(entry),
@@ -1102,11 +2041,21 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             "linked": is_linked,
             "pinned": sid in pinned,
         }
+        if lentry is not None and live_pending_kind:
+            agents[sid]["pending_kind"] = live_pending_kind
         if replies:
             agents[sid]["replies"] = list(replies)
         if seen[wid].get("closed"):
             agents[sid].update(closed=True, stale=True)
         received[sid] = sent
+
+    open_prefixed = {prefix_product_id(sid, product) for sid in open_tab if not seen[tab_ws[sid]].get("closed")}
+    with _cache_lock:
+        for key in [k for k in _outline_paths
+                    if is_minibrain_agent_id(k) == bool(product.id_prefix)
+                    and k not in current_paths and k not in open_prefixed]:
+            del _outline_paths[key]
+        _outline_paths.update(current_paths)
 
     activity = read_link_activity(os.path.join(base, "Overseer", "link-activity.sqlite"))
     shown_links, hidden_links = [], 0
@@ -1134,12 +2083,21 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
     if brain_roots is not None:
         for window in windows:
             for root in ws_brains.get(window["id"], ()):
-                brain_roots.setdefault(root, prefix_product_id(window["id"], product))
+                brain_roots.setdefault(root, []).append(prefix_product_id(window["id"], product))
     if saved_tabs is not None:
+        brains, folders, closed = {}, {}, {wid for wid, _ in remembered.values()} & ws_files.keys() - seen.keys()
+        for wid, roots in (*ws_brains.items(), *((wid, _saved_brain(ws_files[wid], folders)) for wid in sorted(closed))):
+            for root in roots:
+                brains.setdefault(root, []).append(prefix_product_id(wid, product))
         saved_tabs.update(sessions=[{"id": prefix_product_id(sid, product), "ws": prefix_product_id(tab_ws[sid], product),
-                                     "tab": tab} for sid, tab in open_tab.items()],
+                                     "tab": tab, **({"closed": True} if seen[tab_ws[sid]].get("closed") else {}),
+                                     **({"recent": True} if sid in fresh else {})}
+                                    for sid, tab in open_tab.items()],
                           workspaces=[prefix_product_id(wid, product) for wid in sorted(seen)],
-                          complete=tabs_complete, running=[product.scheme] if started is not None else [])
+                          complete=tabs_complete, running=[product.scheme] if started is not None else [], saved=tabs_saved,
+                          brains=brains,
+                          names={prefix_product_id(sid, product): (prefix_product_id(wid, product), name)
+                                 for sid, (wid, name) in remembered.items()})
 
     doc = {
         "schema": 2,
@@ -1152,3 +2110,60 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
         "warnings": warnings[:20],
     }
     return _tag(doc, product) if product.id_prefix else doc
+
+
+def closed_sessions(base, product=REPOPROMPT_CE, other_bases=()):
+    """(sessions, warnings): the sessions used in the last CLOSED_SECONDS that no open window has in a tab, latest first.
+
+    They were archived, their tab or window was closed, or they were deleted. Read from the session indexes alone, so
+    a name can be older than the one in the session itself. Nothing is told when an open window's tabs are unreadable:
+    a session in one of them would pass for closed. So would one that began after its window's tabs were last saved,
+    so a session used since then is left out."""
+    tabs = {}
+    collect(base, saved_tabs=tabs, product=product, other_bases=other_bases)
+    if not tabs["complete"]:
+        return [], ["Closed sessions of %s are left out: the tabs of an open window are unreadable." % product.name]
+    is_open = {strip_product_prefix(tab["id"], product) for tab in tabs["sessions"]}
+    ws_files, names = workspace_files(base, other_bases)
+    foreign, found = _foreign_folders(base, other_bases), {}
+    for wid, ws_dir in session_dirs(base, ws_files, ws_files.keys()):
+        folder = os.path.join(ws_dir, "AgentSessions")
+        index_path = os.path.join(folder, "AgentSessionIndex.json")
+        if _in_other_app(index_path, base, foreign):
+            continue
+        try:
+            entries, index_mtime = _entries_with_mtime(index_path, invalidate=False)
+        except (OSError, ValueError):
+            continue
+        for entry in entries:
+            sid = upper(entry.get("id"))
+            if not sid or sid in is_open:
+                continue
+            freshness = entry_freshness(entry, index_mtime)
+            if sid not in found or freshness > found[sid][0]:
+                found[sid] = freshness, upper(entry.get("workspaceID")) or wid, entry, folder
+    after, sessions = time.time() - CLOSED_SECONDS, []
+    for sid, (_, wid, entry, folder) in found.items():
+        last = unix_time(entry.get("lastActivityAt"))
+        if last is None:   # most entries: see collect
+            path = os.path.join(folder, os.path.basename(str(entry.get("filename") or "AgentSession-%s.json" % sid)))
+            try:
+                last = None if _in_other_app(path, base, foreign) else int(os.stat(path).st_mtime)
+            except OSError:
+                pass
+        # `last` is in whole seconds, so one used in the second of the save may be newer than it.
+        if last is None or last < after or last + 1 - APPLE_EPOCH > tabs["saved"].get(wid, math.inf):
+            continue
+        kind, name = str(entry.get("agentKindRaw") or "unknown"), names.get(wid)
+        if not name and wid in ws_files:
+            try:
+                name = load_json(ws_files[wid]).get("name")
+            except (OSError, ValueError, AttributeError):
+                pass
+        model, effort = split_model(kind, entry.get("agentModelRaw"), entry.get("agentReasoningEffortRaw"))
+        sessions.append({
+            "id": prefix_product_id(sid, product), "ws": prefix_product_id(wid, product),
+            "ws_name": name if isinstance(name, str) and name.strip() else None,
+            "name": str(entry.get("name") or "").strip() or "Untitled", "host": product.host,
+            "cli": kind, "model": model, "effort": effort, "last": last, "closed": True})
+    return sorted(sessions, key=lambda session: (-session["last"], session["id"])), []

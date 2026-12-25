@@ -1,9 +1,10 @@
-import {fetchGraph, ackItems, resolveSend, submitSend, receiptSend} from '/static/server.js';
-import {projectCollections, ackPayload, setSnooze} from '/static/attention.js';
-import {appendLinkedText, applyTextSize, t3ThreadLink, textSize, TEXT_SIZE_KEY, workspaceHref} from '/static/util.js';
+import {endWhenStuck, fetchGraph, ackItems, resolveSend, submitSend, receiptSend} from '/static/server.js';
+import {projectCollections, ackPayload, replyLine, setSnooze} from '/static/attention.js';
+import {appendLinkedText, applyTextSize, namesakePlaces, t3ThreadLink, textSize, TEXT_SIZE_KEY, workspaceHref} from '/static/util.js';
 import {acceptedText, isSavedNotStarted, noticeText, sendNotice, sentStatus} from '/static/delivery.js';
 import {attachSent, recordSent} from '/static/sent.js';
 import {clearScreenshot, screenshotControl} from '/static/screenshot.js';
+import {hasWritten, holdsReload, holdsWritten, unsent} from '/static/reload.js';
 
 const $ = id => document.getElementById(id);
 const refusal = (result, host) => sendNotice(result?.reason?.code, host) || sendNotice(result?.status, host);
@@ -796,13 +797,14 @@ function render() {
 // Shared work is a read-only projection of the Map, indexed by canonical Journey IDs.
 const snoozeKey = 'agents-map.snooze.v1';
 const privateWork = () => !!doc?.id && !doc.demo && storageReadable && !obfuscated;
-const refreshSent = attachSent($('btn-sent'), privateWork);
+const refreshSent = attachSent($('btn-sent'), privateWork,
+  target => [...owners.values()].find(a => sameId(a.id, target?.session_id))?.place);
 const sentTitle = title => `Journeys · ${(title || doc.title).slice(0, 100)}`;
 async function saveSent(entry) { try { await recordSent(entry); } catch { /* Never affect delivery. */ } }
 const localDateTime = new Intl.DateTimeFormat(undefined, {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
 const workKey = it => keyFor(it.source, it.id);
 const attentive = it => it.tier === 'ack' || (it.tier === 'now' && !it.snoozedUntil);
-let workGraph, workTag, workFetch, workIndex = new Map(), owners = new Map(), workSignature;
+let workGraph, workTag, workFetch, workIndex = new Map(), owners = new Map(), listedWork = [], workSignature;
 let needsMe = false;
 const workDrafts = new Map(), pendingWork = new Map();
 function workRequestId() {
@@ -815,7 +817,7 @@ function workRequestId() {
 }
 
 function indexWork() {
-  workIndex = new Map(); owners = new Map();
+  workIndex = new Map(); owners = new Map(); listedWork = [];
   if (!privateWork() || !workGraph || workGraph.demo) return;
   const unique = new Map(), ambiguous = new Set(doc.ambiguous || []);
   function count(id) { unique.set(id, (unique.get(id) || 0) + 1); }
@@ -823,10 +825,12 @@ function indexWork() {
     count(j.id);
     for (const step of j.steps) count(step.id);
   }
-  owners = new Map(workGraph.agents.map(a => [a.id, a]));
+  const places = namesakePlaces(workGraph.agents, workGraph.windows);
+  owners = new Map(workGraph.agents.map(a => [a.id, {...a, place: places.get(a.id)}]));
   const {allNow, allAck, allLater, allComing, allTeam} = projectCollections(workGraph.collections, workGraph.agents);
+  listedWork = [...allNow, ...allAck, ...allLater, ...allComing, ...allTeam];
   const seen = new Set(), prefix = doc.id + '/';
-  for (const it of [...allNow, ...allAck, ...allLater, ...allComing, ...allTeam]) {
+  for (const it of listedWork) {
     const id = it.journey === undefined ? doc.work?.[it.source + '/' + it.id] :
       typeof it.journey === 'string' && it.journey.startsWith(prefix) ? it.journey.slice(prefix.length) : null;
     if (unique.get(id) !== 1 || ambiguous.has(id) || seen.has(workKey(it))) continue;
@@ -919,11 +923,13 @@ async function refreshWork(fresh = false) {
   }
   if (!privateWork()) { workGraph = workTag = null; updateWork(); return false; }
   workFetch = (async () => {
+    const ctrl = new AbortController(), unwatch = endWhenStuck(ctrl);
     try {
-      const result = await fetchGraph(true, {etag: workTag, signal: AbortSignal.timeout(5000)});
+      const result = await fetchGraph(true, {etag: workTag, signal: ctrl.signal});
       if (result.status === 200) workGraph = result.data;
       workTag = result.etag;
     } catch { workGraph = workTag = null; }
+    finally { unwatch(); }
     updateWork();
     return !!workGraph && privateWork();
   })();
@@ -962,7 +968,7 @@ const eligible = a => privateWork() && !inT3(a) && hostSends(a) && a?.id && a.ws
 const foldId = id => typeof id === 'string' && !id.startsWith('t3code:') ? id.toLowerCase() : id;
 const sameId = (a, b) => typeof a === 'string' && typeof b === 'string' && foldId(a) === foldId(b);
 const ownerIdentity = a => keyFor(...[a?.id, a?.ws, a?.tab].map(foldId), inT3(a) ? a.open_url || '' : '');
-const signatureFor = id => JSON.stringify(workAt(id).map(it => [it, ownerIdentity(ownerOf(it)), ownerOf(it)?.name, !!eligible(ownerOf(it))]));
+const signatureFor = id => JSON.stringify(workAt(id).map(it => [it, ownerIdentity(ownerOf(it)), ownerOf(it)?.name, ownerOf(it)?.place, !!eligible(ownerOf(it))]));
 function renderWorkPanel(panel, id, title) {
   workSignature = signatureFor(id);
   const canonical = doc.id + '/' + id;
@@ -976,7 +982,7 @@ function renderWorkPanel(panel, id, title) {
     const head = el('div', 'j-inline'); head.append(pill(label), el('h4', '', it.title));
     if (owner?.name) {
       const t3Link = inT3(owner) && privateWork() ? t3ThreadLink(owner.open_url) : null;
-      const a = el(t3Link || (owner.ws && !owner.brain && !inT3(owner)) ? 'a' : 'span', 'j-meta', owner.name);
+      const a = el(t3Link || (owner.ws && !owner.brain && !inT3(owner)) ? 'a' : 'span', 'j-meta', [owner.name, owner.place].filter(Boolean).join(' · '));
       if (t3Link) a.href = t3Link;
       else if (a.tagName === 'A') a.href = workspaceHref(owner.ws, owner.tab, owner.id);
       head.append(a);
@@ -1033,7 +1039,7 @@ function workActions(entry, canonical, id, it, owner, title) {
   });
   if (eligible(owner)) controls.append(reply);
   entry.append(controls, mount, status);
-  const prefix = `Re: ${it.tier === 'ack' ? 'FYI' : 'task'} ${it.id} - ${it.title}\njourney: ${canonical}\n\n`;
+  const prefix = `Re: ${it.tier === 'ack' ? 'FYI' : 'task'} ${it.id} - ${it.title}\njourney: ${canonical}\n${replyLine(it, listedWork)}\n\n`;
   function draw() {
     const focused = entry.contains(document.activeElement);
     rebuild();
@@ -1097,6 +1103,7 @@ function workActions(entry, canonical, id, it, owner, title) {
     if (request.ack.length && !notStarted) {
       try { await ackItems(request.ack); } catch { outcome += ' · Could not acknowledge'; }
     }
+    if (request.unrecorded) outcome += ' · Not on record';
     await saved;
     clearScreenshot(state);
     clearRequest(); state.open = false; state.text = '';
@@ -1127,8 +1134,13 @@ function workActions(entry, canonical, id, it, owner, title) {
       const request = state.request = {id: workRequestId(), target, words, context, ack,
         name: ownerOf(exactItem()).name, subject: it.title || it.id || '', attached: !!screenshot};
       pendingWork.set(itemKey, request);
+      // On record as on the map: nothing about a chat-only task, and a reply to an FYI with the FYI it acknowledges.
+      const card = {source: it.source, id: it.id, hash: it.content_hash || '', title: it.title || '',
+        summary: [it.summary, it.next].filter(Boolean).join('\n'), options: []};
+      const record = it.chatOnly ? null : it.tier === 'ack' ? {kind: 'acknowledgment', name: request.name, words, card}
+        : {kind: 'chat', name: request.name, words};
       let result;
-      try { result = await submitSend(request.id, target, prefix + words, null, screenshot); }
+      try { result = await submitSend(request.id, target, prefix + words, null, screenshot, false, record); }
       catch (e) {
         if ([400, 403, 413, 415].includes(e.status)) { clearRequest(); return (screenshot && e.data?.error) || 'Not sent'; }
       }
@@ -1136,6 +1148,7 @@ function workActions(entry, canonical, id, it, owner, title) {
     }, 'Direct send unavailable');
   }
   async function settle(result) {
+    if (result?.recorded === false) state.request.unrecorded = true;
     if (result?.accepted === true) return accept(result);
     if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
       clearRequest();
@@ -1151,16 +1164,47 @@ function workActions(entry, canonical, id, it, owner, title) {
   draw();
 }
 
+/* ---------- a reload after an update ---------- */
+let kept = host?.place;   // where this page was before it, until its first map is drawn
+const allDrafts = () => [...drafts.values(), ...workDrafts.values()];
+holdsWritten(() => allDrafts().some(d => d.screenshot || d.screenshotPending || (!d.sent && d.text.trim())));
+holdsReload(() => pendingWork.size > 0 || allDrafts().some(d => d.busy || d.uncertain || d.request));
+if (host) host.journeys = {
+  unsent, hasWritten,
+  place: () => kept || (doc && {
+    map: doc.id, audience, device, original, needsMe, routes: [...routeChoices], board: [$('board').scrollLeft, $('board').scrollTop],
+    ...(panelAnchor ? {selected, panelMode, panel: $('detail').scrollTop} : {}),
+  }),
+};
+async function returnTo(place) {
+  kept = null;
+  if (place.map !== doc.id) return;
+  ({audience, device, original} = place);
+  if (!doc.audiences.some(g => g.name === audience)) audience = undefined;
+  for (const [id, label] of place.routes) routeChoices.set(id, label);
+  function draw() {
+    render();
+    $('board').scrollTo(...place.board);
+  }
+  draw();
+  const work = place.needsMe || place.panelMode === 'work';
+  if (work) await refreshWork();   // what needs him, and the panel of shared work, come with the work itself
+  if (place.needsMe && !selected) { needsMe = true; draw(); }
+  if (!place.selected || selected) return;
+  select(place.panelMode, place.selected, false);
+  $('detail').scrollTop = place.panel;
+}
+
 let pollTimer, pollRequest;
 async function refresh() {
   if (!visible()) return;
   if (refreshing) { refreshAgain = true; return; }
   refreshing = true;
-  const ctrl = pollRequest = new AbortController();
+  const ctrl = pollRequest = new AbortController(), unwatch = endWhenStuck(ctrl);
   try {
     const result = await fetch(api + (query ? '?' + new URLSearchParams({map: query}) : ''), {
       cache: 'no-store', headers: journeyTag ? {'If-None-Match': journeyTag} : {},
-      signal: AbortSignal.any([ctrl.signal, AbortSignal.timeout(5000)])
+      signal: ctrl.signal
     });
     if (result.status !== 304 || !journeyTag) {
       if (!result.ok) throw Error();
@@ -1173,13 +1217,17 @@ async function refresh() {
         try { indexWork(); } catch { workIndex.clear(); owners.clear(); }
         render();
         raw = next;
+        if (kept) returnTo(kept);
       }
       journeyTag = result.headers.get('ETag');
     }
     setText($('warnings'), doc.warnings.join(' · '));
     refreshWork();
-  } catch { if (!ctrl.signal.aborted) setText($('warnings'), 'Journeys unavailable'); }
+  } catch {   // a hidden page aborts plainly; a stuck server does with a TimeoutError
+    if (!ctrl.signal.aborted || ctrl.signal.reason?.name === 'TimeoutError') setText($('warnings'), 'Journeys unavailable');
+  }
   finally {
+    unwatch();
     pollRequest = null;
     refreshing = false;
     if (refreshAgain) { refreshAgain = false; refresh(); }

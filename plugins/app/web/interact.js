@@ -13,6 +13,7 @@ import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom,
 import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { openFocusStage } from './focus.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
+import { holdsReload } from './reload.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
@@ -312,7 +313,7 @@ stage.addEventListener('click', function (e) {
   const agentChat = e.target.closest('.agent-chat');
   if (agentChat && chip) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id, 'chat');
+    openFocusStage('chat', {agentId: chip.dataset.id, trigger: agentChat});
     return;
   }
   if (e.target.closest('.agent-open, .agent-actions')) return;
@@ -413,6 +414,7 @@ layerFg.addEventListener('focusout', function (e) {
 /* ---------- right-click menu ---------- */
 let menuState = null;   // { kind: 'agent'|'window'|'group'|'subgroup', id, gid, x, y, sig, obfuscate }
 menu.tabIndex = -1;   // takes the focus when a refresh removes the focused button
+holdsReload(() => !!drag || !menu.hidden);
 
 // Tracked here because Chromium can leave :hover stuck on a menu that was hidden under the pointer.
 let menuHovered = false;
@@ -440,7 +442,7 @@ function resolveMenuTarget(st) {
 function menuSig(st, t) {
   // All but an agent's menu list the other groups, as far as they have room.
   const groups = () => app.arr.groups.map(g => [g.id, g.name, g.members.length, g.subgroups?.length || 0]);
-  if (st.kind === 'agent') return JSON.stringify([t.name, !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
+  if (st.kind === 'agent') return JSON.stringify([t.label, !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
   if (st.kind === 'window') {
     const w = app.arr.windows[t.id] || {};
     return JSON.stringify([t.title, t.agents.length > 0, !!t.closed, groupOf(t.id) || null,
@@ -622,7 +624,7 @@ function sortedGroups(test) {
 
 function agentMenu(a) {
   const id = a.id;
-  mHead(a.name);
+  mHead(a.label);
   if (a.needs && !a.seen) {
     mItem('Seen', function () {
       const cur = app.model?.byId.get(id);
@@ -704,7 +706,7 @@ function windowMenu(w) {
     mItem('Hide window', () => setBoxHidden('window', id, true));
     mItem('New view', () => createBoxView(w.sourceName, id));
   }
-  if (w.closed) mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
+  mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
   pinItem({ kind: 'window', id: id });
 }
 
@@ -847,5 +849,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #btn-layouts, #view, #task-lightbox')) closePopover(e.target?.id === 'focus-backdrop');
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-replies, #btn-layouts, #view, #task-lightbox, #status')) closePopover(e.target?.id === 'focus-backdrop');
 }, true);

@@ -1,10 +1,11 @@
 // Questions a T3 Code agent waits on. The map lists them by an opaque ref; the text is read only when the user
-// opens one, and text and drafts stay in this page's memory until the question is gone or names are masked.
+// opens one, and text and drafts stay in this page's memory until the question is gone. Masking keeps only one he is answering.
 
 import { app } from './state.js';
 import { el } from './util.js';
 import { readQuestion, respondQuestion } from './server.js';
 import { refresh } from './actions.js';
+import { holdsReload, holdsWritten } from './reload.js';
 
 const MAX_QUESTIONS = 12, MAX_OPTIONS = 32, MAX_ANSWER = 2048;   // the last in Unicode characters
 const HEX = /^[0-9a-f]{1,256}$/;
@@ -53,14 +54,22 @@ function prune() {
 }
 window.addEventListener('agents-map-rebuilt', prune);
 
+// A question is read only when the user opens it, so a reload would close it. One without an answer that is not on screen,
+// or that can't be answered here, has nothing to lose.
+holdsReload(() => [...entries.values()].some(({ref, phase, drafts}) => phase !== 'closed' &&
+  (phase !== 'ready' || drafts.some(draft => draft.choices.size) ||
+    [...document.querySelectorAll('.fs-question')].some(card => card.question?.ref === ref))));
+holdsWritten(() => [...entries.values()].some(({phase, drafts}) => phase === 'ready' && drafts.some(draft => draft.text.trim())));
+
 function forgetText(entry) {
   entry.revision = '';
   entry.questions = entry.drafts = null;
 }
 
-// Masking names forgets every question and draft. What remains of an answer under way is that it was given.
+// Masking names forgets every question but one he is answering. What remains of an answer under way is that it was given.
 export function clearQuestions() {
   for (const [ref, entry] of entries) {
+    if (entry.phase === 'ready') continue;
     forgetText(entry);
     if (entry.phase !== 'sending' && entry.phase !== 'recorded' && !(entry.phase === 'closed' && !entry.reload)) entries.delete(ref);
   }
@@ -166,6 +175,14 @@ async function submit(entry) {
   refresh();   // the map lists what is still asked
 }
 
+const answerText = (entry, i) => words(entry.drafts[i]) || picks(entry.drafts[i]).map(at => entry.questions[i].options[at].label).join(', ');
+
+// How far the answer to a question is, what its card says about it, and what is answered so far.
+export function questionState(it) {
+  const entry = entryOf(it);
+  return {phase: entry?.phase || '', notice: entry?.notice || '', answers: (entry?.questions || []).map((_, i) => answerText(entry, i))};
+}
+
 /* ---------- the card's body and footer ---------- */
 let labelSeq = 0;
 
@@ -182,12 +199,13 @@ function optionRow(option, multi, control) {
   return row;
 }
 
-function questionBlock(entry, index, change) {
+// `place`: which one it is, where only one is on show.
+function questionBlock(entry, index, change, place = '') {
   const question = entry.questions[index], draft = entry.drafts[index];
   const key = 'question:' + entry.ref + ':' + index;
   const box = el('section', 'fs-q');
   box.setAttribute('role', 'group');
-  const tags = [question.header, question.multi && (question.min > 1 ? 'Multiple · min ' + question.min : 'Multiple'),
+  const tags = [place || question.header, question.multi && (question.min > 1 ? 'Multiple · min ' + question.min : 'Multiple'),
     !question.required && 'Optional'].filter(Boolean);
   if (tags.length) {
     const meta = box.appendChild(el('div', 'fs-q-meta'));
@@ -251,9 +269,32 @@ function questionBlock(entry, index, change) {
   return {box, sync};
 }
 
+// Every question of the card in one line, with its answer. One that follows an open one cannot be gone to yet.
+function questionSteps(entry, at, go) {
+  const box = el('div', 'nx-steps');
+  entry.questions.forEach((question, i) => {
+    const row = box.appendChild(el('button'));
+    row.type = 'button';
+    row.dataset.tierControl = 'question-step:' + entry.ref + ':' + i;
+    if (i === at) row.setAttribute('aria-current', 'step');
+    row.append(el('span', 'n'), el('span', '', question.header || question.question), el('b'));
+    row.addEventListener('click', () => go(i));
+  });
+  const sync = () => [...box.children].forEach((row, i) => {
+    const answer = answerText(entry, i);
+    row.firstChild.textContent = answer ? '✓' : String(i + 1);
+    row.firstChild.classList.toggle('done', !!answer);
+    row.lastChild.textContent = answer;
+    row.disabled = !entry.questions.slice(0, i).every((q, before) => complete(q, entry.drafts[before]));
+  });
+  return {box, sync};
+}
+
 // What the card shows for this question now: {nodes, foot, sync}. `openLink` makes the way out to the thread, or null.
-export function renderQuestion(it, {openLink, settle}) {
-  const entry = app.ui.obfuscate ? null : entryOf(it);
+// `step` shows one question at a time: `at` is the one that is up, and `go(i)` brings up another.
+export function renderQuestion(it, {openLink, settle, step = null}) {
+  const entry = app.ui.obfuscate ? null : entryOf(it), count = entry?.questions?.length || 0;
+  const at = step && count ? Math.min(step.at, count - 1) : -1, more = at >= 0 && at < count - 1;
   const blocks = [], foot = el('div', 'fs-foot');
   const status = foot.appendChild(el('div', 'card-send-status'));
   const notice = status.appendChild(el('span'));
@@ -268,10 +309,14 @@ export function renderQuestion(it, {openLink, settle}) {
     const over = entry?.phase === 'ready' && entry.drafts.some(tooLong);
     notice.textContent = over ? 'Over ' + MAX_ANSWER + ' characters' : entry?.notice || '';
     status.hidden = !notice.textContent;
-    if (send) send.disabled = !canSubmit(entry);
+    if (send) send.disabled = more ? entry.phase !== 'ready' || !complete(entry.questions[at], entry.drafts[at]) : !canSubmit(entry);
   };
   if (entry?.questions) {
-    entry.questions.forEach((_, i) => blocks.push(questionBlock(entry, i, () => { entry.notice = ''; sync(); })));
+    const change = () => { entry.notice = ''; sync(); };
+    entry.questions.forEach((_, i) => {
+      if (at < 0 || at === i) blocks.push(questionBlock(entry, i, change, at >= 0 && count > 1 ? `${i + 1} of ${count}` : ''));
+    });
+    if (at >= 0 && count > 1) blocks.push(questionSteps(entry, at, step.go));
   }
 
   if (!app.ui.obfuscate) {
@@ -286,12 +331,12 @@ export function renderQuestion(it, {openLink, settle}) {
       show.dataset.tierControl = 'question-show:' + it.id;
       show.addEventListener('click', () => { settle(); openQuestion(it); });
     } else if (entry.phase === 'ready' || entry.phase === 'sending') {
-      send = right.appendChild(el('button', 'fs-pri-btn', entry.phase === 'sending' ? 'Submitting...'
+      send = right.appendChild(el('button', 'fs-pri-btn', more ? 'Next question' : entry.phase === 'sending' ? 'Submitting...'
         : entry.questions?.length > 1 ? 'Submit answers' : 'Submit answer'));
       send.type = 'button';
       send.dataset.action = 'submit';   // keeps Enter elsewhere on the card from pressing it
       send.dataset.tierControl = 'question-submit:' + it.id;
-      send.addEventListener('click', () => { settle(); submit(entry); });
+      send.addEventListener('click', () => { settle(); if (more) step.go(at + 1); else submit(entry); });
     }
   }
   sync();

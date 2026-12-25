@@ -133,13 +133,14 @@ export async function recordSent(entry) {
   } finally { clearTimeout(timer); }
 }
 
-async function writeSent({id, name, target, text, status, context, subject, at, attached} = {}) {
+async function writeSent({id, name, target, text, status, context, subject, at, attached, attachment} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
     const recipient = linkTarget(target);
     if (!recipient) return;
     const stamp = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : Date.now();
     const entry = {id: id.toLowerCase(), name, target: recipient, text, attached: attached === true,
+      ...(typeof attachment === 'string' && attachment ? {attachment: attachment.slice(0, 80)} : {}),
       status: ['queued', 'not_started'].includes(status) ? status : 'sent',
       context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
     const normalizedSubject = typeof subject === 'string'
@@ -163,15 +164,16 @@ function node(tag, text) {
   return element;
 }
 
-export function screenshotMark() {
+export function screenshotMark(label = 'Screenshot attached') {
   const mark = node('span', '📎');
   mark.className = 'screenshot-mark';
   mark.setAttribute('role', 'img');
-  mark.setAttribute('aria-label', 'Screenshot attached');
+  mark.setAttribute('aria-label', label);
   return mark;
 }
 
-export function attachSent(button, isAvailable) {
+// `placeOf` tells a target's agent from others of its name, where there are any.
+export function attachSent(button, isAvailable, placeOf = () => '') {
   if (!button) return () => {};
   const dialog = node('dialog');
   dialog.id = 'sent-log';
@@ -232,14 +234,15 @@ export function attachSent(button, isAvailable) {
     for (const entry of entries) {
       const row = node('li');
       const href = recipientHref(entry.target);
-      const recipient = node(href ? 'a' : 'strong', entry.name);
+      const recipient = node(href ? 'a' : 'strong', [entry.name, placeOf(entry.target)].filter(Boolean).join(' · '));
       if (href) recipient.href = href;
       const at = typeof entry.at === 'number' && Number.isFinite(entry.at) && entry.at > 0 ? new Date(entry.at) : null;
       const when = at && Number.isFinite(at.getTime()) ? sentDateTime.format(at) : '';
       const meta = node('div', [when, {queued: 'Queued', not_started: 'Saved, did not start'}[entry.status], entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
       row.append(recipient);
-      if (entry.attached === true) row.append(' ', screenshotMark());
+      if (entry.attachment) row.append(' ', screenshotMark('File attached'), ' ', node('span', entry.attachment));
+      else if (entry.attached === true) row.append(' ', screenshotMark());
       row.append(meta);
       const subject = typeof entry.subject === 'string' ? entry.subject.trim() : '';
       if (subject) {

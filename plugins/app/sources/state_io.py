@@ -16,10 +16,16 @@ def locked_path(path):
         yield path
 
 
-def replace_json(path, raw, max_bytes, *, prefix, too_large):
-    payload = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+def json_text(raw, max_bytes, too_large, indent=2):
+    """The text replace_json writes; ValueError when it cannot be stored."""
+    payload = json.dumps(raw, ensure_ascii=False, indent=indent, allow_nan=False) + "\n"
     if len(payload.encode("utf-8")) > max_bytes:
         raise ValueError(too_large)
+    return payload
+
+
+def replace_json(path, raw, max_bytes, *, prefix, too_large, indent=2):
+    payload = json_text(raw, max_bytes, too_large, indent)
     fd, tmp = tempfile.mkstemp(prefix=prefix, dir=os.path.dirname(path))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

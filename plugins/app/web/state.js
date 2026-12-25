@@ -21,6 +21,7 @@ export const app = {
     autopack: false,    // keep the map compact while holding the latest manual move fixed
     live: true,         // refresh on a timer
     obfuscate: false,
+    multiHost: false,   // the windows shown come from more than one app, so its mark stands beside each model (render.js)
     pin: null,          // {kind: 'agent'|'window', id} kept highlighted
     hover: null,        // {kind: 'agent'|'window'|'group', id} under the pointer
     indexCollapsed: false,
@@ -34,6 +35,9 @@ export function groupOf(wid) {
   for (const g of app.arr.groups) if (g.members.indexOf(wid) >= 0) return g;
   return null;
 }
+
+// The windows removed from the map, which are in no group. Settings lists them.
+export function hiddenWindows() { return app.arr.hidden_windows || []; }
 
 export function subgroupOf(wid, g = groupOf(wid)) {
   return g?.subgroups?.find(sg => sg.members.includes(wid)) || null;
@@ -120,6 +124,7 @@ export function compose(shared, layout) {
     arr.windows[id] = { ...pick(w, windowKeys), ...p };
     if (layout.links.windows[id]) arr.windows[id].links = layout.links.windows[id];
   }
+  if (shared.hidden_windows?.length) arr.hidden_windows = shared.hidden_windows.slice();
   arr.agents = structuredClone(shared.agents);
   for (const [id, links] of Object.entries(layout.links.agents)) {
     if (links) (arr.agents[id] ||= {}).links = links;
@@ -147,5 +152,6 @@ export function decompose(arr, previousShared, layout) {
     const item = pick(a, ['color', 'fill']);
     if (Object.keys(item).length) save.agents[id] = item;
   }
+  if (arr.hidden_windows?.length) save.hidden_windows = arr.hidden_windows.slice().sort();
   return save;
 }

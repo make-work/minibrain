@@ -4,10 +4,10 @@ import hmac
 import json
 import os
 import uuid
-from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qs
 
+from routing import T3_SCHEME, Roster
 from tasks import SLUG
 
 from .store import IMAGE_LIMIT, STORY_NODES, WIDTHS, Store, open_regular, signature
@@ -27,32 +27,44 @@ def mount(server):
     return Routes(Store(server.store.dir))
 
 
-def agents_for(server, people):
+def agents_for(server, people, gone=lambda: False):
     if not people or server.demo_mode:
         return {}
     try:
-        known = server.store.known_windows()
-        snapshot = getattr(server.collect, 'snapshot', None)
-        graph = (snapshot(recent=False, known=known)[0] if snapshot else
-                 server.collect(recent=False, known=known))
+        def collect():
+            known, saved = server.store.known_windows(), {}
+            snapshot = getattr(server.collect, 'snapshot', None)
+            return (snapshot(recent=False, known=known, saved_tabs=saved)[0] if snapshot else
+                    server.collect(recent=False, known=known)), saved
+        graph, saved = server.collecting.run(collect, 'journeys', gone)
+    except ConnectionAbortedError:
+        raise
     except Exception:
         return {}
     # A copy of a workspace in an app that takes no messages, or that is not running while the other one is,
     # does not make its name ambiguous.
     up = graph.get('apps_running') or {}
     sends = {host: can() and (up.get(host or 'repoprompt', True) or not any(up.values()))
-             for host, can in ((None, server.rpce_can_send), ('minibrain-agent', server.minibrain_agent_can_send))}
-    windows = {w['id']: w['name'] for w in graph['windows'] if not w.get('closed') and sends.get(w.get('host'))}
-    wanted = {(p['name'], p['workspace']) for p in people}
-    counts = Counter(windows.values())
-    matches = {}
-    for agent in graph['agents']:
-        key = agent['name'], windows.get(agent['ws'])
-        if (key not in wanted or counts[key[1]] != 1 or agent.get('brain')
-                or agent.get('closed') or not agent.get('tab')):
-            continue
-        matches.setdefault(key, []).append(agent)
-    return {key: rows[0] for key, rows in matches.items() if len(rows) == 1}
+             for host, can in ((None, server.rpce_can_send), ('minibrain-agent', server.minibrain_agent_can_send),
+                               (T3_SCHEME, server.t3_can_send))}
+    titled, ids = {}, set()
+    for w in graph['windows']:
+        if not w.get('closed'):
+            windows = titled.setdefault((w['name'], w.get('host') == T3_SCHEME), [])
+            if sends.get(w.get('host')):
+                windows.append(w['id'])
+                ids.add(w['id'])
+    roster = Roster([a for a in graph['agents'] if a['ws'] in ids and a.get('tab')
+                     and not (a.get('host') == T3_SCHEME and a.get('stale'))], facts=saved)
+    by_id, found = {a['id']: a for a in roster.open}, {}
+    for p in people:
+        # The team list names a workspace. A T3 Code project of that title counts by itself only where no workspace has
+        # it, not even one that takes no messages now.
+        windows = titled.get((p['workspace'], False), titled.get((p['workspace'], True)))
+        agent = by_id.get(roster.named(p['name'], windows).agent)
+        if agent:
+            found[p['name'], p['workspace']] = agent
+    return found
 
 
 def session_token(server, agent):
@@ -102,7 +114,7 @@ class Routes:
                 if map_id is not None and doc['id'] is None:
                     return self.missing(handler)
                 doc['demo'] = bool(handler.server.demo_mode)
-                agents = agents_for(handler.server, people) if handler.server.can_send() else {}
+                agents = agents_for(handler.server, people, handler.client_gone) if handler.server.can_send() else {}
                 doc['people'] = []
                 for p in people:
                     agent = agents.get((p['name'], p['workspace']))
@@ -279,8 +291,7 @@ class Routes:
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
         payload = dict(target=target, request_id=str(uuid.uuid4()), text=message)
-        result = (handler.deliver_screenshot(payload, pasted) if pasted is not None
-                  else handler.deliver_message('submit', payload))
+        result = handler.deliver_recorded({'kind': 'chat', 'name': person['name'], 'words': text}, payload, pasted)
         # Saved, but its agent did not start on it: then the note is not settled either.
         idle = result.get('persisted') is True and result.get('dispatched') is False and result.get('status') != 'queued'
         if result.get('accepted') is True and not idle and data.get('close'):

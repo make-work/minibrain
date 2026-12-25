@@ -3,7 +3,7 @@ import { app, findSubgroup, membership, visible } from './state.js';
 // their links, and each box's size. No DOM apart from one canvas to measure text.
 
 import { CHIP_W, CHIP_H, GAP, GAP_Y, PAD, PAD_Y, SUB_INDENT, SUB_H, SUB_GAP_Y, SUB_LABEL_H, CW, GAPX, boxSize, colsFor } from './grid.js';
-import { clamp, hostTitle, t3Env } from './util.js';
+import { clamp, hostTitle, namesakePlaces, t3Env } from './util.js';
 import { applyCollections, isActiveWork } from './attention.js';
 
 const CLI = {
@@ -89,9 +89,13 @@ export function sizeBox(w, arr, shared) {
 export const isT3 = it => it?.host === 't3code';
 export const isMinibrainAgent = it => it?.host === 'minibrain-agent';
 export const hostName = it => hostTitle(it?.host);
+// Whether these windows or agents come from more than one app. A watched folder's card belongs to none.
+export const mixedHosts = items => new Set(items.filter(it => !it.brain).map(it => it.host)).size > 1;
 
 const PLAIN_STATES = new Set(['queued', 'stopped', 'unknown']);   // said as they are, never as idle
 const WAITING = { waitingForUser: 'waiting for your reply', waitingForQuestion: 'waiting for your answer', waitingForApproval: 'waiting for your approval' };
+
+export const isIdle = a => !a.run && !a.stale && !PLAIN_STATES.has(a.state);
 
 // The run state in words; `short` for a table cell.
 export function stateText(a, short) {
@@ -110,7 +114,7 @@ export function stateText(a, short) {
     return WAITING[a.state] || 'waiting';
   }
   if (a.run === 'running') return a.bg_subagents > 0 ? (short ? 'background' : 'working in background') : 'running';
-  if (PLAIN_STATES.has(a.state) || (isT3(a) && a.state === 'idle')) return a.state;
+  if (PLAIN_STATES.has(a.state) || a.state === 'idle') return a.state;
   return short ? a.state : 'idle, last run ' + a.state;
 }
 
@@ -118,6 +122,7 @@ export function stateText(a, short) {
 // for the user (and confirmed), 3 active within 15 minutes, 2 within 3 hours, 1 older or unknown.
 // Takes a graph document's raw agent; the link estimate and the redraw key use it too.
 export const HEAT_ACTIVE = 15 * 60, HEAT_RECENT = 3 * 3600;   // seconds
+const TALK_ACTIVE = 2 * 60;   // for a link between agents that only write to each other
 export function heatOf(raw, generated) {
   if (raw.stale !== true && (raw.state === 'running' || String(raw.state).indexOf('waitingFor') === 0)) return 4;
   if (typeof raw.last !== 'number' || typeof generated !== 'number') return 1;
@@ -125,18 +130,30 @@ export function heatOf(raw, generated) {
   return age <= HEAT_ACTIVE ? 3 : age <= HEAT_RECENT ? 2 : 1;
 }
 
-// Follow the latest recent event. An instruction lasts longer while its target is working.
+// Follow the latest recent event. An instruction lasts longer while its target is working; a talk, whose agents write to
+// each other all the time, is over soon whatever they do.
 export function linkActivity(raw, target, generated) {
   if (!Number.isFinite(generated)) return null;
   let latest = -Infinity, direction = null;
   for (const kind of ['msg', 'watch', 'wake', 'attn']) {
     const at = raw[kind];
-    if (Number.isFinite(at) && at > latest && generated - at <= HEAT_ACTIVE) {
+    if (Number.isFinite(at) && at > latest && generated - at <= (raw.talk ? TALK_ACTIVE : HEAT_ACTIVE)) {
       latest = at;
       direction = kind === 'msg' || kind === 'watch' ? 'down' : 'up';
     }
   }
-  return direction || (target.heat === 4 && Number.isFinite(raw.msg) && generated - raw.msg <= HEAT_RECENT ? 'down' : null);
+  return direction || (!raw.talk && target.heat === 4 && Number.isFinite(raw.msg) && generated - raw.msg <= HEAT_RECENT ? 'down' : null);
+}
+
+// Whether an agent's links say who oversees whom. Those of a T3 Code thread can say only who wrote to whom (see `talks`).
+export const hasOversight = a => a.linked && (a.out.length + a.inn.length + (a.out_hidden || 0) + (a.in_hidden || 0) > 0 || !(a.talks.length + a.talks_hidden));
+
+// Which way a bridge moves, or null: one that lets nothing through stays still.
+export function bridgeActivity(raw, target, graph, generated = graph.generated) {
+  if (graph.bridge_mode === 'off' || raw.pending_from || raw.paused || raw.env_mismatch) return null;
+  // Times are whole seconds: of two messages in the same one, the later is known by its side.
+  const msg = raw.last_side === 'b' && raw.a_to_b === raw.b_to_a ? null : raw.a_to_b;
+  return linkActivity({msg, wake: raw.b_to_a}, target, generated);
 }
 
 // Context used, in percent of the window, or null when either is unknown.
@@ -205,9 +222,11 @@ export function compareSubagents(a, b) {
 
 // A nested session belongs to its root card. Resolve each chain once, including
 // malformed paths in older or imported snapshots, without recursing through it.
+// One whose parent is in another window heads its own there.
 function groupSubagents(agents, byId) {
   if (!agents.some(a => a.subagent_of)) return;
-  const roots = new Map(agents.filter(a => !a.subagent_of).map(a => [a, a]));
+  const elsewhere = a => { const parent = byId.get(a.subagent_of); return !!parent && parent.win !== a.win; };
+  const roots = new Map(agents.filter(a => !a.subagent_of || elsewhere(a)).map(a => [a, a]));
   for (const a of agents) {
     if (roots.has(a)) continue;
     const path = new Set();
@@ -215,7 +234,7 @@ function groupSubagents(agents, byId) {
     while (!roots.has(current) && !path.has(current)) {
       path.add(current);
       current = byId.get(current.subagent_of);
-      if (current?.win !== a.win) { current = null; break; }
+      if (!current) break;
     }
     const parent = roots.get(current) || null;
     for (const child of path) {
@@ -241,13 +260,18 @@ export function buildModel(graph, arr, layout, shared) {
   const groupNames = obscure && aliases(arr.groups, i => 'Group ' + groupLetters(i));
   const members = membership(arr.groups);
   const groups = new Map(arr.groups.map(g => [g.id, g]));
-  const allById = new Map(), allWinById = new Map();
-  const allWins = graph.windows.map(function (w) {
+  const removed = new Set(arr.hidden_windows);
+  const allById = new Map(), everyWin = new Map(), everyAgent = [];   // removed windows too: their agents still own inbox items
+  graph.windows.forEach(function (w) {
     const count = w.count || 1;
     const sourceName = String(w.name), name = windowNames ? windowNames.get(w.id) : sourceName;
     const o = { id: w.id, name, sourceName, count, title: windowTitle(name, count),
       folder: app.ui.obfuscate ? null : (w.folder || null), workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true, brain: w.brain === true, host: w.host || 'repoprompt',
-      agents: [], peers: new Map(), px: 0, py: 0 };
+      can_launch: !obscure && !graph.demo && w.can_launch === true,
+      project_id: !obscure && !graph.demo && typeof w.project_id === 'string' ? w.project_id : null,
+      env: !obscure && !graph.demo && typeof w.env === 'string' ? w.env : null,
+      has_open_agent: !obscure && !graph.demo && w.has_open_agent === true,
+      removed: removed.has(w.id), agents: [], peers: new Map(), px: 0, py: 0 };
     if (w.minibrain?.length) {
       o.appVersion = graph.appVersion;
       o.minibrain = w.minibrain.map(({ name, version, status }, i) => ({
@@ -255,15 +279,15 @@ export function buildModel(graph, arr, layout, shared) {
       }));
     }
     o.hay = windowHay(o, groups.get(members.get(o.id)), groupNames, arr.groups);
-    allWinById.set(o.id, o);
-    return o;
+    everyWin.set(o.id, o);
   });
-  const allAgents = [];
+  const allWins = [...everyWin.values()].filter(w => !w.removed), allWinById = new Map(allWins.map(w => [w.id, w]));
   graph.agents.forEach(function (raw) {
-    const win = allWinById.get(raw.ws);
+    const win = everyWin.get(raw.ws);
     if (!win) return;
     const a = Object.assign({}, raw);
     a.out = []; a.inn = []; a.win = win;
+    a.talks = []; a.talks_hidden = 0;   // links to agents it exchanged messages with, which oversee nothing
     a.subagentParent = null; a.subagentCompacted = false;
     a.subagents = []; a.compactedSubagents = [];
     a.sourceName = String(a.name); a.name = agentNames ? agentNames.get(a.id) : a.sourceName; a.model = String(a.model ?? 'unknown'); a.state = String(a.state); a.cli = String(a.cli);
@@ -287,21 +311,27 @@ export function buildModel(graph, arr, layout, shared) {
     a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';
     a.hay = (a.name + ' ' + a.model + ' ' + (a.effort || '') + ' ' + a.cliName + ' ' + (a.brain ? '' : a.stale ? 'unconfirmed' : a.state) + (a.run ? ' active ' + a.run : '') + (a.needs ? ' attention' : '') + (a.pinned ? ' pinned' : '') + (obscure ? '' : isT3(a) ? ' t3 t3code' : isMinibrainAgent(a) ? ' minibrain' : '')).toLowerCase();
     allById.set(a.id, a);
-    allAgents.push(a);
+    everyAgent.push(a);
   });
+  const places = namesakePlaces(everyAgent, everyWin.values());
+  for (const a of everyAgent) {
+    a.place = places.get(a.id) || '';
+    a.label = a.name + (a.place && ' · ' + a.place);   // its name in a list or a header that shows no project
+  }
+  const allAgents = everyAgent.filter(a => !a.win.removed);
   const only = layout.subgroup && new Set(findSubgroup(layout.subgroup, arr.groups)?.sg.members);   // empty when it is gone
-  const wins = allWins.filter(w => (!w.closed || arr.windows[w.id])
+  const wins = allWins.filter(w => (!w.closed || arr.windows[w.id] || arr.returning?.has(w.id))
     && (only ? only.has(w.id) : visible(layout, w.id, members.get(w.id))));
   const winById = new Map(wins.map(w => [w.id, w]));
   const collections = Array.isArray(graph.collections) ? graph.collections : [];
-  const attention = applyCollections(collections, allAgents, allById, obscure);
+  const attention = applyCollections(collections, everyAgent, allById, obscure, graph.bridge_mode === 'off' ? [] : graph.bridges);
   const roadmaps = collections.filter(c => c && c.has_graph).map((r, i) => ({
     ...r,
     title: obscure ? 'Roadmap ' + (i + 1) : r.title,
     // Lane names also feed chip data attributes and drawer filters. Keep only the session mapping when masked.
     lanes: obscure ? Object.fromEntries(Object.entries(r.lanes || {}).map(([sid, info]) => [sid, {...info, lane: null}])) : r.lanes,
   }));
-  allAgents.forEach(a => { a.roadmaps = []; });
+  everyAgent.forEach(a => { a.roadmaps = []; });
   roadmaps.forEach(r => {
     if (r.owner_id && allById.has(r.owner_id)) {
       allById.get(r.owner_id).roadmaps.push({ id: r.id, title: r.title, mode: 'owner', lane: null, open: r.open, attention: r.attention });
@@ -313,18 +343,23 @@ export function buildModel(graph, arr, layout, shared) {
   });
   const links = [], overseers = new Set();
   let linkCount = 0;
-  graph.links.forEach(function (raw) {
-    const l = { src: allById.get(raw.o), dst: allById.get(raw.t) };
-    if (!l.src || !l.dst) return;
+  const addLink = function (raw) {
+    const l = { src: allById.get(raw.o), dst: allById.get(raw.t), talk: raw.talk === true };
+    if (!l.src || !l.dst || l.src.win.removed || l.dst.win.removed) return;
     l.activity = linkActivity(raw, l.dst, graph.generated);
     linkCount++;
-    overseers.add(raw.o);
+    if (!l.talk) overseers.add(raw.o);
     if (l.src.win !== l.dst.win) {
       l.src.win.peers.set(l.dst.win, (l.src.win.peers.get(l.dst.win) || 0) + 1);
       l.dst.win.peers.set(l.src.win, (l.dst.win.peers.get(l.src.win) || 0) + 1);
     }
     l.src.linked = l.dst.linked = true;
     const src = winById.has(l.src.win.id), dst = winById.has(l.dst.win.id);
+    if (l.talk) {   // a folded subagent has no line of its own
+      if (src && dst && !l.src.subagentCompacted && !l.dst.subagentCompacted) { l.src.talks.push(l); l.dst.talks.push(l); links.push(l); }
+      else { if (src) l.src.talks_hidden++; if (dst) l.dst.talks_hidden++; }
+      return;
+    }
     if (!src || !dst) {
       if (src) l.src.out_hidden = (l.src.out_hidden || 0) + 1;
       if (dst) l.dst.in_hidden = (l.dst.in_hidden || 0) + 1;
@@ -332,11 +367,20 @@ export function buildModel(graph, arr, layout, shared) {
     }
     l.src.out.push(l); l.dst.inn.push(l);
     links.push(l);
-  });
+  };
+  graph.links.filter(raw => !raw.talk).forEach(addLink);
   groupSubagents(allAgents, allById);
+  graph.links.filter(raw => raw.talk).forEach(addLink);   // after folding, which a talk does not prevent
   for (const a of allAgents) if (!a.subagentCompacted) a.win.agents.push(a);
   const agents = allAgents.filter(a => !a.subagentCompacted && winById.has(a.win.id));
   const byId = new Map(agents.map(a => [a.id, a]));
+  // Bridges are no oversight: they count nowhere among an agent's links. One that waits for the user is not there yet.
+  const bridges = (graph.bridges || []).flatMap(function (raw) {
+    const src = byId.get(raw.a), dst = byId.get(raw.b);
+    // In another T3 Code environment a thread with the same id is another thread.
+    return src && dst && !raw.pending_from && !raw.env_mismatch
+      ? [{ src, dst, muted: graph.bridge_mode === 'off' || raw.paused, activity: bridgeActivity(raw, dst, graph) }] : [];
+  });
   agents.forEach(function (a) {
     a.wakeText = wakeSummary(a);
     if (a.wakeText) a.hay += ' ' + a.wakeText.toLowerCase();
@@ -358,7 +402,7 @@ export function buildModel(graph, arr, layout, shared) {
     });
     sizeBox(w, arr, shared);
   });
-  return { groupNames, linkCount, overseerCount: overseers.size, allWins, allWinById, allAgents, allById, wins: wins, agents: agents, links: links, byId: byId, winById: winById,
+  return { groupNames, linkCount, overseerCount: overseers.size, allWins, allWinById, allAgents, allById, wins: wins, agents: agents, links: links, bridges, byId: byId, winById: winById,
     generated: graph.generated, hidden: graph.hidden || {},
     warnings: (graph.warnings || []).map(w => obscure
       ? w.replace(/^(.*? unreadable for (?:window )?)'.*'\.$/s, '$1•••.')

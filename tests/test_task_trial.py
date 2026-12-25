@@ -39,8 +39,10 @@ class TaskTrialTest(unittest.TestCase):
             state.mkdir(parents=True)
             registry = state / 'collections.json'
             registry.write_text(json.dumps([
-                {'id': 'tasks', 'collection': str(brain / 'collection.tasks'), 'lane': 'Studio lead'},
-                {'id': 'fyi', 'collection': str(brain / 'collection.awaiting-acknowledgment'), 'lane': 'Schedule keeper'},
+                {'id': 'tasks', 'collection': str(brain / 'collection.tasks'), 'lane': 'Studio lead',
+                 'lane-link': 'repoprompt-ce://agent/session?workspace_id=DEMO-W0&session_id=DEMO-A0'},
+                {'id': 'fyi', 'collection': str(brain / 'collection.awaiting-acknowledgment'), 'lane': 'Schedule keeper',
+                 'lane-link': 'repoprompt-ce://agent/session?workspace_id=DEMO-W0&session_id=DEMO-A1'},
             ]))
 
             def map_items():

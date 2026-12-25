@@ -31,13 +31,15 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from routing import (ACK_COLLECTION_FOLDER, ALLOWED_LINK_SCHEMES, T3_SCHEME, Roster, address, lane_link_digest,
+                     link_identity, link_parts)
+from routing import is_ack_entry as _is_ack_entry
+
 HERE = Path(__file__).resolve().parent
 WEB_DIR = HERE / "web"
 DEFAULT_PORT = 47615
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_COLLECTIONS = 500
-ALLOWED_LINK_SCHEMES = ("repoprompt-ce", "minibrain-agent")
-MINIBRAIN_AGENT_PREFIX = "minibrain-agent:"   # on the ids of its windows and agents (sources/repoprompt.py)
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
 SEMANTIC_FIELDS = frozenset({
@@ -45,7 +47,7 @@ SEMANTIC_FIELDS = frozenset({
     "choice-a", "choice-b", "choice-c", "choice-d",
     "choice-a-note", "choice-b-note", "choice-c-note", "choice-d-note",
     "choice-a-image", "choice-b-image", "choice-c-image", "choice-d-image",
-    "recommend", "impact", "reply", "image", "prev-image",
+    "recommend", "impact", "reply", "image", "prev-image", "preview",
     "layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing", "delivery",
 })
 IMAGE_SLOTS = (
@@ -57,6 +59,7 @@ IMAGE_SLOTS = (
     ("d", "choice-d-image"),
 )
 _IMAGE_SLOT_FIELDS = dict(IMAGE_SLOTS)
+FILE_SLOTS = (*IMAGE_SLOTS, ("preview", "preview"))   # every file a record can show: when one changes, so does its card
 _LAYOUT_VALUES = {"visual-grid": "visual-grid", "hero-choices": "hero-choices"}
 _STAKES_HIGH = frozenset({"high", "irreversible"})
 _IMAGE_HEADER_RE = re.compile(r"\s*[-*+]\s+(?:image|prev-image|choice-[a-d]-image)\s*", re.IGNORECASE)
@@ -74,7 +77,6 @@ IMMINENT_WINDOW_SECONDS = 24 * 60 * 60
 STALE_LATER_DAYS = 21
 RESERVED_IDS = frozenset({"default"})
 TASK_COLLECTION_FOLDER = "collection.tasks"
-ACK_COLLECTION_FOLDER = "collection.awaiting-acknowledgment"
 
 SLUG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 FIELD = re.compile(r"^- ([A-Za-z][\w-]*):(?:[ \t](.*)|$)")
@@ -325,12 +327,19 @@ def _clean_text(value, limit):
     return value[:limit] if value else ""
 
 
+def _card_text(value, limit):
+    """What a card says for a decision. Longer text ends between two words, marked, so that nobody takes it for all of it."""
+    text = _clean_text(_redact_host_paths(value), None)
+    return text if len(text) <= limit else text[:limit - 2].rsplit(" ", 1)[0] + " \u2026"
+
+
 _POSIX_SEGMENT = r"[^/\s<>\"'`()\[\]{},;]+"
 _ABS_PATH = re.compile(
     rf"(?:file://\S+|~/\S+|[a-z]:[\\/]\S+|\\\\[^\s\\]+\\\S+|/{_POSIX_SEGMENT}/{_POSIX_SEGMENT})",
     re.IGNORECASE,
 )
 _PATH_TOKEN = re.compile(r"[^\s<>\"'`]+")
+_PATH_SIGN = re.compile(r"[/\\%]")   # in every path, encoded or not
 _PATH_BOUNDARY = re.compile(r"^|(?<=[(\[{=:*_`])")
 _URL_DATA_BOUNDARY = re.compile(r"^|(?<=[(\[{=:&?#\s])")
 _URL_FILESYSTEM_ROOT = re.compile(r"^/(?:Users|home|private|tmp|var|Volumes|opt|etc|Library|proc|sys)/", re.IGNORECASE)
@@ -379,10 +388,14 @@ def _has_host_path(url):
 
 
 def _redact_host_paths(value):
+    if not _PATH_SIGN.search(value):
+        return value
     home = re.compile(re.escape(str(Path.home())) + r"(?=$|[/\\])")
 
     def redact(match):
         token = match.group()
+        if not _PATH_SIGN.search(token):
+            return token
         suffix = re.search(r"[)\]},;.!?*_`]+$", token)
         end = suffix.start() if suffix else len(token)
         for boundary in _PATH_BOUNDARY.finditer(token, 0, end):
@@ -397,6 +410,73 @@ def _redact_host_paths(value):
         return token
 
     return _PATH_TOKEN.sub(redact, value)
+
+
+# Where a host path starts in prose: a known top folder, a home, a file address or a drive. Any other slash text,
+# such as /api/chat, is left alone. \/ is a slash inside JSON.
+_CHAT_SEP = r"(?:\\{0,2}/)"
+_CHAT_ROOTS = (r"(?i:Users|home|var|private|tmp|etc|opt|usr|Applications|Library|System|Volumes|Network|root|mnt|media|srv|proc|sys|run"
+               r"|cores|bin|sbin|dev|nix|snap)")
+_CHAT_PATH = re.compile(
+    r"(?P<url>(?<![A-Za-z0-9+.-])(?!file:)[A-Za-z][A-Za-z0-9+.-]{1,30}://[^\s<>\"`|]+)"
+    r"|(?:file:/+"
+    r"|(?:(?<![A-Za-z0-9_/~\\])(?<![^.]\.)(?<![^.]\.\.)|(?<=\s-[A-Za-z])|(?<=^-[A-Za-z]))" + _CHAT_SEP + "+" + _CHAT_ROOTS + _CHAT_SEP +
+    r"|(?<![A-Za-z0-9_/~])~(?:[A-Za-z_][\w.-]*)?" + _CHAT_SEP +
+    r"|(?<![A-Za-z0-9])[A-Za-z]:[\\/]"
+    r"|(?<!\\)\\\\[A-Za-z0-9.-]+\\"
+    r"|(?i:(?:%(?:25){0,3}2F){1,3}(?:Users|home|private|var|Volumes)%(?:25){0,3}2F))(?=[^\s|])")
+# A path inside an address: after an empty host, as a dev server's own file route, or in one of the usual top folders.
+_CHAT_URL_PATH = re.compile(r":///+" + _CHAT_ROOTS + r"/|/@fs/|(?<!:/)/(?:Users|home|private|var|Volumes)/")
+_CHAT_PATH_RUN = re.compile(r"(?:\\ |[^\s|<>\"`\u201c\u201d])*")
+# A folder or app name goes on over a space: one that macOS has, an app, or words with a slash after them that do not
+# read as the sentence around the path.
+_CHAT_PATH_NAMES = re.compile(
+    r"(?:Application Support|Group Containers|Mobile Documents|Saved Application State|Internet Plug-Ins|Application Scripts"
+    r"|Program Files(?: \(x86\))?)(?![A-Za-z0-9])")
+_CHAT_APP = re.compile(r"[^\s/\\|<>\"`]+(?: [^\s/\\|<>\"`]+){1,6}?\.app(?![A-Za-z0-9])")
+_CHAT_PATH_WORDS = re.compile(
+    r"[^\s/\\.]+(?:\.\w+)*(?:(?<![,;:!?)]) (?:[-&]|\([^\s/\\|<>\"`]*|(?<=[A-Za-z] )\d+(?![/\\]\d)"
+    r"|(?!(?:a|also|an|and|are|as|at|but|by|for|from|has|in|into|is|it|its|not|of|on|onto|or|over|plus|see|so|than|that|the|then"
+    r"|this|to|under|uses|using|via|vs|was|were|when|where|which|while|with)(?![\w'-]))[^\W\d][^\s/\\|<>\"`:=]*)){1,6}(?=[/\\])")
+_CHAT_QUOTES = {'"': '"', "'": "'", "`": "`", "\u201c": "\u201d", "\u2018": "\u2019"}
+
+
+def _chat_path_end(text, start, end):
+    """Where the host path text[start:] ends; its first `end` characters are known to be part of it."""
+    before = text[max(0, start - 2):start].rstrip("@")[-1:]
+    if before in _CHAT_QUOTES:
+        close = text.find(_CHAT_QUOTES[before], end, end + 1024)
+        if close > 0 and "\n" not in text[start:close]:
+            return close
+    while True:
+        end = _CHAT_PATH_RUN.match(text, end).end()
+        name = max(text.rfind("/", start, end), text.rfind("\\", start, end)) + 1
+        more = _CHAT_PATH_NAMES.match(text, name) or (
+            _CHAT_APP.match(text, name) if text.endswith("Applications/", start, name) else None)
+        if not more and not re.search(r"\.\w{1,5}\W*\Z", text[name:end]):   # a file name ends the path
+            more = _CHAT_PATH_WORDS.match(text, name)
+        if not more or more.end() <= end:
+            break
+        end = more.end()
+    return start + len(re.sub(r"[)\]},;:.!?*_'\u2019]+\Z", "", text[start:end]))
+
+
+def _redact_chat_paths(text):
+    """A message without this computer's paths (including spaced macOS paths); web addresses and routes stay."""
+    out, at = [], 0
+    while True:
+        found = _CHAT_PATH.search(text, at)
+        if not found:
+            return "".join(out) + text[at:]
+        end = found.end()
+        if not found["url"]:
+            end = max(end, _chat_path_end(text, found.start(), end))
+        elif not (_has_host_path(found["url"]) or _CHAT_URL_PATH.search(found["url"])):
+            out.append(text[at:end])
+            at = end
+            continue
+        out += text[at:found.start()], "[path]"
+        at = end
 
 
 def _https_url(value):
@@ -707,7 +787,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "continuing": _decision_text(fields.get("continuing", ""), 160),
         "delivery": _decision_text(fields.get("delivery", ""), 160),
         "_image_raw": fields.get("image", "").strip(),
-        "_image_raws": {slot: fields.get(field, "").strip() for slot, field in IMAGE_SLOTS},
+        "_file_raws": {slot: fields.get(field, "").strip() for slot, field in FILE_SLOTS},
         "_needs_local": needs_local,
         "_needs_ext": needs_ext,
         "_serves_local": serves_local,
@@ -758,10 +838,11 @@ def _cache_put(cache, key, value, limit=_FILE_CACHE_MAX):
 
 _IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".webp": "image/webp", ".gif": "image/gif"}
-_IMAGE_LIMIT = 10 * 1024 * 1024
+_PREVIEW_TYPES = {".html": "text/html"}
+_IMAGE_LIMIT = 10 * 1024 * 1024   # of a preview too
 _MAX_RECORD_BYTES = 1024 * 1024
 _IMAGE_MAGIC = {"image/png": (b"\x89PNG\r\n\x1a\n",), "image/jpeg": (b"\xff\xd8\xff",),
-                "image/gif": (b"GIF87a", b"GIF89a")}
+                "image/gif": (b"GIF87a", b"GIF89a"), "text/html": (b"",)}   # a page can begin with anything
 
 
 def _open_regular(path):
@@ -812,6 +893,18 @@ def resolve_task_image(collection_dir, raw_image):
     return resolved[0] if resolved else None
 
 
+def resolve_task_preview(collection_dir, raw):
+    """The same for the brain-local HTML page a record names."""
+    try:
+        return _brain_file(collection_dir, raw, _PREVIEW_TYPES)[0]
+    except ValueError:
+        return None
+
+
+def _resolve_slot(collection_dir, slot, raw):
+    return (resolve_task_preview if slot == "preview" else resolve_task_image)(collection_dir, raw)
+
+
 def _regular_marker(path):
     try:
         return stat.S_ISREG(path.lstat().st_mode)
@@ -820,20 +913,28 @@ def _regular_marker(path):
 
 
 def _resolve_task_image(collection_dir, raw_image, *, need_payload=False):
-    parts = raw_image.split("/")
-    if (not raw_image or len(raw_image) > 260 or raw_image.startswith(("/", "~"))
-            or "\\" in raw_image or "://" in raw_image or any(part in ("", ".", "..") for part in parts)
-            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw_image)):
+    try:
+        return _brain_file(collection_dir, raw_image, _IMAGE_TYPES, need_payload=need_payload)
+    except ValueError:
         return None
-    relative = Path(raw_image)
-    mime = _IMAGE_TYPES.get(relative.suffix)
+
+
+def _brain_file(collection_dir, raw, types, *, need_payload=False):
+    """((path, MIME type, name, digest), bytes if needed) of the file inside the brain that a record names.
+    ValueError says why it is refused, without the path."""
+    parts = raw.split("/")
+    if (not raw or len(raw) > 260 or raw.startswith(("/", "~"))
+            or "\\" in raw or "://" in raw or any(part in ("", ".", "..") for part in parts)
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in raw)):
+        raise ValueError("the path must start at the brain's root and stay inside the brain, like work/page.html")
+    mime = types.get(Path(raw).suffix)
     if not mime:
-        return None
+        raise ValueError("the file name must end in " + " or ".join(types))
     try:
         folder = Path(os.path.abspath(collection_dir))
         folder = folder.parent.resolve(strict=True) / folder.name
         if not stat.S_ISDIR(folder.lstat().st_mode):
-            return None
+            raise ValueError("the collection must be a folder, not a link")
         root = folder
         for parent in (folder.parent, folder.parent.parent):
             if (_regular_marker(parent / ".minibrain-version")
@@ -843,20 +944,22 @@ def _resolve_task_image(collection_dir, raw_image, *, need_payload=False):
         candidate = root
         for part in parts:
             if not stat.S_ISDIR(candidate.lstat().st_mode):
-                return None
+                raise ValueError("every folder on the path must be a real one, not a link")
             candidate /= part
         st = candidate.lstat()
         path = Path(os.path.realpath(candidate))
         if (path != candidate or path == root or os.path.commonpath([root, path]) != str(root)
-                or not stat.S_ISREG(st.st_mode) or not 1 <= st.st_size <= _IMAGE_LIMIT):
-            return None
+                or not stat.S_ISREG(st.st_mode)):
+            raise ValueError("it must be a regular file, not a folder or a link")
+        if not 1 <= st.st_size <= _IMAGE_LIMIT:
+            raise ValueError("the file is empty or larger than 10 MB")
         sig = _image_sig(st)
         cached = _cache_get(_IMAGE_CACHE, path, sig)
         payload = None
         if cached is None:
             payload = _read_image(path, mime, sig)
             if not payload:
-                return None
+                raise ValueError("the file is not what its name says, or changed while it was read")
             digest = hashlib.sha256(payload).hexdigest()[:12]
             _cache_put(_IMAGE_CACHE, path, (sig, digest))
         else:
@@ -864,10 +967,12 @@ def _resolve_task_image(collection_dir, raw_image, *, need_payload=False):
             if need_payload:
                 payload = _read_image(path, mime, sig)
                 if not payload or hashlib.sha256(payload).hexdigest()[:12] != digest:
-                    return None
+                    raise ValueError("the file changed while it was read")
         return (path, mime, _clean_text(path.name, 120), digest), payload if need_payload else None
-    except (OSError, ValueError, RuntimeError):
-        return None
+    except FileNotFoundError:
+        raise ValueError("there is no such file; the path starts at the brain's root") from None
+    except (OSError, RuntimeError):
+        raise ValueError("the file cannot be read") from None
 
 
 def _task_content_hash(normalized_text, image_digests=None, *, text_hash=None):
@@ -878,7 +983,7 @@ def _task_content_hash(normalized_text, image_digests=None, *, text_hash=None):
         return text_hash
     if isinstance(image_digests, str):
         return hashlib.sha256((text_hash + "\0image:" + image_digests).encode("ascii")).hexdigest()
-    pairs = [(slot, image_digests[slot]) for slot, _ in IMAGE_SLOTS if image_digests.get(slot)]
+    pairs = [(slot, image_digests[slot]) for slot, _ in FILE_SLOTS if image_digests.get(slot)]
     if not pairs:
         return text_hash
     if len(pairs) == 1 and pairs[0][0] == "main":
@@ -907,9 +1012,23 @@ def _read_open_task(collection_dir, item_id, *, entry_id=None):
         _, _, fields, _, _, _ = _parse_record(normalized.replace("\r", "\n"))
         if parse_state(fields.get("state", ""))[0] == "done":
             return None
-        return folder, normalized, {slot: fields.get(field, "").strip() for slot, field in IMAGE_SLOTS}
+        return folder, normalized, {slot: fields.get(field, "").strip() for slot, field in FILE_SLOTS}
     except (OSError, ValueError, RuntimeError):
         return None
+
+
+def record_link(collection_dir, item_id):
+    """The lane-link that one record names itself, open or done; empty where it names none or cannot be read."""
+    try:
+        if not SLUG.fullmatch(item_id):
+            return ""
+        folder = Path(os.path.abspath(collection_dir))
+        with _open_regular(folder.parent.resolve(strict=True) / folder.name / (item_id + ".md")) as handle:
+            text = handle.read(_MAX_RECORD_BYTES).decode("utf-8", "replace")
+        fields = _parse_record(text.replace("\r\n", "\n").replace("\r", "\n"))[2]
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    return fields.get("lane-link", "").strip()
 
 
 def current_task_hash(collection_dir, item_id, *, entry_id=None):
@@ -919,10 +1038,10 @@ def current_task_hash(collection_dir, item_id, *, entry_id=None):
     folder, normalized, image_raws = record
     slot_digests = {}
     if entry_id is None or SLUG.fullmatch(entry_id):
-        for slot, _ in IMAGE_SLOTS:
+        for slot, _ in FILE_SLOTS:
             raw = image_raws.get(slot, "")
             if raw:
-                image = resolve_task_image(folder, raw)
+                image = _resolve_slot(folder, slot, raw)
                 if image:
                     slot_digests[slot] = image[3]
     return _task_content_hash(normalized, slot_digests)
@@ -946,6 +1065,38 @@ def task_image_result(collection_dir, item_id, slot="main"):
 def task_image_payload(collection_dir, item_id, slot="main"):
     result = task_image_result(collection_dir, item_id, slot=slot)
     return result[:2] if result else None
+
+
+def task_preview_result(collection_dir, item_id):
+    """(verified bytes of the page that an open task names, the task's title), or None."""
+    record = _read_open_task(collection_dir, item_id)
+    if record is None:
+        return None
+    folder, normalized, raws = record
+    try:
+        payload = _brain_file(folder, raws["preview"], _PREVIEW_TYPES, need_payload=True)[1]
+    except ValueError:
+        return None
+    return payload, _redact_host_paths(_parse_record(normalized)[0] or item_id)
+
+
+def preview_problems(entries):
+    """Why a preview that an open record names is not on its card, one line each for the agent that wrote it."""
+    problems = []
+    for entry in entries:
+        for item in _load_all(entry["collection"])[0].values():
+            raw = item["_file_raws"]["preview"]
+            if not raw or not is_open(item):
+                continue
+            try:
+                if _is_ack_entry(entry):
+                    raise ValueError("only a task can have one, not an FYI")
+                if not all(SLUG.fullmatch(part) for part in (entry["id"], item["id"])):
+                    raise ValueError("the record's file name is not a valid ID")
+                _brain_file(entry["collection"], raw, _PREVIEW_TYPES)
+            except ValueError as error:
+                problems.append("%s/%s: preview not shown: %s" % (entry["id"], item["id"], error))
+    return problems
 
 
 def _parse_archive(text, archive_name):
@@ -1379,209 +1530,68 @@ def graph(items, archived=None):
     return active_deps, roots, loose, waiting
 
 
-# ---------------------------------------------------------------- lane resolution
-
-def resolve_lanes(lanes, agents, exact_only=False):
-    """lane name -> session id from Agents Map agents ([{id, name}, ...]).
-
-    An exact case-insensitive match wins; unless exact_only is True, otherwise a unique
-    name beginning with the lane followed by a separator ('-', ':', '(' or unicode dash).
-    """
-    found = {}
-    for lane in lanes:
-        if not lane:
-            continue
-        want = lane.strip().lower()
-        exact = [a["id"] for a in agents if (a.get("name") or "").strip().lower() == want]
-        if len(exact) != 1 and not exact_only:
-            exact = exact or [
-                a["id"] for a in agents
-                if re.match(re.escape(want) + r"(?=\s*[\u2014\u2013\-:(])", (a.get("name") or "").strip().lower())
-            ]
-        found[lane] = exact[0] if len(exact) == 1 else None
-    return found
-
-
-def _link_parts(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """(scheme, route, session, workspace, tab), lower-cased, from a deep link of RepoPrompt CE or
-    Minibrain Agent, or None."""
-    text = (raw_link or "").strip()
-    if not text:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(text)
-    except ValueError:   # such as an unclosed [ in its host
-        return None
-    scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_LINK_SCHEMES or scheme not in allowed_schemes:
-        return None
-    route = (parsed.netloc.lower(), parsed.path.rstrip("/"))
-    if route not in (("workspace", "/open"), ("agent", "/session")):
-        return None
-    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
-    for key in ("session_id", "workspace_id", "tab_id"):
-        if len(qs.get(key) or ()) > 1:
-            return None
-    return (scheme, route) + tuple((qs.get(key) or [""])[0].strip().lower()
-                                   for key in ("session_id", "workspace_id", "tab_id"))
-
-
-def _link_identity(parts):
-    """What a parsed link names, in which app: a session (with the workspace it must sit in, when given),
-    else a tab, else a workspace. Tab IDs and parameter order beside a session ID do not count."""
-    scheme, route, sid, ws, tab = parts
-    if sid:
-        return (scheme, "session", sid, ws)
-    if ws and tab:
-        return (scheme, "tab", ws, tab)
-    if route == ("workspace", "/open") and ws:
-        return (scheme, "workspace", ws)
-    return None
-
-
-def lane_link_digest(raw_link, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """A short digest of the session a deep link names (not its spelling), or None."""
-    parts = _link_parts(raw_link, allowed_schemes)
-    identity = parts and _link_identity(parts)
-    if not identity:
-        return None
-    return hashlib.sha256("\0".join(identity).encode("utf-8")).hexdigest()[:16]
-
-
-def _link_target(item):
-    """(scheme, session, workspace, tab), lower-cased, as a deep link to this agent or saved tab names
-    them. The scheme is None where no such link leads. The two apps can hold copies of one session under
-    the same UUIDs, so ids compare only within one scheme."""
-    sid, ws, tab = ((item.get(key) or "").strip().lower() for key in ("id", "ws", "tab"))
-    if item.get("host") == "minibrain-agent" or (ws or sid).startswith(MINIBRAIN_AGENT_PREFIX):
-        cut = len(MINIBRAIN_AGENT_PREFIX)
-        return ("minibrain-agent", *(v[cut:] if v.startswith(MINIBRAIN_AGENT_PREFIX) else v for v in (sid, ws)), tab)
-    other = item.get("host") == "t3code" or (ws or sid).startswith("t3code:")
-    return None if other else "repoprompt-ce", sid, ws, tab
-
-
-def link_scheme(raw_link):
-    """The app a deep link belongs to, by its scheme alone, or None for anything else. A link that is malformed
-    beyond its scheme leads nowhere, but still not to another app."""
-    scheme = (raw_link or "").strip().partition(":")[0].lower()
-    return scheme if scheme in ALLOWED_LINK_SCHEMES else None
-
-
-def lane_pool(raw_link, agents):
-    """The agents a lane name may mean beside its own link: those of the app the link names."""
-    scheme = link_scheme(raw_link)
-    return [a for a in agents if _link_target(a)[0] == scheme] if scheme else agents
-
-
-def collection_lanes(lanes, owner_lane, raw_link, agents, exact_only=False):
-    """resolve_lanes within one collection. Its link names the app of its own lane. Another lane there may also
-    be a T3 Code thread, but never a session of the other app, whose copy has the same name."""
-    scheme = link_scheme(raw_link)
-    others = [a for a in agents if _link_target(a)[0] in (scheme, None)] if scheme else agents
-    own = {lane for lane in lanes if lane and lane.strip().lower() == owner_lane.strip().lower()} | {owner_lane}
-    return {**resolve_lanes(lanes, others, exact_only),
-            **resolve_lanes(own, lane_pool(raw_link, agents), exact_only)}
-
-
-def lane_owner(raw_link, owner_id, agents):
-    """The collection's owner for an item that resolves to nobody else, unless its link names the other app."""
-    return owner_id if any(a["id"] == owner_id for a in lane_pool(raw_link, agents)) else None
-
-
-def resolve_lane_link(raw_link, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """Resolve a harness deep link to a unique open agent id of the app it belongs to, or None.
-
-    Only link schemes in `allowed_schemes` are accepted so a record can never inject an
-    arbitrary URL into the browser.
-    """
-    if not agents:
-        return None
-    parts = _link_parts(raw_link, allowed_schemes)
-    if parts is None:
-        return None
-    scheme, route, sid_q, ws_q, tab_q = parts
-    if not sid_q and not (ws_q and (tab_q or route == ("workspace", "/open"))):
-        return None
-    matches = []
-    for agent in agents:
-        app, sid, ws, tab = _link_target(agent)
-        if (app == scheme and (not ws_q or ws == ws_q)
-                and (sid == sid_q if sid_q else not tab_q or tab == tab_q)):
-            matches.append(agent["id"])
-    return matches[0] if len(matches) == 1 else None
-
-
-def closed_lane_session(raw_link, sessions, allowed_schemes=ALLOWED_LINK_SCHEMES):
-    """The one closed session a deep link names by session ID, or None. For display only, never a destination.
-
-    sessions: every session known, open or closed. A link that names only a tab or
-    a workspace does not count: another session may have taken its place.
-    """
-    parts = _link_parts(raw_link, allowed_schemes)
-    if not parts or not parts[2]:
-        return None
-    scheme, _, sid, ws, _ = parts
-    named = [s for s in sessions if _link_target(s)[:2] == (scheme, sid)]
-    if len(named) != 1 or not named[0].get("closed") or (ws and _link_target(named[0])[2] != ws):
-        return None
-    return named[0]["id"]
-
+# ---------------------------------------------------------------- lane-links that lead nowhere
 
 def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED_LINK_SCHEMES):
     """Explicit lane-links that name no saved tab of their own app, one group per owner.
 
     entries: registry entries (watched-folder `scope` entries ignore lane-links and are skipped);
     item_links: open record overrides from load_collections(link_refs=...); saved: every saved
-    tab and window as {id, ws, tab} (ws alone for a window); agents: open non-folder sessions,
-    which may name one unambiguous suggestion, in the link's own app. Returns path-free dicts for the page.
+    tab and window as {id, ws, tab} (ws alone for a window), and every T3 Code thread with its open_url;
+    agents: a Roster, or the agents for one. A group's `suggested_id` is the one agent that its records go to now or
+    may still belong to (Route.offer). Returns path-free dicts for the page.
+    A link is also alive when the app that stands in for its own (see Roster) has that session.
     """
-    saved = [_link_target(s) for s in saved]
+    roster = agents if isinstance(agents, Roster) else Roster(agents, entries)
+    saved = [address(s) for s in saved]
     ids = {(app, sid) for app, sid, _, _ in saved}
     pairs = {(app, sid, ws) for app, sid, ws, _ in saved}
     tabs = {(app, ws, tab) for app, _, ws, tab in saved}
     spaces = {(app, ws) for app, _, ws, _ in saved}
 
-    def dead(parts):   # parts with an identity: a session, a workspace tab or a workspace
-        app, _, sid, ws, tab = parts
+    def dead(app, sid, ws, tab):   # of a link with an identity: a session, a workspace tab or a workspace
+        if app == T3_SCHEME and ws and (app, ws) not in spaces:
+            return False   # a thread of another environment than the one on the map
         if sid:
-            return (app, sid, ws) not in pairs if ws else (app, sid) not in ids
+            alias = roster.aliases.get(app)
+            return ((app, sid, ws) not in pairs if ws else (app, sid) not in ids) and (not alias or dead(alias, sid, ws, tab))
         return (app, ws, tab) not in tabs if tab else (app, ws) not in spaces
 
-    groups = {}
+    groups, by_id = {}, {entry["id"]: entry for entry in entries}
 
-    def add(raw_link, lane, kind, value):
-        parts = _link_parts(raw_link, allowed_schemes)
-        identity = parts and _link_identity(parts)
-        if not identity or not dead(parts):
+    def add(raw_link, lane, kind, value, entry):
+        parts = link_parts(raw_link, allowed_schemes)
+        identity = link_identity(parts)
+        if not identity or not dead(parts[0], *parts[2:]):
             return
         lane = (lane or "").strip()
         key = hashlib.sha256("\0".join((*identity, lane.lower())).encode("utf-8")).hexdigest()[:12]
         if key not in groups:
-            app, _, sid, ws, tab = parts
+            _, _, sid, ws, tab = parts
             groups[key] = {"key": key, "lane": _redact_host_paths(lane), "old_target": (sid or tab or ws)[:8].upper(),
                            "old_link_digest": lane_link_digest(raw_link, allowed_schemes),
-                           "collections": [], "items": [], "_app": app, "_ws": ws, "_lane": lane.lower()}
+                           "collections": [], "items": [], "_lane": lane.lower(), "_agents": set()}
         groups[key][kind].append(value)
+        route = roster.route(entry or {"lane": "", "lane_link": ""}, lane, raw_link)
+        groups[key]["_agents"].add(route.agent or route.offer)
 
     for entry in entries:
         if entry.get("scope") or not entry.get("lane_link"):
             continue
         add(entry["lane_link"], entry.get("lane"), "collections", {
             "id": entry["id"], "title": _redact_host_paths(entry["title"]),
-            "role": "acknowledgment" if _is_ack_entry(entry) else "tasks"})
+            "role": "acknowledgment" if _is_ack_entry(entry) else "tasks"}, entry)
     for ref in item_links:
         add(ref["lane_link"], ref["lane"], "items", {
             "source": ref["source"], "source_title": _redact_host_paths(ref["source_title"]),
-            "id": ref["id"], "title": _redact_host_paths(ref["title"])})
+            "id": ref["id"], "title": _redact_host_paths(ref["title"])}, by_id.get(ref["source"]))
 
     out = []
     for group in sorted(groups.values(), key=lambda g: (g["_lane"], g["key"])):
-        app, ws, lane = group.pop("_app"), group.pop("_ws"), group.pop("_lane")
-        named = [a for a in agents if lane and (a.get("name") or "").strip().lower() == lane and _link_target(a)[0] == app]
-        here = [a for a in named if ws and _link_target(a)[2] == ws]
-        pick = here if len(here) == 1 else named if len(named) == 1 else []
-        if pick:
-            group["suggested_id"] = pick[0]["id"]
+        del group["_lane"]
+        found = group.pop("_agents") - {None}
+        if len(found) == 1:
+            group["suggested_id"] = found.pop()
         out.append(group)
     return out
 
@@ -1608,70 +1618,27 @@ def _item_sort_key(item):
             due_date or "9999", rid)
 
 
-def _is_ack_entry(entry):
-    col = entry.get("collection", "")
-    return (
-        (bool(col) and os.path.basename(os.path.normpath(str(col))) == ACK_COLLECTION_FOLDER)
-        or entry.get("id") == "awaiting-acknowledgment"
-    )
+def _closed_routes(rec, ids, roster):
+    """{id: agent id} for those of `ids` that are closed tasks in this collection, active or archived."""
+    if not ids or _is_ack_entry(rec["entry"]):
+        return {}
+    found = [rec["items"].get(rid) or rec["archived"].get(rid) for rid in ids]
+    agents = {it["id"]: roster.route(rec["entry"], it["lane"], it["lane_link"]).agent for it in found if it and not is_open(it)}
+    return {rid: agent for rid, agent in agents.items() if agent}
 
 
-def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES,
-                      external_items=None, has_incoming=False, include_journey=False):
-    """Build one unified Agents Map collection block from already-loaded items."""
+def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, external_items=None, has_incoming=False,
+                      include_journey=False):
+    """Build one unified Agents Map collection block from already-loaded items. `agent_why` and `owner_why`: why nobody
+    has an item or the collection (see routing)."""
     is_ack = _is_ack_entry(entry)
-    scope = entry.get("scope")
-    if scope:
-        # A brain found in a watched folder routes among its own cards, by name alone:
-        # a deep link written for another host names no card there.
-        agents = [a for a in agents if a.get("ws") == scope]
-    else:
-        agents = [a for a in agents if not a.get("brain")]
-
-    def linked(raw_link):
-        return None if scope else resolve_lane_link(raw_link, agents, allowed_schemes=allowed_schemes)
-
     derive(items, archived=archived, now=now, external_items=external_items, is_ack=is_ack)
     is_graph = False if is_ack else has_graph_links(items, has_incoming=has_incoming)
-    lanes_needed = {it["lane"] for it in items.values() if it["open"] and it["lane"]}
-    if entry["lane"]:
-        lanes_needed.add(entry["lane"])
-    resolved = collection_lanes(lanes_needed, entry["lane"], "" if scope else entry["lane_link"], agents,
-                                exact_only=is_ack or bool(scope))
-
-    def named(it):   # a record's own link comes before its collection's
-        if not it["lane"] or scope or not it["lane_link"]:
-            return resolved.get(it["lane"])
-        return resolve_lanes([it["lane"]], lane_pool(it["lane_link"], agents)).get(it["lane"])
-
-    if is_ack:
-        if entry["lane_link"]:
-            owner_id = linked(entry["lane_link"])
-        elif entry["lane"]:
-            owner_id = resolved.get(entry["lane"])
-        else:
-            owner_id = None
-    else:
-        owner_id = (
-            linked(entry["lane_link"])
-            or (resolved.get(entry["lane"]) if entry["lane"] else None)
-        )
     open_items = sorted((it for it in items.values() if it["open"]), key=_item_sort_key)
+    owner = roster.owner(entry)
     out, lane_counts = [], {}
     for it in open_items:
-        if is_ack and not scope:
-            if it["lane_link"]:
-                agent_id = linked(it["lane_link"])
-            elif it["lane"]:
-                agent_id = resolved.get(it["lane"])
-            else:
-                agent_id = owner_id
-        else:
-            agent_id = (
-                linked(it["lane_link"])
-                or named(it)
-                or (lane_owner("" if scope else it["lane_link"], owner_id, agents) if not scope or not it["lane"] else None)
-            )
+        agent_id, why = roster.route(entry, it["lane"], it["lane_link"])[:2]
         eff_lane = it["lane"] or entry["lane"]
         if agent_id:
             slot = lane_counts.setdefault(agent_id, {"lane": _redact_host_paths(eff_lane), "open": 0, "attention": 0,
@@ -1686,8 +1653,8 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
                                         "days_until_due", "enters_now", "record_date", "record_at", "stale", "waiting_on")},
             "serves": [ref if "/" in ref else entry["id"] + "/" + ref for ref in it["serves"]
                        if all(SLUG.fullmatch(part) for part in ref.split("/"))],
-            "summary": _clean_text(_redact_host_paths(it["summary"]), 2000),
-            "next": _clean_text(_redact_host_paths(it["next"]), 1000),
+            "summary": _card_text(it["summary"], 8000),
+            "next": _card_text(it["next"], 2000),
             "id": it["id"],
             "source": entry["id"],
             "source_title": _redact_host_paths(entry["title"]),
@@ -1707,6 +1674,8 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
             "agent": agent_id,
             "content_hash": it["content_hash"],
         })
+        if why:
+            out[-1]["agent_why"] = why
         if include_journey and "_journey_ref" in it:
             out[-1]["journey"] = it["_journey_ref"]
         if is_ack:
@@ -1734,7 +1703,7 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
                 slot_digests = {}
                 choices_by_key = {c["key"]: c for c in out[-1].get("choices", ())}
                 for slot, _ in IMAGE_SLOTS:
-                    raw = it["_image_raws"].get(slot, "")
+                    raw = it["_file_raws"].get(slot, "")
                     if not raw:
                         continue
                     image = resolve_task_image(entry["collection"], raw)
@@ -1759,6 +1728,11 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
                                 "url": "/api/task-image/%s/%s/%s?v=%s" % (source, item_id, slot, digest),
                                 "name": name, "hash": digest,
                             }
+                page = resolve_task_preview(entry["collection"], it["_file_raws"]["preview"])
+                if page:
+                    slot_digests["preview"] = page[3]
+                    out[-1]["preview"] = "/api/task-preview/%s/%s" % (source, item_id)
+                    out[-1]["preview_name"] = page[2]
                 if slot_digests:
                     out[-1]["content_hash"] = _task_content_hash(
                         None, slot_digests, text_hash=it["content_hash"])
@@ -1766,7 +1740,8 @@ def _summarize_loaded(entry, items, archived, incomplete, agents, now=None, allo
         "id": entry["id"],
         "title": _redact_host_paths(entry["title"]),
         "lane": _redact_host_paths(entry["lane"]),
-        "owner_id": owner_id,
+        "owner_id": owner.agent,
+        **({"owner_why": owner.why} if owner.why else {}),
         **{tier: sum(it["tier"] == tier for it in out) for tier in ("now", "later", "coming")},
         "has_graph": is_graph,
         "open": len(out),
@@ -1791,7 +1766,6 @@ def collection_summary(
     lane="",
     lane_link="",
     now=None,
-    allowed_schemes=ALLOWED_LINK_SCHEMES,
     *,
     include_journey=False,
 ):
@@ -1804,8 +1778,7 @@ def collection_summary(
     if not items and incomplete:
         return None, ["Collection '%s' is unreadable." % _redact_host_paths(label)]
     entry = {"id": source_id, "collection": str(collection_dir), "title": label, "lane": lane, "lane_link": lane_link}
-    return _summarize_loaded(entry, items, archived, incomplete, agents, now=now,
-                             allowed_schemes=allowed_schemes, include_journey=include_journey)
+    return _summarize_loaded(entry, items, archived, incomplete, Roster(agents, [entry]), now=now, include_journey=include_journey)
 
 
 # ---------------------------------------------------------------- validation, document & registry
@@ -2149,23 +2122,26 @@ def _collection_sigs(collection_dir, *, include_images=False):
                 continue
             fields = cached[0][2]
             if parse_state(fields.get("state", ""))[0] != "done":
-                for slot, field in IMAGE_SLOTS:
+                for slot, field in FILE_SLOTS:
                     raw = fields.get(field, "").strip()
                     if raw:
-                        images.append((name, slot, resolve_task_image(folder, raw)))
+                        images.append((name, slot, _resolve_slot(folder, slot, raw)))
     return (str(collection_dir), dir_sig, names is None, archive_sig, files, tuple(images), cold)
 
 
-def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCHEMES, *, include_journey=False, warning_ids=None,
-                     link_refs=None):
+def load_collections(entries, agents, now=None, *, include_journey=False, warning_ids=None, link_refs=None, closed_ids=()):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
-    Returns (blocks, warnings). Zero host paths returned. While no input changes (registry
-    entries, open agents, the local day, record files), the last result is reused; callers
-    get fresh top-level block dicts and must not change anything nested inside them.
+    `agents`: a Roster of these entries, or the agents for one. Returns (blocks, warnings). Zero host paths returned.
+    While no input changes (registry entries, what the Roster knows, the local day, record files), the last result is
+    reused; callers get fresh top-level block dicts and must not change anything nested inside them.
     A `link_refs` list receives each open record's own lane-link outside watched folders.
+    A block says as `closed`, {id: agent id}, which of `closed_ids` are closed tasks of its own, and nothing else
+    about them.
     """
+    roster = agents if isinstance(agents, Roster) else Roster(agents, entries)
     include_journey = bool(include_journey)
+    closed_ids = tuple(sorted(set(closed_ids)))
     today, now_tz, now_epoch = _now_parts(now)
 
     def collection_sigs():
@@ -2178,9 +2154,9 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
         now_tz,
         now_epoch is None,  # Date-only calls ignore clock time, even in the same local zone.
         tuple(tuple(e.get(k) for k in ("id", "collection", "title", "lane", "lane_link", "scope")) for e in entries),
-        tuple((a.get("id"), a.get("ws"), a.get("tab"), a.get("name")) for a in agents),
-        tuple(allowed_schemes),
+        roster.key,
         include_journey,
+        closed_ids,
         sigs,
     )
     with _CACHE_LOCK:
@@ -2189,7 +2165,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     if hit is not None and hit[3] is not None and now_epoch is not None and now_epoch >= hit[3]:
         hit = None
     if hit is None:
-        hit = _load_collections(entries, agents, now, allowed_schemes, include_journey=include_journey)
+        hit = _load_collections(entries, roster, now, include_journey=include_journey, closed_ids=closed_ids)
         cacheable = hit[2]
         if cacheable and cold:
             warm_sigs = collection_sigs()
@@ -2236,7 +2212,7 @@ def load_collections(entries, agents, now=None, allowed_schemes=ALLOWED_LINK_SCH
     return [dict(b) for b in blocks], notes
 
 
-def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=False):
+def _load_collections(entries, roster, now, *, include_journey=False, closed_ids=()):
     """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs).
 
     Not cacheable when any collection was partly unreadable. next_flip is the next time
@@ -2252,11 +2228,13 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
             warnings.extend((rec["entry"]["id"], note) for note in rec["load_errors"])
             continue
         block, notes = _summarize_loaded(
-            rec["entry"], rec["items"], rec["archived"], rec["incomplete"], agents,
-            now=now, allowed_schemes=allowed_schemes, external_items=external_items,
-            has_incoming=bool(incoming.get(rec["entry"]["id"])),
+            rec["entry"], rec["items"], rec["archived"], rec["incomplete"], roster,
+            now=now, external_items=external_items, has_incoming=bool(incoming.get(rec["entry"]["id"])),
             include_journey=include_journey,
         )
+        closed = _closed_routes(rec, closed_ids, roster)
+        if closed:
+            block["closed"] = closed
         blocks.append(block)
         warnings.extend((rec["entry"]["id"], note) for note in notes)
     moments = []
@@ -2278,8 +2256,8 @@ def _load_collections(entries, agents, now, allowed_schemes, *, include_journey=
 def document_from_registry(entries, collection_id, now=None):
     """Build a schema-2 Roadmap document for one registered collection with cross-collection nodes and edges.
 
-    Returns (doc, node_routing) where node_routing maps node_id -> (lane, lane_link, owner_lane, owner_lane_link,
-    scope) for internal agent resolution without exposing raw lane-link URLs.
+    Returns (doc, node_routing) where node_routing maps node_id -> (registry entry, lane, lane_link) for
+    Roster.route, so no raw lane-link enters the document.
     """
     _, by_id, _, incoming = _load_registry_graph(entries, now=now)
     rec = by_id.get(collection_id)
@@ -2298,7 +2276,7 @@ def document_from_registry(entries, collection_id, now=None):
         copy["source_id"] = rid
         copy["source_title"] = entry["title"]
         doc_items[rid] = copy
-        node_routing[rid] = (item["lane"], item["lane_link"], entry["lane"], entry["lane_link"], entry.get("scope"))
+        node_routing[rid] = (entry, item["lane"], item["lane_link"])
 
     neighbour_pairs = set(incoming.get(cid, ()))
     for item in rec["items"].values():
@@ -2339,8 +2317,7 @@ def document_from_registry(entries, collection_id, now=None):
         copy["unresolved_needs"] = []
         copy["unresolved_serves"] = []
         doc_items[qid] = copy
-        node_routing[qid] = (o_item["lane"], o_item["lane_link"], o_entry["lane"], o_entry["lane_link"],
-                             o_entry.get("scope"))
+        node_routing[qid] = (o_entry, o_item["lane"], o_item["lane_link"])
 
     problems = list(rec["problems"])
     cycle = _cycle(_graph_edges(doc_items, rec["archived"]))

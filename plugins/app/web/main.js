@@ -2,13 +2,13 @@
 
 import { app } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
-import { applyView, fit, fitWindow, onViewportScopeChange, resyncPillGlows } from './render.js';
-import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { idle } from './server.js';
-import { activeQuery, applyFilter, closeComposer, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
-import { clearAllFocusEphemeral, handleFocusKeydown } from './focus.js';
+import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './render.js';
+import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { endWhenStuck, idle } from './server.js';
+import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
+import { clearAllFocusEphemeral, handleFocusKeydown, restoreFocusStage } from './focus.js';
 import { cancelDrag, closeMenu } from './interact.js';
-import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
+import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, restoreDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
 const search = $('search');
 const obfuscationKey = 'agents-map.obfuscate.v1';
@@ -70,16 +70,16 @@ function toggleView(open) {
   panel.hidden = open === undefined ? !panel.hidden : !open;
   $('btn-view').setAttribute('aria-expanded', String(!panel.hidden));
 }
-$('btn-view').addEventListener('click', function () { if ($('popover').dataset.kind === 'settings') closePopover(); renderView(); toggleView(); });
+$('btn-view').addEventListener('click', function () { renderView(); toggleView(); });
 document.addEventListener('pointerdown', function (e) { if (!e.target.closest('#view')) toggleView(false); }, true);
 renderView();
 function setObfuscation(obfuscate) {
   if (app.ui.obfuscate === obfuscate) return;
   closeSearchResults();
   closeMenu();   // its labels, and a name being typed in it, may be private
+  if (!obfuscate) closePopover();   // while names are still masked: closing the inbox would drop the images kept
   applyObfuscation(obfuscate);
   if (obfuscate) clearAllFocusEphemeral();
-  closeComposer();
   closeSnoozePicker(false);
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
@@ -105,8 +105,9 @@ $('opt-live').addEventListener('change', function () { setLive($('opt-live').che
 
 /* ---------- Live: poll every second while the page is visible ---------- */
 // One poll at a time, each scheduled when the last one ends. An unchanged map costs an
-// empty 304; errors back off (2, 4, 8, 10 s) until the first success.
-const LIVE_MS = 1000, MAX_BACKOFF_MS = 10000, LIVE_TIMEOUT_MS = 5000;
+// empty 304; errors back off (2, 4, 8, 10 s) until the first success. After a slow answer the
+// next poll waits three times as long as it took, up to 10 s: a busy Mac is not made busier.
+const LIVE_MS = 1000, MAX_BACKOFF_MS = 10000;
 let liveTimer = 0, liveErrors = 0, liveCtrl = null;
 function agentsVisible() { return !document.hidden && !document.documentElement.classList.contains('show-journeys'); }
 function liveWanted() { return !!app.ui.live && agentsVisible(); }
@@ -118,16 +119,17 @@ async function liveTick() {
   liveTimer = 0;
   if (!liveWanted() || liveCtrl) return;   // a poll still running schedules the next one
   if (!app.model) { scheduleLive(LIVE_MS); return; }   // the first load is not done yet
-  const ctrl = liveCtrl = new AbortController();
-  let timedOut = false, ok = false;
-  // A timeout aborts with its own reason, so refresh() reports it; Live off or a hidden page aborts plainly.
-  const timeout = setTimeout(function () { timedOut = true; ctrl.abort(new DOMException('request timed out', 'TimeoutError')); }, LIVE_TIMEOUT_MS);
+  // A stuck server aborts with its own reason, so refresh() reports it; Live off or a hidden page aborts plainly.
+  const ctrl = liveCtrl = new AbortController(), unwatch = endWhenStuck(ctrl);
+  const began = performance.now();
+  let ok = false;
   try { ok = await refresh({ live: true, signal: ctrl.signal }); }
   catch (e) { ok = false; }
-  finally { clearTimeout(timeout); liveCtrl = null; }
+  finally { unwatch(); liveCtrl = null; }
+  const timedOut = ctrl.signal.reason?.name === 'TimeoutError';
   if (ctrl.signal.aborted && !timedOut) { if (!liveTimer) scheduleLive(0); return; }   // stopped (or restarted) by the switch
   liveErrors = ok && !timedOut ? 0 : liveErrors + 1;
-  if (!liveTimer) scheduleLive(liveErrors ? Math.min(MAX_BACKOFF_MS, LIVE_MS * 2 ** liveErrors) : LIVE_MS);
+  if (!liveTimer) scheduleLive(Math.min(MAX_BACKOFF_MS, Math.max(LIVE_MS * 2 ** liveErrors, 3 * (performance.now() - began))));
 }
 // Follows the switch, however it changed, and the page's visibility.
 function syncLive(delay = 0) {
@@ -181,8 +183,8 @@ $('btn-fit').addEventListener('click', ready(function () { doFit(); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
 onViewportScopeChange(renderBarTiers);
-for (const kind of ['now', 'backlog', 'fyi']) {
-  const anchor = $('bar-' + kind);
+for (const [kind, id] of [['now', 'bar-now'], ['backlog', 'bar-backlog'], ['fyi', 'bar-fyi'], ['chat', 'bar-replies']]) {
+  const anchor = $(id);
   anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
 }
 $('btn-layouts').addEventListener('click', ready(() => {
@@ -196,12 +198,10 @@ $('btn-save').addEventListener('click', ready(function () { if ($('popover').hid
 $('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden) openSaves(); else closePopover(); }));
 // Settings work before any map is drawn: the first folder is added from an empty page.
 $('btn-settings').addEventListener('click', function () {
-  toggleView(false);
   if ($('popover').dataset.kind === 'settings') closePopover(true); else openSettings();
 });
 $('btn-add-folder').addEventListener('click', function () { openSettings($('btn-add-folder'), { focus: 'folders', choose: true }); });
 $('btn-t3-alert').addEventListener('click', function () {
-  toggleView(false);
   if ($('btn-t3-alert').getAttribute('aria-expanded') === 'true') closePopover(true); else openSettings($('btn-t3-alert'), { focus: 't3' });
 });
 $('btn-stale-routes').addEventListener('click', ready(function () {
@@ -272,14 +272,13 @@ document.addEventListener('keydown', function (e) {
     e.target instanceof HTMLSelectElement;
   if (e.key === 'Escape') {
     if (closeSearchResults()) { hideTip(); clearFilter(); return; }
-    if (closeComposer()) { e.preventDefault(); return; }
     if (closeSnoozePicker()) { e.preventDefault(); return; }
     if (!$('view-panel').hidden) { toggleView(false); return; }
     const tipOpen = !$('tip').hidden;
     hideTip();
     if (cancelDrag() || closeMenu()) return;
     if (closeRoadmapDrawer()) return;
-    if (!$('popover').hidden) { closePopover(true); return; }
+    if (!$('popover').hidden) { if (!handleFocusKeydown(e)) closePopover(true); return; }
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
     if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;
     // Escape clears the filter from anywhere, not only while the box has focus.
@@ -312,6 +311,7 @@ document.addEventListener('keydown', function (e) {
   else if (e.key === '/') { e.preventDefault(); search.focus(); search.select(); }
   else if ((e.key === 'f' || e.key === 'F') && canEdit()) doFit();
   else if ((e.key === 'p' || e.key === 'P') && canEdit()) doPack();
+  else if (e.key === 'c' || e.key === 'C') { if (openMapChat()) e.preventDefault(); }
   else if (e.key === 't' || e.key === 'T') toggleTable();
   else if (e.key === 'l' || e.key === 'L') setLinks(nextLinks[app.ui.links]);
 });
@@ -332,6 +332,7 @@ async function syncOnFocus() {
 window.addEventListener('focus', syncOnFocus);
 function syncAgentsVisibility() {
   if (agentsVisible()) {
+    keepMoving();
     syncOnFocus();
     if (!app.ui.live) expireSnoozes();
   } else flushViewport();
@@ -340,7 +341,6 @@ function syncAgentsVisibility() {
 document.addEventListener('visibilitychange', syncAgentsVisibility);
 window.addEventListener('agents-view-change', function () {
   closeSearchResults();
-  if (!document.documentElement.classList.contains('show-journeys')) resyncPillGlows();
   syncAgentsVisibility();
 });
 
@@ -348,6 +348,12 @@ window.addEventListener('agents-view-change', function () {
 const entryURL = new URL(location.href);
 const wanted = entryURL.searchParams.get('agent');
 initLegend();
+// Back to where the page was before it loaded itself again. What has gone meanwhile is left out.
+async function restorePlace() {
+  for (const restore of [restoreMap, restoreDrawer, restoreFocusStage]) {
+    try { await restore(); } catch (error) { console.error(error); }   // the rest can still come back
+  }
+}
 let initialBoot = boot().then(function () {
   syncLive(LIVE_MS);   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
@@ -360,6 +366,7 @@ let initialBoot = boot().then(function () {
     setPin({ kind: 'agent', id: wanted });
     syncTableSelection();
   }
+  return restorePlace();
 }, function (error) {
   const note = el('div', '', app.ui.obfuscate ? 'The map could not load' : 'The map could not load: ' + error.message);
   note.id = 'empty';

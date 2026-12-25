@@ -1,40 +1,67 @@
 // Focus Stage modal and shared rich declarative decision-card renderers.
 
-import { app } from './state.js';
-import { $, ago, appendLinkedText, clamp, deliveryDay, deliveryLabel, dueWord, el, store, t3Env } from './util.js';
-import { ackPayload, activeWork, backlogSummary, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isActiveWork, isLateWork, isResolvedReply, itemMeta, markAckSeen, topUserItems } from './attention.js';
-import { agentLink } from './render.js';
+import { app, groupOf } from './state.js';
+import { $, ago, appendLinkedText, clamp, deliveryDay, deliveryLabel, dueWord, el, formatSnoozeUntil, hostOfId, store, t3Env } from './util.js';
+import { ackPayload, activeWork, backlogSummary, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isActiveWork, isLateWork, isResolvedReply, itemFacts, itemMeta, markAckSeen, replyLine, topUserItems } from './attention.js';
+import { agentLink, canChatAgent, chatIcon, hostBadge } from './render.js';
 import { hostName, stateText } from './model.js';
-import { canEdit, changeAcks, changeReply, flash, isAckPending, refresh } from './actions.js';
+import { canEdit, changeAcks, flash, isAckPending, refresh, refreshAfterChange, replyRecorded, takeBackReply } from './actions.js';
+import { closeChat, launchSession, listChats, changeBridges } from './server.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { acceptedText, isSavedNotStarted, noticeText, sentStatus } from './delivery.js';
+import { acceptedText, bridgeOutcomes, isSavedNotStarted, launchNotice, noticeText, sentStatus, taskStaleNotice } from './delivery.js';
 import { recordSent, sameSession, sentTarget } from './sent.js';
 import { clearScreenshot, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
+import { arrived, cameBack, configureDecide, decided, decideKeydown, leaveDeciding, questionMoved, renderNext, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
+import { cameUp, showWait } from './guard.js';
+import { clearChats, configureChat, mountChat, unmountChat } from './chat.js';
+import { clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
+import { keepsField, keptMap } from './drafts.js';
 import { clearQuestions, onQuestionChange, openQuestion, questionLive, renderQuestion } from './questions.js';
+import { chatId, chatLines, chatTitle, openingLines } from './threads.js';
+import { isUnread, markSeen, talkKey, talks } from './marks.js';
+import { holdsReload, holdsWritten, keepsPlace, placeOf } from './reload.js';
 
 const HISTORY_KEY = 'agents-map.history.v1';
 const HISTORY_MAX = 100;
 const MAX_PINS = 8;
-const MAX_TRAIL = 5;
 const WORK_PREVIEW = 3;   // Active work rows shown while decisions follow them
 
 let H = null;
 export function configureFocus(host) {
   H = host;
+  configureDecide(host, {
+    fs, itemKey, cardKey, messageKey, ownerLabel, isReadOnlyItem, isResolvedForFocus, answeringBridges, unsentMessage, wordsFor, answeredInWords,
+    render: () => renderFocusStage(), waiting: () => filterByProject(getTabData().activeNow), reopen: reopenTask, tagLinks: tagCardLinks,
+    draw: it => it.question ? renderQuestionDetail(it) : it.bridge ? renderBridgeDetail(it) : renderTaskDetail(it),
+    allClear: () => renderAllClear(getTabData()),
+  });
+  configureChat(host);
+  host.sawTalk = sawTalk;
+  configureTalk(host);
+  // A reply to an FYI that he had begun before a reload stands in its field again.
+  for (const key of host.composerDrafts.keys()) if (key.startsWith('fyi:')) fyiReplyOpen.add(key.slice(4).split('\n')[0]);
 }
 
 /* ---------- ephemeral rich-card & Focus Stage state ---------- */
 const heroVersions = new Map();             // itemKey -> 'v1' | 'v2'
 const pinState = new Map();                 // `${message key}@${imgUrl}` -> { mode: boolean, pins: Array<{x, y, text}> }
-const noteOpen = new Set();                 // itemKeys with optional note row toggled open in Focus Stage
 const fyiReplyOpen = new Set();             // itemKeys with inline FYI reply composer open
-const discussOpen = new Set();              // itemKeys showing Discuss in place of the answer controls
-const messageDrafts = new Map();            // message key -> string
-const messageTrail = new Map();             // message key -> [{text, status, at}]: the user's own messages, in memory only
+const messageDrafts = keptMap('drafts');    // message key -> string
+const WRITTEN_TO = 'agents-map.new-chat-to.v1';   // {id, env} of the agent that what stands in New chat is for
+// The New thread window kept its threads in this browser. What never went out stands in New chat; the rest is on record.
+const unsentThread = (store('local', 'agents-map.threads.v1') || []).find?.(t => t?.status === 'not_sent');
+if (unsentThread && !messageDrafts.has('followup:new-chat')) {
+  messageDrafts.set('followup:new-chat', [unsentThread.title, unsentThread.text].filter(Boolean).join('\n'));
+  if (unsentThread.agentId) store('session', WRITTEN_TO, {id: unsentThread.agentId, env: unsentThread.env || ''});
+}
+store('local', 'agents-map.threads.v1', null);
+const wordsFor = keptMap('drafts-for');     // message key -> the version of the card its words were typed for
+const answeredInWords = new Map();          // message key -> the version of the card that an answer took words along for
 const optimisticallyResolved = new Map();   // itemKey -> { hash, summary, replied_at }
 const optimisticallyReopened = new Map();   // itemKey -> hash
 const activeChildrenMap = new WeakMap();    // original item -> active unresolved nestedChildren
 const freshAcks = new Set();                // itemKeys of FYIs first seen during this visit to the FYI tab
+const fyiCollapsed = new Set();             // agent group keys collapsed in the grouped FYI rail
 
 function activeChildrenOf(it) {
   if (!it) return [];
@@ -43,14 +70,23 @@ function activeChildrenOf(it) {
 
 const fs = {
   open: false,
-  tab: 'now',                               // 'now' | 'backlog' | 'fyi' | 'activity'
+  tab: 'now',                               // 'now' | 'backlog' | 'fyi' | 'activity' | 'chat'
   project: 'All',
+  next: null,                               // Decide next, one card of Now at a time (decide.js); null: the list
+  shown: null,                              // the card last drawn beside the list, and its version: the buttons of another one wait (guard.js)
   workExpanded: false,                      // Backlog lists all Active work, not only its first rows
   selectedKey: null,
   historySelectedId: null,
   agentId: null,                            // one agent's items only; null covers the active Map view
+  cardAgentId: null,                        // the agent of the card last shown, whom the Chat tab goes to
+  allClear: false,                          // the list on show is empty: Chat then goes to whom this visit last wrote
+  chatFrom: null,                           // {tab, key, historyId, project, agentId}: where Chat was opened from
   trigger: null,                            // {node, agentId, pill}: the map control that gets focus back
+  card: null,                               // {item, tab, idx, message, fyi, acked}: the card last shown, its place, where its words are kept, and his Ack under way
   question: null,                           // {item, ref, agentId, env}: the question last shown
+  compose: null,                            // {id, env} of the agent the open New chat is for; {} before one is picked
+  whole: false,                             // Chat shows all that its agent and the user said, not one conversation
+  talk: null,                               // {agent, env, id, draft}: the conversation last shown on Chat
   visit: 0,                                 // counts openings, so a late send never counts for a later one
   sentTo: null,                             // {id, ws, env, turn}: whom this visit's latest accepted message or answer went to
 };
@@ -78,6 +114,8 @@ function noteSentTo(to, target = null) {
 
 // While a card's message is unsettled or failed, its Open link is for the agent that message was for.
 const contactOf = (state, agent, href) => (state.request || state.uncertain || state.failed) && state.to || {name: agent?.name, href};
+// Why an answer did not go out. His card says the reason alone, but with the window closed there is no card beside it.
+const failedText = (state, name) => state.failed === true && !isFocusStageOpen() ? `Not sent to ${name}: ${state.notice}` : state.notice;
 function syncFailOpen(link, shown, state, agent, href) {
   const to = contactOf(state, agent, href);
   link.hidden = !shown || !to.href;
@@ -105,6 +143,8 @@ function itemKey(it) { return it.source + '/' + it.id; }
 const ownerOf = it => app.model.allById.get(it.agentId || it.closedAgentId);
 // An item's own link can name another session than the lane it inherits, so a known closed owner goes by its own name.
 const ownerLabel = it => it.agentName || (it.closedAgentId && ownerOf(it)?.name) || it.lane || it.sourceTitle || '';
+// The project beside that name. Where another open agent has the name too, it is the agent's own one and not the group's.
+const projectOf = it => app.ui.obfuscate ? '' : ownerOf(it)?.place || it.projectName;
 
 // A card's draft and delivery belong to its agent, and so to one T3 Code environment. Item keys hold no line break.
 function cardKey(kind, it) {
@@ -115,6 +155,7 @@ function cardKey(kind, it) {
 // A message that leaves its item as it is (Discuss, or a follow-up in Activity) belongs to the exact agent as well,
 // so a draft never follows an item to another one. A chat-only task's messages are kept apart: they are not stored.
 function messageKey(it) {
+  if (it.fresh) return 'followup:new-chat';   // its words are nobody's until they go out
   const agent = app.model?.allById.get(it.agentId);
   return cardKey(it.chatOnly ? 'private' : 'followup', it) + '\n' + encodeURIComponent(JSON.stringify([agent?.ws, agent?.id]));
 }
@@ -135,16 +176,16 @@ const fyiUnsettled = it => hasActiveDelivery(cardKey('fyi', it)) || hasActiveDel
 
 // A press that found the thread stopped sent nothing: its card comes back with the warning, even when a
 // redraw was held back or the user has moved on.
-function showStopped(state, agent, tab, key, href) {
+function showStopped(state, agent, tab, key, href, message = false) {
   if (state.failed || state.obfuscated || app.ui.obfuscate || !H.isStopped(state, agent)) return;
   const text = 'Thread is stopped; message not sent';
   if (!isFocusStageOpen()) {
     flash(text, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
     return;
   }
-  const card = [...$('popover').querySelectorAll('.fs-card')].find(node => node.dataset.itemKey === key);
+  const card = [...$('popover').querySelectorAll('.fs-card')].find(node => node.dataset.itemKey === key || node.dataset.cardKey === key);
   if (card?.querySelector('.stopped-note:not([hidden])')) return;
-  focusFailedItem(tab, key, text, href, agent.name);
+  focusFailedItem(tab, key, text, href, agent.name, message);
 }
 
 const inFlight = state => H.deliveryLocked(state) || !!state.marking;
@@ -161,24 +202,45 @@ function warnNotStarted(deliveryKey, state, message, to) {
   flash(message, to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
 }
 
+// A message that went out. What he may have to act on stays in the status line, as in Chat.
+function tellAccepted(result, name, host, href) {
+  const said = acceptedText(result, name, host);
+  showFocusToast(said);
+  if (isSavedNotStarted(result) || result.recorded === false) {
+    flash(said, href ? {label: 'Open ' + name + ' ↗', href} : null, 15000, {sensitive: true});
+  }
+}
+
 // The send button's words once a stopped thread is involved; other labels also name what is sent.
 function resumeLabel(label) {
   const words = label.replace(/ ↵$/, '');
   return words === 'Send' ? 'Send & resume' : words + ' & resume' + (words === label ? '' : ' ↵');
 }
 
-// Binds pasted images to a composer's delivery state. `scope` names what the image was staged for.
-function cardScreenshot(input, deliveryKey, state, agent, scope, change) {
+// Binds pasted images and attached files to a composer's delivery state. `scope` names what it was staged for.
+function cardScreenshot(input, deliveryKey, state, agent, scope, change, held = () => false, dropTarget = null) {
   return screenshotControl(input, state, {
-    enabled: () => H.sendEnabled(agent), locked: () => inFlight(state), change,
+    enabled: () => H.sendEnabled(agent), locked: () => inFlight(state) || held(), change,
     onPaste: () => H.stageScreenshot(deliveryKey, state, scope),
+    allowFiles: true, dropTarget,
+  });
+}
+
+// Escape leaves a field that holds something and keeps it all; from the card, the next one closes the window.
+function leaveOnEscape(field, state = null) {
+  field.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing || field.readOnly || !(field.value || state?.screenshot || state?.screenshotPending)) return;
+    e.stopPropagation();
+    e.preventDefault();
+    field.closest('.fs-card')?.focus({preventScroll: true});
   });
 }
 
 // What an image is staged for: this item, at this revision, in this agent's session.
 function cardScope(it) {
+  if (it.fresh) return screenshotScope(null, itemKey(it));   // it goes along to whomever he picks
   return screenshotScope(app.model.allById.get(it.agentId), itemKey(it),
-    it.content_hash || [it.title, it.summary, it.recordDate]);
+    it.talk ? 'chat' : it.content_hash || [it.title, it.summary, it.recordDate]);
 }
 
 function liveItem(key, items) {
@@ -190,20 +252,20 @@ function liveItem(key, items) {
 }
 
 function currentItem(key) {
-  const {allNow, allLater, allAck} = app.model.attention;
-  return liveItem(key, [...allNow, ...allLater, ...allAck]);
+  const {allNow, allLater, allAck, allComing, allTeam} = app.model.attention;
+  return liveItem(key, [...allNow, ...allLater, ...allAck, ...allComing, ...allTeam]);
 }
 
 // Typing holds back redraws, and only a task card has a server check, so FYI replies and follow-ups are checked here.
 // True when an image was dropped: its card should then redraw at once, on the new revision.
 export function dropRevisedScreenshots() {
-  if (!app.model) return false;
+  if (!app.model || app.ui.obfuscate) return false;
   let dropped = false;
   for (const [deliveryKey, state] of H.pendingSends) {
     const key = /^(?:fyi|followup):([^\n]+)/.exec(deliveryKey)?.[1];
     if (!key || !state.screenshotScope || state.request) continue;
-    const it = currentItem(key);
-    if (!it) continue;
+    const it = currentItem(key), shown = fs.card?.item;
+    if (!it || (shown && itemKey(shown) === key && shown.agentId !== it.agentId)) continue;   // goneCard() still shows it
     keepScreenshotFor(state, cardScope(it));
     if (!state.screenshotScope) dropped = true;
   }
@@ -212,7 +274,7 @@ export function dropRevisedScreenshots() {
 
 function dropStagedScreenshots() {
   for (const [deliveryKey, state] of H.pendingSends) {
-    if (/^(task|fyi|followup):/.test(deliveryKey) && !inFlight(state)) clearScreenshot(state);
+    if (/^(task|fyi|followup|thread):/.test(deliveryKey) && !inFlight(state)) clearScreenshot(state);
   }
 }
 
@@ -234,6 +296,8 @@ function pinnedNotes(key, img) {
   };
 }
 
+const hasPins = key => [...pinState].some(([slot, st]) => slot.startsWith(key + '@') && st.pins.some(p => (p.text || '').trim()));
+
 function clearPins(key) {
   const prefix = key + '@';
   for (const k of [...pinState.keys()]) {
@@ -241,21 +305,21 @@ function clearPins(key) {
   }
 }
 
+// Names are masked. What he has not sent yet stays: no masked card shows it or can send it.
 export function clearAllFocusEphemeral() {
-  heroVersions.clear();
-  pinState.clear();
-  noteOpen.clear();
-  fyiReplyOpen.clear();
-  discussOpen.clear();
-  messageDrafts.clear();
-  messageTrail.clear();
+  clearChats();
+  clearTalks();
   optimisticallyResolved.clear();
   optimisticallyReopened.clear();
   clearQuestions();
   forgetSentTo();
-  fs.question = null;
+  fs.question = fs.compose = fs.talk = null;
+  chatTitles.clear();
+  untitled.clear();
+  freshTalks.clear();
+  fyiCollapsed.clear();
   fs.project = 'All';
-  fs.historySelectedId = null;
+  fs.historySelectedId = fs.next = null;
   clearTimeout(toastTimer);
   const toast = $('focus-toast');
   if (toast) {
@@ -316,7 +380,7 @@ function recordActivityHistory(entry) {
 // Entries saved before agent ids were recorded match by name. A T3 Code thread id counts within its environment only.
 function isHistoryOf(entry, agent) {
   if ((entry.agentEnv || '') !== t3Env(agent)) return false;
-  return entry.agentId ? entry.agentId === agent.id : entry.agentName === agent.name;
+  return entry.agentId ? entry.agentId === agent.id : entry.agentName === agent.name && !agent.place;
 }
 
 // Without an agent, forgets everything; with one, only that agent's entries.
@@ -333,32 +397,12 @@ function syncClearedHistoryDom() {
     H?.refreshFocusStage?.();
     return;
   }
-  // Remove history rows and history-only project chips in place without disturbing an active follow-up input.
+  // Remove history rows and history-only projects in place without disturbing an active follow-up input.
   if (!loadActivityHistory().length) {
     popover.querySelector('.fs-divider-history')?.remove();
     for (const node of popover.querySelectorAll('.fs-row[data-history-id]')) node.remove();
     const data = getTabData();
-    const liveProjects = tabProjects(data, 'activity');
-    const projBar = popover.querySelector('.fs-projects');
-    if (projBar) {
-      if (liveProjects.length < 2) {
-        projBar.remove();
-        fs.project = 'All';
-      } else {
-        for (const chip of projBar.querySelectorAll('.fs-proj-chip')) {
-          const p = chip.dataset.fsProj;
-          if (p && p !== 'All' && !liveProjects.includes(p)) chip.remove();
-        }
-        if (fs.project !== 'All' && !liveProjects.includes(fs.project)) {
-          fs.project = 'All';
-          const allChip = projBar.querySelector('.fs-proj-chip[data-fs-proj="All"]');
-          if (allChip) {
-            allChip.classList.add('active');
-            allChip.setAttribute('aria-pressed', 'true');
-          }
-        }
-      }
-    }
+    popover.querySelector('.fs-projects')?.replaceWith(renderProjectScope(data));
     const list = popover.querySelector('.fs-rail-list');
     if (list && !list.querySelector('.fs-row') && !list.querySelector('.fs-rail-empty')) {
       list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
@@ -376,24 +420,27 @@ window.addEventListener('storage', e => {
 });
 
 /* ---------- shared rich-card helpers ---------- */
+// One card at a time has one large picture: where the options have pictures, that of the chosen one.
+const layoutOf = it => !fs.next ? it.layout : it.choices?.some(c => c.image?.url) ? 'hero-choices' : '';
+
 function isVisualGrid(it) {
   if (app.ui.obfuscate || !it) return false;
-  const choices = it.choices || [];
-  if (it.layout === 'visual-grid') return choices.length > 0;
+  const choices = it.choices || [], layout = layoutOf(it);
+  if (layout === 'visual-grid') return choices.length > 0;
   // Choice images imply the grid; a single one yields to the task's own image.
-  return it.layout !== 'hero-choices' && choices.filter(c => c.image?.url).length >= (it.image?.url ? 2 : 1);
+  return layout !== 'hero-choices' && choices.filter(c => c.image?.url).length >= (it.image?.url ? 2 : 1);
 }
 
 function hasHeroPreview(it) {
   if (app.ui.obfuscate || !it || isVisualGrid(it)) return false;
   if (it.image?.url) return true;
-  return it.layout === 'hero-choices' && (it.choices || []).some(c => c.image?.url);
+  return layoutOf(it) === 'hero-choices' && (it.choices || []).some(c => c.image?.url);
 }
 
 function activeHeroImage(it, key, selectedChoice) {
   if (app.ui.obfuscate || !it) return null;
   if (it.prevImage?.url && getHeroVersion(key) === 'v1') return it.prevImage;
-  if (it.layout === 'hero-choices') {
+  if (layoutOf(it) === 'hero-choices') {
     return selectedChoice?.image || it.image || (it.choices || []).find(c => c.image?.url)?.image || null;
   }
   return it.image || null;
@@ -510,13 +557,12 @@ function renderContinuing(it) {
 function renderImpactBanner(it) {
   if (app.ui.obfuscate || !it) return null;
   if (it.stakes === 'high') {
-    const text = it.impact || it.gate;
-    if (!text) return null;
+    if (!it.impact) return null;   // the gate itself is among the facts
     const banner = el('div', 'rc-gate-banner');
     const icon = el('span', 'rc-gate-ic', '⚠');
     icon.setAttribute('aria-hidden', 'true');
     const body = el('span', 'rc-gate-text');
-    appendLinkedText(body, text);
+    appendLinkedText(body, it.impact);
     banner.append(icon, body);
     return banner;
   }
@@ -526,6 +572,29 @@ function renderImpactBanner(it) {
   prose.append(el('strong', '', 'Impact: '), appendLinkedText(el('span'), it.impact));
   stripe.appendChild(prose);
   return stripe;
+}
+
+const choiceLightboxLabel = choice => choice.label ? `${choice.key} · ${choice.label}` : choice.key;
+
+function cardLightboxItems(it, fallbackImg = null) {
+  const items = [], seen = new Set();
+  const push = (url, name) => {
+    if (!url || seen.has(url)) return;
+    seen.add(url);
+    items.push({url, name});
+  };
+  const choiceImgs = (it.choices || []).filter(c => c.image?.url);
+  if (choiceImgs.length) {
+    if (it.image?.url && !choiceImgs.some(c => c.image.url === it.image.url)) push(it.image.url, it.title || it.image.name || 'Image');
+    if (it.prevImage?.url && !choiceImgs.some(c => c.image.url === it.prevImage.url)) push(it.prevImage.url, (it.title || 'Image') + ' · Before');
+    for (const c of choiceImgs) push(c.image.url, choiceLightboxLabel(c));
+  } else if (it.prevImage?.url && it.image?.url) {
+    push(it.prevImage.url, (it.title || 'Image') + ' · Before');
+    push(it.image.url, (it.title || 'Image') + ' · After');
+  } else if (fallbackImg?.url) {
+    push(fallbackImg.url, it.title || fallbackImg.name || 'Image');
+  }
+  return items;
 }
 
 function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, locked = false, onSelect} = {}) {
@@ -575,7 +644,7 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
       zoom.dataset.tierControl = 'zoom:' + key + ':' + choice.key;
       zoom.addEventListener('click', e => {
         e.stopPropagation();
-        H.openLightbox(choice.image.url, choice.image.name || choice.label, zoom);
+        H.openLightbox(choice.image.url, choiceLightboxLabel(choice), zoom, cardLightboxItems(it, choice.image));
       });
       thumb.appendChild(zoom);
     } else {
@@ -592,10 +661,12 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
   }
   wrap.appendChild(grid);
 
-  if (selectedChoice?.note) {
+  // The picked option's note, or on a card that is only there to read the recommended one's.
+  const told = selectedChoice || (editable ? null : it.choices.find(c => c.recommended));
+  if (told?.note) {
     const bar = el('div', 'rc-rationale');
-    bar.append(el('strong', '', `${selectedChoice.key} · ${selectedChoice.label}`), document.createTextNode(' '));
-    appendLinkedText(bar, selectedChoice.note);
+    bar.append(el('strong', '', `${told.key} · ${told.label}`), document.createTextNode(' '));
+    appendLinkedText(bar, told.note);
     wrap.appendChild(bar);
   }
   return wrap;
@@ -658,6 +729,9 @@ function renderHeroPreview(it, key, {editable = true, selectedChoice = null, loc
     });
   }
 
+  const gallery = cardLightboxItems(it, imgData);
+  const currentImg = gallery.find(g => g.url === imgData.url) || gallery[0] || {url: imgData.url, name: it.title || imgData.name || 'Image'};
+
   imgWrap.addEventListener('click', e => {
     if (e.target.closest('.rc-pin-dot')) return;
     const cur = pinState.get(pKey) || {mode: false, pins: []};
@@ -673,7 +747,7 @@ function renderHeroPreview(it, key, {editable = true, selectedChoice = null, loc
       onPinChange?.({focusPin: cur.pins.length - 1});
       return;
     }
-    H.openLightbox(imgData.url, imgData.name || it.title, zoomBtn);
+    H.openLightbox(imgData.url, currentImg.name, zoomBtn, gallery);
   });
 
   stage.appendChild(imgWrap);
@@ -696,11 +770,11 @@ function renderHeroPreview(it, key, {editable = true, selectedChoice = null, loc
   }
   const zoomBtn = el('button', 'rc-hero-tool rc-zoom-btn', '⤢');
   zoomBtn.type = 'button';
-  zoomBtn.setAttribute('aria-label', 'Zoom ' + (imgData.name || 'image'));
+  zoomBtn.setAttribute('aria-label', 'Zoom ' + currentImg.name);
   zoomBtn.dataset.tierControl = 'image:' + key;
   zoomBtn.addEventListener('click', e => {
     e.stopPropagation();
-    H.openLightbox(imgData.url, imgData.name || it.title, zoomBtn);
+    H.openLightbox(imgData.url, currentImg.name, zoomBtn, gallery);
   });
   tools.appendChild(zoomBtn);
 
@@ -727,6 +801,7 @@ function renderHeroPreview(it, key, {editable = true, selectedChoice = null, loc
         pinState.set(pKey, cur);
         onPinEdit?.();
       });
+      leaveOnEscape(inp);
       const del = el('button', 'rc-pin-del', '×');
       del.type = 'button';
       del.setAttribute('aria-label', `Remove pin ${idx + 1}`);
@@ -840,11 +915,49 @@ function heldQuestion(agent, listed) {
   return currentItem(key) || held.item;
 }
 
+// The card on screen when the list dropped it without his doing: its agent closed it, or it went elsewhere. It stays, only
+// to be read, until he moves on. In its place another card would stand with its own buttons.
+function goneCard() {
+  const {item, tab, message, fyi, acked} = fs.card || {}, key = fs.selectedKey;
+  if (!item || acked || tab !== fs.tab || itemKey(item) !== key || isAckPending(key) || optimisticallyResolved.has(key)) return null;
+  const live = currentItem(key), source = app.graph.collections?.find(c => c.id === item.source);
+  // Still where it was: he answered it, or moved the map or the filter away from it.
+  if (live && (isResolvedForFocus(live) || (live.agentId === item.agentId && live.tier === item.tier))) return null;
+  const by = ownerLabel(item), now = live && live.agentId !== item.agentId && ownerLabel(live);
+  const state = !live ? (source && !source.incomplete ? 'Closed' + (by && ' by ' + by) : 'Not on the map')
+    : !live.agentId ? 'Not open' : now ? 'Now with ' + now : 'Moved to ' + (live.tier === 'now' ? 'Now' : 'Backlog');
+  return {...item, gone: {state, message, fyi}, attention: false, overdue: false, priority: '', now_bucket: null, reply: null, nestedChildren: []};
+}
+
+// What he wrote on such a card and did not send, to read and to copy.
+function keptWords({message, fyi}) {
+  const kept = [];
+  for (const key of [message, fyi]) {
+    const state = H.pendingSends.get(key), words = state?.draft || messageDrafts.get(key) || H.composerDrafts.get(key) || '';
+    if (state?.screenshot) {
+      const box = el('div', 'screenshot-attachment'), canvas = box.appendChild(state.screenshot.preview.cloneNode());
+      canvas.getContext('2d').drawImage(state.screenshot.preview, 0, 0);
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', 'Attached screenshot');
+      kept.push(box);
+    }
+    if (!words) continue;
+    const row = el('div', 'fs-note-row fs-followup-row'), field = row.appendChild(el('textarea', 'card-note-in fs-followup-in fs-kept'));
+    field.rows = 1;
+    field.value = words;
+    field.readOnly = true;
+    field.setAttribute('aria-label', 'Not sent');
+    field.dataset.tierControl = 'kept:' + key;
+    kept.push(row);
+  }
+  return kept;
+}
+
 // Scoped to an agent, the lists are the ones its map card counts; otherwise the whole active Map view.
 function getTabData(agent = scopedAgent()) {
   const {allNow, allLater} = app.model.attention;
   pruneOptimisticMaps([...allNow, ...allLater]);   // every item, so a scope never drops another agent's state
-  let {scopeNow, scopeLater, scopeAck, scopeTeam} = H.getScopes();
+  let {scopeNow, scopeLater, scopeAck, scopeTeam, inScope} = H.getScopes();
   if (agent) {
     ({topNow: scopeNow, topLater: scopeLater} = topUserItems(agent.nowItems, agent.laterItems));
     scopeAck = agent.ackItems;
@@ -884,6 +997,7 @@ function getTabData(agent = scopedAgent()) {
     activeNow, snoozedNow,
     nowAll: [...activeNow, ...snoozedNow],
     activeBacklog,
+    chats: listTalks(agent, inScope),
     activeWork: activeWork(scopeTeam),
     coming: agent?.comingItems || [],
     team: agent ? scopeTeam.filter(it => !isActiveWork(it)) : [],
@@ -896,6 +1010,7 @@ function tabProjects(data, tab) {
   if (app.ui.obfuscate || data.agent) return [];
   const raw = tab === 'now' ? data.nowAll
     : tab === 'backlog' ? [...data.activeWork, ...data.activeBacklog]
+    : tab === 'chat' ? data.chats
     : tab === 'fyi' ? data.scopeAck
     : [...data.inProgress, ...data.history];
   const distinct = [];
@@ -904,12 +1019,29 @@ function tabProjects(data, tab) {
     const p = (it.projectName || '').trim();
     if (p && !seen.has(p)) { seen.add(p); distinct.push(p); }
   }
-  return distinct;
+  return distinct.sort((a, b) => a.localeCompare(b));   // by name, so that none moves when a card is answered
 }
 
 function filterByProject(items) {
   if (app.ui.obfuscate || fs.project === 'All') return items;
   return items.filter(it => (it.projectName || '').trim() === fs.project);
+}
+
+const fyiGroupKey = it => it.agentId ? 'a:' + it.agentId : it.closedAgentId ? 'c:' + it.closedAgentId : 's:' + (ownerLabel(it) || it.source || 'other');
+
+function groupFyis(items) {
+  const groups = [], byKey = new Map();
+  for (const it of items) {
+    const key = fyiGroupKey(it);
+    let g = byKey.get(key);
+    if (!g) {
+      g = {key, name: ownerLabel(it) || 'Unassigned', abbr: it.agentAbbr, cliClass: it.agentCliClass, items: []};
+      byKey.set(key, g);
+      groups.push(g);
+    }
+    g.items.push(it);
+  }
+  return groups;
 }
 
 function visibleTabEntries(data, tab) {
@@ -927,7 +1059,16 @@ function visibleTabEntries(data, tab) {
   }
   if (tab === 'fyi') {
     const active = filterByProject(data.scopeAck);
-    return {active, snoozed: [], ordered: active};
+    const groups = !data.agent ? groupFyis(active) : [];
+    const grouped = groups.length > 1;
+    if (!grouped) return {active, groups: [], grouped: false, allOrdered: active, snoozed: [], ordered: active};
+    const allOrdered = groups.flatMap(g => g.items);
+    const ordered = groups.flatMap(g => fyiCollapsed.has(g.key) ? [] : g.items);
+    return {active, groups, grouped: true, allOrdered, snoozed: [], ordered};
+  }
+  if (tab === 'chat') {   // opens on the first that has something new
+    const ordered = filterByProject(data.chats);
+    return {ordered, active: ordered.filter(it => isUnread(talkFor(it))), snoozed: []};
   }
   const inProgress = filterByProject(data.inProgress);
   const history = app.ui.obfuscate ? [] : filterByProject(data.history);
@@ -958,13 +1099,16 @@ export function isFocusStageOpen() {
   return fs.open && !popover.hidden && popover.classList.contains('focus-stage');
 }
 
-// A redraw would interrupt typing, an open preview or an open snooze picker, so Live refreshes wait.
+// A redraw would interrupt typing, an open preview or an open snooze picker, so Live refreshes wait. Chat's pane
+// stays through a redraw.
 export function holdingFocusStage() {
   const popover = $('popover');
   if (!isFocusStageOpen()) return false;
+  if (selectingTalk()) return true;
   const active = document.activeElement;
   // An empty message field has nothing to lose, and a redraw hands it the focus back.
-  if (active && popover.contains(active) && !(active.matches('.fs-followup-in') && !active.value) &&
+  if (active?.matches('.fs-kept')) return true;   // he may be copying from it
+  if (active && popover.contains(active) && !active.closest('.fs-chat') && !(active.matches('.fs-followup-in') && !active.value) &&
       ((active instanceof HTMLInputElement && active.type !== 'checkbox' && !active.readOnly) ||
        (active instanceof HTMLTextAreaElement && !active.readOnly) ||
        active instanceof HTMLSelectElement)) {
@@ -989,14 +1133,25 @@ function setActiveTabMeta(tab) {
   syncBarExpanded(tab);
 }
 
+// Focus Stage and Settings take Display off the page, and its panel with it: it would cover their bottom-right corner.
+export function hideDisplay(hidden) {
+  $('view').hidden = hidden;
+  if (!hidden) return;
+  $('view-panel').hidden = true;
+  $('btn-view').setAttribute('aria-expanded', 'false');
+}
+
 export function openFocusStage(tab, {itemKey: wantedKey = null, agentId = null, trigger = null} = {}) {
   if (!app.model) return;
   const popover = $('popover');
   const backdrop = $('focus-backdrop');
+  fs.next = fs.shown = null;
   H.prepareFocusStage();
   fs.agentId = agentId && H.agentInView(agentId) ? agentId : null;
-  let validTab = ['now', 'backlog', 'fyi', 'activity'].includes(tab) ? tab : 'now';
-  if (wantedKey) {
+  fs.chatFrom = fs.cardAgentId = fs.compose = fs.talk = null;
+  fs.whole = tab === 'chat' && canChatAgent(scopedAgent());
+  let validTab = ['now', 'backlog', 'fyi', 'activity'].includes(tab) || (tab === 'chat' && (fs.whole || !agentId)) ? tab : 'now';
+  if (wantedKey && validTab !== 'chat') {
     const owner = findOwningTab(getTabData(), wantedKey, validTab);
     if (owner) validTab = owner;
   }
@@ -1006,13 +1161,12 @@ export function openFocusStage(tab, {itemKey: wantedKey = null, agentId = null, 
   fs.project = 'All';
   fs.workExpanded = false;
   fs.selectedKey = wantedKey || null;
+  fs.card = null;
   fs.historySelectedId = null;
   freshAcks.clear();
 
-  // Display is hidden behind the stage, so its panel must not stay open there.
-  $('view-panel').hidden = true;
-  $('btn-view').setAttribute('aria-expanded', 'false');
-
+  unmountTalk();   // the conversation on show opens anew, at what came in
+  hideDisplay(true);
   syncBarHeight();
   popover.hidden = false;
   popover.classList.add('focus-stage');
@@ -1024,24 +1178,94 @@ export function openFocusStage(tab, {itemKey: wantedKey = null, agentId = null, 
 
   if (backdrop) backdrop.hidden = false;
   document.body.classList.add('focus-stage-open');
+  const chat = renderFocusStage();
+  if (chat) chat.focus();
+  else focusActiveTab();
+}
+
+/* ---------- a reload after an update ---------- */
+const hasWords = draft => [draft?.title, draft?.text ?? draft].some(words => typeof words === 'string' && words.trim());
+// Whether the card of this message, delivery or pin is no longer in its list: nothing kept for it can be sent any more.
+function cardGone(deliveryKey) {
+  const key = /^(?:task|fyi|followup|private):([^\n]+)/.exec(deliveryKey)?.[1];
+  const list = key && app.graph.collections?.find(collection => collection.id === key.slice(0, key.lastIndexOf('/')));
+  return Array.isArray(list?.items) && !list.incomplete && !currentItem(key);
+}
+// Words that are not sent, and that a reload would not bring back.
+const keptWord = (key, words) => messageDrafts.keeps(key, words) || H.composerDrafts.keeps(key, words);
+holdsWritten(() => !!app.model && [...H.composerDrafts, ...messageDrafts, ...[...H.pendingSends].map(([key, state]) => [key, state.draft])]
+  .some(([key, draft]) => hasWords(draft) && !keptWord(key, draft) && !cardGone(key)));
+holdsWritten(() => !!app.model && ([...pinState].some(([key, {pins}]) => pins.length && !cardGone(key)) ||
+  [...H.pendingSends].some(([key, state]) => (state.screenshot || state.screenshotPending) && !cardGone(key))));
+// "Decide next", which a reload would leave.
+holdsReload(() => !!fs.next);
+// Messages on their way or without a clear outcome, which shows for a moment. One whose agent did not start is saved.
+holdsReload(() => !!app.model && ([...H.pendingSends].some(([key, state]) => state.busy || state.marking ||
+  ((state.request || state.uncertain || (state.failed && state.failed !== 'not_started')) && !cardGone(key))) ||
+  !$('focus-toast').hidden));
+
+// Ids and places on the page only; the address in a link's key stays out.
+keepsPlace('inbox', () => {
+  if (!isFocusStageOpen()) return null;
+  const {tab, agentId, project, workExpanded, selectedKey, historySelectedId, chatFrom, compose, whole, talk, trigger} = fs;
+  const view = captureFocusView($('popover'));
+  if (view.fsCtrl?.startsWith('link:')) view.fsCtrl = null;
+  return {tab, agentId, project, workExpanded, selectedKey, historySelectedId, chatFrom, compose, whole, talk, from: trigger?.agentId, view,
+    versions: [...heroVersions], replies: [...fyiReplyOpen], fresh: [...freshAcks]};
+});
+export function restoreFocusStage() {
+  const place = placeOf('inbox');
+  if (!place) return;
+  for (const [key, version] of place.versions) heroVersions.set(key, version);
+  for (const key of place.replies) fyiReplyOpen.add(key);
+  // All that one agent said keeps the item it was opened from, which would lead away from it. The list of conversations of
+  // one agent opens like that of everyone, and is narrowed below.
+  const listed = place.tab === 'chat' && !place.whole;
+  openFocusStage(place.tab, {itemKey: place.whole ? null : place.selectedKey, agentId: listed ? null : place.agentId});
+  if (!isFocusStageOpen() || fs.tab !== place.tab) return;   // answered or closed meanwhile: its own place is the right one
+  for (const key of place.fresh) freshAcks.add(key);
+  const {workExpanded, chatFrom, selectedKey} = place;
+  Object.assign(fs, {workExpanded, chatFrom, selectedKey});
+  fs.trigger.agentId = place.from;
+  if (listed) fs.agentId = H.agentInView(place.agentId)?.id ?? null;
+  if (!app.ui.obfuscate) {   // names, and what only their real owner may see
+    const {project, historySelectedId, compose, talk} = place;
+    Object.assign(fs, {project, historySelectedId, compose, talk});
+  } else if (chatFrom) chatFrom.project = 'All';
   renderFocusStage();
-  focusActiveTab();
+  restoreScroll(place.view);
+}
+// Once more when the card's pictures are in, unless it was scrolled or redrawn since.
+function restoreScroll(view) {
+  const popover = $('popover');
+  restoreFocusView(popover, view);
+  const detail = popover.querySelector('.fs-scroll'), at = detail?.scrollTop;
+  const pictures = [...detail?.querySelectorAll('img') || []].filter(img => !img.complete);
+  if (pictures.length) {
+    Promise.all(pictures.map(img => new Promise(done => { img.onload = img.onerror = done; })))
+      .then(() => { if (detail.isConnected && detail.scrollTop === at) detail.scrollTop = view.detailScroll; });
+  }
 }
 
 export function closeFocusStage() {
   if (!fs.open) return;
   const popover = $('popover');
   const backdrop = $('focus-backdrop');
-  dropStagedScreenshots();
+  if (!app.ui.obfuscate) dropStagedScreenshots();
+  unmountChat();
+  unmountTalk();
   fs.open = false;
   forgetSentTo();
-  fs.agentId = null;
+  fs.agentId = fs.chatFrom = fs.cardAgentId = fs.compose = fs.talk = null;
+  fs.whole = false;
   fs.trigger = null;
   freshAcks.clear();
-  popover.classList.remove('focus-stage');
+  fs.next = null;
+  popover.classList.remove('focus-stage', 'next');
   popover.removeAttribute('aria-modal');
   if (backdrop) backdrop.hidden = true;
   document.body.classList.remove('focus-stage-open');
+  hideDisplay(false);
   syncBarExpanded(null);
 }
 
@@ -1050,7 +1274,7 @@ export function isFocusStageViewWide(tab = fs.tab) {
   return isFocusStageOpen() && !fs.agentId && fs.tab === tab;
 }
 
-const MAP_PILLS = {now: '.now-chip', backlog: '.backlog-chip', fyi: '.ack-pill'};
+const MAP_PILLS = {now: '.now-chip', backlog: '.backlog-chip', fyi: '.ack-pill', chat: '.agent-chat'};
 
 // Where closing puts keyboard focus: the control that opened the stage, the same pill on the
 // redrawn agent, the agent (or the parent holding it), then the top bar. Read it before closing.
@@ -1058,7 +1282,8 @@ export function focusReturnTarget() {
   const {node, agentId, pill} = fs.trigger || {};
   const agent = agentId ? H.agentInView(agentId) : null;
   return [node, pill && agent?.el?.querySelector(pill), agent?.el, agent?.subagentParent?.el]
-    .find(n => n?.isConnected && !n.closest('[hidden]') && n.getClientRects().length > 0) || H.tierFocusTarget(fs.tab);
+    .find(n => n?.isConnected && !n.closest('[hidden]') && n.getClientRects().length > 0 &&
+      getComputedStyle(n).visibility === 'visible') || H.tierFocusTarget(fs.tab);   // Chat on a box shows only under the pointer
 }
 
 function focusActiveTab() {
@@ -1066,21 +1291,54 @@ function focusActiveTab() {
 }
 
 function switchTab(tab) {
+  // Chat narrowed the stage to one agent only for itself; its list and card come back.
+  const from = fs.tab === 'chat' ? fs.chatFrom : null, back = from?.tab === tab ? from : null;
   H.closeSnoozePicker(false);
   freshAcks.clear();
+  if (from) fs.agentId = from.agentId;
+  fs.chatFrom = fs.compose = fs.talk = null;
+  fs.whole = false;
   fs.tab = tab;
-  fs.project = 'All';
+  fs.project = back?.project || 'All';
   fs.workExpanded = false;
-  fs.selectedKey = null;
-  fs.historySelectedId = null;
+  fs.selectedKey = back?.key || null;
+  fs.historySelectedId = back?.historyId || null;
   setActiveTabMeta(tab);
   renderFocusStage();
 }
 
+// Whom Chat goes to from what is on show. A card without an open owner leads to nobody, never to an earlier recipient.
+const chatTarget = () => fs.agentId || fs.cardAgentId || (fs.allClear && liveAgentOf(fs.sentTo)?.id) || null;
+
+// One agent's conversation, in the stage that is already open, at this message or at its end.
+function openChat(agentId, messageId = null) {
+  const agent = H.agentInView(agentId);
+  if (!canChatAgent(agent)) return;
+  H.closeSnoozePicker(false);
+  freshAcks.clear();
+  if (!fs.whole) {
+    fs.chatFrom = {tab: fs.tab, key: fs.selectedKey, historyId: fs.historySelectedId, project: fs.project, agentId: fs.agentId};
+  }
+  fs.agentId = agentId;
+  fs.compose = null;
+  fs.tab = 'chat';
+  fs.whole = true;
+  setActiveTabMeta('chat');
+  const pane = renderFocusStage();
+  if (messageId) pane?.reveal(messageId);
+  else pane?.focus();
+}
+
 // Widens to the active Map view, keeping the tab and the selected item while it is still listed.
 function clearAgentScope() {
+  if (fs.whole) {   // all that one agent said: back to the list it was opened from
+    fs.chatFrom = {...(fs.chatFrom || {tab: 'now'}), agentId: null};
+    switchTab(fs.chatFrom.tab);
+    focusActiveTab();
+    return;
+  }
   H.closeSnoozePicker(false);
-  fs.agentId = null;
+  fs.agentId = fs.card = null;
   setActiveTabMeta(fs.tab);
   renderFocusStage();
   focusActiveTab();
@@ -1121,25 +1379,29 @@ function isReadOnlyKey(key) {
 }
 
 // Brings a failed item back on screen: in the current scope, then across the view, then on its own agent.
-// An item that is gone, or read-only by now, leaves the user's place alone: the notice stands by itself.
-function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = null, fallbackAgent = '') {
-  const open = isFocusStageOpen(), readOnly = isReadOnlyKey(key);
+// An item that is gone, or read-only by now, leaves the user's place alone, and so does an open conversation: the notice
+// stands by itself. A `message` can be sent about read-only work too, so that comes back. In Decide next the item comes up
+// after the one he is on.
+function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = null, fallbackAgent = '', message = false) {
+  const open = isFocusStageOpen(), readOnly = (!message && isReadOnlyKey(key)) || fs.tab === 'chat' || key.startsWith('talk:') || key.startsWith('new-chat/');
   let agentId = fs.agentId;
-  let owner = readOnly ? null : findOwningTab(getTabData(), key, preferredTab);
-  if (!owner && !readOnly && open && agentId) {
+  if (fs.next && cameBack(key, {message})) return;
+  const stays = readOnly || !!fs.next;
+  let owner = stays ? null : findOwningTab(getTabData(), key, preferredTab);
+  if (!owner && !stays && open && agentId) {
     agentId = null;
     owner = findOwningTab(getTabData(null), key, preferredTab);
   }
-  if (!owner && !readOnly && open) {
-    const {allNow, allLater, allAck} = app.model.attention;
-    const item = [...allNow, ...allLater, ...allAck].find(it => itemKey(it) === key);
+  if (!owner && !stays && open) {
+    const {allNow, allLater, allAck, allComing, allTeam} = app.model.attention;
+    const item = [...allNow, ...allLater, ...allAck, ...allComing, ...allTeam].find(it => itemKey(it) === key);
     const own = H.agentInView(item?.agentId || item?.closedAgentId);   // a workspace closed since only picks the list
     if (own) {
       agentId = own.id;
       owner = findOwningTab(getTabData(own), key, preferredTab);
     }
   }
-  if (!owner) {
+  if (!owner || !open) {
     if (!app.ui.obfuscate && fallbackNotice) {
       showFocusToast(fallbackNotice);
       flash(fallbackNotice, fallbackHref && fallbackAgent ? {label: 'Open ' + fallbackAgent + ' ↗', href: fallbackHref} : null,
@@ -1147,9 +1409,9 @@ function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = 
     }
     return;
   }
-  if (!open) return;
   if (owner !== fs.tab) freshAcks.clear();
   fs.agentId = agentId;
+  fs.compose = null;
   fs.project = 'All';
   fs.tab = owner;
   fs.selectedKey = key;
@@ -1168,7 +1430,9 @@ function captureFocusView(popover) {
   const active = document.activeElement;
   const inPop = active && popover.contains(active);
   return {
+    tab: popover.querySelector('.fs-rail')?.dataset.tab || null,
     shellScroll: popover.querySelector('.fs-shell')?.scrollTop || 0,
+    projectScroll: popover.querySelector('.fs-projects')?.scrollLeft || 0,
     railScroll: popover.querySelector('.fs-rail-list')?.scrollTop || 0,
     detailScroll: popover.querySelector('.fs-scroll')?.scrollTop || 0,
     fsTab: inPop ? active.dataset.fsTab || null : null,
@@ -1184,11 +1448,16 @@ function captureFocusView(popover) {
 function restoreFocusView(popover, view) {
   if (!view) return;
   const shell = popover.querySelector('.fs-shell');
+  const projects = popover.querySelector('.fs-projects');
   const rail = popover.querySelector('.fs-rail-list');
   const detail = popover.querySelector('.fs-scroll');
   if (shell && view.shellScroll) shell.scrollTop = view.shellScroll;
-  if (rail && view.railScroll) rail.scrollTop = view.railScroll;
-  if (detail && view.detailScroll) detail.scrollTop = view.detailScroll;
+  if (projects && view.projectScroll) projects.scrollLeft = view.projectScroll;
+  if (view.tab && view.tab !== fs.tab) rail?.querySelector('.fs-row.active')?.scrollIntoView({block: 'nearest'});   // another list
+  else {
+    if (rail && view.railScroll) rail.scrollTop = view.railScroll;
+    if (detail && view.detailScroll) detail.scrollTop = view.detailScroll;
+  }
   let target = null;
   if (view.tierCtrl) target = [...popover.querySelectorAll('[data-tier-control]')].find(n => n.dataset.tierControl === view.tierCtrl);
   else if (view.ackCtrl) target = [...popover.querySelectorAll('[data-ack-ctrl]')].find(n => n.dataset.ackCtrl === view.ackCtrl && n.dataset.ackKey === view.ackKey);
@@ -1224,6 +1493,18 @@ function tagCardLinks(detail) {
   }
 }
 
+function collapsedStepTarget(entries, curKey, delta) {
+  const all = entries.allOrdered;
+  if (!all?.length || !curKey) return null;
+  const visible = new Set(entries.ordered.map(itemKey));
+  const allKeys = all.map(itemKey), at = allKeys.indexOf(curKey);
+  if (at < 0) return null;
+  for (let i = at + delta; i >= 0 && i < allKeys.length; i += delta) {
+    if (visible.has(allKeys[i])) return allKeys[i];
+  }
+  return null;
+}
+
 function stepSelection(delta, {focusRow = false} = {}) {
   const data = getTabData();
   const entries = visibleTabEntries(data, fs.tab);
@@ -1237,13 +1518,27 @@ function stepSelection(delta, {focusRow = false} = {}) {
     const hit = findInTree(list, curKey);
     if (hit?.ancestors?.length) curKey = itemKey(hit.ancestors[0]);
   }
-  const idx = Math.max(0, keys.indexOf(curKey));
+  const rawIdx = keys.indexOf(curKey);
+  if (fs.tab === 'fyi' && rawIdx < 0 && entries.grouped) {
+    const target = collapsedStepTarget(entries, curKey, delta);
+    if (target) selectEntry(target, {focusRow, resetDetailScroll: true});
+    return;
+  }
+  // From a card that has left the list, the next one is what stands in its place.
+  const left = fs.tab !== 'activity' && curKey && !keys.includes(curKey) && fs.card && fs.card.idx >= 0 && itemKey(fs.card.item) === curKey;
+  const idx = left ? fs.card.idx - (delta > 0 ? 1 : 0) : rawIdx < 0 ? (delta > 0 ? -1 : keys.length) : rawIdx;
   const nextIdx = clamp(idx + delta, 0, keys.length - 1);
   if (nextIdx === idx) return;
   selectEntry(keys[nextIdx], {focusRow, resetDetailScroll: true});
 }
 
 function selectEntry(key, {focusRow = false, resetDetailScroll = false} = {}) {
+  fs.compose = fs.talk = null;
+  if (fs.whole) {   // back from all that one agent said, to whom the list was for
+    fs.whole = false;
+    fs.agentId = fs.chatFrom?.agentId || null;
+    fs.chatFrom = null;
+  }
   if (fs.tab === 'activity' && key.startsWith('hist:')) {
     fs.historySelectedId = key.slice(5);
     fs.selectedKey = null;
@@ -1275,14 +1570,18 @@ function focusableIn(container) {
 
 // On a narrow screen the whole card scrolls, so the field may be out of view.
 function focusMessage() {
-  const field = $('popover').querySelector('.fs-followup-in');
+  const field = $('popover').querySelector('.fs-followup-in, .fs-chat .chat-in');
+  if (field?.closest('[hidden]')) return false;
   field?.focus({preventScroll: true});
   field?.scrollIntoView({block: 'nearest'});
   return !!field;
 }
 
+const focusChatField = () => fs.tab === 'chat' && !fs.compose && focusMessage();
+
 export function handleFocusKeydown(e) {
   if (!isFocusStageOpen()) return false;
+  if (e.key === 'Escape') return leaveDeciding();   // from Decide next back to the list; false otherwise
   const popover = $('popover');
 
   // Contain Tab / Shift+Tab within Focus Stage unless Display panel or lightbox is open.
@@ -1321,6 +1620,13 @@ export function handleFocusKeydown(e) {
     return false;
   }
   if (e.key === 'r' || e.key === 'R') return false;
+  if (fs.next) return decideKeydown(e);
+  if (e.key === 'c' || e.key === 'C') {
+    e.preventDefault();
+    if (!e.repeat && !focusChatField()) openChat(chatTarget());
+    return true;
+  }
+  if (fs.whole && !fs.compose && ['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key)) return true;   // the messages scroll
   if (e.key === 'ArrowDown' || e.key === 'j') {
     e.preventDefault();
     stepSelection(1, {focusRow: true});
@@ -1357,9 +1663,11 @@ export function handleFocusKeydown(e) {
 }
 
 /* ---------- syncPendingAcks inside Focus Stage ---------- */
+let syncOpenFyi = null;   // the controls of the FYI card on show
 export function syncFocusPendingAcks() {
   const popover = $('popover');
   if (!isFocusStageOpen()) return;
+  syncOpenFyi?.();
   for (const node of popover.querySelectorAll('.fs-row[data-item-key], .ack[data-item-key]')) {
     node.classList.toggle('acking', isAckPending(node.dataset.itemKey));
   }
@@ -1370,6 +1678,15 @@ export function syncFocusPendingAcks() {
     else btn.removeAttribute('aria-disabled');
     const it = liveItem(k, app.model?.attention.allAck);
     btn.disabled = !!it && fyiUnsettled(it);
+  }
+  const groupAckBtns = popover.querySelectorAll('.fs-fyi-group-ack[data-fyi-group-ack]');
+  if (groupAckBtns.length) {
+    const entries = visibleTabEntries(getTabData(), 'fyi');
+    const byKey = new Map(entries.groups.map(g => [g.key, g]));
+    for (const btn of groupAckBtns) {
+      const g = byKey.get(btn.dataset.fyiGroupAck);
+      btn.disabled = !g || ackPayload(g.items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)))).length < 1;
+    }
   }
 }
 
@@ -1388,60 +1705,56 @@ function rowAgeText(it) {
 }
 
 const formatDeliveryDay = it => formatCalendarDay(deliveryDay(it.deliveryDate, it.deliveryAt));
+const formatDeliveryWhen = it => formatDeliveryDay(it) + (Number.isFinite(it.deliveryAt) ? ' · ' + formatTimeHHMM(it.deliveryAt) : '');
+const formatDelivery = it => deliveryLabel(it.delivery, it.deliveryDate && formatDeliveryWhen(it));
 
-function formatDelivery(it) {
-  const time = Number.isFinite(it.deliveryAt) ? ' · ' + formatTimeHHMM(it.deliveryAt) : '';
-  return deliveryLabel(it.delivery, it.deliveryDate && formatDeliveryDay(it) + time);
-}
-
-function renderRailRow(it, {active, tab, badge = null, history = false} = {}) {
+function renderRailRow(it, {active, tab, history = false, grouped = false} = {}) {
   const key = history ? ('hist:' + it.id) : itemKey(it);
+  const talk = talkFor(it, history), fresh = tab === 'fyi' && isFreshAck(it);
   const row = el('button', 'fs-row' + (active ? ' active' : '') + (!history && it.snoozedUntil ? ' snoozed' : '') +
-    (tab === 'fyi' && isFreshAck(it) ? ' ack-unseen' : '') + (tab === 'fyi' && isAckPending(key) ? ' acking' : ''));
+    (fresh || isUnread(talk) ? ' ack-unseen' : '') + (tab === 'fyi' && isAckPending(key) ? ' acking' : ''));
   row.type = 'button';
   row.dataset.fsKey = key;
+  rowTalks.set(row, {it, history, fresh});
   if (history) row.dataset.historyId = it.id;
   else row.dataset.itemKey = key;
 
-  const top = el('div', 'fs-row-top');
-  const disc = cliDiscEl(it.agentAbbr, it.agentCliClass, true);
-  if (disc) top.appendChild(disc);
-  const agentLabel = ownerLabel(it);
-  if (agentLabel) top.appendChild(el('span', 'fs-row-agent', agentLabel));
-  if (!app.ui.obfuscate && it.projectName && it.projectName !== agentLabel) {
-    top.appendChild(el('span', 'fs-row-proj', '· ' + it.projectName));
-  }
-  top.appendChild(el('span', 'fs-row-spacer'));
-  if (!history && (tab === 'now' || tab === 'backlog') && it.priority) {
-    top.appendChild(renderPrioritySignal(it.priority));
-  }
-  const ageText = history ? ago(it.at / 1000, true) : rowAgeText(it);
-  if (ageText) top.appendChild(el('span', 'fs-row-age', ageText));
-  row.appendChild(top);
+  const said = grouped || saidByHeader(it, history), top = el('div', 'fs-row-top');
+  if (!said) {
+    const disc = cliDiscEl(it.agentAbbr, it.agentCliClass, true);
+    if (disc) top.appendChild(disc);
+    const agentLabel = ownerLabel(it), project = projectOf(it);
+    if (agentLabel) top.appendChild(el('span', 'fs-row-agent', agentLabel));
+    if (project && project !== agentLabel) top.appendChild(el('span', 'fs-row-proj', '· ' + project));
+  } else if (!grouped && otherProject(it)) top.appendChild(el('span', 'fs-row-proj', otherProject(it)));
+  else if (grouped && projectOf(it) && projectOf(it) !== ownerLabel(it)) top.appendChild(el('span', 'fs-row-proj', projectOf(it)));
+  if (!said || top.hasChildNodes()) row.appendChild(top);
 
   row.appendChild(el('div', 'fs-row-title', it.title));
 
   const opt = !history ? optimisticallyResolved.get(key) : null;
-  const preview = history
+  const preview = app.ui.obfuscate || tab === 'chat' ? '' : history
     ? (it.outcome || '')
     : (it.reply?.summary || opt?.summary || it.nowReason || it.summary || it.next || '');
-  if (preview && !app.ui.obfuscate) {
-    row.appendChild(el('div', 'fs-row-sub', preview));
-  }
+  const line = el('div', 'fs-row-line'), when = el('span', 'fs-row-when');
+  if (preview) line.appendChild(el('span', 'fs-row-sub', preview));
+  if (!history && (tab === 'now' || tab === 'backlog') && it.priority) when.appendChild(renderPrioritySignal(it.priority));
+  const ageText = history ? ago(it.at / 1000, true) : tab === 'chat' ? ago(lastWord(talk || it.talk), true) : rowAgeText(it);
+  if (ageText) when.appendChild(el('span', 'fs-row-age' + (ageText === 'overdue' ? ' over' : ''), ageText));
+  if (when.hasChildNodes()) line.appendChild(when);
+  if (line.hasChildNodes()) row.appendChild(line);
 
-  const badges = [], work = !history && isActiveWork(it);
-  if (work) badges.push([it.state === 'blocked' ? 'neutral' : 'working', it.state.replace('-', ' ')]);
-  if (!history && !app.ui.obfuscate && it.gate) badges.push([it.stakes === 'high' ? 'gate' : 'neutral', it.gate]);
-  if (!history && !app.ui.obfuscate && it.continuing) badges.push(['continuing', 'Continuing']);
-  if (!history && it.overdue) badges.push(['over', 'overdue']);
-  if (!history && !app.ui.obfuscate) {
-    if (it.pastDelivery) badges.push(['over', 'past delivery' + (work ? ' · ' + formatDeliveryDay(it) : '')]);
-    else if (it.tier === 'team' && it.delivery) {
-      badges.push(['neutral', 'delivery ' + (formatDeliveryDay(it) || it.delivery)]);
-    }
+  // What else there is to know, in plain words: what is late or at stake first.
+  const badges = [], work = !history && isActiveWork(it), shown = !history && !app.ui.obfuscate;
+  if (work && it.overdue) badges.push(['over', 'overdue']);
+  if (shown && it.pastDelivery) badges.push(['over', 'past delivery' + (work ? ' · ' + formatDeliveryDay(it) : '')]);
+  if (shown && it.gate) badges.push([it.stakes === 'high' ? 'gate' : 'neutral', it.gate]);
+  if (work) badges.push(['neutral', it.state.replace('-', ' ')]);
+  if (shown && it.continuing) badges.push(['continuing', 'Continuing']);
+  if (shown && !it.pastDelivery && it.tier === 'team' && it.delivery) {
+    badges.push(['neutral', 'delivery ' + (formatDeliveryDay(it) || it.delivery.replace(/(\S)\s*\([^()]*\)$/, '$1'))]);   // the card has all of it
   }
   if (!history && it.snoozedUntil) badges.push(['snoozed', 'snoozed']);
-  if (badge) badges.push(badge);
   if (badges.length) {
     const bRow = el('div', 'fs-row-badges');
     for (const [cls, text] of badges) bRow.appendChild(el('span', 'fs-badge ' + cls, text));
@@ -1455,11 +1768,69 @@ function renderRailRow(it, {active, tab, badge = null, history = false} = {}) {
   return row;
 }
 
+/* ---------- the header of the whole window, and whose card is open ---------- */
+// An agent's group, and its workspace where that has another name.
+const projectsOf = agent => [...new Set([groupOf(agent.win.id)?.name, agent.win.name])].filter(name => name && name !== agent.name);
+
+// In one agent's window the header says whose everything is. Only a past entry from before the agent got its present
+// name still shows the old one.
+function saidByHeader(it, history = false) {
+  const agent = !fs.next && scopedAgent();
+  return !!agent && (history ? isHistoryOf(it, agent) && it.agentName === agent.name : ownerOf(it) === agent);
+}
+
+// What a closed agent left behind can come from a collection with a title of its own, which its header does not say.
+function otherProject(it) {
+  const agent = scopedAgent();
+  return app.ui.obfuscate || [...projectsOf(agent), agent.name].includes(it.projectName) ? '' : it.projectName || '';
+}
+
+// One agent in one line: its mark and name, what it is doing and with which model, or why nobody is there, and its project.
+function renderAgentLine(cls, {name, abbr, cliClass, project = '', agent = null, why = ''}, small = false) {
+  const line = el('div', cls), disc = cliDiscEl(abbr, cliClass, small);
+  if (disc) line.appendChild(disc);
+  if (name) line.appendChild(el('strong', 'fs-agent-name', name));
+  if (agent && !agent.brain) line.appendChild(agentStatus(agent));
+  if (!agent && NOBODY[why]) line.appendChild(runPill(null, why));
+  if (!app.ui.obfuscate && project && project !== name) line.appendChild(el('span', 'fs-project', project));
+  return line;
+}
+
+// What works on an agent rather than on one of its items: its conversation, and the link to its app.
+function agentTools(agent, it = null) {
+  const tools = [], open = agent && !agent.closed && !app.ui.obfuscate;
+  if (open && canChatAgent(agent) && H.agentInView(agent.id) && !app.graph?.demo) {
+    const chat = el('button', 'fs-chat-btn');
+    chat.type = 'button';
+    chat.dataset.fsCtrl = 'chat';
+    chat.setAttribute('aria-label', 'Chat with ' + agent.name);
+    chat.append(chatIcon(), 'Chat');
+    chat.addEventListener('click', () => openChat(agent.id));
+    tools.push(chat);
+  }
+  const href = open ? agentLink(agent) : null;
+  if (href) {
+    const link = H.openRef(href, agent.name);
+    if (it?.role === 'acknowledgment') {
+      link.dataset.ackKey = itemKey(it);
+      link.dataset.ackCtrl = 'open';
+    } else if (it) link.dataset.tierControl = 'lane:' + itemKey(it);
+    else link.dataset.fsCtrl = 'open-app';
+    tools.push(link);
+  }
+  return tools;
+}
+
+function renderTools(cls, tools) {
+  const box = el('div', cls + ' fs-tools item-controls');
+  box.append(...tools);
+  return box;
+}
+
 function renderAgentScope(agent) {
-  const bar = el('div', 'fs-agent-scope');
-  const disc = cliDiscEl(agent.brain ? '' : agent.abbr, agent.cliClass, true);
-  if (disc) bar.appendChild(disc);
-  bar.appendChild(el('span', 'fs-scope-name', app.ui.obfuscate ? '•••' : agent.name));
+  const bar = renderAgentLine('fs-agent-scope', {name: agent.name, abbr: agent.brain ? '' : agent.abbr, cliClass: agent.cliClass,
+    project: projectsOf(agent).join(' · '), agent});
+  bar.querySelector('.fs-agent-name').classList.add('fs-scope-name');
   const clear = el('button', 'fs-scope-clear', 'Show all ');
   clear.type = 'button';
   clear.dataset.fsCtrl = 'clear-agent';
@@ -1468,6 +1839,133 @@ function renderAgentScope(agent) {
   clear.addEventListener('click', clearAgentScope);
   bar.appendChild(clear);
   return bar;
+}
+
+// Every agent, or the agents of one project (>= 2 distinct projects and !obfuscate).
+function renderProjectScope(data) {
+  const projects = tabProjects(data, fs.tab), bar = el('div', 'fs-projects');
+  if (projects.length < 2) {
+    fs.project = 'All';
+    bar.appendChild(el('strong', 'fs-scope-all', 'All agents'));
+    return bar;
+  }
+  if (fs.project !== 'All' && !projects.includes(fs.project)) fs.project = 'All';
+  for (const p of ['All', ...projects]) {
+    const chip = el('button', 'fs-proj-chip' + (fs.project === p ? ' active' : ''), p === 'All' ? 'All agents' : p);
+    chip.type = 'button';
+    chip.dataset.fsCtrl = 'project:' + p;
+    chip.setAttribute('aria-pressed', String(fs.project === p));
+    chip.addEventListener('click', () => {
+      fs.project = p;
+      fs.card = null;
+      renderFocusStage();
+      $('popover').querySelector('.fs-proj-chip.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
+    });
+    bar.appendChild(chip);
+  }
+  bar.addEventListener('wheel', e => { if (!e.deltaX) bar.scrollLeft += e.deltaY; }, {passive: true});   // also with an ordinary mouse
+  return bar;
+}
+
+// Whose things these are, and what works on the whole window. Without one agent it never follows the open card, so it
+// stays as it is while cards are stepped through. The three buttons at its end are always there, in the same place.
+function renderWindowHead(data, {idx = -1, total = 0, canPrev = null, canNext = null} = {}) {
+  const head = el('div', 'fs-window'), end = el('div', 'fs-window-end');
+  head.append(data.agent ? renderAgentScope(data.agent) : renderProjectScope(data), end);
+  const own = data.agent ? agentTools(data.agent) : [];
+  // On the Chat tab its button only keeps its room, so that the header is the same there.
+  if (fs.whole && !fs.compose) own.find(tool => tool.matches('.fs-chat-btn'))?.classList.add('here');
+  if (own.length) end.appendChild(renderTools('fs-agent-tools', own));
+  if (fs.tab === 'now' && data.activeNow.length && !app.ui.obfuscate) {
+    const next = end.appendChild(el('button', 'fs-sec-btn fs-next-btn', 'Decide next'));
+    next.type = 'button';
+    next.dataset.fsCtrl = 'decide-next';
+    next.addEventListener('click', startDeciding);
+  }
+
+  const step = (text, label, ctrl, delta, disabled) => {
+    const btn = el('button', '', text);
+    btn.type = 'button';
+    btn.disabled = disabled;
+    btn.setAttribute('aria-label', label);
+    btn.dataset.fsCtrl = ctrl;
+    btn.addEventListener('click', () => stepSelection(delta));
+    return btn;
+  };
+  const close = el('button', 'fs-close-btn', '✕');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close');
+  close.dataset.fsCtrl = 'close';
+  close.addEventListener('click', () => H.closePopover(true));
+  end.appendChild(renderTools('fs-window-tools', [step('↑', 'Previous', 'prev', -1, canPrev !== null ? !canPrev : idx <= 0),
+    step('↓', 'Next', 'next', 1, canNext !== null ? !canNext : idx < 0 || idx >= total - 1), close]));
+  return head;
+}
+
+const fact = (text, cls = '') => el('span', 'fs-meta-pill' + (cls && ' ' + cls), text);
+
+// The top of a card: its title with what works on the item, whose it is unless the header says so, and its facts.
+function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = null, history = false} = {}) {
+  const top = el('div', 'fs-top'), row = top.appendChild(el('div', 'fs-title-row'));
+  row.appendChild(el('h2', 't-reason fs-title', title));
+  if (beside) row.appendChild(beside);
+  tools = tools.filter(Boolean);
+  if (tools.length) row.appendChild(renderTools('fs-item-tools', tools));
+  if (saidByHeader(it, history)) {
+    if (otherProject(it)) facts = [...facts, fact(otherProject(it))];
+  } else if (ownerLabel(it)) {
+    const line = top.appendChild(el('div', 'fs-agent-line'));
+    line.appendChild(renderAgentLine('fs-agent-facts', {name: ownerLabel(it), abbr: it.agentAbbr, cliClass: it.agentCliClass,
+      project: projectOf(it), agent: history ? null : ownerOf(it), why: it.agent_why}, true));
+    const owner = app.model.allById.get(it.agentId);   // a past item's agent can have a namesake by now
+    const own = history && !(owner && isHistoryOf(it, owner)) ? [] : agentTools(owner, it.id && !history ? it : null);
+    if (own.length) line.appendChild(renderTools('fs-agent-tools', own));
+  }
+  if (facts.length) top.appendChild(el('div', 'fs-facts')).append(...facts);
+  return top;
+}
+
+// Copies the item's id and title.
+function copyTool(it) {
+  if (app.ui.obfuscate || !it.id) return null;
+  const key = itemKey(it), btn = el('button', 'copy-ref');
+  btn.type = 'button';
+  H.setCopyState(btn, H.copiedRefs.has(key));
+  if (it.role === 'acknowledgment') {
+    btn.dataset.ackKey = key;
+    btn.dataset.ackCtrl = 'copy';
+  } else btn.dataset.tierControl = 'copy:' + key;
+  btn.addEventListener('click', async () => {
+    if (app.ui.obfuscate || !await H.copyText(String(it.id).trim() + ': ' + String(it.title || '').trim())) return;
+    clearTimeout(H.copiedRefs.get(key));
+    H.copiedRefs.set(key, setTimeout(() => {
+      H.copiedRefs.delete(key);
+      H.updateCopyControls(key);
+    }, 1200));
+    H.updateCopyControls(key);
+  });
+  return btn;
+}
+
+function roadmapTool(it) {
+  if (!it.has_graph || !it.source) return null;
+  const btn = el('button', '', 'Roadmap');
+  btn.type = 'button';
+  btn.dataset.tierControl = 'roadmap:' + itemKey(it);
+  btn.addEventListener('click', () => {
+    H.closePopover();
+    openRoadmapDrawer(it.source, null, it.id);
+  });
+  return btn;
+}
+// Opens the HTML page that the card's record names.
+function pageTool(it) {
+  if (app.ui.obfuscate || !it?.preview) return null;
+  const link = H.taskLink(it.preview, 'Open page');
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  link.dataset.tierControl = 'preview:' + itemKey(it);
+  return link;
 }
 
 const lateCount = items => items.filter(isLateWork).length;
@@ -1497,8 +1995,9 @@ function renderWorkToggle({work, shownWork}) {
 
 function renderRail(data, entries, activeRootKey) {
   const rail = el('aside', 'fs-rail');
+  rail.dataset.tab = fs.tab;
 
-  // 4 single-line tabs
+  // Single-line tabs
   const tabsBar = el('div', 'fs-tabs');
   tabsBar.setAttribute('role', 'tablist');
   const nowCnt = data.activeNow.length;
@@ -1506,14 +2005,16 @@ function renderRail(data, entries, activeRootKey) {
   const backlogCue = backlogSummary(data.scopeNow, data.scopeLater, data.activeWork).cue;
   const fyiCnt = data.scopeAck.length;
   const fyiUnseen = data.scopeAck.some(it => !it.ackSeen);
-  const actCnt = data.inProgress.length;
+  const actCnt = data.inProgress.length, unread = unreadCount(data);
 
   const tabs = [
     {id: 'now', label: 'Now', count: nowCnt, cls: nowCnt > 0 ? 'urgent' : ''},
     {id: 'backlog', label: 'Backlog', count: backlogCnt, cls: backlogCue ? 'prio-high' : ''},
     {id: 'fyi', label: 'FYI', count: fyiCnt, cls: fyiUnseen ? 'unseen' : ''},
     {id: 'activity', label: 'Activity', count: actCnt, cls: ''},
+    {id: 'chat', label: 'Chat', count: unread, cls: 'unseen'},
   ];
+  tabsBar.style.setProperty('--digits', tabs.map(t => t.count).join('').length);
   for (const t of tabs) {
     const isAct = fs.tab === t.id;
     const btn = el('button', 'fs-tab' + (isAct ? ' active' : ''));
@@ -1522,40 +2023,29 @@ function renderRail(data, entries, activeRootKey) {
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', String(isAct));
     if (isAct) btn.id = t.id === 'fyi' ? 'tier-ack' : 'tier-' + t.id;
-    btn.append(document.createTextNode(t.label + ' '));
-    const cnt = el('span', 'fs-tab-cnt' + (t.cls ? ' ' + t.cls : ''), String(t.count));
-    btn.appendChild(cnt);
+    btn.append(t.label);
+    const count = el('span', 'fs-tab-cnt' + (t.cls ? ' ' + t.cls : ''), String(t.count));
+    count.hidden = t.id === 'chat' && !t.count;   // it counts what is new, not what is there
+    btn.append(' ', count);
     btn.addEventListener('click', () => {
-      if (fs.tab !== t.id) switchTab(t.id);
+      if (fs.tab !== t.id || fs.compose || fs.whole) switchTab(t.id);
     });
     tabsBar.appendChild(btn);
   }
   rail.appendChild(tabsBar);
 
-  // The agent scope, or project filter chips (>= 2 distinct projects and !obfuscate)
-  const projects = tabProjects(data, fs.tab);
-  if (data.agent) rail.appendChild(renderAgentScope(data.agent));
-  if (projects.length >= 2) {
-    if (fs.project !== 'All' && !projects.includes(fs.project)) fs.project = 'All';
-    const projBar = el('div', 'fs-projects');
-    for (const p of ['All', ...projects]) {
-      const chip = el('button', 'fs-proj-chip' + (fs.project === p ? ' active' : ''), p);
-      chip.type = 'button';
-      chip.dataset.fsProj = p;
-      chip.setAttribute('aria-pressed', String(fs.project === p));
-      chip.addEventListener('click', () => {
-        fs.project = p;
-        renderFocusStage();
-      });
-      projBar.appendChild(chip);
-    }
-    rail.appendChild(projBar);
-  } else {
-    fs.project = 'All';
+  if (!app.ui.obfuscate && (data.agent ? H.sendEnabled(data.agent) : (chatAgents().length || launchableProjects().length))) {
+    const start = el('button', 'fs-new-chat', '+ New chat');
+    start.type = 'button';
+    start.dataset.fsCtrl = 'new-chat';
+    start.setAttribute('aria-expanded', String(!!fs.compose));
+    start.addEventListener('click', () => openNewChat(data.agent || H.agentInView(fs.cardAgentId)));
+    rail.appendChild(start);
   }
 
   // Rail list
   const list = el('div', 'fs-rail-list');
+  list.addEventListener('scroll', () => list.classList.toggle('scrolled', list.scrollTop > 0), {passive: true});
   if (fs.tab === 'now') {
     for (const it of entries.active) {
       list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'now'}));
@@ -1593,10 +2083,55 @@ function renderRail(data, entries, activeRootKey) {
     }
     if (!entries.ordered.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
   } else if (fs.tab === 'fyi') {
-    for (const it of entries.active) {
-      list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'fyi'}));
+    if (entries.grouped) {
+      for (const g of entries.groups) {
+        const collapsed = fyiCollapsed.has(g.key);
+        const sec = el('div', 'fs-fyi-group' + (collapsed ? ' collapsed' : ''));
+        const head = el('div', 'fs-fyi-group-head');
+        const toggle = el('button', 'fs-fyi-group-toggle');
+        toggle.type = 'button';
+        toggle.dataset.fsCtrl = 'fyi-group:' + g.key;
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+        toggle.appendChild(el('span', 'fs-fyi-group-chev', collapsed ? '▸' : '▾'));
+        const disc = cliDiscEl(g.abbr, g.cliClass, true);
+        if (disc) toggle.appendChild(disc);
+        toggle.appendChild(el('span', 'fs-fyi-group-name', g.name));
+        const unseen = g.items.some(it => isFreshAck(it) || isUnread(talkFor(it)));
+        const cnt = el('span', 'fs-tab-cnt' + (unseen ? ' unseen' : ''), String(g.items.length));
+        cnt.dataset.fyiGroupCnt = g.key;
+        toggle.appendChild(cnt);
+        toggle.addEventListener('click', () => {
+          if (fyiCollapsed.has(g.key)) fyiCollapsed.delete(g.key);
+          else fyiCollapsed.add(g.key);
+          renderFocusStage();
+        });
+        head.appendChild(toggle);
+        if (canEdit() && ackPayload(g.items).length >= 1) {
+          const ackBtn = el('button', 'fs-fyi-group-ack', 'Ack all');
+          ackBtn.type = 'button';
+          ackBtn.dataset.fsCtrl = 'fyi-ack-group:' + g.key;
+          ackBtn.dataset.fyiGroupAck = g.key;
+          ackBtn.disabled = ackPayload(g.items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)))).length < 1;
+          ackBtn.addEventListener('click', () => ackFyiBatch(g.items, {minCount: 1, data}));
+          head.appendChild(ackBtn);
+        }
+        sec.appendChild(head);
+        if (!collapsed) {
+          for (const it of g.items) {
+            sec.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'fyi', grouped: true}));
+          }
+        }
+        list.appendChild(sec);
+      }
+    } else {
+      for (const it of entries.active) {
+        list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'fyi'}));
+      }
     }
     if (!entries.active.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
+  } else if (fs.tab === 'chat') {
+    for (const it of entries.ordered) list.appendChild(renderRailRow(it, {active: !fs.whole && itemKey(it) === activeRootKey, tab: 'chat'}));
+    if (!entries.ordered.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
   } else {
     if (entries.inProgress.length) {
       list.appendChild(el('div', 'fs-divider', 'In progress'));
@@ -1604,7 +2139,6 @@ function renderRail(data, entries, activeRootKey) {
         list.appendChild(renderRailRow(it, {
           active: !fs.historySelectedId && itemKey(it) === activeRootKey,
           tab: 'activity',
-          badge: ['working', 'Working'],
         }));
       }
     }
@@ -1625,7 +2159,6 @@ function renderRail(data, entries, activeRootKey) {
         list.appendChild(renderRailRow(h, {
           active: fs.historySelectedId === h.id,
           tab: 'activity',
-          badge: ['done', 'Resolved'],
           history: true,
         }));
       }
@@ -1638,80 +2171,6 @@ function renderRail(data, entries, activeRootKey) {
   return rail;
 }
 
-function renderHeadControls(it, {idx, total, agent, showCopy = true, showOpen = true} = {}) {
-  const right = el('div', 'fs-head-right item-controls');
-
-  const prev = el('button', 'fs-icon-btn', '↑');
-  prev.type = 'button';
-  prev.disabled = idx <= 0;
-  prev.setAttribute('aria-label', 'Previous');
-  prev.dataset.fsCtrl = 'prev';
-  prev.addEventListener('click', () => stepSelection(-1));
-
-  const next = el('button', 'fs-icon-btn', '↓');
-  next.type = 'button';
-  next.disabled = idx < 0 || idx >= total - 1;
-  next.setAttribute('aria-label', 'Next');
-  next.dataset.fsCtrl = 'next';
-  next.addEventListener('click', () => stepSelection(1));
-
-  right.append(prev, next);
-
-  if (showCopy && it && !app.ui.obfuscate && it.id) {
-    const key = itemKey(it);
-    const btn = el('button', 'copy-ref');
-    btn.type = 'button';
-    H.setCopyState(btn, H.copiedRefs.has(key));
-    if (it.role === 'acknowledgment') {
-      btn.dataset.ackKey = key;
-      btn.dataset.ackCtrl = 'copy';
-    } else {
-      btn.dataset.tierControl = 'copy:' + key;
-    }
-    btn.addEventListener('click', async () => {
-      if (app.ui.obfuscate || !await H.copyText(String(it.id).trim() + ': ' + String(it.title || '').trim())) return;
-      clearTimeout(H.copiedRefs.get(key));
-      H.copiedRefs.set(key, setTimeout(() => {
-        H.copiedRefs.delete(key);
-        H.updateCopyControls(key);
-      }, 1200));
-      H.updateCopyControls(key);
-    });
-    right.appendChild(btn);
-  }
-
-  if (it?.has_graph && it.source) {
-    const rmBtn = el('button', '', 'Roadmap');
-    rmBtn.type = 'button';
-    rmBtn.dataset.tierControl = 'roadmap:' + itemKey(it);
-    rmBtn.addEventListener('click', () => {
-      H.closePopover();
-      openRoadmapDrawer(it.source, null, it.id);
-    });
-    right.appendChild(rmBtn);
-  }
-
-  const href = showOpen && !app.ui.obfuscate && agent ? agentLink(agent) : null;
-  if (href) {
-    const link = H.openRef(href, agent.name);
-    if (it?.role === 'acknowledgment') {
-      link.dataset.ackKey = itemKey(it);
-      link.dataset.ackCtrl = 'open';
-    } else if (it) {
-      link.dataset.tierControl = 'lane:' + itemKey(it);
-    }
-    right.appendChild(link);
-  }
-
-  const closeBtn = el('button', 'fs-icon-btn fs-close-btn', '✕');
-  closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Close');
-  closeBtn.dataset.fsCtrl = 'close';
-  closeBtn.addEventListener('click', () => H.closePopover(true));
-  right.appendChild(closeBtn);
-  return right;
-}
-
 // One press from All clear to this agent on the map.
 function renderAgentJump(agent) {
   const ref = {id: agent.id, ws: agent.ws, env: t3Env(agent)};
@@ -1721,33 +2180,24 @@ function renderAgentJump(agent) {
   go.dataset.fsCtrl = 'open-agent';
   go.addEventListener('click', () => {
     const live = liveAgentOf(ref);   // a press holds back the redraw that would have dropped this button
-    if (live) H.openAgentOnMap(live);
-    else renderFocusStage();
+    if (!live) renderFocusStage();
+    else if (H.sendEnabled(live)) openChat(live.id);
+    else H.openAgentOnMap(live);
   });
   row.appendChild(go);
-  if (!agent.brain) row.appendChild(agentStatus(agent));
+  if (!agent.brain && agent !== scopedAgent()) row.appendChild(agentStatus(agent));   // which the header says of its own
   return row;
 }
 
 function renderAllClear(data) {
   const detail = el('div', 'fs-detail');
-  const head = el('div', 'fs-head');
-  head.appendChild(el('div', 'fs-head-left'));
-  const right = el('div', 'fs-head-right item-controls');
-  const closeBtn = el('button', 'fs-icon-btn fs-close-btn', '✕');
-  closeBtn.type = 'button';
-  closeBtn.setAttribute('aria-label', 'Close');
-  closeBtn.addEventListener('click', () => H.closePopover(true));
-  right.appendChild(closeBtn);
-  head.appendChild(right);
-  detail.appendChild(head);
-
   const box = el('div', 'fs-all-clear');
   const circle = el('div', 'fs-clear-circle', '✓');
   circle.setAttribute('aria-hidden', 'true');
-  box.append(circle, el('div', 'fs-clear-title', 'All clear'));
-  const agent = data.agent || liveAgentOf(fs.sentTo);
-  if (agent && !agent.closed) box.appendChild(renderAgentJump(agent));
+  if (fs.tab === 'chat') box.append(el('div', 'fs-clear-title', 'No conversations'));
+  else box.append(circle, el('div', 'fs-clear-title', 'All clear'));
+  const agent = !fs.next && (data.agent || liveAgentOf(fs.sentTo));
+  if (agent && !agent.closed && !agent.win.closed) box.appendChild(renderAgentJump(agent));
 
   const actions = el('div', 'fs-clear-actions');
   const addJump = (tabId, label) => {
@@ -1808,61 +2258,157 @@ function renderNestedTree(children, depth = 0) {
 // A saved reply's summary: one line of at most 160 characters.
 const replySummary = text => Array.from(text.replace(/[^\S ]/gu, ' ').replace(/\p{C}/gu, '')).slice(0, 160).join('').trim();
 
-// Names the exact item and says what the message is not, for the agent that reads it.
-function discussionPrefix(it, agent, tab) {
-  const kind = tab === 'fyi' ? 'FYI' : 'task';
-  return `Re: ${kind} ${itemKey(it)} - ${it.title}\n` +
-    `Discussion only: not an answer, choice, approval or acknowledgment. The ${kind} stays open` +
-    (it.chatOnly ? `, and its decision is made directly in ${hostName(agent)}` : '') + '.\n\n';
+// The words above an item's fields, each once.
+const cardProse = it => [...new Set([it.tier === 'now' ? it.nowReason : '', it.summary, it.next].map(p => (p || '').trim()).filter(Boolean))];
+// The rest of what a card says for the decision, a line each.
+const cardDetails = it => [
+  it.impact && 'Impact: ' + it.impact,
+  it.delivery && 'Delivery: ' + it.delivery,
+  ...(it.metrics || []).map(m => m.label + ': ' + m.value),
+  ...(it.checks || []).map(c => (c.ok === false ? 'Not passed: ' : 'Passed: ') + c.label + (c.meta ? ' (' + c.meta + ')' : '')),
+  ...(it.choices || []).filter(c => c.note).map(c => 'Option ' + c.key + ': ' + c.note),
+  ...[['Picture', it.image], ['Previous picture', it.prevImage], ...(it.choices || []).map(c => ['Option ' + c.key + ' picture', c.image])]
+    .filter(([, image]) => image?.url).map(([label, image]) => label + ': ' + image.name),
+  it.previewName && 'Page: ' + it.previewName,
+  it.table?.headers.join(' | '),
+  ...(it.table?.rows || []).map(r => r.cells.join(' | ')),
+].filter(Boolean).join('\n');
+// What the server writes down before a message goes out: what it is, his words, and the card as he sees it.
+const cardRecord = (it, agent, kind, words, more = {}) => ({kind, name: agent.name, words, ...more, card: {
+  source: it.source, id: it.id, hash: it.content_hash || '', title: it.title || '', summary: cardProse(it).join('\n'), details: cardDetails(it),
+  options: (it.choices || []).map(c => ({key: c.key, label: c.label})), recommended: it.choices?.find(c => c.recommended)?.key || '',
+}});
+
+const replyTo = it => {
+  const {allNow, allLater, allAck, allComing, allTeam} = app.model.attention;
+  const peers = talks().filter(t => t.thread.includes('/')).map(t => {
+    const at = t.thread.lastIndexOf('/');
+    return {source: t.thread.slice(0, at), id: t.thread.slice(at + 1), agentId: t.agent};
+  });
+  return replyLine(it, [...allNow, ...allLater, ...allAck, ...allComing, ...allTeam, ...peers]);
+};
+const cardPrefix = (it, kind = 'task') => `Re: ${kind} ${it.id} - ${it.title}\n${replyTo(it)}\n\n`;
+
+function resolvedCardFor(thread, title, agentId) {
+  const at = typeof thread === 'string' ? thread.lastIndexOf('/') : -1;
+  if (at <= 0) return null;
+  return {source: thread.slice(0, at), id: thread.slice(at + 1), title: title || '', agentId: agentId ?? null};
 }
 
-// Discuss on an open item, or the follow-up on an answered one. `tab` is the list the item belongs to; `change` runs
-// whenever the delivery state may have moved. `pins` are the pinnedNotes that go along.
-// The caller calls sync() once its own controls exist, and edited() when a pin changes.
-function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}) {
-  const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity';
+function carryCardDraft(card, from = null) {
+  if (!card) return;
+  const target = messageKey(card);
+  if (H.pendingSends.get(target)?.draft || messageDrafts.has(target)) return;
+  const sources = [from && messageKey(from), cardKey('fyi', card)].filter(k => k && k !== target);
+  for (const src of sources) {
+    const pending = H.pendingSends.get(src);
+    const draft = pending?.draft || messageDrafts.get(src) || H.composerDrafts.get(src) || '';
+    if (!draft) continue;
+    messageDrafts.set(target, draft);
+    messageDrafts.delete(src);
+    H.composerDrafts.delete(src);
+    if (pending) {
+      pending.draft = '';
+      if (!isUnsettled(pending)) H.pendingSends.delete(src);
+    }
+    return;
+  }
+}
+
+// Names the exact item and says what the message is not, for the agent that reads it.
+function discussionPrefix(it, agent, tab) {
+  const kind = tab === 'fyi' ? 'FYI' : it.bridge ? 'request' : 'task';
+  return `Re: ${kind} ${itemKey(it)} - ${it.title}\n` +
+    `Discussion only: not an answer, choice, approval or acknowledgment. The ${kind} stays open` +
+    (it.chatOnly ? `, and its decision is made directly in ${hostName(agent)}` : '') + '.\n' + (it.bridge ? '' : replyTo(it) + '\n') + '\n';
+}
+
+// Opens the reply that a part comes from; null without an agent, or with one that has closed.
+const wholeReply = agent => agent && canChatAgent(H.agentInView(agent.id)) ? id => openChat(agent.id, id) : null;
+
+// What he and this agent said about the item, as the last part of its card; null where there can be nothing.
+const cardTalk = (it, agent, options = {}) => mountTalk(agent || wroteWith(it), threadOf(it), {whole: wholeReply(agent), ...options});
+// Whom he last wrote to about it, where its agent has closed: the app still has what was said.
+function wroteWith(it) {
+  const talk = it.talk || talks().filter(t => t.thread === threadOf(it)).sort((a, b) => lastWord(b) - lastWord(a))[0];
+  return talk ? {id: talk.agent, env: talk.env, host: hostOfId(talk.agent), name: 'The agent'} : null;
+}
+
+// The message on an item's card that is not sent yet: its words, and the state that holds its image.
+function unsentMessage(key) {
+  const state = H.pendingSends.get(key);
+  return {state, words: (state?.draft ?? messageDrafts.get(key) ?? '').trim(), image: state?.screenshot || null, preparing: !!state?.screenshotPending};
+}
+
+// An accepted message or answer stands in the conversation on its card, also when that card is in Activity by then.
+function noteTalk(it, req, result, kind, hash) {
+  const {to} = req;
+  noteSent({id: to.id, env: to.env}, req.chat || threadOf(it), {request: req.id, text: req.text, kind, hash, status: sentStatus(result),
+    screenshot: !!req.attached, attachment: req.attachment || '', preview: req.preview || null});
+}
+
+const wrote = key => { const {words, image, preparing} = unsentMessage(key); return !!words || !!image || preparing; };
+
+// The field of a card and what leaves it as a message: the discussion of an open item, or the follow-up on an answered one.
+// `tab` is the list the item belongs to; `change` runs whenever the delivery state may have moved. `pins` are the pinnedNotes
+// that go along. The caller calls sync() once its own controls exist, and edited() when a pin changes.
+// A task card answers with the same words. Its buttons are the `row` below the field, where it places `send`. `onEnter`: Enter
+// answers there. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
+// arrived with one, so only an edit, told to `edit`, makes them new.
+function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false}) {
+  const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity' && !closedCard;
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
   state.keepFailed = true;
-  const prefix = open ? discussionPrefix(it, agent, tab) : `Re: task ${it.id} - ${it.title}\n\n`;
+  // A new chat gets its id from his words as it goes out. Until then the field counts one of the same length.
+  const prefix = it.fresh ? '' : it.talk ? chatLines(threadOf(it), it.title) : open ? discussionPrefix(it, agent, tab) : cardPrefix(it, cardKind);
+  const linesFor = (words, chat) => it.fresh ? openingLines(chat || chatId(words)) : prefix;
   // On a decision card a question leaves its Asked mark. It is saved, so a chat-only task never gets one.
-  const marksAsked = open && tab !== 'fyi' && !it.chatOnly && !!it.content_hash && !!(it.choices?.length || it.actions?.length);
+  const marksAsked = open && tab !== 'fyi' && !it.chatOnly && !isReadOnlyItem(it) && !!it.content_hash &&
+    !!(it.choices?.length || it.actions?.length);
+  // A chat-only task's messages are kept nowhere. One about a bridge has no card that an agent could look up.
+  function recordOf(words, chat) {
+    if (it.chatOnly) return null;
+    if (chat) return {kind: 'thread', name: agent.name, words, thread: chat};
+    if (it.bridge) return {kind: 'chat', name: agent.name, words};
+    const asked = replySummary(words.trim() ? 'Asked: ' + words.trim() : (state.screenshot?.kind === 'file' ? 'Asked (file)' : 'Asked (screenshot)'));
+    return cardRecord(it, agent, open ? 'discussion' : 'follow-up', words, marksAsked ? {mark: {kind: 'ask', choice: '', summary: asked}} : {});
+  }
   const box = el('div', 'fs-message');
 
-  if (open) box.appendChild(el('div', 'fs-message-label', it.chatOnly ? 'Discussion only' : 'Discussion'));
-  const trail = el('ul', 'fs-message-trail');
-  trail.setAttribute('aria-label', 'Your messages');
-  let drawn = null;
-  function drawTrail() {
-    const list = messageTrail.get(deliveryKey) || [], last = list.at(-1) || null;
-    trail.hidden = !last;
-    if (last === drawn) return;
-    drawn = last;
-    trail.replaceChildren(...[...list].reverse().map(message => {
-      const row = el('li');
-      row.append(el('span', 'fs-message-meta', `You · ${message.status} ${formatTimeHHMM(message.at)}`),
-        el('span', 'fs-message-text', message.text));
-      return row;
-    }));
-  }
+  const chatting = !!(it.talk || it.fresh);
+  if (open && !chatting && (it.chatOnly || !row)) box.appendChild(el('div', 'fs-message-label', it.chatOnly ? 'Discussion only' : 'Discussion'));
 
   const form = el('form', 'fs-note-row fs-followup-row');
-  const input = el('input', 'card-note-in fs-followup-in');
-  input.type = 'text';
+  const input = el('textarea', 'card-note-in fs-followup-in'), label = open && !chatting ? (onEnter ? 'Discuss' : 'Discuss ↵') : 'Send ↵';
+  input.rows = 1;
   input.value = state.draft || '';
-  input.placeholder = open ? `Message ${agent.name}...` : `Send follow-up to ${agent.name}...`;
-  input.setAttribute('aria-label', open ? `Message ${agent.name}` : `Follow-up to ${agent.name}`);
+  input.placeholder = onEnter ? 'Answer...' : open ? `Message ${agent.name}...` : `Send follow-up to ${agent.name}...`;
+  input.setAttribute('aria-label', onEnter ? 'Answer' : open ? `Message ${agent.name}` : `Follow-up to ${agent.name}`);
   input.dataset.tierControl = 'message:' + key;
+  keepsField(input, deliveryKey);
   // On an open item the primary button is the answer, the acknowledgment or the link to the app.
-  const send = el('button', open ? 'fs-sec-btn' : 'fs-pri-btn', 'Send ↵');
-  send.type = 'submit';
-  form.append(input, send);
+  const send = el('button', open && !chatting ? 'fs-sec-btn' : 'fs-pri-btn', label);
+  send.type = onEnter ? 'button' : 'submit';
+  send.dataset.tierControl = 'message-send:' + key;
+  form.classList.toggle('with-row', !!row);
 
-  // A pasted image is written to disk to be sent, so a chat-only task takes words alone.
+  // A pasted image or attached file is written to disk to be sent, so a chat-only task takes words alone.
   let attachment = null;
   if (!it.chatOnly) {
     const imageScope = cardScope(it);
     if (!inFlight(state)) keepScreenshotFor(state, imageScope);
-    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync());
+    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync(), held, form);
+  }
+  if (attachment?.button) attachment.button.dataset.tierControl = 'attach:' + key;
+  if (row) {
+    const left = row.querySelector('.fs-foot-left');
+    if (attachment?.button && left) left.append(attachment.button);
+    else if (attachment?.button) row.prepend(attachment.button);
+    form.append(input, row);
+  } else {
+    form.append(input);
+    if (attachment?.button) form.append(attachment.button);
+    form.append(send);
   }
   const stopped = H.stoppedNote();
   const status = el('div', 'card-send-status');
@@ -1873,26 +2419,30 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}
   const failOpen = href ? H.taskLink(href, 'Open ' + agent.name + ' ↗') : null;
   status.append(notice, checkBtn);
   if (failOpen) status.appendChild(failOpen);
-  box.append(trail, stopped);
+  box.append(stopped);
   if (attachment) box.appendChild(attachment.box);
-  box.append(form, status);
+  box.append(status, form);
 
-  const tooLong = () => new TextEncoder().encode(prefix + input.value + (pins?.text() || '')).length > 8192;
+  const tooLong = () => new TextEncoder().encode(linesFor(input.value) + input.value + (pins?.text() || '')).length > 8192;
+
+  function syncLock() {
+    input.readOnly = H.deliveryLocked(state) || held();
+    send.disabled = !!state.busy || !!state.request || held() || spent() || tooLong() || !!state.screenshotPending ||
+      (!input.value.trim() && !state.screenshot);
+  }
 
   function sync({resetDraft = false} = {}) {
     if (resetDraft) input.value = '';
     const over = tooLong(), busy = !!state.busy;
-    input.readOnly = H.deliveryLocked(state);
-    send.textContent = H.syncStopped(stopped, state, agent) ? 'Send & resume' : 'Send ↵';
+    syncLock();
+    send.textContent = H.syncStopped(stopped, state, agent) ? resumeLabel(label) : label;
     send.hidden = !!state.uncertain;
-    send.disabled = busy || !!state.request || over || !!state.screenshotPending || (!input.value.trim() && !state.screenshot);
     attachment?.draw();
     checkBtn.hidden = !H.canCheck(state);
     checkBtn.disabled = busy;
     if (failOpen) failOpen.hidden = !state.failed && !state.uncertain;
     notice.textContent = over ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
     status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
-    drawTrail();
     change();
   }
 
@@ -1909,8 +2459,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}
         showFocusToast(agent.name + ': ' + state.notice);
         return;
       }
-      if (open) discussOpen.add(key);
-      focusFailedItem(tab, key, state.notice, href, agent.name);
+      focusFailedItem(tab, key, state.notice, href, agent.name, true);
     }
   };
 
@@ -1922,29 +2471,29 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}
       void recordSent({
         id: req.id, name: req.name, target: sentTarget(req.target, agent), text: req.text,
         status: sentStatus(result), context: req.context, subject: req.subject, attached: req.attached,
+        attachment: req.attachment,
       });
     }
     req?.dropPins?.();
     const notStarted = isSavedNotStarted(result), said = acceptedText(result, agent.name, agent.host);
     if (req && !app.ui.obfuscate && !state.obfuscated) {
-      messageTrail.set(deliveryKey, [...(messageTrail.get(deliveryKey) || []),
-        {text: req.text || 'Screenshot', status: notStarted ? 'Saved · did not start' : result.status === 'queued' ? 'Queued' : 'Sent',
-          at: Date.now() / 1000}].slice(-MAX_TRAIL));
+      noteTalk(it, req, result, chatting ? 'thread' : open ? 'discussion' : 'follow-up', it.content_hash);
+      accepted(req, result);
       if (notStarted) warnNotStarted(deliveryKey, state, said, {name: agent.name, href});
-      else showFocusToast(said);
+      else tellAccepted(result, agent.name, agent.host, href);
     }
     state.busy = false;
     state.render?.({resetDraft: true});
     refreshAfterReply();
     if (req && marksAsked && !notStarted) {
-      const {failed} = await changeReply({...req.task, kind: 'ask', choice: '', summary: req.asked}, {silent: true});
-      if (failed && !app.ui.obfuscate) flash(said + '; could not mark asked', null, 15000, {sensitive: true});
+      if (result.settled !== false) replyRecorded();
     }
     setTimeout(refresh, 400);
   }
 
   // The item may have been revised, closed or handed to another agent while typing held back the redraw.
   function itemChanged() {
+    if (chatting || closedCard) return false;
     const live = currentItem(key);
     return !live || messageKey(live) !== deliveryKey || live.content_hash !== it.content_hash;
   }
@@ -1958,31 +2507,32 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}
   function edited() {
     if (H.deliveryLocked(state)) return;
     H.forgetOutcome(deliveryKey, state);
+    edit();
     sync();
     syncFocusPendingAcks();
   }
   input.addEventListener('input', () => {
     state.draft = input.value;
+    wordsFor.set(deliveryKey, it.content_hash);
     if (input.value) messageDrafts.set(deliveryKey, input.value);
     else messageDrafts.delete(deliveryKey);
     edited();
   });
   input.addEventListener('keydown', e => {
-    // A held Enter that opened Discuss must not send the saved draft.
-    if (e.key === 'Enter' && e.repeat) e.preventDefault();
-    if (open && e.key === 'Escape' && !e.isComposing && !input.readOnly && (input.value || state.screenshot || state.screenshotPending)) {
-      e.stopPropagation();
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      input.value = state.draft = '';
-      messageDrafts.delete(deliveryKey);
-      clearScreenshot(state);
-      edited();
+      if (!e.repeat) form.requestSubmit();   // a held Enter that came to this field must not send the saved draft
     }
   });
-  form.addEventListener('submit', async e => {
+  if (!it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
+  form.addEventListener('submit', e => {
     e.preventDefault();
+    (onEnter || sendMessage)();
+  });
+  if (onEnter) send.addEventListener('click', sendMessage);
+  async function sendMessage() {
     const words = input.value, text = words + (pins?.text() || ''), dropPins = pins?.take(), image = state.screenshot;
-    if (!H.sendEnabled(agent) || state.busy || state.request || state.screenshotPending || (!words.trim() && !image) || tooLong()) return;
+    if (!H.sendEnabled(agent) || state.busy || state.request || held() || spent() || state.screenshotPending || (!words.trim() && !image) || tooLong()) return;
     if (itemChanged()) { reviewAgain(); return; }
     const warned = H.stoppedShown(stopped), to = pressedFor(agent);
     state.busy = true;
@@ -1998,128 +2548,666 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null}
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (changed) { reviewAgain(); return; }
       state.render?.();
-      if (open && H.isStopped(state, agent)) discussOpen.add(key);
-      showStopped(state, agent, tab, key, href);
+      showStopped(state, agent, tab, key, href, true);
       return;
     }
+    const chat = it.fresh ? chatId(words) : it.talk ? threadOf(it) : null;
     state.request = {
-      id: H.requestId(), epoch: state.target.app_epoch, target: state.target,
-      name: agent.name, text, dropPins, subject: it.title || it.id || '',
-      asked: replySummary(words.trim() ? 'Asked: ' + words.trim() : 'Asked (screenshot)'),
-      context: tab === 'fyi' ? 'Agents Map · FYI discussion' : open ? 'Agents Map · Task discussion' : 'Agents Map · Task reply',
-      attached: !!image, allowResume: warned, to,
+      id: H.requestId(), epoch: state.target.app_epoch, target: state.target, chat,
+      name: agent.name, text, dropPins, subject: it.fresh ? chatTitle(words, chat) : it.title || it.id || '',
+      record: recordOf(text, chat), preview: image?.preview || null,
+      context: chatting ? 'Agents Map · Chat' : tab === 'fyi' ? 'Agents Map · FYI discussion' : open ? 'Agents Map · Task discussion' : cardKind === 'FYI' ? 'Agents Map · FYI follow-up' : 'Agents Map · Task reply',
+      attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
       // The server refuses a revision that is no longer current. It keeps none of this, and does not look up FYIs.
       task: open && tab !== 'fyi' && it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null,
     };
-    if (await H.submitDelivery(deliveryKey, state, prefix + text, accept, key, image?.base64)) {
-      if (open) discussOpen.add(key);
-      showStopped(state, agent, tab, key, href);
+    if (await H.submitDelivery(deliveryKey, state, linesFor(words, chat) + text, accept, key, image)) {
+      showStopped(state, agent, tab, key, href, true);
     }
     syncFocusPendingAcks();
-  });
+  }
   checkBtn.addEventListener('click', () => {
     if (H.sendEnabled(agent)) H.checkDelivery(deliveryKey, state, accept, lockedNotice(agent));
   });
-  return {box, sync, edited, locked: () => H.deliveryLocked(state)};
+  return {box, send, sync, syncLock, edited, locked: () => H.deliveryLocked(state)};
 }
 
-// Swaps a card's answer controls for its message box and back. A message left behind it shows on the button.
-function discussButton(it, open, closeLabel) {
-  const key = itemKey(it), deliveryKey = messageKey(it), state = H.pendingSends.get(deliveryKey);
-  const left = state?.uncertain ? 'uncertain' : state?.failed === 'not_started' ? 'did not start' : state?.failed ? 'not sent' : state?.busy || state?.request ? 'sending'
-    : messageDrafts.has(deliveryKey) || state?.screenshot ? 'draft' : '';
-  const button = el('button', 'fs-quiet-btn' + (open ? ' active' : ''), open ? closeLabel : 'Discuss' + (left && ' · ' + left));
-  button.type = 'button';
-  button.dataset.tierControl = 'discuss:' + key;
-  button.setAttribute('aria-expanded', String(open));
-  button.addEventListener('click', () => {
-    if (open) discussOpen.delete(key);
-    else {
-      discussOpen.add(key);
-      fyiReplyOpen.delete(key);
+// Tells the agent that an answer no longer counts. It is withdrawn already, so nothing depends on this line arriving, and
+// it never waits in the card's field: what stands there can go out as his answer.
+const reopening = new Map();   // itemKey -> that line on its way: a new answer waits for it, so it cannot arrive before
+async function tellReopened(it, agent, href) {
+  if (!H.sendEnabled(agent)) {
+    flash('Task reopened; agent not told');
+    return;
+  }
+  const ownKey = 'reopen:' + messageKey(it), said = (optimisticallyResolved.get(itemKey(it)) || it.reply)?.summary;
+  const words = `I take back my answer${said ? ': "' + said + '"' : ''}. Don't act on it. This task is open again.`;
+  const state = {busy: true, obfuscated: false}, to = pressedFor(agent);
+  H.pendingSends.set(ownKey, state);
+  await H.resolveForSend(state, agent, false);
+  if (state.target && !state.obfuscated && H.sendEnabled(agent)) {
+    state.request = {
+      id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: agent.name, text: words, subject: it.title || it.id || '',
+      context: 'Agents Map · Task reply', attached: false, allowResume: false, to, task: null, record: cardRecord(it, agent, 'withdrawal', words),
+    };
+    let taken = false;
+    await H.submitDelivery(ownKey, state, cardPrefix(it) + words, result => {
+      taken = true;
+      const req = H.clearAcceptedSend(ownKey, state);
+      noteSentTo(req.to, req.target);
+      if (!app.ui.obfuscate && !state.obfuscated) noteTalk(it, req, result, 'withdrawal', it.content_hash);
+      if (H.sentAvailable()) {
+        void recordSent({
+          id: req.id, name: req.name, target: sentTarget(req.target, agent), text: req.text,
+          status: sentStatus(result), context: req.context, subject: req.subject,
+        });
+      }
+      // Decide next says itself that he took it back. "Sent" beside that would read as if his answer had gone out again.
+      const quiet = fs.next && !isSavedNotStarted(result) && result.recorded !== false;
+      if (!app.ui.obfuscate && !state.obfuscated && !quiet) tellAccepted(result, agent.name, agent.host, href);
+    }, itemKey(it));
+    if (taken) return;
+  }
+  H.pendingSends.delete(ownKey);
+  const masked = app.ui.obfuscate || state.obfuscated;
+  flash(state.uncertain || masked ? 'Task reopened; agent may not know' : 'Task reopened; agent not told',
+    href && !masked ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: !masked});
+}
+
+/* ---------- Focus Stage: conversations, and New chat ---------- */
+const chatTitles = new Map();   // talkKey -> a chat's first line or a closed card's title, as far as this page knows
+const untitled = new Set();     // those the server had none for
+const freshTalks = new Map();   // talkKey -> a chat that this page began, until the map lists it
+const rowTalks = new WeakMap(); // row -> {it, history, fresh}: what its mark is for
+const lastWord = t => Math.max(t?.asked || 0, t?.replied || 0);
+
+// The name of what the user and the agent say about this item: a chat's own, or its card.
+const threadOf = it => it.talk ? it.talk.thread : itemKey(it);
+// The map's entry for it, with its times; null where he wrote nothing. A past item is known by its card.
+function talkFor(it, history = false) {
+  const agent = history ? it.agentId : it.talk?.agent || it.agentId;
+  if (!agent) return null;
+  const env = history ? it.agentEnv : it.talk ? it.talk.env || '' : t3Env(app.model.allById.get(agent)), thread = history ? it.key : threadOf(it);
+  return talks().find(t => t.thread === thread && t.agent === agent && (t.env || '') === (env || '')) || null;
+}
+
+// A conversation that is not about an open card: a chat, or a card that is done. No collection id can hold a colon.
+function chatItem(talk, title = '') {
+  const known = app.model.allById.get(talk.agent), agent = known && t3Env(known) === (talk.env || '') ? known : null;
+  const id = talk.thread.split('/').pop();
+  return {
+    talk, source: 'talk:' + encodeURIComponent(JSON.stringify([talk.agent, talk.env || ''])), id: talk.thread,
+    title: title || chatTitles.get(talkKey(talk)) || loadActivityHistory().find(h => h.key === talk.thread)?.title || chatTitle('', id) || 'Chat',
+    agentId: agent?.id ?? null, closedAgentId: agent ? null : talk.agent, agentName: agent?.name ?? '',
+    agentAbbr: agent?.abbr ?? '', agentCliClass: agent?.cliClass ?? '', projectName: agent ? groupOf(agent.win.id)?.name || agent.win.name : '',
+  };
+}
+
+// Every conversation he wrote in, the latest first. A closed one is back while it has something new, and stays as long as
+// it is open here. A card that is open is listed as that card.
+function listTalks(agent, inScope) {
+  const listed = talks(), known = new Set(listed.map(talkKey));
+  for (const key of freshTalks.keys()) if (known.has(key)) freshTalks.delete(key);
+  const all = app.ui.obfuscate ? [] : [...freshTalks.values(), ...listed];
+  return all.filter(t => !t.closed || isUnread(t) || (t.awaited && t.thread.includes('/')) || (fs.tab === 'chat' && isSameTalk(fs.talk, t)))
+    .sort((a, b) => lastWord(b) - lastWord(a))
+    .map(t => {
+      const card = t.thread.includes('/') ? currentItem(t.thread) : null;
+      return card?.agentId === t.agent ? card : chatItem(t, card?.title);
+    })
+    .filter(it => agent ? it.agentId === agent.id
+      : inScope(!it.agentId || app.model.byId.has(it.agentId) ? it : {...it, agentId: null, closedAgentId: it.agentId}));
+}
+// A chat that becomes a task keeps its short id.
+const isSameTalk = (was, t) => !!was && was.agent === t.agent && was.env === (t.env || '') && was.id === t.thread.split('/').pop();
+
+// The conversation on show stays on show when its card closes or when it becomes a task, and what stands in its field goes along.
+const talkOf = it => talkFor(it) || it.talk;
+const followTalk = ordered => fs.selectedKey && fs.talk && ordered.find(it => talkOf(it) && isSameTalk(fs.talk, talkOf(it))) || null;
+function keepTalk(cur) {
+  const was = fs.talk, talk = cur && talkOf(cur);
+  if (!talk) return;
+  const draftItem = cur.talk?.thread.includes('/') ? resolvedCardFor(cur.talk.thread, cur.title, cur.agentId) || cur : cur;
+  const draft = messageKey(draftItem);
+  if (was && was.draft !== draft && isSameTalk(was, talk) && messageDrafts.has(was.draft) && !messageDrafts.has(draft)) {
+    messageDrafts.set(draft, messageDrafts.get(was.draft));
+    messageDrafts.delete(was.draft);
+  }
+  fs.selectedKey = itemKey(cur);
+  fs.talk = {agent: talk.agent, env: talk.env || '', id: talk.thread.split('/').pop(), draft};
+}
+
+// Titles are asked for when a chat is listed that this page can't name.
+async function askTitles() {
+  const missing = talks().filter(t => !(t.thread.includes('/') && currentItem(t.thread)) && !chatTitles.has(talkKey(t)) && !untitled.has(talkKey(t)));
+  if (!missing.length) return;
+  for (const t of missing) untitled.add(talkKey(t));
+  let chats;
+  try { ({chats} = await listChats()); } catch { return; }
+  if (app.ui.obfuscate || !Array.isArray(chats)) return;
+  for (const chat of chats) if (chat.title) chatTitles.set(talkKey(chat), chatTitle(chat.title));
+  if (isFocusStageOpen() && fs.tab === 'chat') H.refreshFocusStage();
+}
+
+/* ----- something new ----- */
+const unreadCount = data => data.chats.filter(it => isUnread(talkFor(it))).length;
+export const unreadTalks = inScope => listTalks(null, inScope).filter(it => isUnread(talkFor(it))).length;
+
+// Marks come and go in place, also while something else holds back a redraw.
+function syncMarks() {
+  if (!isFocusStageOpen()) return;
+  for (const row of $('popover').querySelectorAll('.fs-row')) {
+    const {it, history, fresh} = rowTalks.get(row);
+    row.classList.toggle('ack-unseen', fresh || isUnread(talkFor(it, history)));
+  }
+  const groupCnts = $('popover').querySelectorAll('[data-fyi-group-cnt]');
+  if (groupCnts.length) {
+    const byKey = new Map(visibleTabEntries(getTabData(), 'fyi').groups.map(g => [g.key, g]));
+    for (const cnt of groupCnts) {
+      const g = byKey.get(cnt.dataset.fyiGroupCnt);
+      cnt.classList.toggle('unseen', !!g && g.items.some(it => isFreshAck(it) || isUnread(talkFor(it))));
     }
-    renderFocusStage();
-    if (!open) focusMessage();
+  }
+  const count = $('popover').querySelector('[data-fs-tab=chat] .fs-tab-cnt'), unread = unreadCount(getTabData());
+  if (!count) return;
+  count.textContent = String(unread);
+  count.hidden = !unread;
+}
+export function sawTalk(t, until) {
+  if (!markSeen(t, until)) return;
+  syncMarks();
+  H.syncRepliesPill();
+}
+
+/* ----- one chat ----- */
+function renderChatDetail(it) {
+  const {talk} = it, agent = app.model.allById.get(it.agentId), href = agent ? agentLink(agent) : null, isChat = !talk.thread.includes('/');
+  const detail = el('div', 'fs-detail fs-card fs-one-chat');
+  detail.dataset.itemKey = itemKey(it);
+  detail.tabIndex = -1;
+  const scroll = detail.appendChild(el('div', 'fs-scroll'));
+  scroll.appendChild(renderCardTop(it, {facts: talk.closed ? [fact(isChat ? 'Closed' : 'Resolved')] : []}));
+  if (!agent) scroll.appendChild(el('p', 'fs-sub', 'This agent is no longer on the map'));
+  const said = cardTalk(it, agent);
+  if (said) scroll.appendChild(said);
+  if (!isChat) {
+    const card = resolvedCardFor(talk.thread, it.title, it.agentId);
+    if (card) detail.dataset.cardKey = itemKey(card);
+    const cardKind = talk.fyi || loadActivityHistory().find(h => h.key === talk.thread)?.kind === 'fyi' ? 'FYI' : 'task';
+    if (!app.ui.obfuscate && H.sendEnabled(agent) && card) {
+      carryCardDraft(card, it);
+      const foot = detail.appendChild(el('div', 'fs-foot')), row = el('div', 'fs-foot-actions');
+      row.appendChild(el('div', 'fs-foot-left'));
+      const right = row.appendChild(el('div', 'fs-foot-right'));
+      const message = renderMessageBox(card, {agent, href, tab: 'activity', cardKind, closedCard: true, row});
+      right.appendChild(message.send);
+      foot.appendChild(message.box);
+      message.sync();
+      return detail;
+    }
+    const kept = card ? keptWords({message: messageKey(card), fyi: cardKey('fyi', card)}) : [];
+    if (kept.length) detail.appendChild(el('div', 'fs-foot')).append(...kept);
+    return detail;
+  }
+
+  const foot = detail.appendChild(el('div', 'fs-foot')), row = el('div', 'fs-foot-actions');
+  const left = row.appendChild(el('div', 'fs-foot-left')), right = row.appendChild(el('div', 'fs-foot-right'));
+  const close = el('button', 'fs-quiet-btn', 'Close');
+  close.type = 'button';
+  close.dataset.tierControl = 'close-chat:' + itemKey(it);
+  close.hidden = !!talk.closed;
+  close.addEventListener('click', () => endChat(it, close));
+  left.appendChild(close);
+  const message = H.sendEnabled(agent) ? renderMessageBox(it, {agent, href, tab: 'chat', row,
+    change: () => { close.disabled = hasActiveDelivery(messageKey(it)); },
+    accepted: () => { if (talk.closed) showChat({...talk, asked: Date.now() / 1000, closed: false}, it.title); }}) : null;
+  if (message) {
+    right.appendChild(message.send);
+    foot.appendChild(message.box);
+    message.sync();
+  } else foot.appendChild(row);
+  return detail;
+}
+
+async function endChat(it, button) {
+  const {talk} = it;
+  button.disabled = true;
+  try { await closeChat(talk.agent, talk.env, talk.thread); }
+  catch (error) {
+    button.disabled = false;
+    showFocusToast('Not closed: ' + error.message);
+    return;
+  }
+  talk.closed = true;
+  freshTalks.delete(talkKey(talk));
+  recordActivityHistory({key: talk.thread, kind: 'chat', title: it.title, outcome: 'Closed', agentId: talk.agent, agentEnv: talk.env,
+    agentName: it.agentName, agentAbbr: it.agentAbbr, agentCliClass: it.agentCliClass, projectName: it.projectName});
+  if (fs.tab === 'chat' && fs.selectedKey === itemKey(it)) {
+    fs.selectedKey = findNextKey(getTabData(), 'chat', itemKey(it));
+    fs.talk = null;
+  }
+  refreshAfterReply();
+  refresh();
+}
+
+// The conversation of this chat, open to go on with.
+function showChat(talk, title) {
+  if (title) chatTitles.set(talkKey(talk), title);
+  freshTalks.set(talkKey(talk), talk);
+  if (!isFocusStageOpen()) return;
+  const it = chatItem(talk);
+  fs.compose = fs.chatFrom = fs.talk = null;
+  fs.whole = false;
+  fs.tab = 'chat';
+  fs.project = 'All';
+  fs.selectedKey = itemKey(it);
+  fs.historySelectedId = null;
+  if (fs.agentId && fs.agentId !== talk.agent) fs.agentId = null;
+  setActiveTabMeta('chat');
+  renderFocusStage();
+  focusMessage();
+}
+
+/* ----- New chat: whom he writes to, and the field ----- */
+const TILES = 6;
+const agentRef = agent => ({id: agent.id, env: t3Env(agent)});
+const launchRef = win => ({launch: true, project: win.project_id, winId: win.id, env: win.env || ''});
+// The agents that can be written to now.
+const chatAgents = () => [...app.model.allById.values()].filter(a => H.sendEnabled(a) && H.agentInView(a.id));
+// Connected T3 Code projects that can start a fresh session in this View.
+const launchAvailable = win => !app.ui.obfuscate && !app.graph?.demo && app.graph?.send_hosts?.t3code === true &&
+  !!win && win.host === 't3code' && win.can_launch === true && !!win.project_id;
+function launchableProjects() {
+  if (app.ui.obfuscate || app.graph?.demo || app.graph?.send_hosts?.t3code !== true || !app.model) return [];
+  const label = w => groupOf(w.id)?.name || w.name;
+  return app.model.wins.filter(launchAvailable)
+    .sort((a, b) => label(a).localeCompare(label(b)) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+const projectHasOpenAgent = win => !!win && (win.has_open_agent === true ||
+  app.model.allAgents.some(a => a.win.id === win.id && !a.closed && !a.brain));
+
+// What kept the last one from going out says nothing about the next agent or project.
+function forgetRefusal() {
+  const key = messageKey({fresh: true}), state = H.pendingSends.get(key);
+  if (state && !state.uncertain && !H.deliveryLocked(state)) {
+    H.forgetOutcome(key, state);
+    delete state.launchPending;
+  }
+}
+
+// What he left in it stays with the agent or project he wrote it to, also after a reload. The agent of the open card would get it otherwise.
+function writeTo(agent) {
+  fs.compose = agent ? agentRef(agent) : {};
+  store('session', WRITTEN_TO, agent ? fs.compose : null);
+}
+function writeToLaunch(win) {
+  fs.compose = win ? launchRef(win) : {};
+  store('session', WRITTEN_TO, win ? fs.compose : null);
+}
+
+function openNewChat(agent) {
+  H.closeSnoozePicker(false);
+  forgetRefusal();
+  const {state, words, image, preparing} = unsentMessage(messageKey({fresh: true}));
+  const to = (words || image || preparing || state?.request || state?.busy || state?.uncertain) && store('session', WRITTEN_TO);
+  if (to) fs.compose = to;
+  else writeTo(agent && H.sendEnabled(agent) ? agent : null);
+  renderFocusStage();
+  if (!focusMessage()) $('popover').querySelector('.fs-pick button, .fs-launch-row')?.focus({preventScroll: true});
+}
+
+// Those he wrote to last come first, then those at work last, and helpers that another agent started after both.
+// The tiles keep their places while one of them is picked.
+function chatTiles(agents, picked) {
+  const recent = [...new Set(talks().map(t => t.agent))], rank = a => recent.indexOf(a.id) + 1 || recent.length + (a.lane_of || a.subagent_of ? 2 : 1);
+  const tiles = [...agents].sort((a, b) => rank(a) - rank(b) || (b.last || 0) - (a.last || 0) || a.name.localeCompare(b.name)).slice(0, TILES);
+  return picked && !tiles.includes(picked) ? [...tiles.slice(0, TILES - 1), picked] : tiles;
+}
+
+function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
+  const key = itemKey(it), deliveryKey = messageKey(it);
+  const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
+  state.keepFailed = true;
+  const box = el('div', 'fs-message');
+  const form = el('form', 'fs-note-row fs-followup-row with-row');
+  const input = el('textarea', 'card-note-in fs-followup-in');
+  input.rows = 1;
+  input.value = state.draft || '';
+  input.placeholder = `New session in ${launchWin.name}...`;
+  input.setAttribute('aria-label', `New session in ${launchWin.name}`);
+  input.dataset.tierControl = 'message:' + key;
+  keepsField(input, deliveryKey);
+  const send = el('button', 'fs-pri-btn', 'Start session ↵');
+  send.type = 'submit';
+  send.dataset.tierControl = 'launch-send:' + launchWin.project_id;
+  form.append(input, row);
+
+  const imageScope = cardScope(it);
+  if (!inFlight(state)) keepScreenshotFor(state, imageScope);
+  const attachment = screenshotControl(input, state, {
+    enabled: () => launchAvailable(launchWin), locked: () => inFlight(state), change: () => sync(),
+    onPaste: () => H.stageScreenshot(deliveryKey, state, imageScope),
   });
-  return button;
+  const status = el('div', 'card-send-status');
+  const notice = el('span');
+  notice.setAttribute('role', 'status');
+  status.append(notice);
+  box.append(attachment.box, status, form);
+
+  const tooLong = () => new TextEncoder().encode(input.value).length > 8192;
+
+  function sync({resetDraft = false} = {}) {
+    if (resetDraft) input.value = '';
+    const over = tooLong(), busy = !!state.busy;
+    input.readOnly = H.deliveryLocked(state);
+    send.disabled = busy || !launchAvailable(launchWin) || over || !!state.screenshotPending ||
+      (!input.value.trim() && !state.screenshot);
+    attachment.draw();
+    notice.textContent = over ? 'Over 8192 bytes' : busy ? 'Starting session...' : noticeText(state.notice, app.ui.obfuscate);
+    status.hidden = !notice.textContent;
+    change();
+  }
+
+  state.render = opts => {
+    const revised = dropRevisedScreenshots();
+    if (!isFocusStageOpen()) return;
+    if (box.isConnected) {
+      if (revised) renderFocusStage();
+      else sync(opts);
+    } else if ((state.failed || state.uncertain) && !app.ui.obfuscate) {
+      showFocusToast(launchWin.name + ': ' + state.notice);
+    }
+  };
+
+  input.addEventListener('input', () => {
+    state.draft = input.value;
+    if (input.value) messageDrafts.set(deliveryKey, input.value);
+    else messageDrafts.delete(deliveryKey);
+    if (!H.deliveryLocked(state)) {
+      H.forgetOutcome(deliveryKey, state);
+      delete state.launchPending;
+      sync();
+    }
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      if (!e.repeat) form.requestSubmit();
+    }
+  });
+  form.addEventListener('submit', async e => {
+    e.preventDefault();
+    const words = input.value, image = state.screenshot;
+    if (state.busy || state.screenshotPending || (!words.trim() && !image) || tooLong() || !launchAvailable(launchWin)) return;
+    const prev = state.launchPending;
+    const sameRetry = prev && prev.project === launchWin.project_id && prev.env === (launchWin.env || '') &&
+      prev.text === words && prev.screenshot === (image?.base64 || null);
+    const requestId = sameRetry ? prev.requestId : H.requestId();
+    const sameLaunchTarget = () => !!fs.compose?.launch && fs.compose.project === launchWin.project_id &&
+      (fs.compose.env || '') === (launchWin.env || '');
+    state.busy = true;
+    state.failed = false;
+    state.uncertain = false;
+    state.notice = '';
+    state.draft = words;
+    H.pendingSends.set(deliveryKey, state);
+    sync();
+    let res = null, errNotice = '', uncertain = false;
+    try {
+      res = await launchSession({
+        project: launchWin.project_id, env: launchWin.env || '', text: words, request_id: requestId,
+        screenshot: image?.base64 || null,
+      });
+    } catch (err) {
+      errNotice = err.status === 0 ? 'Map server is not running' : err.message || 'Could not start session';
+      uncertain = !err.status || err.status >= 500;
+    }
+    if (res?.ok && res.agent_id) {
+      messageDrafts.delete(deliveryKey);
+      clearScreenshot(state);
+      delete state.launchPending;
+      state.draft = '';
+      state.busy = false;
+      state.failed = false;
+      state.uncertain = false;
+      state.notice = '';
+      H.pendingSends.delete(deliveryKey);
+      store('session', WRITTEN_TO, null);
+      await refresh();
+      if (!H.agentInView(res.agent_id)) {
+        await new Promise(done => setTimeout(done, 250));
+        await refresh();
+      }
+      if (isFocusStageOpen() && !app.ui.obfuscate && sameLaunchTarget() && H.agentInView(res.agent_id)) {
+        openChat(res.agent_id);
+      } else if (!app.ui.obfuscate) {
+        if (sameLaunchTarget()) {
+          fs.compose = null;
+          if (isFocusStageOpen()) renderFocusStage();
+        }
+        showFocusToast('Started session in ' + launchWin.name);
+      }
+      return;
+    }
+    state.busy = false;
+    state.failed = true;
+    if (res?.status === 'uncertain' || uncertain) {
+      state.uncertain = true;
+      state.launchPending = {requestId, project: launchWin.project_id, env: launchWin.env || '', text: words, screenshot: image?.base64 || null};
+    } else {
+      state.uncertain = false;
+      delete state.launchPending;
+    }
+    state.notice = errNotice || launchNotice(res?.reason) || 'Could not start session';
+    if (isFocusStageOpen()) state.render?.();
+    else if (!app.ui.obfuscate) flash(launchWin.name + ': ' + state.notice, null, 15000, {sensitive: true});
+  });
+  return {box, send, sync};
+}
+
+function renderNewChat() {
+  const agents = chatAgents(), projects = launchableProjects();
+  const launchWin = fs.compose.launch
+    ? projects.find(w => w.project_id === fs.compose.project && (w.env || '') === (fs.compose.env || '')) || null
+    : null;
+  const agent = !fs.compose.launch
+    ? agents.find(a => a.id === fs.compose.id && t3Env(a) === fs.compose.env) || null
+    : null;
+  const pick = to => {
+    forgetRefusal();
+    writeTo(to);
+    renderFocusStage();
+    focusMessage();
+  };
+  const pickLaunch = win => {
+    forgetRefusal();
+    writeToLaunch(win);
+    renderFocusStage();
+    focusMessage();
+  };
+  const detail = el('div', 'fs-detail fs-card fs-start-chat');
+  detail.tabIndex = -1;
+  const scroll = detail.appendChild(el('div', 'fs-scroll'));
+  scroll.appendChild(el('div', 'fs-title-row')).appendChild(el('h2', 't-reason fs-title', 'New chat'));
+  const tiles = chatTiles(agents, agent);
+  if (tiles.length) {
+    const grid = scroll.appendChild(el('div', 'fs-pick'));
+    for (const to of tiles) {
+      const tile = grid.appendChild(el('button')), words = el('span'), disc = cliDiscEl(to.abbr, to.cliClass, true);
+      tile.type = 'button';
+      tile.dataset.tierControl = 'chat-to:' + to.id;
+      tile.setAttribute('aria-pressed', String(to === agent));
+      words.append(el('b', '', to.name), el('small', '', [groupOf(to.win.id)?.name || to.win.name, app.ui.multiHost && hostName(to)].filter(Boolean).join(' · ')));
+      if (disc) tile.appendChild(disc);
+      tile.appendChild(words);
+      tile.addEventListener('click', () => pick(to));
+    }
+  }
+  if (agents.length > tiles.length) {
+    const all = scroll.appendChild(agentPicker(agents));
+    all.addEventListener('change', () => pick(agents.find(a => a.id === all.value)));
+  }
+  if (projects.length) {
+    const sec = scroll.appendChild(el('div', 'fs-launch-section'));
+    sec.appendChild(el('div', 'fs-launch-head', 'New session'));
+    const list = sec.appendChild(el('div', 'fs-launch-list'));
+    for (const win of projects) {
+      const btn = list.appendChild(el('button', 'fs-launch-row'));
+      btn.type = 'button';
+      btn.dataset.tierControl = 'launch-in:' + win.project_id;
+      btn.setAttribute('aria-pressed', String(win === launchWin));
+      const words = el('span', 'fs-launch-name'), group = groupOf(win.id)?.name;
+      words.append(el('b', '', win.name));
+      if (group && group !== win.name) words.append(el('small', '', group));
+      btn.append(el('span', 'fs-launch-plus', '+'), words);
+      if (projectHasOpenAgent(win)) btn.append(el('span', 'fs-launch-tag', 'open agent'));
+      btn.addEventListener('click', () => pickLaunch(win));
+    }
+  }
+
+  const it = {fresh: true, source: 'new-chat', id: 'new', title: 'New chat', agentId: agent?.id ?? null};
+  const foot = detail.appendChild(el('div', 'fs-foot')), row = el('div', 'fs-foot-actions');
+  const left = row.appendChild(el('div', 'fs-foot-left')), right = row.appendChild(el('div', 'fs-foot-right'));
+  const cancel = left.appendChild(el('button', 'fs-quiet-btn', 'Cancel'));
+  cancel.type = 'button';
+  cancel.dataset.tierControl = 'chat-cancel';
+  const leave = () => {   // his words wait for the next time
+    fs.compose = null;
+    renderFocusStage();
+    $('popover').querySelector('[data-fs-ctrl="new-chat"]')?.focus({preventScroll: true});
+  };
+  cancel.addEventListener('click', leave);
+  detail.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    leave();
+  });
+  const syncPickers = () => {
+    const locked = hasActiveDelivery(messageKey(it));
+    for (const other of detail.querySelectorAll('.fs-pick > button, .fs-all-agents, .fs-launch-row')) other.disabled = locked;
+  };
+  if (launchWin) {
+    const launch = renderLaunchBox(it, launchWin, {row, change: syncPickers});
+    right.appendChild(launch.send);
+    foot.appendChild(launch.box);
+    launch.sync();
+    return detail;
+  }
+  if (!agent) {
+    foot.append(...keptWords({message: messageKey(it)}), row);
+    return detail;
+  }
+  const message = renderMessageBox(it, {agent, href: agentLink(agent), tab: 'chat', row, change: syncPickers, accepted: req => {
+    const talk = {agent: req.to.id, ...(req.to.env ? {env: req.to.env} : {}), thread: req.chat, asked: Math.floor(Date.now() / 1000), replied: null, awaited: true};
+    if (fs.compose) showChat(talk, req.subject);
+    else {
+      freshTalks.set(talkKey(talk), talk);
+      chatTitles.set(talkKey(talk), req.subject);
+    }
+  }});
+  right.appendChild(message.send);
+  foot.appendChild(message.box);
+  message.sync();
+  return detail;
+}
+
+// Every agent that can be written to, by project.
+function agentPicker(agents) {
+  const pick = el('select', 'fs-all-agents'), groups = new Map();
+  const apps = new Set(agents.map(a => a.host)).size > 1;   // the same names can be in two apps
+  const option = (value, text) => {
+    const node = el('option', '', text);
+    node.value = value;
+    return node;
+  };
+  pick.setAttribute('aria-label', 'All agents');
+  pick.dataset.tierControl = 'chat-all';
+  const first = pick.appendChild(option('', 'All agents'));
+  first.disabled = first.selected = true;
+  for (const agent of agents) {
+    const project = groupOf(agent.win.id)?.name || agent.win.name;
+    if (!groups.has(project)) groups.set(project, []);
+    groups.get(project).push(agent);
+  }
+  for (const [project, list] of [...groups].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const group = pick.appendChild(el('optgroup'));
+    group.label = project;
+    group.append(...list.sort((a, b) => a.name.localeCompare(b.name)).map(a =>
+      option(a.id, [a.name, a.win.name !== project && a.win.name, apps && hostName(a)].filter(Boolean).join(' · '))));
+  }
+  return pick;
 }
 
 /* ---------- Focus Stage: Task Decision Card (Now / Backlog) ---------- */
-function renderTaskDetail(it, data, idx, total, ancestors = []) {
+// What there is to know about a task besides its title: what is late or at stake first, the rest in plain words. In Decide
+// next, only what bears on the decision.
+function taskFacts(it) {
+  const shown = !app.ui.obfuscate, all = shown && !fs.next, facts = [], add = (text, cls) => facts.push(fact(text, cls));
+  const dueTime = Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : '';
+  const work = it.tier === 'team' ? itemFacts(it, false).map(text => text === it.state ? text.replace('-', ' ') : text) : [];
+  if (shown && it.gate && it.stakes === 'high') add(it.gate, 'gate');
+  if (work.includes('overdue')) add(work.splice(work.indexOf('overdue'), 2).join(' · '), 'reason-chip over');   // with its day
+  if (it.tier === 'now' && it.overdue) {
+    add('overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime, 'reason-chip over');
+  } else if (it.tier === 'now' && it.due) {
+    const due = fact(H.dueChip(it), 'reason-chip soon');
+    if (Number.isFinite(it.dueAt)) {
+      const cd = due.appendChild(el('span'));
+      cd.dataset.dueAt = it.dueAt;
+      H.syncDueCountdown(cd);
+    }
+    facts.push(due);
+  }
+  if (all && it.pastDelivery) {
+    const when = formatDeliveryWhen(it), note = formatDelivery(it).slice(when.length).replace(/^[.,;\s]+/, '');
+    add('past delivery · ' + when, 'reason-chip over');
+    if (note) add(note);
+  }
+  if (!fs.next && (it.priority === 'high' || it.priority === 'low')) {
+    const priority = fact(it.priority === 'high' ? 'High' : 'Low', 'reason-chip prio-' + it.priority);
+    priority.prepend(renderPrioritySignal(it.priority));
+    facts.push(priority);
+  }
+  for (const text of work) add(text, 'reason-chip');
+  if (it.tier === 'coming' || it.waitingOn.length) {
+    add('blocked' + (it.waitingOn.length ? ' · needs ' + it.waitingOn.join(', ') : ''), 'reason-chip blocked');
+  }
+  if (it.tier === 'later') {
+    if (it.due) add('due ' + formatCalendarDay(it.due) + dueTime, 'reason-chip');
+    if (it.entersNow) add('moves to Now ' + formatCalendarDay(it.entersNow), 'reason-chip');
+  }
+  if (all && it.delivery && !it.pastDelivery) add('delivery ' + formatDelivery(it), 'reason-chip');
+  if (shown && it.gate && it.stakes !== 'high') add(it.gate);
+  if (all && it.effort) add(it.effort);
+  if (shown && it.chatOnly) add('Chat only');
+  if (it.tier === 'later' && it.stale) add(formatRecordDay(it.recordDate) + ' · stale', 'reason-chip stale');
+  return facts;
+}
+
+function renderTaskDetail(it, ancestors = []) {
   if (it.tier === 'team') it = {...it, choices: []};   // left over from a decision that is now being carried out
   const popover = $('popover');
   const key = itemKey(it);
   const agent = app.model.allById.get(it.agentId);
-  const readOnly = isReadOnlyItem(it);
+  const readOnly = isReadOnlyItem(it) || !!it.gone;
   const editable = !readOnly && H.sendEnabled(agent);
   const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
   const deliveryKey = cardKey('task', it);
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true};
   state.panel = popover;
-  if (!readOnly) H.syncCardRevision(it, deliveryKey, state);   // an unsent answer waits for the task to ask again
+  // An unsent answer waits for the task to ask again. What he has written or pinned is part of it.
+  const pinsKey = it.gone?.message || messageKey(it);
+  const syncRevision = () => H.syncCardRevision(it, deliveryKey, state, hasPins(pinsKey) || (!hasActiveDelivery(pinsKey) && wrote(pinsKey)));
+  if (!readOnly) syncRevision();
 
   const detail = el('div', 'fs-detail fs-card' + (it.snoozedUntil ? ' snoozed' : ''));
   detail.dataset.itemKey = key;
+  detail.dataset.stakes = it.stakes || '';
   detail.tabIndex = -1;
   const imminent = it.now_bucket === 1 && Number.isFinite(it.dueAt);
   const urgent = it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high' || imminent);
   detail.classList.toggle('urgent', urgent);
-
-  // Header
-  const head = el('div', 'fs-head');
-  const left = el('div', 'fs-head-left');
-  const disc = cliDiscEl(it.agentAbbr, it.agentCliClass);
-  if (disc) left.appendChild(disc);
-  const agentName = ownerLabel(it);
-  if (agentName) left.appendChild(el('strong', 'fs-agent-name', agentName));
-  const owner = ownerOf(it);
-  if (owner && !owner.brain) left.appendChild(agentStatus(owner));
-  if (!app.ui.obfuscate && it.projectName && it.projectName !== agentName) {
-    left.appendChild(el('span', 'fs-meta-pill', it.projectName));
-  }
-  if (!readOnly && (it.priority === 'high' || it.priority === 'low')) {
-    const pPill = el('span', 'fs-meta-pill reason-chip ' + (it.priority === 'high' ? 'prio-high' : 'prio-low'));
-    pPill.append(renderPrioritySignal(it.priority), document.createTextNode(' ' + (it.priority === 'high' ? 'High' : 'Low')));
-    left.appendChild(pPill);
-  }
-  if (!app.ui.obfuscate && it.effort) left.appendChild(el('span', 'fs-meta-pill', it.effort));
-  if (!app.ui.obfuscate && it.gate) {
-    left.appendChild(el('span', 'fs-meta-pill' + (it.stakes === 'high' ? ' gate' : ''), it.gate));
-  }
-  if (!app.ui.obfuscate && it.chatOnly) left.appendChild(el('span', 'fs-meta-pill', 'Chat only'));
-  if (it.tier === 'coming' || it.waitingOn.length) {
-    left.appendChild(el('span', 'fs-meta-pill reason-chip blocked',
-      'blocked' + (it.waitingOn.length ? ' · needs ' + it.waitingOn.join(', ') : '')));
-  }
-  if (it.tier === 'now') {
-    if (it.overdue) {
-      const dueTime = Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : '';
-      left.appendChild(el('span', 'fs-meta-pill reason-chip over',
-        'overdue since ' + formatRecordDay(it.due).replace(/^(Today|Yesterday)$/, s => s.toLowerCase()) + dueTime));
-    } else if (it.due) {
-      const due = el('span', 'fs-meta-pill reason-chip soon', H.dueChip(it));
-      if (Number.isFinite(it.dueAt)) {
-        const cd = due.appendChild(el('span'));
-        cd.dataset.dueAt = it.dueAt;
-        H.syncDueCountdown(cd);
-      }
-      left.appendChild(due);
-    }
-  } else if (it.tier === 'later') {
-    const dueTime = Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : '';
-    if (it.due) left.appendChild(el('span', 'fs-meta-pill reason-chip', 'due ' + formatCalendarDay(it.due) + dueTime));
-    if (it.entersNow) left.appendChild(el('span', 'fs-meta-pill reason-chip', 'moves to Now ' + formatCalendarDay(it.entersNow)));
-    if (it.stale) left.appendChild(el('span', 'fs-meta-pill reason-chip stale', formatRecordDay(it.recordDate) + ' · stale'));
-  } else if (it.tier === 'team') {
-    const meta = itemMeta(it);
-    if (meta) left.appendChild(el('span', 'fs-meta-pill reason-chip' + (it.overdue ? ' over' : ''), meta));
-  }
-  if (!app.ui.obfuscate && it.delivery) {
-    left.appendChild(el('span', 'fs-meta-pill reason-chip' + (it.pastDelivery ? ' over' : ''),
-      (it.pastDelivery ? 'past delivery · ' : 'delivery · ') + formatDelivery(it)));
-  }
-  head.append(left, renderHeadControls(it, {idx, total, agent}));
-  detail.appendChild(head);
 
   // Scroll body
   const scroll = el('div', 'fs-scroll');
@@ -2132,15 +3220,11 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
     scroll.appendChild(backBtn);
   }
 
-  const titleRow = el('div', 'fs-title-row');
-  titleRow.appendChild(el('h2', 't-reason fs-title', it.title));
-  const verSwitch = renderVersionSwitch(it, key, () => renderFocusStage());
-  if (verSwitch) titleRow.appendChild(verSwitch);
-  scroll.appendChild(titleRow);
+  scroll.appendChild(renderCardTop(it, {facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : taskFacts(it), tools: [copyTool(it), roadmapTool(it), pageTool(it)],
+    beside: renderVersionSwitch(it, key, () => renderFocusStage())}));
 
   // Full un-clamped summary/next/nowReason
-  const prose = [it.tier === 'now' ? it.nowReason : '', it.summary, it.next];
-  const parts = [...new Set(prose.map(p => (p || '').trim()).filter(Boolean))];
+  const parts = cardProse(it);
   if (parts.length) {
     const bodyBox = el('div', 'tier-body fs-body');
     parts.forEach((part, i) => {
@@ -2152,21 +3236,24 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
   }
   const continuing = renderContinuing(it);
   if (continuing) scroll.appendChild(continuing);
+  const banner = renderImpactBanner(it);
+  if (banner) scroll.appendChild(banner);
 
   const choices = it.choices || [];
   const actions = it.actions || [];
-  const hasChoices = choices.length > 0 && actions.length === 0;
-  const activeMode = () => {
-    if (H.cardModes.get(deliveryKey) === 'none' && hasChoices) return 'none';
-    if (actions.length) return 'action';
-    if (choices.length) return 'choice';
-    return 'reply';
-  };
-  const selectedChoice = () => choices.find(c => c.key === H.cardChoices.get(deliveryKey)) || choices.find(c => c.recommended) || null;
+  // Once he has written about this version of the card, the recommended option is no longer picked for him.
+  const written = () => wrote(pinsKey) || it.reply?.kind === 'ask' || answeredInWords.get(pinsKey) === it.content_hash ||
+    wroteAbout(agent, key, it.content_hash);
+  const recommended = choices.find(c => c.recommended) || null;
+  const selectedChoice = () => H.cardChoices.has(deliveryKey) ? choices.find(c => c.key === H.cardChoices.get(deliveryKey)) || null
+    : written() || fs.next?.touched.has(key) ? null : recommended;
+  // An option that he picked himself is the answer, and what he wrote goes along with it.
+  const ownPick = () => H.cardChoices.has(deliveryKey) && !!selectedChoice();
+  // The card changed under an unsent answer, and no option has been picked since.
+  const changed = () => H.cardChoices.get(deliveryKey) === '';
   const locked = inFlight(state);
   const renderedLocked = locked;
-  const pinsKey = messageKey(it);
-  const pinsLocked = () => inFlight(state) || !!message?.locked();
+  const pinsLocked = () => inFlight(state) || !!message?.locked() || !!it.gone;
   function syncPins() {
     const held = pinsLocked();
     for (const field of detail.querySelectorAll('.rc-pin-in')) field.readOnly = held;
@@ -2175,36 +3262,38 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
 
   function clearFailed() {
     H.forgetOutcome(deliveryKey, state);
-    H.syncCardRevision(it, deliveryKey, state);
+    syncRevision();
+    if (!choices.length) H.cardChoices.delete(deliveryKey);   // with nothing to pick, an edit is the review
+  }
+  function pick(choiceKey) {
+    clearFailed();
+    H.cardChoices.set(deliveryKey, choiceKey);
+    renderFocusStage();
   }
 
-  const curMode = activeMode();
-  // One composer at a time: a message box takes the place of the answer controls. A chat-only task has no others.
-  const discussing = editable && (it.chatOnly || (discussOpen.has(key) && !isUnsettled(state) && !state.marking));
-  // A closed owner can take no answer, and a chat-only task none here, so its card shows no choice as made.
-  const choiceActive = !discussing && !it.chatOnly && !it.closedAgentId && (curMode === 'choice' || curMode === 'action');
+  // Whose picture is in view. It stays, with the notes pinned to it, when writing takes the pick away.
+  const shown = selectedChoice() || (changed() ? null : recommended);
   const choosable = editable && !it.chatOnly;   // a chat-only task shows its choices to read
+  // Where no option can be picked none looks picked, except in an answer that was sent, or perhaps sent.
+  const choiceActive = choosable || locked || state.uncertain;
 
   // Rich declarative blocks (masked when obfuscated)
   if (!app.ui.obfuscate) {
+    const kpis = renderMetricsGrid(it.metrics);
+    if (kpis) scroll.appendChild(kpis);
+    let hero = null;
     if (isVisualGrid(it)) {
       const grid = renderVisualChoiceGrid(it, key, {
         editable: choosable,
         selectedKey: choiceActive ? selectedChoice()?.key : null,
         locked,
-        onSelect: choiceKey => {
-          clearFailed();
-          discussOpen.delete(key);
-          H.cardChoices.set(deliveryKey, choiceKey);
-          if (!actions.length) H.cardModes.set(deliveryKey, 'choice');
-          renderFocusStage();
-        },
+        onSelect: pick,
       });
       if (grid) scroll.appendChild(grid);
     } else if (hasHeroPreview(it)) {
-      const hero = renderHeroPreview(it, key, {
-        editable,
-        selectedChoice: selectedChoice(),
+      hero = renderHeroPreview(it, key, {
+        editable: editable || !!it.gone,
+        selectedChoice: shown,
         // Pins are part of the message, so they are locked with it.
         locked: pinsLocked,
         onPinEdit: () => {
@@ -2222,34 +3311,30 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
       if (hero) scroll.appendChild(hero);
     }
 
-    const kpis = renderMetricsGrid(it.metrics);
-    if (kpis) scroll.appendChild(kpis);
     const checks = renderChecksList(it.checks);
     if (checks) scroll.appendChild(checks);
     const table = renderComparisonTable(it.table);
     if (table) scroll.appendChild(table);
-    const banner = renderImpactBanner(it);
-    if (banner) scroll.appendChild(banner);
 
     if (choices.length && !isVisualGrid(it)) {
       const rows = renderChoiceRows(it, key, {
         editable: choosable,
         selectedKey: choiceActive ? selectedChoice()?.key : null,
         locked,
-        onSelect: choiceKey => {
-          clearFailed();
-          discussOpen.delete(key);
-          H.cardChoices.set(deliveryKey, choiceKey);
-          if (!actions.length) H.cardModes.set(deliveryKey, 'choice');
-          renderFocusStage();
-        },
+        onSelect: pick,
       });
-      if (rows) scroll.appendChild(rows);
+      if (hero) {   // seen at once: side by side, and a wide picture above its choices
+        const pair = el('div', 'fs-decide'), img = hero.querySelector('.rc-hero-img');
+        const place = () => {
+          pair.classList.toggle('loading', !img.naturalWidth);
+          pair.classList.toggle('wide', img.naturalWidth > 2.2 * img.naturalHeight);
+        };
+        img.addEventListener('load', place);
+        place();
+        hero.replaceWith(pair);
+        pair.append(hero, rows);
+      } else scroll.appendChild(rows);
     }
-  }
-
-  if (it.reply?.kind === 'ask') {
-    scroll.appendChild(H.askedNote(it, key));
   }
 
   // Recursive nested serves: sub-tasks
@@ -2266,64 +3351,17 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
   // Sticky Footer
   const foot = el('div', 'fs-foot');
   const snoozeSlot = el('div', 'fs-snooze-slot');
-  foot.appendChild(snoozeSlot);
 
-  const prefix = `Re: task ${it.id} - ${it.title}\n\n`;
+  const prefix = cardPrefix(it);
   const tooLong = text => new TextEncoder().encode(prefix + text).length > 8192;
 
-  const mode = curMode;
   const sel = selectedChoice();
-  const isPlain = !it.chatOnly && !choices.length && !actions.length;
-  const showNoteRow = !app.ui.obfuscate && editable && !it.chatOnly && !discussing &&
-    (mode === 'none' || isPlain || noteOpen.has(key));
-
-  // The image belongs to the visible note, on this revision of the card.
-  const imageScope = cardScope(it);
-  if (editable && !locked) {
-    if (showNoteRow || discussing) keepScreenshotFor(state, imageScope);
-    else clearScreenshot(state);
-  }
-
-  let input = null, attachment = null;
-  if (showNoteRow) {
-    const noteRow = el('div', 'fs-note-row');
-    input = el('input', 'card-note-in fs-note-in');
-    input.type = 'text';
-    input.value = H.composerDrafts.get(deliveryKey) || '';
-    input.readOnly = locked;
-    input.dataset.tierControl = 'note:' + key;
-    input.placeholder = mode === 'none' ? 'What should happen instead...'
-      : isPlain ? 'Reply...' : `Add a note for ${agent.name}...`;
-    input.setAttribute('aria-label', mode === 'choice' || mode === 'action' ? 'Note' : 'Reply');
-    input.addEventListener('input', () => {
-      clearFailed();
-      if (input.value) H.composerDrafts.set(deliveryKey, input.value);
-      else H.composerDrafts.delete(deliveryKey);
-      if (activeMode() !== mode) {
-        renderFocusStage();
-        return;
-      }
-      syncFooterState();
-    });
-    input.addEventListener('keydown', e => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && !input.readOnly && (input.value || state.screenshot || state.screenshotPending)) {
-        e.stopPropagation();
-        e.preventDefault();
-        input.value = '';
-        H.composerDrafts.delete(deliveryKey);
-        clearScreenshot(state);
-        syncFooterState();
-      } else if (e.key === 'Enter') {
-        e.preventDefault();
-        if (e.repeat || activeMode() === 'action') return;
-        const pri = foot.querySelector('.fs-pri-btn:not(:disabled):not([data-action])');
-        pri?.click();
-      }
-    });
-    noteRow.appendChild(input);
-    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => syncFooterState());
-    foot.append(attachment.box, noteRow);
+  // The message field can hold the first words or no more: then another option is picked, or none. A redraw replaces the
+  // field, so it waits for the end of an accent or a character that is still being composed.
+  let composing = false;
+  function messageChanged() {
+    syncFooterState();
+    if (detail.isConnected && !composing && selectedChoice() !== sel) renderFocusStage();
   }
 
   // Delivery status row (error, uncertain, check status, open link)
@@ -2337,44 +3375,27 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
   status.append(notice, checkBtn);
   if (failOpen) status.appendChild(failOpen);
   const stopped = H.stoppedNote();
-  const origTab = it.tier === 'later' ? 'backlog' : 'now';
-  const message = discussing ? renderMessageBox(it, {
-    agent, href, tab: origTab, change: syncPins, pins: pinnedNotes(pinsKey, activeHeroImage(it, key, sel)),
+  const origTab = it.tier === 'now' ? 'now' : 'backlog';
+  // One field, and below it one row: what files the card away on the left, what is sent on the right.
+  const actionsRow = el('div', 'fs-foot-actions'), footLeft = el('div', 'fs-foot-left'), footRight = el('div', 'fs-foot-right');
+  actionsRow.append(footLeft, footRight);
+  const answers = editable && !it.chatOnly && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
+  const message = H.sendEnabled(agent) && !it.gone ? renderMessageBox(it, {
+    agent, href, tab: origTab, pins: pinnedNotes(pinsKey, activeHeroImage(it, key, shown)),
+    change: messageChanged, held: () => !!state.taken && inFlight(state), spent: () => !!state.taken && !!state.uncertain,
+    // An uncertain answer without words of his stays: these are not part of it.
+    edit: () => { if (!state.uncertain || state.taken) clearFailed(); },
+    row: actionsRow, onEnter: answers && isPlain ? () => { if (!primaryBtn.disabled) runSend(buildAnswer()); } : null,
   }) : null;
-  if (message) foot.appendChild(message.box);
-  else foot.append(stopped, status);
-
-  // Actions row
-  const actionsRow = el('div', 'fs-foot-actions');
-  const footLeft = el('div', 'fs-foot-left');
-  const footRight = el('div', 'fs-foot-right');
-
-  let discussBtn = null, noteBtn = null, noneBtn = null;
+  if (message) footRight.appendChild(message.send);
+  message?.box.addEventListener('compositionstart', () => { composing = true; });
+  message?.box.addEventListener('compositionend', () => { composing = false; messageChanged(); });
+  if (!readOnly && !(it.chatOnly && message)) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
 
   if (!app.ui.obfuscate) {
-    if (editable && !it.chatOnly) {
-      discussBtn = discussButton(it, discussing, '← Back to answer');
-      footLeft.appendChild(discussBtn);
-    }
-    if (editable && !it.chatOnly && !discussing && (choices.length || actions.length)) {
-      noteBtn = el('button', 'fs-quiet-btn' + (noteOpen.has(key) ? ' active' : ''), 'Note');
-      noteBtn.type = 'button';
-      noteBtn.dataset.fsCtrl = 'note-toggle:' + key;
-      noteBtn.disabled = locked;
-      noteBtn.addEventListener('click', () => {
-        clearFailed();
-        if (noteOpen.has(key)) noteOpen.delete(key);
-        else noteOpen.add(key);
-        renderFocusStage();
-        if (noteOpen.has(key)) popover.querySelector('.fs-note-in')?.focus({preventScroll: true});
-      });
-
-      footLeft.appendChild(noteBtn);
-    }
-
     if (it.attention && canEdit()) {
       if (it.snoozedUntil) {
-        footLeft.appendChild(H.snoozeBadge(it));
+        footLeft.prepend(H.snoozeBadge(it));
       } else {
         const snBtn = el('button', 'fs-quiet-btn snooze-btn', 'Snooze ▾');
         snBtn.type = 'button';
@@ -2384,19 +3405,41 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
         snBtn.addEventListener('click', () => {
           const open = H.getSnoozePicker()?.trigger === snBtn;
           H.closeSnoozePicker(false);
-          if (!open && canEdit()) H.openSnoozePicker(snBtn, it, snoozeSlot);
+          if (!open && canEdit()) {
+            const nextKey = !fs.next && fs.tab === 'now' && fs.selectedKey === key ? nextAfterSnooze(key) : null;
+            H.openSnoozePicker(snBtn, it, snoozeSlot, () => {
+              if (fs.next) { snoozed(); return; }
+              if (fs.tab !== 'now' || fs.selectedKey !== key) return;
+              const entries = visibleTabEntries(getTabData(), 'now');
+              const live = liveItem(key, app.model?.attention.allNow);
+              const fallback = entries.active[0] || entries.snoozed.find(x => itemKey(x) !== key);
+              const target = (nextKey && entries.ordered.some(x => itemKey(x) === nextKey)) ? nextKey : (fallback ? itemKey(fallback) : key);
+              fs.selectedKey = target;
+              if (!app.ui.obfuscate && live?.snoozedUntil) showFocusToast('Snoozed until ' + formatSnoozeUntil(live.snoozedUntil));
+              renderFocusStage();
+              if (target !== key) {
+                const detailScroll = $('popover').querySelector('.fs-scroll');
+                if (detailScroll) detailScroll.scrollTop = 0;
+                $('popover').querySelector('.fs-card')?.focus({preventScroll: true});
+              }
+            });
+          }
         });
-        footLeft.appendChild(snBtn);
+        footLeft.prepend(snBtn, snoozeSlot);
       }
     }
   }
 
-  function clearAnswer() {
-    H.composerDrafts.delete(deliveryKey);
-    H.cardModes.delete(deliveryKey);
-    H.cardChoices.delete(deliveryKey);
-    noteOpen.delete(key);
+  // `asking`: the card still asks, so what was picked stays picked.
+  function clearAnswer(asking = false) {
+    if (!asking || !choices.length) H.cardChoices.delete(deliveryKey);
     clearPins(pinsKey);
+    if (state.taken) {
+      messageDrafts.delete(pinsKey);
+      const box = H.pendingSends.get(pinsKey);
+      if (box) H.clearAcceptedSend(pinsKey, box);
+      state.taken = false;
+    }
   }
 
   async function finalizeAcceptedTask(req, result) {
@@ -2406,12 +3449,14 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
       void recordSent({
         id: req.id, name: to.name, target: sentTarget(req.target, to), text: req.text,
         status: sentStatus(result), context: 'Agents Map · Task reply', subject: req.subject, attached: req.attached,
+        attachment: req.attachment,
       });
     }
     const message = acceptedText(result, to.name, to.host);
+    if (!app.ui.obfuscate && !state.obfuscated) noteTalk(it, req, result, req.record.kind, it.content_hash);
     if (isSavedNotStarted(result)) {
       H.clearAcceptedSend(deliveryKey, state);
-      clearAnswer();
+      clearAnswer(true);
       state.busy = false;
       warnNotStarted(deliveryKey, state, message, to);
       state.render?.({resetDraft: true});
@@ -2422,56 +3467,72 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
     state.busy = false;
     state.request = null;
     state.marking = true;
-    clearScreenshot(state);
     state.notice = app.ui.obfuscate ? '' : message;
     // Being carried out by now, the task is something to read: it stays selected.
-    if (fs.selectedKey === key && !isReadOnlyKey(key)) fs.selectedKey = findNextKey(getTabData(), origTab, key);
+    if (fs.tab !== 'chat' && fs.selectedKey === key && !isReadOnlyKey(key)) fs.selectedKey = findNextKey(getTabData(), origTab, key);
     optimisticallyResolved.set(key, {
       hash: it.content_hash,
-      summary: req?.reply?.summary || 'Replied',
+      summary: req.record.mark.summary,
       replied_at: new Date().toISOString(),
     });
     // Sending redrew this card, so find it by key: a focused note or pin would hold back the next card.
     const field = document.activeElement, card = field?.closest('.fs-card');
     if (card?.dataset.itemKey === key && field.matches('.card-note-in, .rc-pin-in')) card.focus({preventScroll: true});
     refreshAfterReply();
-    const {saved, failed, stale} = req?.reply ? await changeReply(req.reply, {silent: true}) : {saved: false, failed: false, stale: false};
-    if (!saved) optimisticallyResolved.delete(key);
-    clearAnswer();
+    const failed = result.settled === false;
+    if (failed) optimisticallyResolved.delete(key);
+    else replyRecorded();
+    clearAnswer(failed);
     state.uncertain = false;
     state.marking = false;
     H.pendingSends.delete(deliveryKey);
     if (!app.ui.obfuscate) {
       recordActivityHistory({
-        key, kind: 'task', title: req.subject, outcome: req.reply.summary,
+        key, kind: 'task', title: req.subject, outcome: req.record.mark.summary,
         agentId: to.id, agentEnv: to.env, agentName: to.name, agentAbbr: to.abbr, agentCliClass: to.cliClass,
         projectName: to.projectName,
       });
-      showFocusToast(message);
-      flash(stale ? message + '; task updated' : failed ? message + '; could not mark answered' : message,
-        to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
+      const told = arrived(key, message, {reopen: !failed, open: failed});   // its header says it, but not what he may have to act on
+      if (!told || failed || result.recorded === false) {
+        showFocusToast(message);
+        flash(failed ? message + '; could not mark answered' : message,
+          to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
+      }
     }
     state.render?.({resetDraft: true});
     refreshAfterReply();
     setTimeout(refresh, 400);
   }
 
-  async function runSend({kind, choiceKey = '', text, summary}) {
-    const image = showNoteRow ? state.screenshot : null;
-    if (inFlight(state) || state.uncertain || state.screenshotPending || !it.content_hash || (kind === 'choice' && !choiceKey) || (!text && !image) || tooLong(text) ||
+  async function runSend({kind, choiceKey = '', text, summary, words, said}) {
+    const box = messageAlong(), image = box?.image;
+    if (inFlight(state) || state.uncertain || box?.preparing || messageBusy() || !it.content_hash || (kind === 'choice' && !choiceKey) || (!text && !image) || tooLong(text) ||
         !H.sendEnabled(agent)) return;
+    // Words typed for another version of the card: the first press says so, and the next one sends them. An option picked on
+    // this version says he has seen it, for what goes out with that option.
+    if (box?.words && wordsFor.get(pinsKey) !== it.content_hash && !(said.kind !== 'answer' && said.choice && ownPick()) && state.notice !== taskStaleNotice) {
+      wordsFor.set(pinsKey, it.content_hash);
+      showFocusToast(taskStaleNotice);
+      return;
+    }
+    state.taken = !!(box?.words || image);
+    if (state.taken) answeredInWords.set(pinsKey, it.content_hash);
+    if (state.taken && box.state) H.forgetOutcome(pinsKey, box.state);
     const warned = H.stoppedShown(stopped), to = state.to = recipient(agent, it, href);
+    if (sel) H.cardChoices.set(deliveryKey, sel.key);   // pressed, so picked, if it can't be sent
     state.obfuscated = false;
     state.busy = true;
     H.pendingSends.set(deliveryKey, state);
     syncFooterState();
+    decided(it, {label: kind === 'choice' ? sel.label : said.action, words: box?.words, picture: kind === 'choice' ? sel.image?.url : '', check: checkAnswer});
 
+    await reopening.get(key);
     await H.resolveForSend(state, agent, warned);
-    if (!state.target || !H.sendEnabled(agent) || (image && state.screenshot !== image)) {
+    if (!state.target || !H.sendEnabled(agent) || (image && box.state.screenshot !== image)) {
       state.busy = false;
       if (!(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (detail.isConnected) syncFooterState();
-      else if (state.failed || !H.isStopped(state, agent)) focusFailedItem(origTab, key, state.notice, href, agent.name);
+      else if (state.failed || !H.isStopped(state, agent)) focusFailedItem(origTab, key, failedText(state, agent.name), href, agent.name);
       else state.render?.();
       showStopped(state, agent, origTab, key, href);
       return;
@@ -2480,159 +3541,153 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
     const task = {source: it.source, id: it.id, hash: it.content_hash};
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target, task,
-      name: agent.name, subject: it.title, text, attached: !!image, allowResume: warned, to,
-      reply: {...task, kind, choice: choiceKey, summary: replySummary(summary) || 'Replied'},
+      name: agent.name, subject: it.title, text, attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
+      preview: image?.preview || null,
+      record: cardRecord(it, agent, said.kind, words, {...said, stakes: it.stakes,
+        mark: {kind, choice: choiceKey, summary: replySummary(summary) || 'Replied'}}),
     };
 
-    if (await H.submitDelivery(deliveryKey, state, prefix + text, res => finalizeAcceptedTask(state.request, res), key, image?.base64)) {
+    if (await H.submitDelivery(deliveryKey, state, prefix + text, res => finalizeAcceptedTask(state.request, res), key, image)) {
       showStopped(state, agent, origTab, key, href);
     }
   }
 
+  // What the message field holds goes along with an answer, unless it was sent, or perhaps sent, as a message.
+  const messageBusy = () => !!H.pendingSends.get(pinsKey)?.busy;
+  const messageAlong = () => message && !hasActiveDelivery(pinsKey) ? unsentMessage(pinsKey) : null;
+
+  // The answer as his words alone. Where nothing else can be the answer, they need no name. The agent is also told which
+  // option he had picked himself.
+  function buildAnswer() {
+    const box = messageAlong(), said = box?.words || '', pins = formatPinnedNotes(pinsKey, activeHeroImage(it, key, shown));
+    const picked = ownPick() ? selectedChoice() : null;
+    const isFile = box?.image?.kind === 'file';
+    const beside = picked ? `\n\nOption selected on the card: ${picked.key} - ${picked.label}. ${said ? 'The words above are' : isFile ? 'The attached file is' : 'The screenshot is'} the answer.` : '';
+    return {
+      kind: 'reply', choiceKey: '', text: said || box?.image ? ((isPlain ? '' : 'Answer: ') + said).trim() + pins + beside : '',
+      summary: said || (isFile ? box.image.name : 'Screenshot'), words: (said + pins).trim(), said: {kind: 'answer', choice: picked?.key || ''},
+    };
+  }
+
+  // The answer as an option, or as one of the card's own buttons. What he wrote goes along as the note.
   function buildPayload(actionLabel = null) {
-    // Include note text ONLY when the note composer is actually visible.
-    const note = showNoteRow && input ? input.value.trim() : '';
-    const shot = showNoteRow && !!state.screenshot;   // an image can stand in for the words
-    const img = activeHeroImage(it, key, sel);
-    const pins = formatPinnedNotes(pinsKey, img);
+    const note = messageAlong()?.words || '', pins = formatPinnedNotes(pinsKey, activeHeroImage(it, key, shown)), words = (note + pins).trim();
+    const along = (note ? `\nNote: ${note}` : '') + pins, choice = sel ? `Choice: ${sel.key} - ${sel.label}` : '';
     if (actionLabel != null) {
-      const choiceLine = sel ? `\nChoice: ${sel.key} - ${sel.label}` : '';
       // agents_map.py requires choice: '' whenever kind === 'reply'.
       return {
         kind: 'reply',
         choiceKey: '',
-        text: `Action: ${actionLabel}${choiceLine}` + (note ? `\nNote: ${note}` : '') + pins,
+        text: `Action: ${actionLabel}${choice && '\n' + choice}` + along,
         summary: actionLabel + (sel ? ` (${sel.key})` : '') + (note ? ` - ${note}` : ''),
+        words, said: {kind: 'action', action: actionLabel, choice: sel?.key || ''},
       };
     }
-    const m = activeMode();
-    if (m === 'none') {
-      return {
-        kind: 'none', choiceKey: '',
-        text: note || shot ? 'Choice: None of these' + (note ? `\nNote: ${note}` : '') + pins : '',
-        summary: note ? `None: ${note}` : shot ? 'None (screenshot)' : '',
-      };
-    }
-    if (m === 'choice') {
-      if (!sel) return {kind: 'choice', choiceKey: '', text: '', summary: ''};
-      return {
-        kind: 'choice',
-        choiceKey: sel.key,
-        text: `Choice: ${sel.key} - ${sel.label}` + (note ? `\nNote: ${note}` : '') + pins,
-        summary: `Choice ${sel.key}: ${sel.label}` + (note ? ` - ${note}` : ''),
-      };
-    }
+    if (!sel) return {kind: 'choice', choiceKey: '', text: '', summary: ''};
     return {
-      kind: 'reply', choiceKey: '', text: note || shot ? `${note}${pins}`.trim() : '',
-      summary: note || (shot ? 'Screenshot' : ''),
+      kind: 'choice',
+      choiceKey: sel.key,
+      text: choice + along,
+      summary: `Choice ${sel.key}: ${sel.label}` + (note ? ` - ${note}` : ''),
+      words, said: {kind: 'choice', choice: sel.key},
     };
   }
 
-  const dangerCls = it.stakes === 'high' ? ' danger' : '';
-  let primaryBtn = null;
+  // His last message can become the answer, as long as he wrote it about the card as it is and nothing newer waits in the field.
+  const usable = said => answers && !fs.next && said.kind === 'discussion' && said.hash === it.content_hash && !!said.text.trim() &&
+    !['sending', 'uncertain'].includes(said.status) && !ownPick() && !wrote(pinsKey) && !hasPins(pinsKey) && !hasActiveDelivery(pinsKey) &&
+    !inFlight(state) && !state.uncertain;
+  const talk = cardTalk(it, agent, {
+    canAnswer: usable,
+    answer: ({text}) => runSend({kind: 'reply', choiceKey: '', text: (isPlain ? '' : 'Answer: ') + text.trim(), summary: text.trim(), words: text.trim(),
+      said: {kind: 'answer'}}),
+  });
+  if (talk) scroll.appendChild(talk);
+
+  const answerButton = (label, control, run) => {
+    const button = el('button', 'btn-send fs-pri-btn' + (it.stakes === 'high' ? ' danger' : ''), label);
+    button.type = 'button';
+    button.dataset.tierControl = control + ':' + key;
+    button.addEventListener('click', run);
+    footRight.appendChild(button);
+    return button;
+  };
+  // primaryBtn answers with an option, with the card's first button, or on a plain card with his words. answerBtn: with his words.
+  let primaryBtn = null, answerBtn = null;
   const secondaryActionBtns = [];
 
-  if (!app.ui.obfuscate) {
-    if (it.chatOnly) {
-      if (href) {
-        const link = H.taskLink(href, 'Open in ' + hostName(agent) + ' ↗', 'fs-pri-btn fs-link-btn');
-        footRight.appendChild(link);
-      }
-    } else if (editable && !discussing) {
-      if (actions.length) {
-        for (const label of actions.slice(1)) {
-          const b = el('button', 'fs-sec-btn', label);
-          b.type = 'button';
-          b.dataset.action = label;
-          b.addEventListener('click', () => runSend(buildPayload(label)));
-          secondaryActionBtns.push(b);
-          footRight.appendChild(b);
-        }
-        primaryBtn = el('button', 'btn-send fs-pri-btn' + dangerCls, actions[0]);
-        primaryBtn.type = 'button';
-        primaryBtn.dataset.action = actions[0];
-        primaryBtn.dataset.tierControl = 'send:' + key;
-        primaryBtn.addEventListener('click', () => runSend(buildPayload(actions[0])));
-        footRight.appendChild(primaryBtn);
-      } else if (choices.length) {
-        noneBtn = el('button', 'fs-sec-btn' + (mode === 'none' ? ' active' : ''), 'None of these');
-        noneBtn.type = 'button';
-        noneBtn.dataset.mode = 'none';
-        noneBtn.dataset.tierControl = 'none:' + key;
-        noneBtn.addEventListener('click', () => {
-          clearFailed();
-          if (H.cardModes.get(deliveryKey) === 'none') H.cardModes.set(deliveryKey, 'choice');
-          else H.cardModes.set(deliveryKey, 'none');
-          renderFocusStage();
-          if (H.cardModes.get(deliveryKey) === 'none') popover.querySelector('.fs-note-in')?.focus({preventScroll: true});
-        });
-        footRight.appendChild(noneBtn);
-
-        const priLabel = mode === 'none' ? 'Send ↵' : (sel ? `Go with ${sel.key} ↵` : 'Send ↵');
-        primaryBtn = el('button', 'btn-send fs-pri-btn' + dangerCls, priLabel);
-        primaryBtn.type = 'button';
-        primaryBtn.dataset.tierControl = 'send:' + key;
-        primaryBtn.addEventListener('click', () => runSend(buildPayload()));
-        footRight.appendChild(primaryBtn);
-      } else {
-        primaryBtn = el('button', 'btn-send fs-pri-btn' + dangerCls, 'Send ↵');
-        primaryBtn.type = 'button';
-        primaryBtn.dataset.tierControl = 'send:' + key;
-        primaryBtn.addEventListener('click', () => runSend(buildPayload()));
-        footRight.appendChild(primaryBtn);
-      }
+  if (it.chatOnly) {
+    if (href) footRight.appendChild(H.taskLink(href, 'Open in ' + hostName(agent) + ' ↗', 'fs-pri-btn fs-link-btn'));
+  } else if (answers) {
+    for (const label of actions.slice(1)) {
+      const b = el('button', 'fs-sec-btn', label);
+      b.type = 'button';
+      b.dataset.action = label;
+      b.addEventListener('click', () => runSend(buildPayload(label)));
+      secondaryActionBtns.push(b);
+      footRight.appendChild(b);
+    }
+    if (isPlain) primaryBtn = answerButton('Answer ↵', 'send', () => runSend(buildAnswer()));
+    else {
+      primaryBtn = actions.length ? answerButton(actions[0], 'send', () => runSend(buildPayload(actions[0])))
+        : answerButton(sel ? `Go with ${sel.key}` : '', 'send', () => runSend(buildPayload()));
+      if (actions.length) primaryBtn.dataset.action = actions[0];
+      answerBtn = answerButton('Send as my answer', 'answer', () => runSend(buildAnswer()));
     }
   }
 
   const primaryLabel = primaryBtn?.textContent;
 
-  checkBtn.addEventListener('click', () => {
-    if (!H.sendEnabled(agent)) return;
-    H.checkDelivery(deliveryKey, state, res => finalizeAcceptedTask(state.request, res), 'Delivery uncertain');
-  });
+  const checkAnswer = () => H.sendEnabled(agent) && H.checkDelivery(deliveryKey, state, res => finalizeAcceptedTask(state.request, res), 'Delivery uncertain');
+  checkBtn.addEventListener('click', checkAnswer);
 
-  function syncFooterState({resetDraft = false} = {}) {
-    if (resetDraft && input) input.value = '';
+  function syncFooterState() {
     const isLocked = inFlight(state);
-    const liveMode = activeMode();
-    const payload = actions.length ? buildPayload(actions[0]) : buildPayload();
+    const payload = isPlain ? buildAnswer() : buildPayload(actions[0]);
     const over = tooLong(payload.text);
-    const unchosen = payload.kind === 'choice' && !payload.choiceKey;   // None sends without a choice
-    const preparing = !!state.screenshotPending;
-    if (input) input.readOnly = isLocked;
-    attachment?.draw();
-    if (discussBtn) discussBtn.disabled = isUnsettled(state) || !!state.marking;
+    const unsent = unsentMessage(pinsKey), waits = isLocked || unsent.preparing || messageBusy() || !it.content_hash;
     syncPins();
-    if (noteBtn) noteBtn.disabled = isLocked;
-    if (noneBtn) noneBtn.disabled = isLocked;
     checkBtn.hidden = !H.canCheck(state) || !!state.marking;
     checkBtn.disabled = !!(state.busy || state.marking);
     if (failOpen) syncFailOpen(failOpen, state.failed || (state.uncertain && !state.marking), state, agent, href);
-    const resumes = H.syncStopped(stopped, state, editable && !discussing && !state.marking ? agent : null);
-    notice.textContent = over ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
+    const resumes = H.syncStopped(stopped, state, primaryBtn && !state.marking ? agent : null);
+    const said = [...new Set([state.notice, choosable && changed() && !isLocked ? taskStaleNotice : ''])].filter(Boolean).join(' · ');
+    notice.textContent = over ? 'Over 8192 bytes' : noticeText(said, app.ui.obfuscate);
     status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
-    const modeMismatch = mode !== liveMode;
+    // The card shows another answer than this would send, or it has changed and no option is picked since.
+    const outdated = selectedChoice() !== sel, unchosen = actions.length > 0 && choices.length > 0 && changed();
     if (primaryBtn) {
       primaryBtn.textContent = resumes ? resumeLabel(primaryLabel) : primaryLabel;
-      primaryBtn.hidden = !!state.uncertain;
-      primaryBtn.disabled = isLocked || !!state.uncertain || preparing || modeMismatch || unchosen || !it.content_hash ||
-        (!payload.text && !(showNoteRow && state.screenshot)) || over;
+      primaryBtn.hidden = !!state.uncertain || (!isPlain && !actions.length && !selectedChoice());
+      primaryBtn.disabled = waits || outdated || unchosen || over || (!payload.text && !(isPlain && messageAlong()?.image));
     }
+    if (answerBtn) {
+      const {text} = buildAnswer();
+      answerBtn.textContent = resumes ? resumeLabel('Send as my answer') : 'Send as my answer';
+      answerBtn.hidden = !!state.uncertain || !!unsent.state?.uncertain || !wrote(pinsKey);
+      answerBtn.disabled = waits || hasActiveDelivery(pinsKey) || (!text && !unsent.image) || tooLong(text);
+      // One solid button at a time: the option he picked, or else his words.
+      const byWords = !answerBtn.hidden && !ownPick();
+      for (const [button, solid] of [[primaryBtn, !byWords], [answerBtn, byWords]]) {
+        button.classList.toggle('fs-pri-btn', solid);
+        button.classList.toggle('fs-sec-btn', !solid);
+      }
+    }
+    if (fs.next) syncNextButtons(detail);
     for (const b of secondaryActionBtns) {
       b.textContent = resumes ? resumeLabel(b.dataset.action) : b.dataset.action;
       b.hidden = !!state.uncertain;
-      b.disabled = isLocked || !!state.uncertain || preparing || modeMismatch || !it.content_hash || over;
+      b.disabled = waits || outdated || unchosen || over;
     }
+    syncTalkTools();
   }
 
-  state.render = opts => {
-    if (!isFocusStageOpen() && !isReadOnlyKey(key)) return;
+  state.render = () => {
     if (detail.isConnected && !readOnly) {
       const nextLocked = inFlight(state);
       const hashChanged = !nextLocked && H.cardHashes.has(deliveryKey) && H.cardHashes.get(deliveryKey) !== it.content_hash;
       if (hashChanged || nextLocked !== renderedLocked) {
         if (hashChanged) {
-          H.syncCardRevision(it, deliveryKey, state);
           const activeEl = document.activeElement;
           if (activeEl && detail.contains(activeEl) && activeEl.matches('.card-note-in, .rc-pin-in')) {
             detail.focus({preventScroll: true});
@@ -2641,53 +3696,109 @@ function renderTaskDetail(it, data, idx, total, ancestors = []) {
         renderFocusStage();
         return;
       }
-      syncFooterState(opts);
+      syncFooterState();
     } else if (state.failed || state.uncertain) {
       const to = contactOf(state, agent, href);
-      focusFailedItem(origTab, key, state.notice, to.href, to.name);
+      focusFailedItem(origTab, key, failedText(state, to.name), to.href, to.name);
     }
   };
   syncFooterState();
   message?.sync();
 
-  actionsRow.append(footLeft, footRight);
-  foot.appendChild(actionsRow);
-  if (!readOnly || footRight.hasChildNodes()) detail.appendChild(foot);
+  if (it.gone) {
+    detail.dataset.gone = 'true';
+    foot.replaceChildren(...keptWords(it.gone));
+    if (foot.hasChildNodes()) detail.appendChild(foot);
+    return detail;
+  }
+  if (message) foot.appendChild(message.box);
+  else if (footLeft.hasChildNodes() || footRight.hasChildNodes()) foot.appendChild(actionsRow);
+  if (!readOnly || foot.contains(actionsRow) || message) detail.appendChild(foot);
   return detail;
 }
 
-/* ---------- Focus Stage: a question from T3 Code ---------- */
-function renderQuestionDetail(it, idx, total) {
+/* ---------- Focus Stage: what an agent asks through the map itself ---------- */
+function askCard(it, className) {
   const agent = app.model.allById.get(it.agentId);
-  const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
-  const detail = el('div', 'fs-detail fs-card fs-question');
+  const detail = el('div', 'fs-detail fs-card ' + className);
   detail.dataset.itemKey = itemKey(it);
   detail.tabIndex = -1;
+  const scroll = detail.appendChild(el('div', 'fs-scroll'));
+  scroll.appendChild(renderCardTop(it, {tools: [roadmapTool(it)]}));
+  return {detail, scroll, agent};
+}
+
+const answeringBridges = new Set();   // ids of the requests whose answer is under way
+const bridgeErrors = new Map();   // id -> why its last answer changed nothing
+async function answerBridge(it, op) {
+  if (app.ui.obfuscate || answeringBridges.has(it.id)) return;
+  answeringBridges.add(it.id);
+  bridgeErrors.delete(it.id);
+  const inView = decided(it, {label: it.title, text: op === 'approve' ? 'Allowing…' : 'Denying…'});
+  if (!inView) renderFocusStage();
+  let notice = 'Denied';
+  try {
+    const {receipt} = await changeBridges(op, {id: it.id});
+    if (op === 'approve') notice = ['Allowed', bridgeOutcomes[receipt?.status]].filter(Boolean).join(' · ');
+  } catch (error) { bridgeErrors.set(it.id, notice = 'Not changed: ' + error.message); }
+  const failed = bridgeErrors.has(it.id), say = () => isFocusStageOpen() ? showFocusToast(notice) : flash(notice, null, null, {sensitive: true});
+  if (failed ? !inView : !arrived(itemKey(it), notice)) say();
+  await refreshAfterChange();
+  answeringBridges.delete(it.id);
+  if (failed && inView && !cameBack(itemKey(it), {text: 'Not changed'})) say();
+  refreshAfterReply();
+}
+
+// The first message of a pair that has no bridge yet.
+function renderBridgeDetail(it) {
+  const {detail, scroll, agent} = askCard(it, 'fs-bridge');
+  if (app.ui.obfuscate) return detail;
+  if (it.summary) scroll.appendChild(el('div', 'fs-thread-card')).appendChild(el('div', 'fs-thread-sub', it.summary));
+  const foot = detail.appendChild(el('div', 'fs-foot'));
+  if (fs.next && bridgeErrors.has(it.id)) foot.appendChild(el('div', 'card-send-status bad', bridgeErrors.get(it.id)));
+  const actions = foot.appendChild(el('div', 'fs-foot-actions'));
+  actions.appendChild(el('div', 'fs-foot-left'));
+  const right = actions.appendChild(el('div', 'fs-foot-right'));
+  for (const [op, label, className] of [['deny', 'Deny', 'fs-sec-btn'], ['approve', 'Allow', 'fs-pri-btn']]) {
+    const button = right.appendChild(el('button', className, label));
+    button.type = 'button';
+    button.disabled = answeringBridges.has(it.id);
+    button.dataset.action = op;   // keeps Enter elsewhere on the card from pressing it
+    button.dataset.tierControl = 'bridge-' + op + ':' + it.id;
+    button.addEventListener('click', () => {
+      detail.focus({preventScroll: true});   // the pressed button is about to go
+      answerBridge(it, op);
+    });
+  }
+  if (H.sendEnabled(agent)) {
+    const message = renderMessageBox(it, {agent, href: agentLink(agent), tab: 'now'});
+    foot.appendChild(message.box);
+    message.sync();
+  }
+  const talk = cardTalk(it, agent, {local: true});
+  if (talk) scroll.appendChild(talk);
+  return detail;
+}
+
+function renderQuestionDetail(it) {
+  const {detail, scroll, agent} = askCard(it, 'fs-question');
+  const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
   detail.question = fs.question = {item: it, ref: it.id, agentId: it.agentId, env: agent?.env};
-
-  const head = el('div', 'fs-head');
-  const left = el('div', 'fs-head-left');
-  const disc = cliDiscEl(it.agentAbbr, it.agentCliClass);
-  if (disc) left.appendChild(disc);
-  left.appendChild(el('strong', 'fs-agent-name', it.agentName));
-  if (agent) left.appendChild(agentStatus(agent));
-  if (it.projectName && it.projectName !== it.agentName) left.appendChild(el('span', 'fs-meta-pill', it.projectName));
-  head.append(left, renderHeadControls(it, {idx, total, agent, showCopy: false}));
-
-  const scroll = el('div', 'fs-scroll');
   const {nodes, foot} = renderQuestion(it, {
     openLink: () => href && H.taskLink(href, 'Open in T3 Code ↗', 'fs-sec-btn fs-link-btn'),
     // The pressed button is about to go, and a focused field would hold back the redraw.
     settle: () => detail.focus({preventScroll: true}),
+    step: stepOf(it.id),
   });
-  scroll.append(el('h2', 't-reason fs-title', it.title), ...nodes);
-  detail.append(head, scroll, foot);
+  scroll.append(...nodes);
+  detail.appendChild(foot);
   return detail;
 }
 
-// True when the question on screen was answered or withdrawn: its card then goes at once, even while typing.
+// True when the question on screen was answered or withdrawn: its card then goes at once, even while typing. In Decide next
+// the card stays, and says so.
 export function questionCardGone() {
-  const card = isFocusStageOpen() && $('popover').querySelector('.fs-question');
+  const card = !fs.next && isFocusStageOpen() && $('popover').querySelector('.fs-question');
   return !!card && !questionLive(card.question);
 }
 
@@ -2698,14 +3809,15 @@ onQuestionChange((entry, outcome) => {
     const agent = app.model.allById.get(entry.agentId);
     if (agent?.env === entry.env) answeredFor.set(entry, pressedFor(agent));
   } else if (outcome === 'recorded') noteSentTo(answeredFor.get(entry));
+  const told = open && questionMoved(entry, outcome);
   const shown = open && $('popover').querySelector('.fs-question')?.question.ref === entry.ref;
   // The next refresh can take the card of an ended question, and its notice with it: the bar says it too.
   const ended = entry.phase === 'closed' && !entry.reload;
   if (outcome && entry.notice && !app.ui.obfuscate) {
     if (outcome === 'recorded') {
-      if (open) showFocusToast(entry.notice);
-      else flash(entry.notice, null, 15000, {sensitive: true});
-    } else if (!shown || ended) {
+      if (open && !told) showFocusToast(entry.notice);
+      else if (!open) flash(entry.notice, null, 15000, {sensitive: true});
+    } else if ((!shown && !told) || ended) {
       // Another environment can hold the same thread id: only the thread that asked is offered.
       const agent = app.model.allById.get(entry.agentId), href = agent?.env === entry.env ? agentLink(agent) : null;
       flash(entry.notice, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
@@ -2716,7 +3828,7 @@ onQuestionChange((entry, outcome) => {
 });
 
 /* ---------- Focus Stage: FYI Detail Pane ---------- */
-function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
+function renderFyiDetail(it, data, filteredFyiItems) {
   const popover = $('popover');
   const key = itemKey(it);
   const agent = app.model.allById.get(it.agentId);
@@ -2727,26 +3839,9 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
   detail.dataset.itemKey = key;
   detail.tabIndex = -1;
 
-  const head = el('div', 'fs-head');
-  const left = el('div', 'fs-head-left');
-  const disc = cliDiscEl(it.agentAbbr, it.agentCliClass);
-  if (disc) left.appendChild(disc);
-  const agentName = ownerLabel(it);
-  if (agentName) left.appendChild(el('strong', 'fs-agent-name', agentName));
-  if (!app.ui.obfuscate && it.projectName && it.projectName !== agentName) {
-    left.appendChild(el('span', 'fs-meta-pill', it.projectName));
-  }
-  const owner = ownerOf(it);
-  if (owner && !owner.brain) left.insertBefore(agentStatus(owner), left.querySelector('.fs-meta-pill'));
-  const dateLabel = formatRecordDate(it);
-  if (dateLabel) left.appendChild(el('span', 'fs-meta-pill', dateLabel));
-  const meta = itemMeta(it);
-  if (meta) left.appendChild(el('span', 'fs-meta-pill', meta));
-  head.append(left, renderHeadControls(it, {idx, total, agent}));
-  detail.appendChild(head);
-
-  const scroll = el('div', 'fs-scroll');
-  scroll.appendChild(el('h2', 't-reason fs-title', it.title));
+  const scroll = el('div', 'fs-scroll'), date = formatRecordDate(it);
+  scroll.appendChild(renderCardTop(it, {facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : [...(date ? [date] : []), ...itemFacts(it)].map(text => fact(text)),
+    tools: [copyTool(it), roadmapTool(it)]}));
 
   if (!app.ui.obfuscate) {
     const body = el('div', 'tier-body fs-body');
@@ -2775,19 +3870,26 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     }
     if (body.hasChildNodes()) scroll.appendChild(body);
   }
+  const talk = cardTalk(it, agent);
+  if (talk) scroll.appendChild(talk);
   detail.appendChild(scroll);
 
   const foot = el('div', 'fs-foot');
+  if (it.gone) {
+    foot.append(...keptWords(it.gone));
+    if (foot.hasChildNodes()) detail.appendChild(foot);
+    return detail;
+  }
   const replyDraftKey = cardKey('fyi', it);
   const replyState = H.pendingSends.get(replyDraftKey) || {keepFailed: true, draft: H.composerDrafts.get(replyDraftKey) || ''};
   replyState.keepFailed = true;
-  const prefix = `Re: FYI ${it.id} - ${it.title}\n\n`;
+  const prefix = cardPrefix(it, 'FYI');
+  let message = null;
   let replyInput = null;
   let replyShot = null;
   const stopped = H.stoppedNote();
   let replySendBtn = null;
   let replyToggle = null;
-  let discussBtn = null;
   let ackBtn = null;
   let ackAllBtn = null;
   const status = el('div', 'card-send-status');
@@ -2799,9 +3901,7 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
   status.append(notice, checkBtn);
   if (failOpen) status.appendChild(failOpen);
 
-  // One composer at a time: a reply under way, or one that must be checked, comes before the discussion.
-  const discussing = editable && discussOpen.has(key) && !isUnsettled(replyState);
-  const showFyiComposer = editable && !discussing && (fyiReplyOpen.has(key) || replyState.busy || replyState.request || replyState.failed || replyState.uncertain);
+  const showFyiComposer = editable && (fyiReplyOpen.has(key) || replyState.busy || replyState.request || replyState.failed || replyState.uncertain);
 
   const eligibleFilteredFyis = () => filteredFyiItems.filter(a => !fyiUnsettled(a));
 
@@ -2812,15 +3912,15 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     if (replyInput) replyInput.readOnly = H.deliveryLocked(replyState);
     const resumes = H.syncStopped(stopped, replyState, replySendBtn ? agent : null);
     if (replySendBtn) {
-      replySendBtn.textContent = resumes ? 'Send & resume' : 'Send ↵';
+      replySendBtn.textContent = resumes ? 'Send & resume' : 'Reply & ack ↵';
       replySendBtn.hidden = !!replyState.uncertain;
-      replySendBtn.disabled = busy || !!replyState.request || over || !!replyState.screenshotPending ||
+      // It also acknowledges, so it waits for a discussion that is still under way.
+      replySendBtn.disabled = busy || !!replyState.request || hasActiveDelivery(messageKey(it)) || isAckPending(key) || over || !!replyState.screenshotPending ||
         (!text.trim() && !replyState.screenshot);
     }
     replyShot?.draw();
-    // A reply also acknowledges, so it waits for a discussion that is still under way.
+    message?.syncLock();   // one message at a time, whichever of the two it is
     if (replyToggle) replyToggle.disabled = fyiUnsettled(it);
-    if (discussBtn) discussBtn.disabled = isUnsettled(replyState);
     if (ackBtn) ackBtn.disabled = fyiUnsettled(it);
     if (ackAllBtn) {
       const livePayload = ackPayload(eligibleFilteredFyis());
@@ -2856,6 +3956,7 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
       void recordSent({
         id: req.id, name: to.name, target: sentTarget(req.target, to), text: req.text,
         status: sentStatus(result), context: 'Agents Map · FYI reply', subject: req.subject, attached: req.attached,
+        attachment: req.attachment,
       });
     }
     replyState.busy = false;
@@ -2867,6 +3968,7 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
       activeEl.closest('.fs-card')?.focus({preventScroll: true});
     }
     const msg = acceptedText(result, to.name, to.host);
+    if (!app.ui.obfuscate && !replyState.obfuscated) noteTalk(it, req, result, 'acknowledgment', it.content_hash);
     if (isSavedNotStarted(result)) {
       warnNotStarted(replyDraftKey, replyState, msg, to);
       replyState.render?.({resetDraft: true});
@@ -2898,15 +4000,17 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     replyInput = el('input', 'card-note-in fs-note-in');
     replyInput.type = 'text';
     replyInput.value = replyState.draft || '';
+    keepsField(replyInput, replyDraftKey);
     replyInput.placeholder = `Reply to ${agent.name}...`;
     replyInput.setAttribute('aria-label', `Reply to ${agent.name}`);
     replyInput.dataset.tierControl = 'fyi-note:' + key;
-    replySendBtn = el('button', 'fs-sec-btn', 'Send ↵');
+    replySendBtn = el('button', 'fs-sec-btn', 'Reply & ack ↵');
     replySendBtn.type = 'submit';
     form.append(replyInput, replySendBtn);
     const imageScope = cardScope(it);
     if (!inFlight(replyState)) keepScreenshotFor(replyState, imageScope);
-    replyShot = cardScreenshot(replyInput, replyDraftKey, replyState, agent, imageScope, () => syncFyiReply());
+    replyShot = cardScreenshot(replyInput, replyDraftKey, replyState, agent, imageScope, () => syncFyiReply(), () => false, form);
+    if (replyShot.button) form.insertBefore(replyShot.button, replySendBtn);
     replyInput.addEventListener('input', () => {
       replyState.draft = replyInput.value;
       if (replyInput.value) H.composerDrafts.set(replyDraftKey, replyInput.value);
@@ -2915,10 +4019,11 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
       syncFyiReply();
       syncFocusPendingAcks();
     });
+    leaveOnEscape(replyInput, replyState);
     form.addEventListener('submit', async e => {
       e.preventDefault();
       const words = replyInput.value, image = replyState.screenshot;
-      if (!H.sendEnabled(agent) || replyState.busy || replyState.request || replyState.screenshotPending ||
+      if (!H.sendEnabled(agent) || fyiUnsettled(it) || isAckPending(key) || replyState.screenshotPending ||
           (!words.trim() && !image) ||
           new TextEncoder().encode(prefix + words).length > 8192) return;
       const warned = H.stoppedShown(stopped), to = replyState.to = recipient(agent, it, href);
@@ -2941,10 +4046,11 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
       replyState.request = {
         id: H.requestId(), epoch: replyState.target.app_epoch, target: replyState.target,
         name: agent.name, text: words, subject: it.title || it.id || '',
-        context: 'Agents Map · FYI reply', attached: !!image, allowResume: warned, to,
+        context: 'Agents Map · FYI reply', attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
         ackItem: it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null,
+        record: cardRecord(it, agent, 'acknowledgment', words), preview: image?.preview || null,
       };
-      if (await H.submitDelivery(replyDraftKey, replyState, prefix + words, acceptFyiReply, key, image?.base64)) {
+      if (await H.submitDelivery(replyDraftKey, replyState, prefix + words, acceptFyiReply, key, image)) {
         fyiReplyOpen.add(key);
         showStopped(replyState, agent, 'fyi', key, href);
       }
@@ -2955,8 +4061,10 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     });
     foot.append(stopped, replyShot.box, form);
   }
-  const message = discussing ? renderMessageBox(it, {agent, href, tab: 'fyi', change: () => syncFyiReply()}) : null;
-  foot.appendChild(message ? message.box : status);
+  if (editable) {
+    message = renderMessageBox(it, {agent, href, tab: 'fyi', change: () => syncFyiReply(), held: () => hasActiveDelivery(replyDraftKey) || isAckPending(key)});
+  }
+  foot.appendChild(status);
 
   const actionsRow = el('div', 'fs-foot-actions');
   const footLeft = el('div', 'fs-foot-left');
@@ -2972,13 +4080,11 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
         clearScreenshot(replyState);
       } else {
         fyiReplyOpen.add(key);
-        discussOpen.delete(key);
       }
       renderFocusStage();
       if (fyiReplyOpen.has(key)) popover.querySelector('.fs-note-in')?.focus({preventScroll: true});
     });
-    discussBtn = discussButton(it, discussing, 'Discuss');
-    footLeft.append(replyToggle, discussBtn);
+    footLeft.append(replyToggle);
   }
 
   // Acknowledge ONLY currently displayed (filtered) FYIs that have no active/uncertain reply delivery.
@@ -2987,34 +4093,13 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     ackAllBtn.type = 'button';
     ackAllBtn.dataset.ackKey = '';
     ackAllBtn.dataset.ackCtrl = 'Ack all';
-    ackAllBtn.addEventListener('click', async () => {
-      // Recompute eligible items at click time so an active/uncertain FYI reply is never discarded.
-      const eligible = eligibleFilteredFyis();
-      const livePayload = ackPayload(eligible);
-      if (livePayload.length < 4) { syncFyiReply(); return; }
-      // With each agent's environment, which can change while the server answers.
-      const candidates = eligible.filter(a => a.role === 'acknowledgment' && a.content_hash)
-        .map(a => [a, t3Env(app.model?.allById.get(a.agentId))]);
-      const {saved, savedKeys} = await changeAcks(livePayload);
-      const confirmed = new Set(savedKeys || []);
-      if (saved && !app.ui.obfuscate) {
-        for (const [a, agentEnv] of candidates.reverse()) {
-          if (!confirmed.has(itemKey(a))) continue;
-          recordActivityHistory({
-            key: itemKey(a), kind: 'fyi', title: a.title, outcome: 'Acknowledged',
-            agentId: a.agentId, agentEnv, agentName: ownerLabel(a), agentAbbr: a.agentAbbr,
-            agentCliClass: a.agentCliClass, projectName: a.projectName,
-          });
-        }
-        showFocusToast(`Acknowledged ${confirmed.size || livePayload.length} items`);
-      }
-    });
+    ackAllBtn.addEventListener('click', () => ackFyiBatch(filteredFyiItems, {minCount: 4, data}));
     footRight.appendChild(ackAllBtn);
   }
 
   const singlePayload = ackPayload([it]);
   if (canEdit() && singlePayload.length) {
-    ackBtn = el('button', 'ack-one fs-pri-btn', 'Ack ↵');
+    ackBtn = el('button', 'ack-one fs-pri-btn', 'Ack');
     ackBtn.type = 'button';
     ackBtn.dataset.ackKey = key;
     ackBtn.dataset.ackCtrl = 'ack';
@@ -3035,36 +4120,87 @@ function renderFyiDetail(it, data, filteredFyiItems, idx, total) {
     footRight.appendChild(ackBtn);
   }
 
+  syncOpenFyi = () => { if (detail.isConnected) syncFyiReply(); };
   syncFyiReply();
   message?.sync();
   actionsRow.append(footLeft, footRight);
   foot.appendChild(actionsRow);
+  if (message) foot.appendChild(message.box);
   detail.appendChild(foot);
   return detail;
 }
 
+async function ackFyiBatch(items, {minCount = 1, data = null} = {}) {
+  const eligible = items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)));
+  const livePayload = ackPayload(eligible);
+  if (livePayload.length < minCount) { syncOpenFyi?.(); return false; }
+  const batchKeys = new Set(livePayload.map(p => p.source + '/' + p.id));
+  if (fs.tab === 'fyi' && fs.selectedKey && batchKeys.has(fs.selectedKey)) {
+    const entries = visibleTabEntries(data || getTabData(), 'fyi');
+    const pool = entries.ordered.length ? entries.ordered : (entries.allOrdered || entries.active);
+    const remaining = pool.find(a => !batchKeys.has(itemKey(a)));
+    fs.selectedKey = remaining ? itemKey(remaining) : null;
+  }
+  // With each agent's environment, which can change while the server answers.
+  const candidates = eligible.filter(a => a.role === 'acknowledgment' && a.content_hash)
+    .map(a => [a, t3Env(app.model?.allById.get(a.agentId))]);
+  const {saved, savedKeys} = await changeAcks(livePayload);
+  const confirmed = new Set(savedKeys || []);
+  if (saved && !app.ui.obfuscate) {
+    for (const [a, agentEnv] of candidates.reverse()) {
+      if (!confirmed.has(itemKey(a))) continue;
+      recordActivityHistory({
+        key: itemKey(a), kind: 'fyi', title: a.title, outcome: 'Acknowledged',
+        agentId: a.agentId, agentEnv, agentName: ownerLabel(a), agentAbbr: a.agentAbbr,
+        agentCliClass: a.agentCliClass, projectName: a.projectName,
+      });
+    }
+    const n = confirmed.size || livePayload.length;
+    showFocusToast(n === 1 ? 'Acknowledged' : `Acknowledged ${n} items`);
+  }
+  return saved;
+}
+
+function nextAfterSnooze(key) {
+  const entries = visibleTabEntries(getTabData(), 'now');
+  const activeKeys = entries.active.map(itemKey);
+  const idx = activeKeys.indexOf(key);
+  if (idx >= 0) {
+    const nextActive = activeKeys[idx + 1] || activeKeys[idx - 1];
+    if (nextActive) return nextActive;
+  }
+  return entries.snoozed.map(itemKey).find(k => k !== key) || null;
+}
+
 /* ---------- Focus Stage: Activity Detail (In progress / History) ---------- */
+// Why nobody has an item, for the reasons in routing.py.
+const NOBODY = {ambiguous: 'several agents fit', elsewhere: 'open elsewhere', hidden: 'open, not shown', not_open: 'not open', unnamed: 'no agent named'};
 // What the agent is doing now, in the map's own words: only a confirmed idle agent is called idle.
-function syncRunPill(pill, agent) {
-  const label = !agent ? 'not on the map' : agent.closed ? stateText(agent) : agent.run !== 'failed' && stateText(agent).startsWith('idle') ? 'idle' : stateText(agent, true);
+function syncRunPill(pill, agent, why) {
+  const label = !agent ? NOBODY[why] || 'not on the map' : agent.closed ? stateText(agent) : agent.run !== 'failed' && stateText(agent).startsWith('idle') ? 'idle' : stateText(agent, true);
   const live = agent && !agent.closed;
   pill.className = 'fs-run-pill ' + (live && agent.run === 'running' ? 'running'
     : live && (agent.run === 'waiting' || agent.run === 'failed') ? 'waiting' : 'idle');
   pill.lastChild.textContent = label[0].toUpperCase() + label.slice(1);
 }
-function runPill(agent) {
+function runPill(agent, why) {
   const pill = el('span'), dot = el('span', 'fs-run-dot');
   dot.setAttribute('aria-hidden', 'true');
   pill.append(dot, el('span'));
-  pill.dataset.runAgent = agent.id;
-  syncRunPill(pill, agent);
+  if (agent) pill.dataset.runAgent = agent.id;
+  syncRunPill(pill, agent, why);
   return pill;
 }
-// Its model beside that state, worded as in Mini Chat: only for the open, confirmed session the card names, and only a model that is known.
+// Its model beside that state, worded as in its chat: only for the open, confirmed session the card names, and only a model that is known.
+// Its app's mark goes with the model, while the map shows more than one app.
 function syncModelTag(tag, agent) {
   const known = agent && !app.ui.obfuscate && !agent.closed && !agent.stale && t3Env(agent) === tag.dataset.modelEnv && agent.model !== 'default';
   const label = known ? H.modelLabel(agent.model, agent.effort) : '';
-  if (tag.textContent !== label) tag.textContent = label;
+  const badge = label && app.ui.multiHost ? hostBadge(agent) : null, shown = JSON.stringify([label, badge?.title]);
+  if (tag.dataset.shown !== shown) {
+    tag.dataset.shown = shown;
+    tag.replaceChildren(...(badge ? [badge, label] : [label]));
+  }
   tag.hidden = !label;
 }
 function agentStatus(agent) {
@@ -3077,12 +4213,27 @@ function agentStatus(agent) {
 }
 // Typing holds back redraws of the card, but not of what its agent is doing, or with which model.
 export function syncFocusRunState() {
+  if (fs.next) syncNext();
   if (!isFocusStageOpen()) return;
+  syncTalk();
+  syncMarks();
   for (const tag of $('popover').querySelectorAll('[data-model-agent]')) syncModelTag(tag, app.model.allById.get(tag.dataset.modelAgent));
   for (const pill of $('popover').querySelectorAll('[data-run-agent]')) syncRunPill(pill, app.model.allById.get(pill.dataset.runAgent));
 }
 
-function renderProgressDetail(it, idx, total) {
+// Takes an answer back, for the version it was given for, and tells the agent. True once the task asks again.
+async function reopenTask(it, hash = it.content_hash) {
+  const key = itemKey(it), agent = app.model.allById.get(it.agentId);
+  const {saved} = await takeBackReply({source: it.source, id: it.id, hash});
+  if (!saved) return false;
+  const told = tellReopened(it, agent, !app.ui.obfuscate && agent ? agentLink(agent) : null).finally(() => { if (reopening.get(key) === told) reopening.delete(key); });
+  reopening.set(key, told);
+  optimisticallyResolved.delete(key);
+  optimisticallyReopened.set(key, hash);
+  return true;
+}
+
+function renderProgressDetail(it) {
   const key = itemKey(it);
   const agent = app.model.allById.get(it.agentId);
   const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
@@ -3092,22 +4243,8 @@ function renderProgressDetail(it, idx, total) {
   detail.dataset.itemKey = key;
   detail.tabIndex = -1;
 
-  const head = el('div', 'fs-head');
-  const left = el('div', 'fs-head-left');
-  const disc = cliDiscEl(it.agentAbbr, it.agentCliClass);
-  if (disc) left.appendChild(disc);
-  const agentName = ownerLabel(it);
-  if (agentName) left.appendChild(el('strong', 'fs-agent-name', agentName));
-  if (!app.ui.obfuscate && it.projectName && it.projectName !== agentName) {
-    left.appendChild(el('span', 'fs-meta-pill', it.projectName));
-  }
-  const owner = ownerOf(it);
-  if (owner && !owner.brain) left.insertBefore(agentStatus(owner), left.querySelector('.fs-meta-pill'));
-  head.append(left, renderHeadControls(it, {idx, total, agent, showCopy: false}));
-  detail.appendChild(head);
-
   const scroll = el('div', 'fs-scroll');
-  scroll.appendChild(el('h2', 't-reason fs-title', it.title));
+  scroll.appendChild(renderCardTop(it, {facts: [fact('Working')], tools: [roadmapTool(it), pageTool(it)]}));
 
   const card = el('div', 'fs-thread-card');
   const replyObj = it.reply || opt;
@@ -3122,6 +4259,8 @@ function renderProgressDetail(it, idx, total) {
     card.appendChild(p);
   }
   scroll.appendChild(card);
+  const talk = cardTalk(it, agent);
+  if (talk) scroll.appendChild(talk);
   detail.appendChild(scroll);
 
   const foot = el('div', 'fs-foot');
@@ -3144,10 +4283,7 @@ function renderProgressDetail(it, idx, total) {
     if (hasActiveDelivery(followupKey)) return;
     const turn = H.getPopoverTurn();
     reopen.disabled = true;
-    const {saved} = await changeReply({source: it.source, id: it.id, hash: it.content_hash, undo: true});
-    if (saved) {
-      optimisticallyResolved.delete(key);
-      optimisticallyReopened.set(key, it.content_hash);
+    if (await reopenTask(it)) {
       if (H.getPopoverTurn() !== turn || !isFocusStageOpen()) return;
       const preferred = it.tier === 'now' ? 'now' : 'backlog';
       const targetTab = findOwningTab(getTabData(), key, preferred) || preferred;
@@ -3174,27 +4310,32 @@ function renderProgressDetail(it, idx, total) {
   return detail;
 }
 
-function renderHistoryDetail(entry, idx, total) {
+function renderHistoryDetail(entry) {
   const detail = el('div', 'fs-detail fs-card fs-history-detail');
   detail.tabIndex = -1;
-  const head = el('div', 'fs-head');
-  const left = el('div', 'fs-head-left');
-  const disc = cliDiscEl(entry.agentAbbr, entry.agentCliClass);
-  if (disc) left.appendChild(disc);
-  if (entry.agentName) left.appendChild(el('strong', 'fs-agent-name', entry.agentName));
-  if (entry.projectName && entry.projectName !== entry.agentName) {
-    left.appendChild(el('span', 'fs-meta-pill', entry.projectName));
-  }
-  if (entry.at) left.appendChild(el('span', 'fs-meta-pill', ago(entry.at / 1000)));
-  head.append(left, renderHeadControls(null, {idx, total, showCopy: false, showOpen: false}));
-  detail.appendChild(head);
-
   const scroll = el('div', 'fs-scroll');
-  scroll.appendChild(el('h2', 't-reason fs-title', entry.title));
+  scroll.appendChild(renderCardTop(entry, {facts: [fact('Resolved'), ...(entry.at ? [fact(ago(entry.at / 1000))] : [])], history: true}));
   const card = el('div', 'fs-thread-card');
   card.appendChild(el('div', 'fs-history-outcome', '✓ ' + entry.outcome));
   scroll.appendChild(card);
+  const agent = app.model.allById.get(entry.agentId);
+  if (agent && entry.kind === 'chat' && isHistoryOf(entry, agent)) {   // he can go on with it: that opens it again
+    return renderChatDetail(chatItem({agent: agent.id, env: t3Env(agent), thread: entry.key, closed: true}, entry.title));
+  }
+  const sameAgent = agent && isHistoryOf(entry, agent);
+  const talk = sameAgent ? mountTalk(agent, entry.key, {whole: wholeReply(agent)}) : null;
+  if (talk) scroll.appendChild(talk);
   detail.appendChild(scroll);
+  const resolved = sameAgent && !app.ui.obfuscate && H.sendEnabled(agent) ? resolvedCardFor(entry.key, entry.title, agent.id) : null;
+  if (resolved) {
+    detail.dataset.cardKey = itemKey(resolved);
+    carryCardDraft(resolved);
+    const foot = detail.appendChild(el('div', 'fs-foot'));
+    const cardKind = entry.kind === 'fyi' ? 'FYI' : 'task';
+    const message = renderMessageBox(resolved, {agent, href: agentLink(agent), tab: 'activity', cardKind, closedCard: true});
+    foot.appendChild(message.box);
+    message.sync();
+  }
   return detail;
 }
 
@@ -3208,16 +4349,57 @@ function findNextKey(data, tab, currentKey) {
   return list[idx + 1] || list[idx - 1] || null;
 }
 
-export function renderFocusStage() {
+/* ---------- Focus Stage: one agent's conversation ---------- */
+function renderChatStage(popover, data, saved) {
+  const pane = mountChat(data.agent), head = renderWindowHead(data), rail = renderRail(data, visibleTabEntries(data, 'chat'), null);
+  const shell = popover.querySelector(':scope > .fs-shell');
+  if (shell?.contains(pane.node)) {
+    shell.querySelector(':scope > .fs-window').replaceWith(head);
+    shell.querySelector(':scope > .fs-rail').replaceWith(rail);
+  } else {
+    const fresh = el('div', 'fs-shell fs-chatting');
+    fresh.append(head, rail, pane.node);
+    popover.replaceChildren(fresh);
+    pane.shown();
+  }
+  syncFocusRunState();
+  restoreFocusView(popover, saved);
+  return pane;
+}
+
+// Returns the open conversation, when that is what the stage shows.
+// `refresh`: only because the map may say something new.
+export function renderFocusStage(refresh = false) {
   const popover = $('popover');
-  if (!isFocusStageOpen()) return;
+  if (!isFocusStageOpen()) return null;
   syncBarHeight();
   const saved = captureFocusView(popover);
   if (fs.agentId && !scopedAgent()) {   // the agent closed or left the View
     fs.agentId = null;
+    if (fs.whole) {
+      fs.tab = fs.chatFrom?.tab || 'now';
+      fs.chatFrom = null;
+      fs.whole = false;
+    }
     setActiveTabMeta(fs.tab);
   }
+  if (fs.tab !== 'now') fs.next = null;
+  popover.classList.toggle('next', !!fs.next);
+  if (fs.next) {
+    fs.shown = null;
+    renderNext(popover, {refresh, restore: () => restoreFocusView(popover, saved)});
+    return null;
+  }
   const data = getTabData();
+  if (fs.tab === 'chat') askTitles();
+  if (fs.whole && !fs.compose) {
+    fs.shown = null;
+    unmountTalk();
+    return renderChatStage(popover, data, saved);
+  }
+  unmountChat();
+  startTalk();
+  fs.cardAgentId = null;
 
   // Keep project filter valid
   const projects = tabProjects(data, fs.tab);
@@ -3229,7 +4411,13 @@ export function renderFocusStage() {
   // Resolve selection (including recursive nested serves: descendants)
   let detailNode = null;
   let activeRootKey = fs.selectedKey;
-  if (fs.tab === 'activity') {
+  let place = {};   // where the open card stands in the list
+  if (fs.compose) {
+    activeRootKey = null;
+    fs.allClear = false;
+    fs.cardAgentId = fs.compose.id || null;
+    detailNode = renderNewChat(data);
+  } else if (fs.tab === 'activity') {
     const ordered = entries.ordered;
     let cur = null;
     if (fs.historySelectedId) {
@@ -3249,14 +4437,24 @@ export function renderFocusStage() {
     }
     activeRootKey = cur?.kind === 'progress' ? cur.key : null;
     const idx = cur ? ordered.indexOf(cur) : -1;
+    place = {idx, total: ordered.length};
+    fs.allClear = !cur;
+    const owner = cur && H.agentInView(cur.item.agentId);   // a past item's agent can have a namesake by now
+    fs.cardAgentId = owner && (cur.kind === 'progress' || isHistoryOf(cur.item, owner)) ? owner.id : null;
     if (!cur) detailNode = renderAllClear(data);
-    else if (cur.kind === 'progress') detailNode = renderProgressDetail(cur.item, idx, ordered.length);
-    else detailNode = renderHistoryDetail(cur.item, idx, ordered.length);
+    else if (cur.kind === 'progress') detailNode = renderProgressDetail(cur.item);
+    else detailNode = renderHistoryDetail(cur.item);
   } else {
     const ordered = entries.ordered;
-    let cur = ordered.find(it => itemKey(it) === fs.selectedKey) || null;
+    const pool = fs.tab === 'fyi' ? (entries.allOrdered || entries.active) : ordered;
+    let cur = ordered.find(it => itemKey(it) === fs.selectedKey) || (fs.tab === 'fyi' ? pool.find(it => itemKey(it) === fs.selectedKey) : null) || null;
     let ancestors = [];
-    if (!cur && fs.selectedKey) {
+    let next = null;   // the open card, as Chat lists it once it is closed
+    if (!cur && fs.tab === 'chat') {
+      const found = followTalk(ordered);
+      if (found?.talk?.thread === fs.selectedKey) next = found;
+      else cur = found;
+    } else if (!cur && fs.selectedKey) {
       const nested = findInTree(ordered, fs.selectedKey);
       if (nested) {
         cur = nested.item;
@@ -3264,26 +4462,59 @@ export function renderFocusStage() {
         activeRootKey = itemKey(ancestors[0]);
       }
     }
-    if (!cur && ordered.length) {
-      cur = entries.active[0] || ordered[0];   // Backlog opens on its first decision, below any Active work
+    const gone = cur ? null : goneCard();
+    if (gone) {
+      cur = gone;
+      if (next) activeRootKey = itemKey(next);
+    } else if (next) cur = next;
+    else if (!cur && pool.length) {
+      cur = fs.tab === 'fyi' ? (ordered[0] || pool[0]) : (entries.active[0] || ordered[0]);   // Backlog opens on its first decision, below any Active work
       fs.selectedKey = itemKey(cur);
       activeRootKey = fs.selectedKey;
-    } else if (!ordered.length) {
+    } else if (!pool.length) {
       fs.selectedKey = null;
       activeRootKey = null;
     }
-    const rootItem = ancestors.length ? ancestors[0] : cur;
+    const rootItem = ancestors.length ? ancestors[0] : next || cur;
     const idx = rootItem ? ordered.indexOf(rootItem) : -1;
+    if (gone) fs.card.idx = next ? idx : Math.min(fs.card.idx, ordered.length);
+    else fs.card = cur && !cur.question && !cur.talk && !cur.bridge ? {item: cur, tab: fs.tab, idx, message: messageKey(cur), fyi: cardKey('fyi', cur), acked: isAckPending(itemKey(cur))} : null;
+    const hiddenSel = fs.tab === 'fyi' && entries.grouped && !!cur && idx < 0;
+    place = gone ? {idx: fs.card.idx, total: ordered.length + !next}
+      : hiddenSel ? {idx, total: ordered.length, canPrev: !!collapsedStepTarget(entries, itemKey(cur), -1), canNext: !!collapsedStepTarget(entries, itemKey(cur), 1)}
+      : {idx, total: ordered.length};
+    fs.allClear = !cur;
+    fs.cardAgentId = cur?.agentId || null;
+    if (fs.tab === 'chat' && !gone) keepTalk(cur);
     if (!cur) detailNode = renderAllClear(data);
-    else if (cur.question) detailNode = renderQuestionDetail(cur, idx, ordered.length);
-    else if (fs.tab === 'fyi') detailNode = renderFyiDetail(cur, data, entries.active, idx, ordered.length);
-    else detailNode = renderTaskDetail(cur, data, idx, ordered.length, ancestors);
+    else if (cur.question) detailNode = renderQuestionDetail(cur);
+    else if (cur.talk) detailNode = renderChatDetail(cur);
+    else if (cur.bridge) detailNode = renderBridgeDetail(cur);
+    else if (fs.tab === 'chat' && isResolvedForFocus(cur)) detailNode = renderProgressDetail(cur);
+    else if (fs.tab === 'chat' && cur.tier === 'ack') detailNode = renderFyiDetail(cur, data, [cur]);
+    else if (fs.tab === 'fyi') detailNode = renderFyiDetail(cur, data, entries.active);
+    else detailNode = renderTaskDetail(cur, ancestors);
   }
 
   tagCardLinks(detailNode);
 
   const shell = el('div', 'fs-shell');
-  shell.append(renderRail(data, entries, activeRootKey), detailNode);
+  shell.append(renderWindowHead(data, place), renderRail(data, entries, activeRootKey), detailNode);
+  if (detailNode.dataset.gone) {   // the pictures of a closed card are not served any more
+    for (const img of detailNode.querySelectorAll('img')) {
+      const old = [...popover.querySelectorAll('.fs-card img')].find(n => n.src === img.src && n.naturalWidth);
+      if (!old) continue;
+      img.replaceWith(old);
+      img.removeAttribute('src');
+    }
+  }
   popover.replaceChildren(shell);
+  settleTalk();
   restoreFocusView(popover, saved);
+  const live = fs.compose ? null : currentItem(fs.selectedKey);
+  const shown = [fs.tab, fs.selectedKey, fs.historySelectedId, !!fs.compose, live?.content_hash, !!live && isResolvedForFocus(live)].join();
+  if (shown !== fs.shown) cameUp();
+  fs.shown = shown;
+  showWait();
+  return null;
 }

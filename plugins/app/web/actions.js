@@ -1,16 +1,17 @@
 // What the map can do, as functions the input handlers call: refresh, record a
 // change, undo, tidy, pin. Each keeps the drawing, the panels and the server in step.
 
-import { app, currentLayout, findSubgroup, membership, topLevelIds, visible } from './state.js';
+import { app, currentLayout, findSubgroup, hiddenWindows, membership, topLevelIds, visible } from './state.js';
 import { el, store } from './util.js';
-import { buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
+import { bridgeActivity, buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
 import { conflicts } from './grid.js';
-import { openMembers, packAll, packMembers, placeMissing, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
-import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, saveReply, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
+import { openMembers, packAll, packMembers, placeMissing, removeFromMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
+import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
-import { syncFocusPendingAcks } from './focus.js';
+import { syncFocusPendingAcks, syncFocusRunState } from './focus.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
+import { holdsReload, keepsPlace, placeOf } from './reload.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
 export function canEdit() { return !!app.model && !transition && !recovering && !historyPending; }
@@ -55,6 +56,7 @@ function clearAppliedAcks(turn) {
     }
   }
   if (changed) syncFocusPendingAcks();
+  return changed;
 }
 // Resolves {saved, failed}: whether any item was saved, and whether saving failed (and said so).
 // Both are false when the change was skipped. Silent skips the success notice (errors still show).
@@ -76,20 +78,21 @@ export async function changeAcks(items, undo = false, {silent = false} = {}) {
   return result;
 }
 
-export async function changeReply(payload, {silent = false} = {}) {
-  if (payload.undo ? !canEdit() : !app.model) return {saved: false, failed: false};
+// An answer or a question was sent and is on record: the map is read again, and what was read before that does not count.
+export function replyRecorded() {
+  ackTurn++;
+  refresh();
+}
+
+export async function takeBackReply(payload) {
+  if (!canEdit()) return {saved: false, failed: false};
   try {
-    await saveReply(payload);
-    ackTurn++;
-    refresh();
-    if (payload.undo && !silent) flash('Task reopened');
+    await undoReply(payload);
+    replyRecorded();
+    flash('Task reopened');
     return {saved: true, failed: false};
-  } catch (error) {
-    if (error.status === 409 && error.data?.code === 'task_stale') {
-      refresh();
-      return {saved: false, failed: false, stale: true};
-    }
-    if (!silent) flash(payload.undo ? 'Could not reopen task' : 'Could not save reply');
+  } catch {
+    flash('Could not reopen task');
     return {saved: false, failed: true};
   }
 }
@@ -159,7 +162,8 @@ export function rebuild(focused, {adopted = false, autoPack = false, resetBaseli
   if (applyView()) refresh();   // undo, a restore or another tab changed which agents to fetch (busy: fetched again afterwards)
   const layout = currentLayout();
   app.model = buildModel(app.graph, app.arr, layout, app.shared);
-  const area = visibleArea();
+  // Measured now: once nodes are replaced, reading a size lays out the whole map before it is finished.
+  const area = visibleArea(), {clientWidth, clientHeight} = document.getElementById('stage');
   const {saveChanged, seeds, patch} = placeMissing(area.w, area.h);
   let membersTidied = false;
   if (canEdit() && !app.unsaved) {
@@ -186,7 +190,7 @@ export function rebuild(focused, {adopted = false, autoPack = false, resetBaseli
   const world = document.getElementById('world');
   world.classList.add('rebuilding');
   try {
-    renderAll(focused);
+    renderAll(focused, clientWidth, clientHeight);
     if (adopted || resetPin || autoPack) pinnedMove = null;
     if (adopted || resetBaseline) { lastGeometry = undefined; pendingGeometryPack = false; }
     const packed = packAuto({ force: autoPack, allowTransition: allowTransition || autoPack });
@@ -196,6 +200,7 @@ export function rebuild(focused, {adopted = false, autoPack = false, resetBaseli
     followSubgroup(layout);
     reconcilePointer();
     refreshTip();
+    cardMultiHost = app.ui.multiHost;
     refreshMenu();
     void world.offsetWidth;   // commit final styles before re-enabling transitions
   } finally {
@@ -301,6 +306,7 @@ export function redraw({ manualMove = null } = {}) {
   if (hasFilterQuery()) applyFilter();
   refitChangedMap();
   if (!handled || packed) renderPanels();
+  syncCardHosts();
 }
 
 async function showResult(done) {
@@ -344,11 +350,21 @@ function uniqueViewName(base) {
 }
 
 /* ---------- zoom: one group or subgroup alone, for this tab only ---------- */
-function zoomChanged(moveCamera) {
+function zoomChanged(moveCamera, glide) {
   cancelViewTransition();
-  refreshZoom(moveCamera);   // the camera moves in the same frame as the zoom change
+  refreshZoom(moveCamera, glide);   // the camera moves in the same frame as the zoom change
   applyFilter();   // the filter's count and the table cover only what is shown
   syncLayouts();
+  syncCardHosts();
+}
+
+// The open card and Focus Stage mark an agent's app only while the map shows more than one. A rebuild draws both anew anyway.
+let cardMultiHost = false;
+function syncCardHosts() {
+  if (cardMultiHost === app.ui.multiHost) return;
+  cardMultiHost = app.ui.multiHost;
+  refreshTip();
+  syncFocusRunState();
 }
 
 // Zoom fits glide the camera; reduced motion snaps it.
@@ -525,6 +541,27 @@ export function flushViewport() {
   if (sendViewport) sendViewport();
 }
 
+// A camera still to be saved is saved now. A reload waits for that, and for a notice in the bar to go by itself.
+holdsReload(() => {
+  const moved = !!viewTimer;
+  flushViewport();
+  return moved || dragging || (!!app.model && !canEdit()) || !!app.flash;
+});
+// The View and its camera are on the server. A zoom is this page's own, and so is a camera moved with Auto-fit on.
+keepsPlace('map', () => app.model && {layout: currentLayout().id, zoom: app.ui.zoom, view: app.ui.view});
+export function restoreMap() {
+  const place = placeOf('map');
+  if (!place || place.layout !== currentLayout().id) return;
+  app.ui.zoom = place.zoom;
+  zoomChanged(() => {
+    if (place.view.auto) fit(false, false);
+    else {
+      Object.assign(app.ui.view, place.view);
+      applyCamera(false);
+    }
+  }, false);
+}
+
 export async function syncArrangement() {
   if (transition || dragging || historyPending || viewTimer || app.unsaved) return;
   const made = dragTurn, outgoing = currentLayout()?.id;
@@ -603,17 +640,42 @@ export async function changeLayout(op, fields = {}, {fit: fitOnCreate = true} = 
   return result;
 }
 
+const HIDDEN_LIMIT = 500;   // as the server's
+const tooManyHidden = () => flash('Too many removed windows: restore some in Settings, Hidden');
+
+// A removal emptied the zoomed group or subgroup, and the redraw stepped out of it: the camera steps out too.
+function followRemoval(prior) {
+  const now = app.ui.zoom;
+  if (!prior || now === prior) return;
+  const saved = !now ? rootPrevView(prior) : now === prior.prev ? prior.prevView : null;   // null fits
+  zoomChanged(() => restoreZoomCamera(saved));
+  if (!viewportScope().winIds.size) fitZoom();   // that camera showed only what is gone
+}
+
+// A closed window is forgotten. An open one would come back with the next refresh, so it is kept off the map by its ID.
 export async function removeWindow(w) {
-  if (!canEdit() || app.unsaved || !app.model.winById.get(w.id)?.closed) return;
+  const cur = app.model?.winById.get(w.id), zoom = app.ui.zoom;
+  if (!canEdit() || !cur) return;
+  if (!cur.closed) {
+    if (hiddenWindows().length >= HIDDEN_LIMIT) { tooManyHidden(); return; }
+    removeFromMap(cur);
+    const done = changed('Removed ' + cur.sourceName, true);
+    followRemoval(zoom);
+    await done;
+    return;
+  }
+  if (app.unsaved) return;
   transition = true;
   layoutTurn++;
   flushViewport();
+  let result;
   try {
-    const result = await showResult(forgetWindow(w.id, 'Removed ' + w.sourceName));
+    result = await showResult(forgetWindow(w.id, 'Removed ' + w.sourceName));
     if (result === 'ok') rebuild(undefined, { allowTransition: true });
     if (result === 'failed') flash('Could not remove window');
   } finally {
     transition = false;
+    if (result === 'ok') followRemoval(zoom);
     refitChangedMap();
     refresh();
   }
@@ -637,8 +699,17 @@ export async function restoreNamedSave(id, name) {
         delete item.dx; delete item.dy;
       }
     }
+    // A removed window the save does not know stays off the map.
+    const hidden = hiddenWindows(), off = hidden.filter(id => !save.windows[id] && !members.has(id));
+    if (off.length) save.hidden_windows = [...new Set([...(save.hidden_windows || []), ...off])];
+    if (save.hidden_windows?.length > HIDDEN_LIMIT) { tooManyHidden(); return; }
     const result = await showResult(restoreSave(save, 'Restored "' + name + '"'));
-    if (result === 'ok') { app.ui.zoom = null; rebuild(undefined, { resetBaseline: true, resetPin: true }); restoreView(); }
+    if (result === 'ok') {
+      app.arr.returning = new Set(hidden);   // those the save shows; rebuild leaves out the rest
+      app.ui.zoom = null;
+      rebuild(undefined, { resetBaseline: true, resetPin: true });
+      restoreView();
+    }
     else if (result === 'failed' && !app.unsaved) recovering = true;
   } catch (e) { flash('Not restored: ' + e.message); }
   finally { transition = false; renderPanels(); if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh(); }
@@ -658,8 +729,12 @@ function computeGraphKey(graph) {
       _heat: h, _mark: marked ? state_at ?? null : null });
   });
   const links = graph.links.map(({ wake, watch, attn, msg, ...link }) =>
-    Object.assign(link, { activity: linkActivity({ wake, watch, attn, msg }, { heat: heat.get(link.t) }, generated) }));
-  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links }));
+    Object.assign(link, { activity: linkActivity({ wake, watch, attn, msg, talk: link.talk }, { heat: heat.get(link.t) }, generated) }));
+  const bridges = graph.bridges?.map(raw => {
+    const { a_to_b, b_to_a, ...bridge } = raw;
+    return Object.assign(bridge, { activity: bridgeActivity(raw, { heat: heat.get(raw.b) }, graph) });
+  });
+  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links, bridges, threads: undefined }));   // threads change no card
 }
 
 // Whether moving the snapshot time alone changes an agent's heat or a link's activity.
@@ -670,7 +745,8 @@ function thresholdsMoved(graph, before, after) {
     if (h !== heatOf(raw, before)) return true;
     heat.set(raw.id, h);
   }
-  return graph.links.some(raw => linkActivity(raw, { heat: heat.get(raw.t) }, after) !== linkActivity(raw, { heat: heat.get(raw.t) }, before));
+  return graph.links.some(raw => linkActivity(raw, { heat: heat.get(raw.t) }, after) !== linkActivity(raw, { heat: heat.get(raw.t) }, before)) ||
+    !!graph.bridges?.some(raw => bridgeActivity(raw, { heat: heat.get(raw.b) }, graph, after) !== bridgeActivity(raw, { heat: heat.get(raw.b) }, graph, before));
 }
 
 // Only times and counts changed: update the drawn model and the text that shows them, in place.
@@ -697,16 +773,29 @@ function showVolatile(graph) {
   renderStatus();
 }
 
+// After a change to what the server collects: a load that began before it must not be drawn.
+export function refreshAfterChange() {
+  refreshSeq++;
+  return refresh();
+}
+
 let lastRecent, lastEtag = null, refreshSeq = 0, againManual = false;
+let loading = null;   // the load under way, which ends after the one that follows it
 // Resolves false when the server could not be reached or answered with an error, else true
 // (also for a skipped or aborted load). Live polls pass live: no busy blink, conditional GET.
 export async function refresh({ live = false, signal = null } = {}) {
   if (transition || recovering || !currentLayout()) return true;
   if (dragging) { refreshWanted = true; return true; }
   if (busy) {   // asked again while loading: load once more afterwards (a Live poll needs no second load)
-    if (!live) { again = true; againManual = true; }
-    return true;
+    if (live) return true;
+    again = againManual = true;
+    document.getElementById('btn-refresh').classList.add('busy');
+    return loading;
   }
+  return loading = load(live, signal);
+}
+
+async function load(live, signal) {
   busy = true;
   const button = document.getElementById('btn-refresh');
   if (!live) button.classList.add('busy');
@@ -714,7 +803,7 @@ export async function refresh({ live = false, signal = null } = {}) {
   const ackVersion = ackTurn, seq = ++refreshSeq;
   // Only a Live poll of the very document drawn now may be answered "unchanged".
   const etag = live && !first && app.graph && recent === lastRecent && appliedAckTurn === ackVersion ? lastEtag : null;
-  let ok = true, drawn = false;
+  let ok = true, settled = false;
   try {
     const res = await fetchGraph(recent, { etag, signal });
     if (seq !== refreshSeq) { /* a newer load answers */ }
@@ -730,7 +819,6 @@ export async function refresh({ live = false, signal = null } = {}) {
       if (thresholdsMoved(app.graph, before, generated)) {
         graphKey = computeGraphKey(app.graph);
         rebuild();
-        drawn = true;
       } else showVolatile(null);
     } else {
       const graph = res.data;
@@ -738,15 +826,17 @@ export async function refresh({ live = false, signal = null } = {}) {
       appliedAckTurn = ackVersion;
       lastEtag = res.etag || null;
       app.ui.refreshError = null;
-      const key = computeGraphKey(graph);
+      const key = computeGraphKey(graph), talked = JSON.stringify(graph.threads) !== JSON.stringify(app.graph?.threads);
       app.graph = graph;
       if (first || key !== graphKey) {
         graphKey = key;
         rebuild();
         if (first) restoreView();
-        drawn = true;
-      } else showVolatile(graph);
-      clearAppliedAcks(appliedAckTurn);
+      } else {
+        showVolatile(graph);
+        settled = talked;   // something new in a conversation: only the panels show it
+      }
+      settled = clearAppliedAcks(appliedAckTurn) || settled;
     }
   } catch (e) {
     lastEtag = null;
@@ -762,10 +852,10 @@ export async function refresh({ live = false, signal = null } = {}) {
     }
   }
   busy = false;
-  if (expireSnoozes()) drawn = true;
-  if (!live) button.classList.remove('busy');
-  // A Live poll that redrew nothing touches only the age and status; Refresh redraws the panels.
-  if (drawn || !live || !app.model) renderPanels();
+  expireSnoozes();
+  button.classList.remove('busy');   // also set by a request to load again, which sets it anew
+  // After a Live poll the panels are up to date: a redraw drew them. Refresh, and an FYI settled since, draw them again.
+  if (settled || !live || !app.model) renderPanels();
   else { renderAge(); renderStatus(); }
   if (again) {
     const manual = againManual;

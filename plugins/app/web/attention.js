@@ -10,8 +10,6 @@ const ACK_SEEN_KEY = 'agents-map.ack-seen.v1';
 const snoozeKeys = new WeakMap();
 const ackKeys = new WeakMap();
 
-export const GLOW_PERIOD = 600;    // ms, one dash-and-gap step of the outline (matches map.css)
-
 function load(key = KEY) {
   const v = store('local', key);
   return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
@@ -31,7 +29,8 @@ const hasHighPriorityBacklog = items => (items || []).some(it =>
 // Team work whose own state says it is under way or stuck. An unmet need alone does not make a task active.
 export const isActiveWork = it => it.tier === 'team' && (it.state === 'in-progress' || it.state === 'blocked');
 export const isLateWork = it => Boolean(it.pastDelivery || it.overdue);
-// What every Backlog pill and tab shows: decisions plus active work, and the words behind an amber tint ('' for none).
+// What every Backlog pill and tab counts: decisions plus active work, and the words
+// behind an amber tint ('' for none).
 export function backlogSummary(topNow, topLater, teamItems) {
   const work = teamItems.filter(isActiveWork), late = work.filter(isLateWork).length;
   const high = hasHighPriorityBacklog(topLater) || work.some(it => it.priority === 'high');
@@ -116,7 +115,7 @@ const prioRank = it => PRIO_RANK[it.priority || ''] ?? 1;
 // Mirror tasks._item_sort_key, including Python's lexical order for ASCII record IDs.
 const nowRank = it => isResolvedReply(it) ? 2 : it.snoozedUntil ? 1 : 0;
 const compareNow = (a, b) => nowRank(a) - nowRank(b) ||
-  a.now_bucket - b.now_bucket || (a.question && b.question && (a.recordAt ?? 0) - (b.recordAt ?? 0)) || ([2, 4, 6].includes(a.now_bucket)
+  a.now_bucket - b.now_bucket || (a.now_bucket === ASK_BUCKET && (a.recordAt ?? 0) - (b.recordAt ?? 0)) || ([2, 4, 6].includes(a.now_bucket)
     ? byRecordDate(a, b)
     : (a.due || '').localeCompare(b.due || '') ||
       (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || prioRank(a) - prioRank(b)) ||
@@ -215,29 +214,36 @@ export function topUserItems(nowItems, laterItems) {
   return {topNow: roots.filter(it => it.tier === 'now'), topLater: roots.filter(it => it.tier === 'later')};
 }
 
-// A question a T3 Code agent waits on, as a Now item. It holds no words of the question, and it is no task:
-// it has no content hash, Seen mark or snooze, and Focus Stage gives it a card of its own (questions.js).
-const QUESTION_SOURCE = 't3:question';   // no collection id can hold a colon
+// What an agent asks through the map itself, as a Now item. It is no task: it has no content hash, Seen mark or snooze,
+// and Focus Stage gives it a card of its own.
 // Between the buckets of tasks._now_band: after overdue (0), imminent (1) and high-priority (2) tasks, before all others.
-const QUESTION_BUCKET = 2.5;
-function questionItem(agent, {ref, created_at}, obscure) {
+const ASK_BUCKET = 2.5;
+function askItem(agent, created_at, obscure, {title, summary = '', ...fields}) {
   return {
-    id: ref, source: QUESTION_SOURCE, question: true, tier: 'now', now_bucket: QUESTION_BUCKET, attention: true, role: '',
-    title: obscure ? '•••' : 'Question from T3 Code', sourceTitle: '', lane: '', kind: '', state: '', stateDetail: '',
+    ...fields, tier: 'now', now_bucket: ASK_BUCKET, attention: true, role: '',
+    title: obscure ? '•••' : title, sourceTitle: '', lane: '', kind: '', state: '', stateDetail: '',
     projectName: obscure ? '' : (groupOf(agent.win.id)?.name || agent.win.name || ''),
-    nowReason: '', summary: '', next: '', due: '', dueAt: null, priority: '', serves: [], waitingOn: [], choices: [], reply: null,
+    nowReason: '', summary: obscure ? '' : summary, next: '', due: '', dueAt: null, priority: '', serves: [], waitingOn: [], choices: [], reply: null,
     recordDate: '', recordAt: Number.isFinite(created_at) ? created_at : null, snoozedUntil: null,
     agentId: agent.id, agentName: agent.name, agentCliName: agent.cliName, agentAbbr: agent.abbr, agentCliClass: agent.cliClass,
     agentModel: agent.model, agentEffort: agent.effort ?? '', groupId: groupOf(agent.win.id)?.id ?? null,
   };
 }
 
+// A question a T3 Code agent waits on (questions.js), without any of its words. No collection id can hold a colon.
+const questionItem = (agent, {ref, created_at}, obscure) =>
+  askItem(agent, created_at, obscure, {id: ref, source: 't3:question', question: true, title: 'Question from T3 Code'});
+
+// The first message between two agents, on the card of the one that sent it.
+const bridgeItem = (from, to, raw, obscure) => askItem(from, raw.created_at, obscure, {id: raw.id, source: 'bridge:request',
+  bridge: true, title: 'Allow bridge: ' + from.label + ' ↔ ' + to.label, summary: raw.pending_preview});
+
 const tiers = ['now', 'ack', 'later', 'coming', 'team'];
 const comparators = { now: compareNow, ack: newestFirst, later: compareLater };
 const itemField = tier => tier + 'Items';
 
-export function applyCollections(collections, agents, allById, obscure) {
-  return normalizeCollections(collections, agents, allById, obscure, false);
+export function applyCollections(collections, agents, allById, obscure, bridges = []) {
+  return normalizeCollections(collections, agents, allById, obscure, false, bridges);
 }
 
 export function projectCollections(collections, agents) {
@@ -245,7 +251,7 @@ export function projectCollections(collections, agents) {
   return normalizeCollections(collections, stubs, new Map(stubs.map(a => [a.id, a])), false, true);
 }
 
-function normalizeCollections(collections, agents, allById, obscure, readOnly) {
+function normalizeCollections(collections, agents, allById, obscure, readOnly, bridges = []) {
   const s = load(), live = new Set(), snoozes = load(SNOOZE), activeSnoozes = new Set(), now = Date.now();
   const ackSeenMap = load(ACK_SEEN_KEY), liveAck = new Set(), authoritative = new Set();
   let migratedSnooze = false;
@@ -266,7 +272,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
       const {
         title, state_detail, state_raw, lane, kind, now_reason, summary, next,
         record_source, source_url, waiting_on, source_title, journey,
-        choices, impact, chat_only, image, prev_image, reply,
+        choices, impact, chat_only, image, prev_image, preview, preview_name, reply,
         layout, effort, gate, stakes, actions, metrics, checks, table, continuing,
         delivery, delivery_date, delivery_at, past_delivery, closed_agent,
         ...item
@@ -296,6 +302,8 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
         chatOnly: Boolean(chat_only),
         image: obscure || !image?.url ? null : image,
         prevImage: obscure || !prev_image?.url ? null : prev_image,
+        preview: obscure ? '' : (preview || ''),
+        previewName: obscure ? '' : (preview_name || ''),
         layout: obscure ? '' : (layout || ''),
         effort: obscure ? '' : (effort || ''),
         gate: obscure ? '' : (gate || ''),
@@ -370,6 +378,12 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly) {
       refs.add(q.ref);
       buckets.now.push(questionItem(a, q, obscure));
     }
+  }
+  for (const raw of bridges) {
+    if (!raw.pending_from || raw.env_mismatch) continue;
+    const a = allById.get(raw.a), b = allById.get(raw.b);
+    if (!a || !b || a.closed || b.closed) continue;   // Settings still lists it
+    buckets.now.push(raw.pending_from === 'a' ? bridgeItem(a, b, raw, obscure) : bridgeItem(b, a, raw, obscure));
   }
 
   for (const tier of tiers) {
@@ -498,7 +512,8 @@ export function itemStateText(it) {
   return it.stateDetail ? it.state + ' ' + it.stateDetail : it.state;
 }
 
-export function itemMeta(it) {
+// What there is to say about an item besides its title, one fact at a time.
+export function itemFacts(it, priority = true) {
   const parts = [];
   const st = itemStateText(it);
   const bareAckState = it.role === 'acknowledgment' && !it.stateDetail &&
@@ -506,11 +521,15 @@ export function itemMeta(it) {
   if (st && !bareAckState) parts.push(st);
   if (it.overdue) parts.push('overdue');
   if (it.due) parts.push(dueWord(it.state) + ' ' + formatCalendarDay(it.due) + (Number.isFinite(it.dueAt) ? ' · ' + formatTimeHHMM(it.dueAt) : ''));
-  if (it.priority === 'high' || it.priority === 'low') parts.push(it.priority + ' priority');
+  if (priority && (it.priority === 'high' || it.priority === 'low')) parts.push(it.priority + ' priority');
   if (it.blocked && it.state !== 'blocked') parts.push('blocked');
   if (it.kind) parts.push(it.kind);
-  return parts.join(' · ');
+  return parts;
 }
+export const itemMeta = it => itemFacts(it).join(' · ');
 
-export function phaseDelay(period) { return '-' + (Date.now() % period) / 1000 + 's'; }
-export function glowDelay() { return phaseDelay(GLOW_PERIOD); }
+// How a reply finds its way back to this card. The short id is enough, unless its agent has two cards with that id.
+export function replyLine(it, items) {
+  const twin = items.some(other => other.id === it.id && other.agentId === it.agentId && other.source !== it.source);
+  return `Start every reply about this with the line "Re: ${twin ? it.source + '/' : ''}${it.id}".`;
+}

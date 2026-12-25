@@ -1,30 +1,9 @@
-import { t3Env } from './util.js';
+import { svg, t3Env } from './util.js';
 
 // In-memory only. A draft owns its attachment, not the textarea that displays it.
 const maxBytes = 8 * 1024 * 1024;
-const unsaved = new Set();
-// Journeys runs in a frame that keeps its layout while Agents Map covers it.
-function frameVisible() {
-  const frame = window.frameElement;
-  if (!frame) return true;
-  const style = getComputedStyle(frame);
-  return !frame.hidden && frame.getAttribute('aria-hidden') !== 'true' && style.visibility !== 'hidden' &&
-    style.display !== 'none' && frame.getClientRects().length > 0;
-}
-function warn(event) {
-  if (![...unsaved].some(draft => draft.screenshotVisible?.())) return;
-  event.preventDefault(); event.returnValue = true;
-}
-function update(draft) {
-  const wasDirty = unsaved.size > 0;
-  if (draft.screenshot || draft.screenshotPending) unsaved.add(draft);
-  else unsaved.delete(draft);
-  if (!wasDirty && unsaved.size) window.addEventListener('beforeunload', warn);
-  else if (wasDirty && !unsaved.size) window.removeEventListener('beforeunload', warn);
-  draft.refreshScreenshot?.();
-}
 
-// An image is staged for one session (and, on a task card, one revision). Anywhere else it is dropped.
+// An attachment is staged for one session (and, on a task card, one revision). Anywhere else it is dropped.
 export const screenshotScope = (agent, ...parts) => JSON.stringify([agent?.ws, agent?.id, agent?.tab, t3Env(agent), ...parts]);
 export function keepScreenshotFor(draft, scope) {
   if (draft.screenshotScope && draft.screenshotScope !== scope) clearScreenshot(draft);
@@ -34,8 +13,18 @@ export function clearScreenshot(draft) {
   delete draft.screenshot;
   delete draft.screenshotScope;
   delete draft.screenshotPending;
+  delete draft.screenshotPendingKind;
   delete draft.screenshotNotice;
-  update(draft);
+  draft.refreshScreenshot?.();
+}
+
+function paperclipIcon() {
+  const icon = svg('svg', {width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true'});
+  icon.appendChild(svg('path', {
+    d: 'M12.5 7.4L7.2 12.7a3.2 3.2 0 01-4.5-4.5l5.9-5.9a2.1 2.1 0 013 3L5.7 11.2a1 1 0 01-1.4-1.4l5.2-5.2',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+  }));
+  return icon;
 }
 
 async function normalize(file) {
@@ -70,10 +59,25 @@ async function normalize(file) {
     reader.onerror = () => reject(new Error('Could not read screenshot'));
     reader.readAsDataURL(png);
   });
-  return {base64, preview};
+  return {kind: 'screenshot', base64, preview};
 }
 
-export function screenshotControl(input, draft, {enabled, locked, change, onPaste}) {
+async function encodeFile(file) {
+  if (file.size > maxBytes) throw new Error('File exceeds 8 MiB');
+  const data = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : '');
+    };
+    reader.onerror = () => reject(new Error('Could not read file'));
+    reader.readAsDataURL(file);
+  });
+  return {kind: 'file', name: file.name || 'file', data};
+}
+
+export function screenshotControl(input, draft, {enabled, locked, change, onPaste, allowFiles = false, dropTarget = null}) {
   const box = document.createElement('div'), status = document.createElement('span');
   box.className = 'screenshot-attachment';
   const remove = document.createElement('button');
@@ -85,38 +89,107 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     clearScreenshot(draft);
     input.focus();
   };
-  let shown, canvas;
+  let shownPreview = null, shownFile = null, canvas = null, chip = null;
   box.append(status);
-  draft.screenshotVisible = () => enabled() && frameVisible() && !!box.getClientRects().length;
+
+  let attachBtn = null, picker = null;
+  if (allowFiles) {
+    attachBtn = document.createElement('button');
+    attachBtn.type = 'button';
+    attachBtn.className = 'attach-btn';
+    attachBtn.setAttribute('aria-label', 'Attach file');
+    attachBtn.appendChild(paperclipIcon());
+    picker = document.createElement('input');
+    picker.type = 'file';
+    picker.hidden = true;
+    picker.tabIndex = -1;
+    picker.setAttribute('aria-hidden', 'true');
+    attachBtn.addEventListener('click', () => {
+      if (!enabled() || locked()) return;
+      picker.value = '';
+      picker.click();
+    });
+    picker.addEventListener('change', () => {
+      const file = picker.files?.[0];
+      picker.value = '';
+      if (file) void stageFile(file);
+    });
+  }
+
+  async function stageFile(file) {
+    if (!allowFiles || !enabled() || locked() || !file) return;
+    onPaste?.();
+    const token = draft.screenshotPending = {};
+    draft.screenshotPendingKind = 'file';
+    delete draft.screenshot;
+    delete draft.screenshotNotice;
+    draft.refreshScreenshot?.();
+    try {
+      const attached = await encodeFile(file);
+      if (draft.screenshotPending === token) draft.screenshot = attached;
+    } catch (error) {
+      if (draft.screenshotPending === token) draft.screenshotNotice = error.message || 'Could not prepare file';
+    } finally {
+      if (draft.screenshotPending === token) {
+        delete draft.screenshotPending;
+        delete draft.screenshotPendingKind;
+        draft.refreshScreenshot?.();
+      }
+    }
+  }
+
   function draw() {
-    const image = draft.screenshot;
-    const text = draft.screenshotPending ? 'Preparing screenshot…' : draft.screenshotNotice || '';
+    const item = draft.screenshot;
+    const isFile = item?.kind === 'file';
+    const text = draft.screenshotPending
+      ? (draft.screenshotPendingKind === 'file' ? 'Preparing file…' : 'Preparing screenshot…')
+      : draft.screenshotNotice || '';
     status.textContent = text;
-    box.hidden = !enabled() || (!image && !text);
+    const active = enabled();
+    box.hidden = !active || (!item && !text);
     remove.disabled = locked();
-    if (image || draft.screenshotPending || text) {
+    remove.setAttribute('aria-label', isFile ? 'Remove attached file' : 'Remove screenshot');
+    if (attachBtn) {
+      attachBtn.hidden = !active;
+      attachBtn.disabled = locked() || !!draft.screenshotPending;
+    }
+    if (item || draft.screenshotPending || text) {
       if (!remove.parentNode) box.insertBefore(remove, status);
     } else remove.remove();
-    if (image?.preview !== shown) {
-      shown = image?.preview;
+    const preview = !isFile ? item?.preview || null : null;
+    if (preview !== shownPreview) {
+      shownPreview = preview;
       canvas?.remove();
       canvas = null;
-      if (image) {
-        canvas = image.preview.cloneNode();
-        canvas.getContext('2d').drawImage(image.preview, 0, 0);
+      if (preview) {
+        canvas = preview.cloneNode();
+        canvas.getContext('2d').drawImage(preview, 0, 0);
         canvas.setAttribute('role', 'img'); canvas.setAttribute('aria-label', 'Attached screenshot');
         box.prepend(canvas);
       }
     }
+    const fileItem = isFile ? item : null;
+    if (fileItem !== shownFile) {
+      shownFile = fileItem;
+      chip?.remove();
+      chip = null;
+      if (fileItem) {
+        chip = document.createElement('span');
+        chip.className = 'attachment-chip';
+        chip.append(paperclipIcon(), document.createTextNode(fileItem.name));
+        box.prepend(chip);
+      }
+    }
   }
+
   draft.refreshScreenshot = () => {
     if (!input.isConnected) {
       delete draft.refreshScreenshot;
-      delete draft.screenshotVisible;
       return;
     }
     draw(); change();
   };
+
   input.addEventListener('paste', async event => {
     if (!enabled() || locked()) return;
     const clipboard = event.clipboardData;
@@ -127,9 +200,10 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     event.preventDefault();
     onPaste?.();
     const token = draft.screenshotPending = {};
+    draft.screenshotPendingKind = 'screenshot';
     delete draft.screenshot;
     delete draft.screenshotNotice;
-    update(draft);
+    draft.refreshScreenshot?.();
     try {
       const image = await normalize(file);
       if (draft.screenshotPending === token) draft.screenshot = image;
@@ -138,10 +212,53 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     } finally {
       if (draft.screenshotPending === token) {
         delete draft.screenshotPending;
-        update(draft);
+        delete draft.screenshotPendingKind;
+        draft.refreshScreenshot?.();
       }
     }
   });
+
+  if (allowFiles) {
+    const zone = dropTarget || input.closest('form') || input;
+    const hasFiles = event => Array.from(event.dataTransfer?.types || []).includes('Files');
+    let dragDepth = 0;
+    const clearDrag = () => { dragDepth = 0; zone.classList.remove('drag-over'); };
+    zone.addEventListener('dragenter', event => {
+      if (!enabled() || locked() || !hasFiles(event)) return;
+      event.preventDefault();
+      dragDepth++;
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragover', event => {
+      if (!enabled() || locked() || !hasFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      zone.classList.add('drag-over');
+    });
+    zone.addEventListener('dragleave', event => {
+      if (dragDepth <= 0) return;
+      dragDepth--;
+      if (dragDepth <= 0 || !zone.contains(event.relatedTarget)) clearDrag();
+    });
+    zone.addEventListener('drop', event => {
+      const wasDragging = dragDepth > 0 || zone.classList.contains('drag-over');
+      clearDrag();
+      if (!enabled() || locked() || !hasFiles(event)) return;
+      if (!wasDragging && !event.dataTransfer?.files?.length) return;
+      event.preventDefault();
+      const firstItem = event.dataTransfer?.items?.[0];
+      if (firstItem?.webkitGetAsEntry?.()?.isDirectory) {
+        onPaste?.();
+        delete draft.screenshot;
+        draft.screenshotNotice = 'Cannot attach a folder';
+        draft.refreshScreenshot?.();
+        return;
+      }
+      const file = event.dataTransfer?.files?.[0];
+      if (file) void stageFile(file);
+    });
+  }
+
   draw();
-  return {box, draw};
+  return {box, button: attachBtn, draw};
 }

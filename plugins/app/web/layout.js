@@ -2,9 +2,9 @@
 // They update absolute positions and the current layout without drawing or writing.
 // Automatic placement never shifts an established box.
 
-import { app, compose, currentLayout, groupOf, membership, subgroupOf, visible } from './state.js';
+import { app, compose, currentLayout, groupOf, hiddenWindows, membership, subgroupOf, visible } from './state.js';
 import { CW, CH, FRAME_PAD_X, FRAME_PAD_TOP, GAPX, GAPY, bounds, conflicts, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
-import { discoveryPoint } from './server.js';
+import { discoveryPoint, forgetPoint } from './server.js';
 import { forceLayout } from './forces.js';
 import { HUES, groupHue } from './colors.js';
 import { sizeBox } from './model.js';
@@ -131,7 +131,8 @@ export function placeMissing(viewW, viewH) {
   const boxes = scene(main.id), localBoxes = current === main ? boxes : scene();
   const members = membership(arr.groups), seeds = {main_windows: {}}, patch = {windows: {}};
   let saveChanged = false;
-  const wins = app.model.allWins.filter(w => !w.closed).sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
+  // A closed window is given no place, except one just restored from Hidden: arr.returning names those until here.
+  const wins = app.model.allWins.filter(w => !w.closed || (arr.returning?.has(w.id) && !entry(w.id))).sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
   const first = !boxes.size && wins.length
     ? forcePositions(wins.filter(w => !members.has(w.id) && visible(main, w.id)), boxes, viewW, viewH)
     : new Map();
@@ -178,6 +179,7 @@ export function placeMissing(viewW, viewH) {
     }
     if (w.colsKeep && entry(id).cols !== w.colsKeep) { entry(id).cols = w.colsKeep; saveChanged = true; }
   }
+  delete arr.returning;
   return {saveChanged, seeds, patch};
 }
 
@@ -595,6 +597,22 @@ export function removeFromGroup(w) {
   leaveGroups(w.id);
   ensureClear([w]);   // it may sit inside its former group's frame
   return detach([w.id]);
+}
+
+// Takes a window off the map. One of a group's leaves no position behind; one of its own keeps its own for a restore.
+export function removeFromMap(w) {
+  if (groupOf(w.id)) {
+    leaveGroups(w.id);
+    delete app.arr.windows[w.id];
+    for (const layout of app.layouts) delete layout.windows[w.id];
+    forgetPoint(w.id);
+  }
+  app.arr.hidden_windows = [...new Set([...hiddenWindows(), w.id])].sort();
+}
+
+export function restoreToMap(ids) {
+  app.arr.hidden_windows = hiddenWindows().filter(id => !ids.includes(id));
+  app.arr.returning = new Set(ids);
 }
 
 export function ungroup(g) {

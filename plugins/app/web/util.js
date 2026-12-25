@@ -217,3 +217,26 @@ export function cleanName(text) {
 export function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
 
 export function byName(a, b) { return a.name.localeCompare(b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); }
+
+// For each agent whose name several open ones have, what tells it from them: its project, and its app too where they
+// share the project. By agent id; `windows` gives the projects' names.
+export function namesakePlaces(agents, windows) {
+  const projects = new Map(Array.from(windows, w => [w.id, w.name])), named = new Map(), places = new Map();
+  const appOf = a => a.brain ? '' : hostTitle(a.host);   // a watched folder's card belongs to none
+  for (const a of agents) {
+    if (a.subagent_of) continue;   // shown under its parent
+    const name = String(a.name).trim().toLowerCase();
+    if (!named.has(name)) named.set(name, []);
+    named.get(name).push(a);
+  }
+  for (const same of named.values()) {
+    const open = same.filter(a => !a.closed);
+    if (open.length < 2) continue;
+    for (const a of same) {
+      const project = projects.get(a.ws);
+      const twoApps = open.some(b => projects.get(b.ws) === project && appOf(b) !== appOf(a));
+      places.set(a.id, [project, twoApps && appOf(a)].filter(Boolean).join(' · '));
+    }
+  }
+  return places;
+}

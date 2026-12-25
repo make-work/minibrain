@@ -341,6 +341,7 @@ class ServerTests(unittest.TestCase):
         body = (WEB / name).read_bytes()
         if name == "index.html":
             meta = '<meta name="agents-map-token" content="%s">' % server.send_token
+            meta += '<meta name="agents-map-page" content="%s">' % server.page_mark
             body = body.replace(b"</head>", meta.encode("ascii") + b"</head>", 1)
         return body
 
@@ -508,7 +509,7 @@ class ServerTests(unittest.TestCase):
 
 
 SWITCHER_HARNESS = r"""
-import {pathToFileURL} from 'node:url';
+import {readFileSync} from 'node:fs';
 const [switcher, brand, start, obscured] = process.argv.slice(-4);
 let stored = obscured;
 globalThis.localStorage = {getItem: () => stored};
@@ -529,7 +530,9 @@ globalThis.location = {pathname: start, search: '', hash: ''};
 globalThis.history = {pushState(state, unused, url) { location.pathname = url; }};
 globalThis.window = {addEventListener(type, fn) { listeners[type] = fn; }, dispatchEvent() {}};
 console.error = () => {};   // the stubbed page cannot load main.js
-await import(pathToFileURL(switcher));
+globalThis.holdsReload = globalThis.holdsWritten = globalThis.keepsPlace = globalThis.placeOf = globalThis.watchPage = () => null;
+const source = readFileSync(switcher, 'utf8').replace(/^import .*;$/m, '');
+await import('data:text/javascript,' + encodeURIComponent(source));
 const titles = [], masks = [];
 function record() {
   titles.push(document.title);

@@ -21,10 +21,18 @@ Usage:
   python3 agents_map.py              start the server and open the map
   python3 agents_map.py --no-open    start the server only
   python3 agents_map.py --demo       show sample data without RepoPrompt CE
-  python3 agents_map.py --json       print one snapshot and exit
+  python3 agents_map.py --json       print one snapshot and exit (--closed adds agents closed lately)
   python3 agents_map.py --register DIR --brain DIR --lane NAME
   python3 agents_map.py --check-collections --brain DIR
   python3 agents_map.py --add-folder PATH    watch a folder for brains (also --remove-folder, --list-folders)
+  python3 agents_map.py --migrate-to-minibrain-agent   move saved layouts and links from RepoPrompt CE to Minibrain Agent
+  python3 agents_map.py --answers ID --brain DIR   print what the user answered on a card, as JSON
+  python3 agents_map.py --bridge-peers [--as ME] [--peer PEER]
+                                     list the open agents and whether each takes a message now, as JSON
+  python3 agents_map.py --bridge-send --from ME --to PEER < message.txt
+                                     send another agent a message (also --bridge-status --message ID)
+  python3 agents_map.py --bridge-mute --as ME --peer PEER [--duration MINUTES]
+                                     take no messages from an agent (also --bridge-unmute, --bridge-mutes)
   python3 agents_map.py --version    print the bundled version
   python3 agents_map.py --brand-status   print the brand profile the app applies at its next start
 """
@@ -33,13 +41,18 @@ import datetime
 import glob
 import hashlib
 import hmac
+import html
+import http.client
 import json
 import os
 import plistlib
 import re
 import secrets
+import select
 import shlex
+import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -48,16 +61,20 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import webbrowser
+import zlib
 from contextlib import nullcontext
 from copy import deepcopy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from weakref import WeakValueDictionary
 
 import branding
+import routing
 import tasks
-from sources import demo, folders, parse_version, read_version_file, repoprompt, send_screenshots, t3code
-from sources.state_io import locked_path, replace_json
+import threads
+from sources import bridge, chat_files, demo, folders, parse_version, read_version_file, repoprompt, send_screenshots, t3code
+from sources.state_io import json_text, locked_path, replace_json
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
 LAUNCH_AGENTS_DIR = os.path.expanduser("~/Library/LaunchAgents")
@@ -69,6 +86,22 @@ SERVER_VERSION = "7"
 GRID = [60, 31]  # cell size in page pixels; an arrangement stores positions in cells
 HISTORY_LIMIT = 50
 MAX_BODY = 1 << 20
+MAX_CHAT_PAGE = 100   # messages in one /api/chat reply
+CHAT_NUMBER = re.compile(r"[0-9]{1,15}", re.ASCII)
+CHAT_FIELDS = ("role", "at", "other", "placed", "part", "writing", "request", "kind", "hash", "status", "screenshot", "attachment")   # beside its id and text
+CHAT_THREAD = re.compile(threads.REF)
+SCREENSHOT_NOTE = ("Pasted screenshot (local PNG, expires in 7 days). "   # what a send adds for a pasted image, before its path
+                   "If permitted, view just this file read-only with your image viewer. "
+                   "If you can't open it, say so:\n")
+SCREENSHOT_END = re.compile(r"(?:\A|\n\n)" + re.escape(SCREENSHOT_NOTE) + r"[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
+    re.escape(send_screenshots.DIRECTORY), send_screenshots.NAME.pattern))
+ATTACHMENT_NOTE = "Attached file (%s, expires in 7 days). If permitted, read just this file read-only:\n"
+ATTACHMENT_END = re.compile(
+    r"(?:\A|\n\n)Attached file \((?P<name>%s), expires in 7 days\)\. "
+    r"If permitted, read just this file read-only:\n[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
+        send_screenshots.SAFE_FILENAME.pattern,
+        re.escape(send_screenshots.ATTACH_DIRECTORY),
+        send_screenshots.ATTACH_NAME.pattern))
 
 
 # ---------------------------------------------------------------- arrangement store
@@ -244,6 +277,8 @@ REQUIRED_SWITCHES = ("links", "recent")
 SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None}
 RETIRED_SWITCHES, RETIRED_SETTINGS = ("counts", "wake"), ("transition",)   # dropped when stored state has them
 REQUIRED_SETTINGS = ("current", "live", "theme")
+# The desktop apps `settings.sources` can switch off. Stored only once the user has chosen; both are on until then.
+SOURCE_HOSTS = (repoprompt.REPOPROMPT_CE.host, repoprompt.MINIBRAIN_AGENT.host)
 LINK_KINDS = {"agents": ID_RE, "windows": ID_RE, "groups": GROUP_ID_RE}
 
 
@@ -278,6 +313,92 @@ def _id(value, pattern, field):
     if not isinstance(value, str) or not pattern.fullmatch(value):
         raise Invalid(field)
     return value
+
+
+def _chat_text(text, resolver=None, files=None, nonce=""):
+    """A message without this computer's paths; web addresses and routes stay.
+    When `resolver` is provided, allowed files inside safe roots become non-spoofable
+    tokens recorded in `files` instead of `[path]`."""
+    if resolver is None or files is None:
+        return tasks._redact_chat_paths(text)
+    out, at = [], 0
+    while True:
+        found = tasks._CHAT_PATH.search(text, at)
+        if not found:
+            return "".join(out) + text[at:]
+        end = found.end()
+        if not found["url"]:
+            end = max(end, tasks._chat_path_end(text, found.start(), end))
+            hit = resolver.resolve(text[found.start():end])
+            if hit is not None:
+                info, suffix = hit
+                token = "\ue000%s:%d\ue001" % (nonce, len(files))
+                files.append({**info, "token": token})
+                out += text[at:found.start()], token + suffix
+                at = end
+                continue
+        elif not (tasks._has_host_path(found["url"]) or tasks._CHAT_URL_PATH.search(found["url"])):
+            out.append(text[at:end])
+            at = end
+            continue
+        out += text[at:found.start()], "[path]"
+        at = end
+
+
+def _chat_message(message, resolver=None):
+    """One message for the page: without host paths, and with a mark in place of a pasted screenshot or attachment note."""
+    text, shown_id = message["text"].rstrip(), message["id"]
+    shot_note = SCREENSHOT_END.search(text) if message["role"] == "user" else None
+    attach_note = None if shot_note else (ATTACHMENT_END.search(text) if message["role"] == "user" else None)
+    note = shot_note or attach_note
+    if shown_id[:1] in ("/", "\\", "~") or _chat_text(shown_id) != shown_id:
+        shown_id = "id-%08x" % zlib.crc32(shown_id.encode("utf-8", "replace"))   # the same in every reply, so pages still join
+    body = text[:note.start()].rstrip() if note else text
+    files = []
+    if resolver is not None:
+        nonce = secrets.token_hex(6)
+        while nonce in body:
+            nonce = secrets.token_hex(6)
+        clean_body = _chat_text(body, resolver, files, nonce)
+    else:
+        clean_body = _chat_text(body)
+    out = {"id": shown_id, "text": clean_body, **{key: message[key] for key in CHAT_FIELDS if key in message}}
+    if shot_note:
+        out["screenshot"] = True
+    if attach_note:
+        out["attachment"] = attach_note.group("name")
+    if files:
+        out["files"] = files
+    return out
+
+
+def _chat_progress(progress):
+    """Sanitize a live progress object for the browser boundary; never forward host paths."""
+    if not isinstance(progress, dict):
+        return None
+    raw_step = progress.get("step") if isinstance(progress.get("step"), str) else ""
+    step = tasks._clean_text(tasks._redact_host_paths(_chat_text(raw_step)), 120)
+    raw_since = progress.get("since")
+    since = raw_since if type(raw_since) is int and raw_since > 0 else None
+    raw_turn_id = progress.get("turn_id")
+    turn_id = (raw_turn_id if isinstance(raw_turn_id, str) and 1 <= len(raw_turn_id) <= 256
+               and raw_turn_id.isprintable() and raw_turn_id[:1] not in ("/", "\\", "~")
+               and tasks._redact_host_paths(_chat_text(raw_turn_id)) == raw_turn_id else None)
+    out = {"step": step, "since": since, "turn_id": turn_id, "can_stop": progress.get("can_stop") is True and bool(turn_id)}
+    changed_files = progress.get("changed_files")
+    if type(changed_files) is int and changed_files > 0:
+        out["changed_files"] = changed_files
+    raw_plan = progress.get("pending_plan")
+    if isinstance(raw_plan, str) and raw_plan.strip():
+        plan = tasks._clean_text(tasks._redact_host_paths(_chat_text(raw_plan)), 100)
+        if plan:
+            out["pending_plan"] = plan
+    raw_pending_kind = progress.get("pending_kind")
+    if isinstance(raw_pending_kind, str):
+        kind = raw_pending_kind.strip()
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,40}", kind):
+            out["pending_kind"] = kind
+    return out
 
 
 def _bool(value, field):
@@ -333,7 +454,7 @@ def _attach_subgroups(raw, parent, ids):
 
 def clean_save(raw):
     """Shared structure only; layout-owned fields are errors."""
-    _fields(raw, ("grid", "windows", "agents", "groups"), "save", ("grid",))
+    _fields(raw, ("grid", "windows", "agents", "groups", "hidden_windows"), "save", ("grid",))
     if raw["grid"] != GRID:
         raise Invalid("grid")
     windows, agents, groups = raw.get("windows", {}), raw.get("agents", {}), raw.get("groups", [])
@@ -385,7 +506,16 @@ def clean_save(raw):
         clean_item = _options(item, options, "agents")
         if clean_item:
             clean_agents[aid] = clean_item
-    return {"grid": list(GRID), "windows": clean_windows, "agents": clean_agents, "groups": clean_groups}
+    save = {"grid": list(GRID), "windows": clean_windows, "agents": clean_agents, "groups": clean_groups}
+    hidden = raw.get("hidden_windows", [])   # windows the user removed from the map; absent when there are none
+    if not isinstance(hidden, list) or len(hidden) > HIDDEN_LIMIT:
+        raise Invalid("hidden_windows")
+    hidden = {_id(wid, ID_RE, "hidden_windows") for wid in hidden}
+    if hidden & taken:
+        raise Invalid("hidden_windows")
+    if hidden:
+        save["hidden_windows"] = sorted(hidden)
+    return save
 
 
 def _positions(raw, pattern, field):
@@ -407,6 +537,7 @@ def _viewport(raw):
 
 
 INCLUDE_LIMIT = 5000
+HIDDEN_LIMIT = 500   # as in actions.js
 
 
 def _include(raw):
@@ -458,12 +589,21 @@ def _layout_patch(raw, stored=False):
     return out
 
 
+def _enabled_sources(settings):
+    chosen = settings.get("sources", {})
+    return {host: chosen.get(host, True) for host in SOURCE_HOSTS}
+
+
 def _settings_patch(raw):
-    _fields(raw, ("live", "theme"), "settings")
+    _fields(raw, ("live", "theme", "sources"), "settings")
     if "live" in raw:
         _bool(raw["live"], "live")
     if "theme" in raw:
         _choice(raw["theme"], (None, "light", "dark"), "theme")
+    if "sources" in raw:
+        for host, enabled in _fields(raw["sources"], SOURCE_HOSTS, "sources").items():
+            _bool(enabled, "sources." + host)
+        return dict(raw, sources=dict(raw["sources"]))
     return dict(raw)
 
 
@@ -606,7 +746,8 @@ def _load_v2(raw):
                 include = [key for key in _top_level(save, patch["windows"])
                            if patch["hidden"].get(key) is not True][:INCLUDE_LIMIT]
         layouts.append(dict(patch, id=lid, name=name, include=include, hidden={}, **extra))
-    prefs = _fields(_without(raw.get("settings"), RETIRED_SETTINGS), SETTINGS_DEFAULTS, "settings", REQUIRED_SETTINGS)
+    prefs = _fields(_without(raw.get("settings"), RETIRED_SETTINGS), (*SETTINGS_DEFAULTS, "sources"), "settings",
+                    REQUIRED_SETTINGS)
     current = _id(prefs["current"], LAYOUT_ID_RE, "settings.current")
     if current not in ids:
         raise Invalid("settings.current")
@@ -700,6 +841,7 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
     old_members, new_members = _membership(before), _membership(after)
     old_groups = {g["id"]: g["members"] for g in before["groups"]}
     detached = old_members.keys() - new_members.keys()
+    removed = set(after.get("hidden_windows", ()))
     main = layouts[0]
     initiating = next(layout for layout in layouts if layout["id"] == initiating_id)
     group_seeds, window_seeds, discovery = (seeds.get(key, {}) for key in ("groups", "windows", "main_windows"))
@@ -750,6 +892,9 @@ def reconcile(before, after, layouts, initiating_id, mode, seeds, *, history_ste
             if included is not None and ((gid not in remaining_groups and gid in original)
                                          or (gid in remaining_groups and active_edit)):
                 included[wid] = None
+            if wid in removed:   # off the map, not beside its group: when restored it gets a free place
+                layout["windows"].pop(wid, None)
+                continue
             if history_step and wid not in known and wid not in layout["windows"]:
                 continue
             if mode == "edit":
@@ -828,15 +973,32 @@ class Store:
         with self.lock:
             return self._state()
 
+    def sources_enabled(self):
+        """{host: whether the user wants that desktop app on the map}."""
+        with self.lock:
+            return _enabled_sources(self.history["settings"])
+
     def known_windows(self):
-        state = self.current()
-        save = state["save"] or {}
-        ids = set(save.get("windows", {}))
+        with self.lock:
+            return self._known_windows(self.history)
+
+    @classmethod
+    def _known_windows(cls, hist):
+        save = cls._save(hist) or {}
+        ids = set(save.get("windows", {})) | set(save.get("hidden_windows", ()))
         for group in save.get("groups", ()):
             ids.update(group["members"])
-        for layout in state["layouts"]:
+        for layout in hist["layouts"]:
             ids.update(layout["windows"])
         return ids
+
+    @classmethod
+    def saved_windows(cls, state_dir):
+        """The same without a store: read only, and none where no state can be read."""
+        try:
+            return cls._known_windows(_load_v2(load_json(os.path.join(state_dir, "state.v2.json"))))
+        except Exception:   # as in _saved_recent_setting
+            return set()
 
     def put(self, data):
         op = data.get("op")
@@ -993,6 +1155,8 @@ class Store:
                         else:
                             layout["links"][kind][key] = value
             elif op == "settings":
+                if "sources" in patch:   # a choice for one app leaves the other's alone
+                    patch["sources"] = {**_enabled_sources(settings), **patch["sources"]}
                 settings.update(patch)
             elif op == "create":
                 if len(layouts) >= 20:
@@ -1085,7 +1249,7 @@ class Store:
                 try:
                     save = self._read_save(path, os.path.basename(path)[:-5])
                     found.append({"id": save["id"], "name": save["name"], "t": save["t"],
-                                  "windows": len(save["save"]["windows"])})
+                                  "windows": len(save["save"]["windows"].keys() - set(save["save"].get("hidden_windows", ())))})
                 except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                     print("unreadable save skipped: " + os.path.basename(path), file=sys.stderr)
         return sorted(found, key=lambda s: -s["t"])
@@ -1135,10 +1299,14 @@ def _cap_graph_warnings(warnings):
 
 
 class Sources:
-    """RepoPrompt CE and Minibrain Agent, each when its data is present, merged with a connected
-    T3 Code app and the brains found in watched folders."""
+    """RepoPrompt CE and Minibrain Agent, each when its data is present and the user has not switched it off,
+    merged with a connected T3 Code app and the brains found in watched folders.
 
-    def __init__(self, app_support, folders_file, collections_file=None, t3_source=None, minibrain_agent_support=None):
+    `sources_enabled` returns {host: bool} for the two apps; a MapServer replaces it with its store's answer."""
+
+    def __init__(self, app_support, folders_file, collections_file=None, t3_source=None, minibrain_agent_support=None,
+                 sources_enabled=None):
+        self.sources_enabled = sources_enabled or (lambda: _enabled_sources({}))
         self.t3 = t3_source
         self.app_support = app_support
         self.minibrain_agent_support = minibrain_agent_support
@@ -1155,16 +1323,55 @@ class Sources:
     def has_minibrain_agent(self):
         return bool(self.minibrain_agent_support) and repoprompt.available(self.minibrain_agent_support)
 
+    def closed(self):
+        """(sessions, warnings) of the desktop apps that are on, closed ones only: see repoprompt.closed_sessions.
+        T3 Code has none to give: its thread list leaves archived and deleted threads out."""
+        apps = ((repoprompt.REPOPROMPT_CE, self.app_support, repoprompt.available(self.app_support)),
+                (repoprompt.MINIBRAIN_AGENT, self.minibrain_agent_support, self.has_minibrain_agent()))
+        enabled, sessions, warnings = self.sources_enabled(), [], []
+        for product, base, here in apps:
+            if not here or not enabled[product.host]:
+                continue
+            others = [b for b in (self.app_support, self.minibrain_agent_support) if b and b != base]
+            try:
+                found, notes = repoprompt.closed_sessions(base, product, others)
+            except Exception as error:
+                print("%s closed sessions failed: %r" % (product.name, error), file=sys.stderr)
+                found, notes = [], ["Closed sessions of %s are unreadable." % product.name]
+            sessions += found
+            warnings += notes
+        return sessions, warnings
+
+    def read_messages(self, agent_id, limit, before, env_id=None, **since):
+        """One page of one agent's conversation, read from its app now. `env_id`: the T3 Code environment of the thread on
+        the page. With `since`, its turns instead (see threads.py)."""
+        if t3code.is_session_id(agent_id):
+            return (self.t3.read_messages(agent_id, env_id, limit, before, **since) if self.t3 is not None else
+                    {"ok": False, "error": "not_connected"})
+        ours = repoprompt.is_minibrain_agent_id(agent_id)
+        product = repoprompt.MINIBRAIN_AGENT if ours else repoprompt.REPOPROMPT_CE
+        base, other = ((self.minibrain_agent_support, self.app_support) if ours else
+                       (self.app_support, self.minibrain_agent_support))
+        if not self.sources_enabled()[product.host]:
+            return {"ok": False, "error": "source_off"}
+        if not base:
+            return {"ok": False, "error": "closed_or_missing"}
+        return repoprompt.read_messages(base, agent_id, None, limit, before, **since, product=product,
+                                        other_bases=[other] if other and other != base else ())
+
     def _collect_products(self, recent, known, shown, saved_tabs):
         """One document of RepoPrompt CE and Minibrain Agent. One that cannot be read leaves only a
-        warning beside the other; with nothing else to show, its error is raised."""
-        present = [(product, base) for product, base, here in (
-            (repoprompt.REPOPROMPT_CE, self.app_support, repoprompt.available(self.app_support)),
-            (repoprompt.MINIBRAIN_AGENT, self.minibrain_agent_support, self.has_minibrain_agent())) if here]
+        warning beside the other; with nothing else to show, its error is raised. One that is switched
+        off is not read at all: only `sources` still says that it is there."""
+        apps = ((repoprompt.REPOPROMPT_CE, self.app_support, repoprompt.available(self.app_support)),
+                (repoprompt.MINIBRAIN_AGENT, self.minibrain_agent_support, self.has_minibrain_agent()))
+        enabled = self.sources_enabled()
+        present = [(product, base) for product, base, here in apps if here and enabled[product.host]]
         data = {"schema": 2, "generated": int(time.time()), "windows": [], "agents": [], "links": [],
                 "hidden": {"archived": 0, "no_window": 0, "no_tab": 0, "missing": 0, "links": 0},
-                "warnings": []}
-        saved = {"sessions": [], "workspaces": [], "running": [], "complete": False}
+                "warnings": [],
+                "sources": {product.host: {"available": here, "enabled": enabled[product.host]} for product, _, here in apps}}
+        saved = {"sessions": [], "workspaces": [], "running": [], "complete": False, "names": {}, "brains": {}}
         running, problem = {}, None
         for product, base in present:
             roots, tabs = {}, None if saved_tabs is None else {}
@@ -1182,12 +1389,17 @@ class Sources:
             for key, count in doc["hidden"].items():
                 data["hidden"][key] += count
             running[product.host] = doc["app_running"]
-            for root, window in roots.items():
-                shown.setdefault(root, window)
+            for root, windows in roots.items():
+                shown.setdefault(root, []).extend(windows)
+            if tabs:
+                saved["names"].update(tabs["names"])
+                for root, windows in tabs["brains"].items():
+                    saved["brains"].setdefault(root, []).extend(windows)
+                for key in ("sessions", "workspaces"):
+                    saved[key] += tabs[key]
             if tabs and tabs["complete"]:   # the links of an app whose tabs are not all known are not judged
                 saved["complete"] = True
-                for key in ("sessions", "workspaces", "running"):
-                    saved[key] += tabs[key]
+                saved["running"] += tabs["running"]
         if problem is not None and not running:
             raise problem
         if running:
@@ -1198,18 +1410,20 @@ class Sources:
 
     def snapshot(self, recent=False, known=(), saved_tabs=None):
         """(graph document, [(brain, has its own cards), ...]). The second part holds paths
-        and stays in the server."""
-        shown = {}   # real brain path -> id of the window that shows it
+        and stays in the server. So does `saved_tabs`, when given: it is filled as by repoprompt.collect, with the
+        windows of T3 Code in `brains` as well (see routing.Roster)."""
+        shown = {}
         data, has_repoprompt = self._collect_products(recent, known, shown, saved_tabs)
         if self.t3 is not None:
             try:
                 extra = self.t3.collect(brain_roots=shown)
                 data["t3"] = self.t3.status()
+                self.t3.follow_talks()
             except Exception as error:   # one source must not take the others down; no detail that could hold a reply
                 print("T3 Code collection failed: %s" % type(error).__name__, file=sys.stderr)
                 extra = {"windows": [], "agents": [], "warnings": [t3code.UNREADABLE_WARNING]}
-            for key in ("windows", "agents", "warnings"):
-                data[key] = [*data[key], *extra[key]]
+            for key in ("windows", "agents", "links", "warnings"):
+                data[key] = [*data[key], *extra.get(key, [])]
         listed, notes = folders.read_folders(self.folders_file)
         found = self._scan(listed)
         def identity(path):
@@ -1219,7 +1433,15 @@ class Sources:
             except OSError:
                 return path
 
+        if saved_tabs is not None:
+            for root, windows in shown.items():
+                saved_tabs.setdefault("brains", {}).setdefault(root, []).extend(windows)
         shown_ids = {identity(path) for path in shown}
+        open_agent_wins = {a["ws"] for a in data["agents"] if not a.get("closed") and not a.get("brain")}
+        shared_open = {wid for wids in shown.values() if any(w in open_agent_wins for w in wids) for wid in wids}
+        for window in data["windows"]:
+            if window.get("can_launch") and (window["id"] in open_agent_wins or window["id"] in shared_open):
+                window["has_open_agent"] = True
         brains = []
         for brain in found.brains:
             own = brain.path not in shown and identity(brain.path) not in shown_ids   # a brain another source already shows is not drawn twice
@@ -1255,10 +1477,37 @@ class Sources:
         found = self._scan(folders.read_folders(self.folders_file)[0])
         return next((brain.path for brain in found.brains if folders.window_id(brain) == window_id), None)
 
+    def safe_roots(self):
+        """Known open/closed workspace roots and registered/discovered brain roots."""
+        roots = []
+        apps = ((repoprompt.REPOPROMPT_CE, self.app_support, repoprompt.available(self.app_support)),
+                (repoprompt.MINIBRAIN_AGENT, self.minibrain_agent_support, self.has_minibrain_agent()))
+        enabled = self.sources_enabled()
+        for product, base, here in apps:
+            if not here or not enabled[product.host]:
+                continue
+            others = [b for b in (self.app_support, self.minibrain_agent_support) if b and b != base]
+            roots.extend(repoprompt.workspace_roots(base, others, product=product))
+        if self.t3 is not None:
+            roots.extend(self.t3.workspace_roots())
+        if self.collections_file:
+            for entry in tasks.read_registry(self.collections_file)[0]:
+                col = entry.get("collection")
+                if isinstance(col, str) and col:
+                    roots.append(col)
+                    if os.path.basename(col).endswith((".tasks", ".roadmap")):
+                        roots.append(os.path.dirname(col))
+        try:
+            for brain in self.brains():
+                roots.append(brain.path)
+        except OSError:
+            pass
+        return roots
+
 
 def _snapshot(collect, recent, known=(), saved_tabs=None):
     """(graph document, discovered brains) from any source; a plain source discovers none.
-    Only a source with a snapshot method can fill `saved_tabs` (see repoprompt.collect)."""
+    Only a source with a snapshot method can fill `saved_tabs` (see Sources.snapshot)."""
     snapshot = getattr(collect, "snapshot", None)
     if snapshot is not None:
         if saved_tabs is not None:
@@ -1290,6 +1539,25 @@ def all_entries(registered, brains):
         taken_paths={tasks._canonical_path(entry["collection"]) for entry in registered})
 
 
+def _scheme_aliases(data):
+    """{link scheme of RepoPrompt CE: that of Minibrain Agent} while only Minibrain Agent is on the map, else {}.
+
+    Records written for RepoPrompt CE then keep working by session ID (see routing.Roster). While both
+    apps are on the map, a link names a session of its own app only. Taken from the graph document, so links are
+    read by the same choice of apps as the agents beside them."""
+    def active(product):
+        state = data.get("sources", {}).get(product.host, {})
+        return bool(state.get("available") and state.get("enabled"))
+
+    old, new = repoprompt.REPOPROMPT_CE, repoprompt.MINIBRAIN_AGENT
+    return {old.scheme: new.scheme} if active(new) and not active(old) else {}
+
+
+def _roster(data, entries, saved_tabs):
+    """Whom records and commands mean among the agents of a graph document (see routing.Roster)."""
+    return routing.Roster(data.get("agents", []), entries, saved_tabs, _scheme_aliases(data))
+
+
 def _workspace_open_link(agent):
     if not agent or not agent.get("ws") or agent.get("brain"):   # a folder card has no chat to open
         return None
@@ -1301,6 +1569,24 @@ def _workspace_open_link(agent):
     if agent.get("tab"):
         params.update(tab_id=agent["tab"], session_id=repoprompt.strip_product_prefix(agent["id"], product))
     return product.scheme + "://workspace/open?" + urllib.parse.urlencode(params)
+
+
+def _turn(agent, host):
+    """What an agent's card says of a message sent to it now: None (it reads it at once), "working" (after its turn) or
+    the code a send is refused with. A desktop app can have more reasons to refuse, which only it knows."""
+    state = agent.get("state") or "unknown"
+    if host != t3code.HOST:
+        if agent.get("stale"):
+            return None
+        if state in ("waitingForApproval", "waitingForQuestion"):   # waitingForUser waits for a message like this one
+            return "protected_prompt"
+        return "working" if state == "running" and agent.get("cli") in repoprompt.QUEUED_CLIS else None
+    if state.startswith("waiting"):
+        return "needs_approval"
+    if state == "stopped":
+        return "thread_stopped"
+    # With bg_subagents only its subagents work, and it is free itself.
+    return "working" if state == "queued" or (state == "running" and not agent.get("bg_subagents")) else None
 
 
 def _open_agents(agents):
@@ -1321,8 +1607,9 @@ def _roadmap_entry_summary(block):
 
 def roadmap_document(collections_file, collection_id, collect, known=()):
     """Full graph document for one registered or discovered collection id, enriched with live lane links."""
+    saved = {}
     try:
-        graph_data, brains = _snapshot(collect, False, known)
+        graph_data, brains = _snapshot(collect, False, known, saved_tabs=saved)
     except Exception:
         graph_data, brains = {"agents": []}, []
     entries = all_entries(tasks.read_registry(collections_file)[0], brains)
@@ -1331,65 +1618,23 @@ def roadmap_document(collections_file, collection_id, collect, known=()):
         raise KeyError(collection_id)
     doc, node_routing = tasks.document_from_registry(entries, collection_id)
     agents = graph_data.get("agents", [])
-    scope = entry.get("scope")
-
-    def pool(within):   # a watched brain's lanes name its own cards only
-        return [a for a in _open_agents(agents) if (a.get("ws") == within if within else not a.get("brain"))]
-
-    open_agents = pool(scope)
-    closed_agents = [a for a in agents if a.get("closed")]
-    names = {n["lane"] for n in doc["nodes"] if n.get("lane")}
-    for lane_val, _, owner_lane, _, _ in node_routing.values():
-        if lane_val:
-            names.add(lane_val)
-        if owner_lane:
-            names.add(owner_lane)
-    if doc["lane"]:
-        names.add(doc["lane"])
-    own_link = "" if scope else entry["lane_link"]
-    lanes = tasks.collection_lanes(names, doc["lane"], own_link, open_agents, exact_only=bool(scope))
-    owner_sid = (
-        tasks.resolve_lane_link(entry["lane_link"], open_agents)
-        or (lanes.get(doc["lane"]) if doc["lane"] else None)
-    )
-    if doc["lane"] and owner_sid:
-        lanes[doc["lane"]] = owner_sid
-    # Resolve per-node lane-link overrides for both local and cross-collection nodes (never leaking raw URLs).
-    def lane_sid(lane, link, n_agents, exact_only):   # `link` is the lane's own
-        return tasks.resolve_lanes([lane], tasks.lane_pool(link, n_agents), exact_only).get(lane)
-
     by_id = {a["id"]: a for a in agents}
-    away = tasks.collection_lanes([l for l, sid in lanes.items() if not sid], doc["lane"], own_link, closed_agents)
+    roster = _roster(graph_data, entries, saved)
+    # Whom the closed sessions would have it from: their workspaces can still be opened.
+    closed = _roster({**graph_data, "agents": [{**a, "closed": False} for a in agents if a.get("closed")]}, entries, saved)
+    names = {doc["lane"], *(n.get("lane") for n in doc["nodes"])} - {None, ""}
+    doc["lanes"] = lanes = {lane: roster.route(entry, lane).agent for lane in names}
+    away = {lane: closed.route(entry, lane).agent for lane, sid in lanes.items() if not sid}
     node_agents, nobody = {}, {}
     for n in doc["nodes"]:
-        n_lane, n_link, o_lane, o_link, n_scope = node_routing.get(
-            n["id"], (n.get("lane", ""), "", doc["lane"], entry["lane_link"], scope))
-        if n_scope:   # links name no card in a watched brain
-            n_link = o_link = ""
-        n_agents, exact = open_agents if n_scope == scope else pool(n_scope), bool(n_scope)
-        n_owner_sid = tasks.resolve_lane_link(o_link, n_agents) or lane_sid(o_lane, o_link, n_agents, exact)
-        if n_link:
-            named = lane_sid(n_lane, n_link, n_agents, exact)
-        elif not n.get("external"):
-            named = lanes.get(n_lane)
-        else:
-            named = tasks.collection_lanes([n_lane], o_lane, o_link, n_agents, exact).get(n_lane)
-        sid = (
-            tasks.resolve_lane_link(n_link, n_agents)
-            or named
-            or (tasks.lane_owner(n_link, n_owner_sid, n_agents) if not n_scope or not n_lane else None)
-        )
+        asked = node_routing[n["id"]]
+        sid = roster.route(*asked).agent
+        lane = n.get("lane") or ("" if n.get("external") else doc["lane"])
+        beside = lanes.get(lane) or away.get(lane)
         if sid:
             node_agents[n["id"]] = sid
-            continue
-        # The page goes by the lane's name for a node without an entry. Where that would open another app
-        # than the node's link names, the entry says that nobody has it.
-        lane = n.get("lane") or ("" if n.get("external") else doc["lane"])
-        beside = by_id.get(lanes.get(lane) or away.get(lane))
-        if beside and not (tasks.lane_pool(n_link, [beside]) if n_link else
-                           tasks.collection_lanes([lane], o_lane, o_link, [beside]).get(lane)):
-            nobody[n["id"]] = None
-    doc["lanes"] = lanes
+        elif beside and beside != closed.route(*asked).agent:
+            nobody[n["id"]] = None   # the page would else go by the lane's name, to an agent that does not have it
     doc["node_agents"] = {**node_agents, **nobody}
     if graph_data.get("demo"):
         doc["open"] = {}
@@ -1426,51 +1671,44 @@ def _journeys_enabled(state_dir):
     return callable(getattr(journeys, "mount", None))
 
 
-def _stale_routes(data, entries, link_refs, saved):
-    """The page's stale-route groups, or [] whenever the apps' saved tabs cannot be trusted. Links of an
-    app that is not running are not judged.
+def _stale_routes(data, entries, link_refs, saved, roster):
+    """The page's stale-route groups. The links of an app are judged only while all its sessions are known: not
+    those of a desktop app that is not running or whose tabs are unreadable, nor T3 Code's while its cards are old.
 
     Links are checked against every saved tab (not only the agents shown, which Recent and
     quiet tabs thin out), so a hidden but open session is never called stale."""
-    if (data.get("demo") or not data.get("app_running") or not saved
-            or not saved.get("complete") or not saved.get("sessions")):
+    if data.get("demo"):
         return []
-    # Lane links name RepoPrompt CE and Minibrain Agent sessions, so a T3 Code thread is never offered as the replacement.
-    sessions = [a for a in data.get("agents", []) if not a.get("brain") and a.get("host") != t3code.HOST]
-    known = [*saved["sessions"], *({"id": a["id"], "ws": a.get("ws"), "tab": a.get("tab")} for a in sessions),
-             *({"id": "", "ws": ws, "tab": ""} for ws in saved.get("workspaces", ()))]
-    open_sessions = [a for a in sessions if not a.get("closed") and a.get("ws") and a.get("tab")]
-    return tasks.stale_lane_links(entries, link_refs, known, open_sessions,
-                                  allowed_schemes=saved.get("running", tasks.ALLOWED_LINK_SCHEMES))
+    agents, judged = [a for a in data.get("agents", []) if not a.get("brain")], []
+    if data.get("app_running") and saved.get("complete") and saved.get("sessions"):
+        running = saved.get("running", routing.DESKTOP_SCHEMES)
+        judged += [*running, *(old for old, new in roster.aliases.items() if new in running)]
+    threads = [a for a in agents if a.get("host") == t3code.HOST]
+    if threads and not any(a.get("stale") for a in threads):
+        judged.append(t3code.HOST)
+    known = [*saved.get("sessions", ()), *agents, *({"id": "", "ws": ws, "tab": ""} for ws in saved.get("workspaces", ()))]
+    return tasks.stale_lane_links(entries, link_refs, known, roster, allowed_schemes=judged) if judged else []
 
 
-def _mark_closed_owners(data, entries, link_refs):
+def _mark_closed_owners(data, entries, link_refs, roster):
     """Adds `closed_agent` to items no open agent has, where a lane-link names one closed session.
 
     The page shows those items on that session's faded box. `agent` stays None, so nothing can be
     sent there. As in routing, an item's own link or lane comes before its collection's; a lane
     name alone never picks a closed session."""
-    sessions = [a for a in data.get("agents", []) if not a.get("brain") and a.get("host") != t3code.HOST]
-    if not any(a.get("closed") for a in sessions):
+    if not any(a.get("closed") for a in data.get("agents", [])):
         return
     own_links = {(ref["source"], ref["id"]): ref["lane_link"] for ref in link_refs}
     by_id = {entry["id"]: entry for entry in entries}
+
+    def closed(item, entry):
+        link = own_links.get((entry["id"], item["id"]))
+        return roster.closed(link) if link else roster.route(entry, item["lane"]).closed
+
     for block in data.get("collections", []):
-        entry = by_id.get(block["id"])
-        if not entry or entry.get("scope"):
-            continue
-        default = tasks.closed_lane_session(entry["lane_link"], sessions)
-        items = []
-        for item in block["items"]:   # cached: copied, never changed
-            owner = None
-            if not item["agent"]:
-                link = own_links.get((block["id"], item["id"]))
-                if link:
-                    owner = tasks.closed_lane_session(link, sessions)
-                elif item["lane"].lower() == block["lane"].lower():   # no lane of its own, or the same one
-                    owner = default
-            items.append({**item, "closed_agent": owner} if owner else item)
-        block["items"] = items
+        marks = {item["id"]: closed(item, by_id[block["id"]]) for item in block["items"] if not item["agent"]}
+        block["items"] = [{**item, "closed_agent": marks[item["id"]]} if marks.get(item["id"]) else item
+                          for item in block["items"]]   # cached: copied, never changed
 
 
 def _prune_route_items(data):
@@ -1491,11 +1729,11 @@ def _prune_route_items(data):
 
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
-                   include_journey=False, warning_scope=None, stale_routes=False):
+                   include_journey=False, warning_scope=None, stale_routes=False, closed_ids=()):
     """The source's graph document plus registered and discovered collections and warnings.
     With stale_routes (the page), also lane-links that name no saved tab (`stale_routes`)
-    and the closed sessions that unassigned items name (`closed_agent`)."""
-    saved = {} if stale_routes else None
+    and the closed sessions that unassigned items name (`closed_agent`). `closed_ids` as in tasks.load_collections."""
+    saved = {}
     data, brains = _snapshot(collect, recent, known, saved_tabs=saved)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
     if app_version:
@@ -1522,19 +1760,18 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
     if entries_out is not None:
         entries_out.extend(entries)
     if entries:
-        link_refs = [] if stale_routes else None
-        blocks, load_notes = tasks.load_collections(entries, _open_agents(data.get("agents", [])),
-                                                    include_journey=include_journey,
+        link_refs, roster = [] if stale_routes else None, _roster(data, entries, saved)
+        blocks, load_notes = tasks.load_collections(entries, roster, include_journey=include_journey,
                                                     warning_ids=warning_scope(entries) if warning_scope else None,
-                                                    link_refs=link_refs)
+                                                    link_refs=link_refs, closed_ids=closed_ids)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
-        routes = _stale_routes(data, entries, link_refs, saved) if stale_routes else []
+        routes = _stale_routes(data, entries, link_refs, saved, roster) if stale_routes else []
         if routes:
             data["stale_routes"] = routes
         if stale_routes:
-            _mark_closed_owners(data, entries, link_refs)
+            _mark_closed_owners(data, entries, link_refs, roster)
     data["warnings"] = _cap_graph_warnings(col_notes + data["warnings"])
     return data
 
@@ -1562,6 +1799,18 @@ def _saved_recent_setting(state_dir):
     return SWITCH_DEFAULTS["recent"], False
 
 
+def _saved_sources_setting(state_dir):
+    """Read-only lookup of the desktop apps the user has on the map, {host: bool}, as Store.sources_enabled
+    gives it. Both are on where no state says otherwise."""
+    settings = {}
+    if state_dir:
+        try:
+            settings = _load_v2(load_json(os.path.join(os.path.expanduser(state_dir), "state.v2.json")))["settings"]
+        except Exception:   # missing or unreadable, as in _saved_recent_setting
+            pass
+    return _enabled_sources(settings)
+
+
 def format_collection_routes(data, alt_data=None, active_recent=True, from_state=False):
     """Plain-text routing summary per registered or discovered collection (no paths or transcripts)."""
     cols = data.get("collections") or []
@@ -1577,10 +1826,8 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
     card_brains = {a["id"]: brain_names.get(a.get("ws")) for a in data.get("agents", []) if a.get("brain")}
 
     def dest_label(key, names):
-        if key == "__top__":
-            return "top-bar Attention"
-        if key == "__unattached__":
-            return "unattached"
+        if isinstance(key, tuple):   # nobody's: where it shows, and why (see routing.Route)
+            return key[0] + (" (%s)" % key[1] if key[1] else "")
         if card_brains.get(key):   # a folder card has no session id worth printing
             return "%s (brain %s)" % (names.get(key, key), card_brains[key])
         return "%s (%s)" % (names.get(key, key), key)
@@ -1589,16 +1836,16 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
         is_ack = col.get("role") == "acknowledgment"
         items = col.get("items") or []
         if not items:
-            default_key = col.get("owner_id") or ("__top__" if is_ack else "__unattached__")
+            default_key = col.get("owner_id") or ("top-bar Attention" if is_ack else "unattached", col.get("owner_why"))
             return ("empty", default_key), "empty; default target -> %s" % dest_label(default_key, names)
         counts = {}
         for it in items:
-            sid = it.get("agent")
-            key = sid if sid else ("__top__" if is_ack or it.get("tier") in ("now", "later", "coming") else "__unattached__")
+            top = is_ack or it.get("tier") in ("now", "later", "coming")
+            key = it.get("agent") or ("top-bar Attention" if top else "unattached", it.get("agent_why"))
             counts[key] = counts.get(key, 0) + 1
         ordered = sorted(
             counts.items(),
-            key=lambda kv: (-kv[1], kv[0] in ("__top__", "__unattached__"), dest_label(kv[0], names).lower()),
+            key=lambda kv: (-kv[1], isinstance(kv[0], tuple), dest_label(kv[0], names).lower()),
         )
         sig = tuple((k, n) for k, n in ordered)
         text = ", ".join("%d -> %s" % (n, dest_label(k, names)) for k, n in ordered)
@@ -1664,11 +1911,59 @@ RESPONSE_HEADERS = (
 )
 
 
+# What agents ask for from the command line: {op: (required fields, optional fields)}.
+BRIDGE_OPS = {
+    "peers": ((), ("as", "peer")),
+    "send": (("from", "to", "body", "idempotency_key"), ("reply_to",)),
+    "status": (("message",), ()),
+    "mute": (("as", "peer"), ("minutes",)),
+    "unmute": (("as", "peer"), ()),
+    "mutes": (("as",), ()),
+}
 ACK_HASH = re.compile(r"[0-9a-f]{64}")
 ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
 QUESTION_REF = re.compile(r"[0-9a-f]{64}")
 TASK_IMAGE_SLOTS = frozenset({"prev", "a", "b", "c", "d"})
+CHROMIUM = re.compile(r'"Chromium";v="([0-9]{1,6})"')
+PREVIEW_CHROMIUM = 152   # the first version that keeps to Connection-Allowlist
+PREVIEW_SANDBOX = "allow-scripts allow-forms"
+PREVIEW_LINK_GUARD = (
+    b'<script>(function(){document.addEventListener("click",function(e){'
+    b'if(e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;'
+    b'var a=e.target&&e.target.closest&&e.target.closest("a[href]");if(!a)return;'
+    b'var raw=(a.getAttribute("href")||"").trim();if(!raw||raw[0]==="#")return;'
+    b'e.preventDefault();},true);})();</script>'
+)
+_PREVIEW_SKIP = re.compile(
+    rb"<!--.*?-->|<script\b[^>]*>.*?</script\s*>|<style\b[^>]*>.*?</style\s*>|"
+    rb"<head\b[^>]*>|<body\b[^>]*>",
+    re.I | re.S,
+)
+PREVIEW_TAB = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>%s</title>
+<style>html, body { height: 100%%; margin: 0 } iframe { display: block; width: 100%%; height: 100%%; border: 0 }</style>
+<iframe sandbox="%s" src="%s" autofocus></iframe>
+"""
+
+
+def _inject_preview_guard(payload):
+    """Keep plain link clicks inside a sandboxed preview from navigating the iframe into a blocked error page."""
+    bom = b"\xef\xbb\xbf" if payload.startswith(b"\xef\xbb\xbf") else b""
+    rest = payload[len(bom):]
+    doc = re.match(rb"\s*<!doctype\b[^>]*>", rest, re.I)
+    pos = doc.end() if doc else 0
+    body_start = None
+    for m in _PREVIEW_SKIP.finditer(rest, pos):
+        tok = m.group(0).lower()
+        if tok.startswith(b"<head"):
+            return bom + rest[:m.end()] + PREVIEW_LINK_GUARD + rest[m.end():]
+        if tok.startswith(b"<body") and body_start is None:
+            body_start = m.start()
+    at = body_start if body_start is not None else pos
+    return bom + rest[:at] + PREVIEW_LINK_GUARD + rest[at:]
 
 
 def task_entry(entries, source):
@@ -1817,93 +2112,41 @@ def reply_change(data):
     return change
 
 
-class ReplyStore:
-    def __init__(self, state_dir, memory_only):
-        self.dir = state_dir
-        self.path = None if memory_only else os.path.join(state_dir, "replies.json")
-        self.lock = threading.Lock()
-        self.memory = {}
+def old_replies(state_dir):
+    """The answers in replies.json, where versions before threads.json kept one for each card. Never written."""
+    try:
+        fd = os.open(os.path.join(state_dir, "replies.json"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError("not a regular reply store")
+        raw = handle.read(MAX_REPLIES_BYTES + 1)
+    if len(raw) > MAX_REPLIES_BYTES:
+        raise OSError("reply store too large")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+        if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
+                or not isinstance(doc.get("replies"), dict)):
+            raise ValueError
+        replies = {}
+        for key, entry in doc["replies"].items():
+            source, _, item_id = key.partition("/")
+            _fields(entry, ("hash", "replied_at", *REPLY_FIELDS), "stored reply",
+                    required=("hash", "replied_at", *REPLY_FIELDS))
+            stamp = _id(entry["replied_at"], REPLIED_AT, "reply time")
+            change = reply_change({"source": source, "id": item_id,
+                                   **{field: entry[field] for field in ("hash", *REPLY_FIELDS)}})
+            replies[key] = {"replied_at": stamp, **{field: change[field] for field in ("hash", *REPLY_FIELDS)}}
+        return replies
+    except (ValueError, RecursionError) as error:
+        raise OSError("invalid reply store") from error
 
-    def snapshot(self):
-        if self.path is None:
-            return self.memory
-        try:
-            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return {}
-        with os.fdopen(fd, "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise OSError("not a regular reply store")
-            if info.st_size > MAX_REPLIES_BYTES:
-                raise OSError("reply store too large")
-            raw = handle.read(MAX_REPLIES_BYTES + 1)
-            if len(raw) > MAX_REPLIES_BYTES:
-                raise OSError("reply store too large")
-            try:
-                doc = json.loads(raw.decode("utf-8"))
-                if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
-                        or not isinstance(doc.get("replies"), dict)):
-                    raise ValueError
-                replies = {}
-                for key, entry in doc["replies"].items():
-                    source, _, item_id = key.partition("/")
-                    _fields(entry, ("hash", "replied_at", *REPLY_FIELDS), "stored reply",
-                            required=("hash", "replied_at", *REPLY_FIELDS))
-                    stamp = _id(entry["replied_at"], REPLIED_AT, "reply time")
-                    change = reply_change({"source": source, "id": item_id,
-                                           **{field: entry[field] for field in ("hash", *REPLY_FIELDS)}})
-                    replies[key] = {"replied_at": stamp, **{field: change[field] for field in ("hash", *REPLY_FIELDS)}}
-                return replies
-            except (ValueError, RecursionError) as error:
-                raise OSError("invalid reply store") from error
 
-    def update(self, change, entries):
-        """Record or undo a reply and prune closed items in readable collections."""
-        with self.lock:
-            if not change["undo"] and self.path is not None:
-                require_current_task(entries(), change)
-            replies = dict(self.snapshot())
-            key = change["source"] + "/" + change["id"]
-            previous = replies.get(key, {})
-            same_revision = previous.get("hash") == change["hash"]
-            if not change["undo"]:
-                if same_revision and change["kind"] == "ask" and previous["kind"] != "ask":
-                    raise StaleTask("task changed")
-                now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                replies[key] = {"replied_at": now, **{field: change[field] for field in ("hash", *REPLY_FIELDS)}}
-            elif same_revision and change.get("if_kind", previous.get("kind")) == previous.get("kind"):
-                del replies[key]
-            if replies:
-                sources = {key.partition("/")[0] for key in replies}
-                known = [entry for entry in entries() if entry["id"] in sources]
-                ack_sources = {entry["id"] for entry in known if tasks._is_ack_entry(entry)}
-                blocks, _ = tasks.load_collections([entry for entry in known if entry["id"] not in ack_sources], [])
-                open_ids = {block["id"]: {item["id"] for item in block["items"]} for block in blocks
-                            if not block.get("incomplete")}
-                for key in list(replies):
-                    source, _, item_id = key.partition("/")
-                    if source in ack_sources or (source in open_ids and item_id not in open_ids[source]):
-                        del replies[key]
-            payload = json.dumps({"version": 1, "replies": replies}, separators=(",", ":")).encode("ascii")
-            if len(payload) > MAX_REPLIES_BYTES:
-                raise OSError("reply store too large")
-            if self.path is None:
-                self.memory = replies
-                return
-            fd, tmp = tempfile.mkstemp(prefix=".replies-", dir=self.dir)
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    os.fchmod(handle.fileno(), 0o600)
-                    handle.write(payload)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, self.path)
-            finally:
-                try:
-                    os.unlink(tmp)
-                except FileNotFoundError:
-                    pass
+def open_items(entries, sources):
+    """{collection id: ids of its open records} for those of `sources` that can be read."""
+    blocks, _ = tasks.load_collections([entry for entry in entries if entry["id"] in sources], [])
+    return {block["id"]: {item["id"] for item in block["items"]} for block in blocks if not block.get("incomplete")}
 
 
 def attach_replies(data, replies):
@@ -1926,6 +2169,11 @@ def attach_replies(data, replies):
     data["collections"] = cols
 
 
+def app_command():
+    """What starts this file in a shell."""
+    return "%s -B %s" % (shlex.quote(sys.executable or "python3"), shlex.quote(os.path.join(HERE, "agents_map.py")))
+
+
 def etag_matches(header, etag):
     """Whether an If-None-Match header names this entity tag (weak tags compare equal)."""
     for tag in (header or "").split(","):
@@ -1933,6 +2181,66 @@ def etag_matches(header, etag):
         if tag == "*" or (tag[2:] if tag.startswith("W/") else tag) == etag:
             return True
     return False
+
+
+class Collecting:
+    """Lets one request collect at a time. Requests that ask for the same while they wait share one answer.
+
+    A request joins only work that has not started, so its answer is never older than the request itself:
+    a page that has just changed something always gets an answer that includes the change."""
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.busy = False
+        self.was_first = False   # whether the last work to start was `first`
+        self.waiting = {}   # what is asked for -> its job, in the order they came; a job leaves when it starts
+
+    def next(self):
+        """The earliest job that is `first`, but after such a job the earliest that is not: neither kind waits
+        behind a line of the other."""
+        return min(self.waiting.values(), key=lambda job: job["first"] == self.was_first)
+
+    def run(self, work, key=None, gone=lambda: False, first=False):
+        """What `work()` returns or raises. Requests with the same `key` share it, so they must not change it;
+        without a key it is shared with nobody. A request that is `gone()` when its turn comes raises
+        ConnectionAbortedError, and work that nobody waits for any more never starts. `first`: ahead of the
+        work that is not, for a request with a time limit or a lock (see next)."""
+        key = object() if key is None else key
+        with self.changed:
+            job = self.waiting.setdefault(key, {"requests": 0, "result": None, "first": first})
+            job["requests"] += 1
+            while job["result"] is None and (self.busy or self.next() is not job):
+                self.changed.wait()
+            if job["result"] is None:
+                if gone():
+                    job["requests"] -= 1
+                    if not job["requests"]:
+                        del self.waiting[key]
+                    self.changed.notify_all()
+                    raise ConnectionAbortedError("the client is gone")
+                del self.waiting[key]
+                self.busy, self.was_first = True, job["first"]
+        if job["result"] is None:
+            try:
+                result = work(), None
+            except BaseException as error:
+                result = None, error
+            with self.changed:
+                job["result"], self.busy = result, False
+                self.changed.notify_all()
+        value, error = job["result"]
+        if error is not None:
+            raise error
+        return value
+
+
+def page_mark(static):
+    """Tells one version of the page's files from another by their sizes and times; empty when one can't be read."""
+    try:
+        files = [os.stat(path) for name, path in static.items() if name.endswith((".html", ".css", ".js"))]
+    except OSError:
+        return ""
+    return "%x-%x" % (sum(f.st_size for f in files), sum(f.st_mtime_ns for f in files))
 
 
 class MapServer(ThreadingHTTPServer):
@@ -1944,6 +2252,7 @@ class MapServer(ThreadingHTTPServer):
     def __init__(self, port, collect, store, web_dir=WEB_DIR, collections_file=None, *,
                  demo_mode=False, direct_send=None):
         self.collect = collect
+        self.collecting = Collecting()
         self.store = store
         self.send_token = secrets.token_hex(24)
         self.custom_send = direct_send is not None
@@ -1954,10 +2263,16 @@ class MapServer(ThreadingHTTPServer):
         self.screenshot_locks = WeakValueDictionary()
         self.screenshot_locks_guard = threading.Lock()
         self.screenshot_sweep_at = 0
+        self.chat_files = chat_files.ChatFileCache()
         self.acks = AckStore(store.dir, self.demo_mode)
-        self.replies = ReplyStore(store.dir, self.demo_mode)
+        self.threads = threads.ThreadLog(store.dir, self.demo_mode, lambda sources: open_items(self.entries(), sources))
+        self.replies = threads.Replies(self.threads)
+        self.reading = {app: Collecting() for app in ("t3", "minibrain", "repoprompt")}   # one conversation at a time from each
+        self.bridges = None if self.demo_mode else bridge.BridgeStore(store.dir)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
+        if self.sources:
+            self.sources.sources_enabled = store.sources_enabled
         self.t3 = self.sources.t3 if self.sources else None
         # the only files ever served: names found in the page folder at start
         self.static = {name: os.path.join(web_dir, name) for name in os.listdir(web_dir) if STATIC_NAME_RE.match(name)}
@@ -1976,8 +2291,14 @@ class MapServer(ThreadingHTTPServer):
                 mount = getattr(journeys, "mount", None)
                 if callable(mount):
                     self.journeys = mount(self)
+        # Taken once: an update is complete when the server starts again, not while its files are still being copied.
+        self.page_mark = page_mark(self.static)
         super().__init__(("127.0.0.1", port), Handler)  # loopback only
-
+        if not self.demo_mode:   # only now: the port is ours, so no other server is sending
+            try:
+                self.threads.start(lambda: old_replies(store.dir))
+            except OSError as error:
+                print("record of answers not ready: %r" % error, file=sys.stderr)
 
     def screenshot_lock(self, name):
         with self.screenshot_locks_guard:
@@ -1995,12 +2316,54 @@ class MapServer(ThreadingHTTPServer):
         if self.t3 is not None:
             self.t3.maintain(self.server_address[1])
 
+    def source_enabled(self, product):
+        return self.store.sources_enabled()[product.host]
+
+    def read_chat(self, agent_id, limit, before, env_id=None):
+        return (self.sources.read_messages(agent_id, limit, before, env_id) if self.sources else
+                {"ok": False, "error": "unavailable"})
+
+    def safe_file_roots(self):
+        """Allowed safe roots for resolving clickable chat files."""
+        if self.demo_mode:
+            return []
+        roots = self.sources.safe_roots() if self.sources else []
+        if not self.sources and self.collections_file:
+            for entry in tasks.read_registry(self.collections_file)[0]:
+                col = entry.get("collection")
+                if isinstance(col, str) and col:
+                    roots.append(col)
+                    if os.path.basename(col).endswith((".tasks", ".roadmap")):
+                        roots.append(os.path.dirname(col))
+        return roots
+
+    def read_thread(self, agent_id, env_id, thread):
+        """What belongs to one thread of an agent's conversation: see threads.py."""
+        if not self.sources:
+            return {"ok": False, "error": "unavailable"}
+        return self.replies.thread(agent_id, env_id, thread, lambda since: self.sources.read_messages(agent_id, None, None, env_id, since=since))
+
+    def graph_threads(self, data):
+        """The threads he wrote in, for the graph, by what was last seen of the agents' conversations."""
+        at_work = {a["id"] for a in data["agents"] if a.get("state") in repoprompt.ACTIVE and not a.get("stale")}
+
+        def talk(agent, env):
+            if t3code.is_session_id(agent):
+                return self.t3.outline(agent, env) if self.t3 else ((), False)
+            return repoprompt.outline(agent, lambda: self.sources.read_messages(agent, None, None, since=0) if self.sources
+                                      else {"ok": False}), agent in at_work
+        rows = self.replies.graph(data.get("collections", ()), talk)
+        if self.t3:
+            self.t3.want_replies(rows)
+        return rows
+
     def rpce_can_send(self):
-        return self.direct_send is not None and (
+        return self.direct_send is not None and self.source_enabled(repoprompt.REPOPROMPT_CE) and (
             self.custom_send or repoprompt.find_direct_send_cli() is not None)
 
     def minibrain_agent_can_send(self):
-        return (self.direct_send is not None and (self.sources is None or self.sources.has_minibrain_agent())
+        return (self.direct_send is not None and self.source_enabled(repoprompt.MINIBRAIN_AGENT)
+                and (self.sources is None or self.sources.has_minibrain_agent())
                 and (self.custom_send or repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT) is not None))
 
     def t3_can_send(self):
@@ -2008,6 +2371,13 @@ class MapServer(ThreadingHTTPServer):
 
     def can_send(self):
         return self.rpce_can_send() or self.minibrain_agent_can_send() or self.t3_can_send()
+
+    def t3_env(self):
+        return self.t3.env_id() if self.t3 is not None else None
+
+    def host_can_send(self, host):
+        return {repoprompt.REPOPROMPT_CE.host: self.rpce_can_send, repoprompt.MINIBRAIN_AGENT.host: self.minibrain_agent_can_send,
+                t3code.HOST: self.t3_can_send}[host]()
 
     def is_t3_send(self, payload):
         """Whether a send request is for a T3 Code thread, or asks about a send made to one."""
@@ -2081,7 +2451,7 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_BODY + (send_screenshots.BASE64_LIMIT if screenshot_submit else 0):
             self.close_connection = True  # unread bytes must not become a new request
             if screenshot_submit:
-                raise send_screenshots.InvalidScreenshot('Send request is too large (screenshots: at most 8 MiB).')
+                raise send_screenshots.InvalidScreenshot('Send request is too large (attachments: at most 8 MiB).')
             raise OverflowError()
         def unique_fields(pairs):
             result = dict(pairs)
@@ -2102,18 +2472,33 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         path, method = url.path, "GET" if self.command == "HEAD" else self.command
         api = path.startswith("/api/") or path.startswith(branding.ICON_ROUTE)
-        status = self.refused(api, method != "GET")
+        bridge_op = path[len("/api/bridge/"):] if method == "POST" and path.startswith("/api/bridge/") else None
+        bridge_op = bridge_op if bridge_op in BRIDGE_OPS else None
+        # An agent's command is no page and names no Origin; one that is named must still be this server's.
+        status = self.refused(api, method != "GET" and not bridge_op)
         if status:
-            if method == "POST" and path in ("/api/send", "/api/journeys/send"):
+            if method == "POST" and path in ("/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send", "/api/open-file"):
                 self.close_connection = True  # the guarded body was not read
             return self.reply_json(status, {"error": "refused"})
         store = self.server.store
         try:
             if self.server.journeys and self.server.journeys.handles(path):
                 return self.server.journeys.route(self, method, url)
+            if bridge_op:
+                return self.bridge_message(bridge_op)
+            if path == "/api/bridges" and method in ("GET", "POST"):
+                return self.bridges(method)
+            if method == "POST" and path == "/api/stop":
+                return self.stop_agent()
+            if method == "POST" and path == "/api/send/promote":
+                return self.promote_send()
             send_ops = {"/api/send/resolve": "resolve", "/api/send": "submit", "/api/send/receipt": "receipt"}
             if method == "POST" and path in send_ops:
                 return self.send_message(send_ops[path])
+            if method == "POST" and path == "/api/launch":
+                return self.launch_session()
+            if method == "POST" and path == "/api/open-file":
+                return self.open_chat_file()
             if method == "POST" and path.startswith("/api/folders/"):
                 return self.folders_change(path[len("/api/folders/"):])
             if path == "/t3" or path.startswith("/api/t3/"):
@@ -2123,7 +2508,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and path == "/api/replies":
                 change = reply_change(self.body(strict=True))
                 try:
-                    self.server.replies.update(change, self.server.entries)
+                    self.save_reply(change)
                 except OSError as error:
                     print("reply write failed: %r" % error, file=sys.stderr)
                     return self.reply_json(500, {"error": "could not save replies"})
@@ -2141,10 +2526,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.static_file(path[len("/static/"):])
             if method == "GET" and path == "/api/brand":
                 return self.reply_json(200, self.server.brand_status)
+            if method == "GET" and path == "/api/page":   # an open page loads itself again when this is no longer its own
+                return self.reply_json(200, {"page": self.server.page_mark})
             if method == "GET" and path.startswith("/api/task-image/"):
                 return self.task_image(path[len("/api/task-image/"):], url.query)
+            if method == "GET" and path.startswith("/api/task-preview/"):
+                return self.task_preview(path[len("/api/task-preview/"):])
             if method == "GET" and path == "/api/graph":
                 return self.graph(urllib.parse.parse_qs(url.query).get("recent") == ["1"])
+            if method == "GET" and path == "/api/chat":
+                return self.chat(url.query)
+            if (method, path) in (("GET", "/api/chats"), ("POST", "/api/chats/close")):
+                return self.chats(data)
             if method == "GET" and path == "/api/folders" and self.server.sources:
                 if not self.page_token(require_origin=False):
                     return self.reply_json(403, {"error": "refused"})
@@ -2192,10 +2585,20 @@ class Handler(BaseHTTPRequestHandler):
         except KeyError:
             return self.reply_json(404, {"error": "not found"})
         except ConnectionError:
-            return None  # the browser went away mid-reply
+            self.close_connection = True
+            return None  # the browser went away before or during the reply
         except OSError as error:  # the text holds a path: terminal only
             print("disk error: %r" % error, file=sys.stderr)
             return self.reply_json(500, {"error": "could not read or write the layout files"})
+
+    def client_gone(self):
+        """Whether the client has closed the connection, as a page does that gives up on a request."""
+        try:
+            return bool(select.select([self.connection], [], [], 0)[0]) and not self.connection.recv(1, socket.MSG_PEEK)
+        except ValueError:   # more open files than select can watch
+            return False
+        except OSError:
+            return True
 
     def page_token(self, require_origin=True):
         """Whether the request carries this page's token: for actions beyond the layout files."""
@@ -2204,6 +2607,93 @@ class Handler(BaseHTTPRequestHandler):
         return ((origins == ["http://" + self.headers["Host"]] or (not require_origin and not origins))
                 and len(tokens) == 1
                 and hmac.compare_digest(tokens[0].encode("latin-1"), self.server.send_token.encode("ascii")))
+
+    def chat(self, query):
+        """One page of an agent's conversation, for the page that opened it. Errors are fixed codes."""
+        if not self.page_token(require_origin=False):
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            return self.reply_json(403, {"ok": False, "error": "demo"})
+        try:
+            fields = urllib.parse.parse_qs(query, keep_blank_values=True, max_num_fields=5)
+        except ValueError:
+            raise Invalid("chat request")
+        if (fields.keys() - {"agent", "env", *(("thread",) if "thread" in fields else ("limit", "before"))}
+                or any(len(values) != 1 for values in fields.values())):
+            raise Invalid("chat request")
+        agent, env_id = self.chat_agent({key: values[0] for key, values in fields.items()})
+        limit = int(_id(fields.get("limit", ["24"])[0], CHAT_NUMBER, "limit"))
+        before = _id(fields["before"][0], CHAT_NUMBER, "before") if "before" in fields else None
+        thread = _id(fields["thread"][0], CHAT_THREAD, "thread") if "thread" in fields else None
+        if not 1 <= limit <= MAX_CHAT_PAGE:
+            raise Invalid("limit")
+        app = "t3" if env_id else "minibrain" if repoprompt.is_minibrain_agent_id(agent) else "repoprompt"
+        try:
+            result = self.server.reading[app].run(
+                lambda: self.server.read_thread(agent, env_id, thread) if thread else self.server.read_chat(agent, limit, before, env_id),
+                (agent, env_id, thread, limit, before), self.client_gone)
+        except ConnectionError:
+            raise
+        except Exception as error:   # its text could hold a message or a path
+            print("chat read failed: %s" % type(error).__name__, file=sys.stderr)
+            result = {"ok": False, "error": "unavailable"}
+        if not result["ok"]:
+            return self.reply_json(403 if result["error"] == "source_off" else 200, result)
+        resolver = chat_files.Resolver(self.server.chat_files, self.server.safe_file_roots(),
+                                       deny_roots=(self.server.store.dir,))
+        return self.reply_json(200, {**result,
+                                     "messages": [_chat_message(message, resolver) for message in result["messages"]],
+                                     "progress": _chat_progress(result.get("progress"))})
+
+    def open_chat_file(self):
+        """Open or reveal a previously resolved chat file by ephemeral id."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            self.close_connection = True
+            return self.reply_json(403, {"error": "demo"})
+        data = self.body(strict=True)
+        _fields(data, ("file_id", "obfuscate"), "open file request", required=("file_id",))
+        if "obfuscate" in data:
+            if _bool(data["obfuscate"], "obfuscate"):
+                return self.reply_json(403, {"error": "obfuscated"})
+        file_id = _id(data["file_id"], chat_files.FILE_ID_RE, "file_id")
+        real_path = self.server.chat_files.get(file_id)
+        if not real_path:
+            return self.reply_json(404, {"error": "not found"})
+        verified = chat_files.resolve_allowed(real_path, self.server.safe_file_roots(),
+                                              deny_roots=(self.server.store.dir,))
+        if verified is None or verified != real_path:
+            self.server.chat_files.evict(file_id)
+            return self.reply_json(404, {"error": "not found"})
+        action = chat_files.action_for(verified)
+        try:
+            chat_files.open_file(verified, action)
+        except ValueError as error:
+            return self.reply_json(400, {"error": str(error)})
+        return self.reply_json(200, {"ok": True, "action": action})
+
+    @staticmethod
+    def chat_agent(fields):
+        """(agent, its T3 Code environment or None) of a request about one conversation."""
+        agent, env_id = _id(fields.get("agent"), ID_RE, "agent"), fields.get("env")
+        if t3code.is_session_id(agent) != bool(env_id):   # a thread id counts within its environment only
+            raise Invalid("env")
+        return agent, env_id
+
+    def chats(self, closing):
+        """The titles of his conversations, or the close of a chat."""
+        if not self.page_token(require_origin=closing is not None):
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            return self.reply_json(403, {"ok": False, "error": "demo"})
+        if closing is None:
+            return self.reply_json(200, {"chats": [{**chat, "title": tasks._clean_text(_chat_text(chat["title"]), 200)}
+                                                   for chat in self.server.replies.titles()]})
+        _fields(closing, ("agent", "env", "thread"), "chat request", required=("agent", "thread"))
+        self.server.threads.close_chat(*self.chat_agent(closing), _id(closing["thread"], tasks.SLUG, "thread"))
+        return self.reply_json(200, {"ok": True})
 
     def folders_change(self, op):
         """Change the watched folders, or reveal a discovered brain. Replies with the panel's document."""
@@ -2319,7 +2809,8 @@ class Handler(BaseHTTPRequestHandler):
             saved = {}
             # As in graph(): errors can disclose file paths; log them only to the terminal.
             try:
-                snapshot, brains = _snapshot(self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved)
+                snapshot, brains = self.server.collecting.run(lambda: _snapshot(
+                    self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved), first=True)
             except ValueError as error:
                 print("collection failed: %r" % error, file=sys.stderr)
                 raise RouteRefused(503, "app data is being written; try again") from None
@@ -2328,18 +2819,19 @@ class Handler(BaseHTTPRequestHandler):
                 raise RouteRefused(503, "app data unreadable") from None
             if snapshot.get("demo"):
                 raise RouteRefused(400, "repair unavailable")
-            sessions = [a for a in _open_agents(snapshot.get("agents", [])) if not a.get("brain")]
-            agent = next((a for a in sessions if a["id"] == target), None)
-            link = _workspace_open_link(agent) if agent and agent.get("tab") else None
-            if not link or tasks.resolve_lane_link(link, sessions) != target:
+            entries = all_entries(registered, brains)
+            roster = _roster(snapshot, entries, saved)
+            link = _exact_link(roster, target)
+            if not link:
                 raise RouteRefused(400, "session not open")
             # Nothing is stale in a watched brain, or while any saved tabs are unreadable.
-            routes = _stale_routes(snapshot, all_entries(registered, brains), [], saved)
+            routes = _stale_routes(snapshot, entries, [], saved, roster)
             stale = {c["id"] for route in routes for c in route["collections"]}
             return link if stale.issuperset(ids) else None
 
         try:
-            updated = _repair_registry(self.server.collections_file, ids, digest, live_link)
+            updated = _repair_registry(self.server.collections_file, ids,
+                                       lambda link: routing.lane_link_digest(link) == digest, live_link)
         except RouteRefused as refused:
             return self.reply_json(refused.status, {"error": str(refused)})
         except ValueError as error:   # fixed texts without paths
@@ -2347,6 +2839,341 @@ class Handler(BaseHTTPRequestHandler):
         if updated is None:
             return self.reply_json(409, {"error": "link changed", "code": "route_stale"})
         return self.reply_json(200, {"updated": updated, "target_id": target})
+
+    # ---- bridges: the page manages them with its token, agents use them from the command line
+
+    def bridges(self, method):
+        """List the bridges and mutes, or change them. An answer to a request that waits also sends or drops its message."""
+        store = self.server.bridges
+        if not self.page_token(require_origin=method != "GET"):
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if store is None:
+            self.close_connection = True
+            return self.reply_json(400, {"error": "bridges unavailable"})
+        by_id = {"approve": self.approve_bridge, "deny": store.deny, "pause": store.pause, "resume": store.resume,
+                 "remove": store.remove, "unmute": store.remove_mute}
+        result = None
+        try:
+            if method != "GET":
+                data = self.body(strict=True)
+                op = data.get("op") if isinstance(data.get("op"), str) else None
+                fields = {"mode": ("op", "mode"), "create": ("op", "a", "b")}.get(op) or (("op", "id") if op in by_id else None)
+                if fields is None:
+                    raise Invalid("op")
+                _fields(data, fields, "bridge request", fields)
+                if op == "mode":
+                    self.bridge_mode(_choice(data["mode"], bridge.MODES, "mode"))
+                elif op == "create":
+                    self.create_bridge(_id(data["a"], ID_RE, "a"), _id(data["b"], ID_RE, "b"))
+                else:
+                    result = by_id[op](_id(data["id"], bridge.MUTE_ID if op == "unmute" else bridge.LINK_ID, "id"))
+            return self.reply_json(200, {**store.summary(self.server.t3_env()), **({"receipt": result} if result else {})})
+        except bridge.BridgeError as error:   # fixed texts
+            return self.reply_json(400, {"error": str(error)})
+        except OSError as error:   # its text can hold a path
+            print("bridges failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"error": "could not read or save the bridges"})
+
+    def bridge_agents(self):
+        """(the agents that can message each other, which is every open session but the cards of brains; their Roster)."""
+        def look():
+            saved = {}
+            data, brains = _snapshot(self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved)
+            return data, _roster(data, all_entries(tasks.read_registry(self.server.collections_file)[0], brains), saved)
+
+        try:
+            data, roster = self.server.collecting.run(look, "bridges", first=True)
+        except Exception as error:
+            print("collection failed: %r" % error, file=sys.stderr)
+            raise bridge.BridgeError("app data unreadable") from None
+        windows = {window["id"]: window.get("name") for window in data.get("windows", [])}
+        agents, running = [], data.get("apps_running", {})
+        for agent in _open_agents(data.get("agents", [])) if not data.get("demo") else ():
+            host = agent.get("host", repoprompt.REPOPROMPT_CE.host)
+            if not agent.get("tab") or agent.get("brain") or host not in bridge.HOST_NAMES:
+                continue
+            found = {"id": agent["id"], "ws": agent["ws"], "name": bridge.clean_name(agent.get("name")), "host": host,
+                     "window": bridge.clean_name(windows.get(agent["ws"])),
+                     "turn": _turn(agent, host) if running.get(host, True) else "app_unavailable"}
+            if host == t3code.HOST:
+                found["env_id"] = t3code.link_env(agent.get("open_url"))
+                if found["env_id"] is None or agent.get("stale"):
+                    continue
+            agents.append(found)
+        return agents, roster
+
+    def create_bridge(self, a_id, b_id):
+        agents = {agent["id"]: agent for agent in self.bridge_agents()[0]}
+        if a_id not in agents or b_id not in agents:
+            raise bridge.BridgeError("agent is not open")
+        self.server.bridges.create(agents[a_id], agents[b_id])
+
+    def bridge_mode(self, mode):
+        """Open lets every pair through, so it also answers the requests that wait."""
+        store = self.server.bridges
+        store.set_mode(mode)
+        for link in store.summary()["links"] if mode == "open" else ():
+            if link["pending_from"]:
+                try:
+                    self.approve_bridge(link["id"])
+                except (bridge.BridgeError, KeyError):   # answered meanwhile
+                    pass
+
+    def approve_bridge(self, link_id):
+        """Approve a pair and send the message that waited for it; returns the receipt."""
+        agents, _ = self.bridge_agents()
+        held, done = self.server.bridges.approve(link_id)
+        if done:
+            return done
+        live = {(agent["id"], agent.get("env_id")): agent for agent in agents}
+
+        def current(end):   # in the workspace it is in now; a thread with its id in another T3 Code environment is not it
+            now = live.get((end["id"], end.get("env_id")), end)
+            return {**end, "ws": now["ws"], "name": now["name"]}
+        side = held["pending_from"]
+        return self.bridge_deliver(link_id, current(held[side]), current(held[bridge.OTHER[side]]), held["pending_message_id"],
+                                   held["pending_reply_to"], held["pending_text"])
+
+    def bridge_message(self, op):
+        """Answer an agent's command. It names itself: any program of this user on this Mac may ask."""
+        if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+            return self.reply_json(415, {"error": "refused"})
+        data = self.body(strict=True)
+        required, optional = BRIDGE_OPS[op]
+        _fields(data, (*required, *optional), "bridge request", required)
+        store = self.server.bridges
+        try:
+            if store is None:
+                raise bridge.Refused("demo_mode")
+            if op == "status":
+                result = store.status(data["message"])
+            else:
+                agents, roster = self.bridge_agents()
+
+                def successor(wanted):   # as it can be messaged now
+                    end = store.end(wanted) or {"id": wanted, "ws": None, "name": ""}
+                    now = roster.successor(end["id"], end["ws"], end["name"])
+                    return next((agent for agent in agents if now and agent["id"] == now["id"]), None)
+
+                def find(field, role, asker=None, among=agents):
+                    def sure(agent):   # by the rule for records: a name the asker uses never means a namesake elsewhere
+                        name = next((a.get("name") for a in roster.open if a["id"] == agent["id"]), "")
+                        return roster.meant(name, asker["id"]).agent == agent["id"]
+                    return bridge.find(among, data[field], role, successor, sure if asker else None)
+
+                if op == "peers":
+                    me = find("as", "sender") if "as" in data else None
+                    if "peer" in data:
+                        agents = bridge.matching(agents, data["peer"])
+                    takes = self.bridge_takes(agents, me, ask="peer" in data)
+                    result = bridge.receipt("ok", **store.summary(self.server.t3_env(), text=False), peers=[
+                        {**{key: agent[key] for key in ("id", "name", "host", "window")}, **takes[agent["id"]]} for agent in agents])
+                elif op == "send" and self.client_gone():   # it gave up waiting and may send again itself
+                    self.close_connection = True
+                    return None
+                elif op == "send":
+                    me = find("from", "sender")
+                    result = self.bridge_send(me, find("to", "target", me), data)
+                else:
+                    result = self.bridge_mutes(op, agents, find, data)
+        except bridge.Refused as refusal:
+            result = bridge.receipt("refused", refusal.code, retry_after=refusal.retry_after, **refusal.who)
+        except (bridge.BridgeError, OSError) as error:   # before anything was sent: see bridge_deliver
+            print("bridges failed: %r" % error, file=sys.stderr)
+            result = bridge.receipt("refused", "bridge_unavailable")
+        return self.reply_json(200, result)
+
+    def bridge_mutes(self, op, agents, find, data):
+        store, me = self.server.bridges, find("as", "sender")
+        if op == "mute":
+            return bridge.receipt("muted", mute=store.mute(me, find("peer", "target", me), data.get("minutes")))
+        mine = [mute for mute in store.summary()["mutes"] if bridge.same_agent(mute["by"], me)]
+        if op == "mutes":
+            return bridge.receipt("ok", mutes=mine)
+        # A muted agent may have closed since: its mute still knows it.
+        known = {**{mute["blocked"]["id"]: mute["blocked"] for mute in mine}, **{agent["id"]: agent for agent in agents}}
+        store.unmute(me, find("peer", "target", among=list(known.values())))
+        return bridge.receipt("unmuted")
+
+    def bridge_frame(self, sender, target, message_id, reply_to, body):
+        return bridge.frame(sender, target, message_id, reply_to, body, app_command(), self.server.server_address[1])
+
+    def bridge_send(self, sender, target, data):
+        store, key, body, reply_to = self.server.bridges, data["idempotency_key"], data["body"], data.get("reply_to")
+        earlier = store.lookup(sender, target, key, body, reply_to)
+        if earlier:
+            return earlier
+        if not self.server.host_can_send(target["host"]):
+            raise bridge.Refused("app_unavailable")
+        self.bridge_frame(sender, target, "0" * 36, reply_to, body)   # too long is known before the send is written down
+        link_id, message_id, done = store.reserve(sender, target, key, body, reply_to)
+        return done or self.bridge_deliver(link_id, sender, target, message_id, reply_to, body)
+
+    def bridge_deliver(self, link_id, sender, target, message_id, reply_to, body):
+        """Send a message that is written down as "sending", and write down what came of it."""
+        try:
+            status, code = self.bridge_dispatch(link_id, sender, target, message_id,
+                                                self.bridge_frame(sender, target, message_id, reply_to, body))
+        except bridge.Refused as refusal:
+            status, code = "refused", refusal.code
+        except Invalid:   # found before anything reached an app
+            status, code = "refused", "invalid_request"
+        except Exception as error:   # its text could hold a reply
+            print("bridge send failed: %s" % type(error).__name__, file=sys.stderr)
+            status, code = "uncertain", None
+        try:
+            return self.server.bridges.settle(message_id, status, code)
+        except (OSError, KeyError) as error:   # it stays "sending", so it is never sent again
+            print("bridge outcome not saved: %s" % type(error).__name__, file=sys.stderr)
+            return bridge.receipt(status, code, message_id=message_id)
+
+    def bridge_address(self, target):
+        """(its address, None) or (None, why it takes no message), as its app says now. Sends nothing."""
+        found = self.deliver_message("resolve", {"target": {"session_id": target["id"], "workspace_id": target["ws"]}})
+        address = found.get("target")
+        if not address:
+            return None, bridge.host_code(found)
+        if target["host"] == t3code.HOST:
+            if address["session_id"] != target["id"]:
+                return None, "target_changed"
+            if address["persistent_binding_generation"] != target["env_id"]:
+                return None, "env_mismatch"
+            if found.get("stopped") is not False:
+                return None, "thread_stopped"
+        elif (address["session_id"].lower(), address["workspace_id"].lower()) != (target["id"].lower(), target["ws"].lower()):
+            return None, "target_changed"
+        return address, None
+
+    def bridge_takes(self, agents, sender, ask=False):
+        """{agent id: {takes, reason, retry_after}}: what a message to each would come to, by the checks of a send in
+        their order. Without a `sender`, what lies between two agents is left out: mutes, pauses, limits and approval.
+        With `ask`, each app is asked too, one agent after the other. Else this is what the map last saw."""
+        can_send, takes = {host: self.server.host_can_send(host) for host in {agent["host"] for agent in agents}}, {}
+        for agent in agents:
+            try:
+                waits = self.server.bridges.outlook(sender, agent, can_send[agent["host"]])
+            except bridge.Refused as refusal:
+                takes[agent["id"]] = {"takes": "no", "reason": refusal.code,
+                                      **({"retry_after": refusal.retry_after} if refusal.retry_after else {})}
+                continue
+            if waits:   # the user is asked before the app is
+                takes[agent["id"]] = {"takes": "when_allowed", "reason": "pending"}
+                continue
+            reason = agent["turn"]
+            if ask:
+                try:
+                    code = self.bridge_address(agent)[1]
+                except Invalid:
+                    code = "invalid_request"
+                # A desktop app that takes it runs and has no question open, whatever the map saw.
+                reason = code or (reason if reason == "working" or agent["host"] == t3code.HOST else None)
+            takes[agent["id"]] = ({"takes": "now"} if reason is None else
+                                  {"takes": "after_turn" if reason == "working" else "no", "reason": reason})
+        return takes
+
+    def bridge_dispatch(self, link_id, sender, target, message_id, text):
+        """(status, code) of one submit. A stopped T3 Code thread is never started again from here."""
+        address, code = self.bridge_address(target)
+        if code:
+            return "refused", code
+        # The lookup can take a while: something may have been switched off or muted meanwhile.
+        self.server.bridges.still_open(link_id, sender, target)
+        enabled = self.server.store.sources_enabled()
+        if not all(enabled.get(agent["host"], True) for agent in (sender, target)):
+            return "refused", "source_disabled"
+        if sender["host"] == t3code.HOST and self.server.t3_env() != sender["env_id"]:   # it may have waited since
+            return "refused", "env_mismatch" if self.server.t3_env() else "not_connected"
+        return bridge.outcome(self.deliver_message("submit", {"request_id": message_id, "target": address, "text": text}))
+
+    def stop_agent(self):
+        """Stop one active turn on a T3 Code thread, failing closed if the turn ended or changed."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            self.close_connection = True
+            return self.reply_json(403, {"ok": False, "status": "unsupported", "reason": "demo"})
+        data = self.body(strict=True)
+        _fields(data, ("agent", "env", "turn_id", "request_id"), "stop request", required=("agent", "turn_id", "request_id"))
+        agent, env_id = self.chat_agent(data)
+        turn_id, request_id = data["turn_id"], data["request_id"]
+        if not isinstance(turn_id, str) or not 1 <= len(turn_id) <= 256 or not turn_id.isprintable():
+            raise Invalid("turn_id")
+        if not repoprompt._send_uuid(request_id):
+            raise Invalid("request_id")
+        if not t3code.is_session_id(agent):
+            product = repoprompt.MINIBRAIN_AGENT if repoprompt.is_minibrain_agent_id(agent) else repoprompt.REPOPROMPT_CE
+            if not self.server.source_enabled(product):
+                return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
+            return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+        if self.server.t3 is None:
+            return self.reply_json(200, {"ok": False, "status": "error", "reason": "not_connected"})
+        try:
+            raw = self.server.t3.interrupt_thread(agent, env_id, turn_id, request_id)
+        except Exception as error:   # never leak host paths or reply text
+            print("T3 Code stop failed: %s" % type(error).__name__, file=sys.stderr)
+            raw = {"ok": False, "status": "error", "reason": "outcome_unknown"}
+        status = raw.get("status") if isinstance(raw, dict) and raw.get("status") in t3code.STOP_STATUSES else "error"
+        reason = raw.get("reason") if isinstance(raw, dict) and raw.get("reason") in t3code.STOP_REASONS else "unavailable"
+        return self.reply_json(200, {"ok": raw.get("ok") is True and status == "stopped", "status": status, "reason": reason})
+
+    def promote_send(self):
+        """Promote a queued T3 Code message into a steer on the active turn without duplicating it."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            self.close_connection = True
+            return self.reply_json(403, {"ok": False, "status": "unsupported", "reason": "demo"})
+        data = self.body(strict=True)
+        _fields(data, ("agent", "env", "request_id", "turn_id"), "promote request", required=("agent", "request_id"))
+        agent, env_id = self.chat_agent(data)
+        request_id, turn_id = data["request_id"], data.get("turn_id")
+        if not repoprompt._send_uuid(request_id):
+            raise Invalid("request_id")
+        if turn_id is not None and (not isinstance(turn_id, str) or not 1 <= len(turn_id) <= 256 or not turn_id.isprintable()):
+            raise Invalid("turn_id")
+        if not t3code.is_session_id(agent):
+            product = repoprompt.MINIBRAIN_AGENT if repoprompt.is_minibrain_agent_id(agent) else repoprompt.REPOPROMPT_CE
+            if not self.server.source_enabled(product):
+                return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
+            return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+        if self.server.t3 is None:
+            return self.reply_json(200, {"ok": False, "status": "error", "reason": "not_connected"})
+        message_text, thread_ref, found_entry = None, None, None
+        try:
+            doc = self.server.threads.read()
+            for entry in (doc.get("entries") or ()) if isinstance(doc, dict) else ():
+                if (entry.get("id", "").lower() == request_id.lower()
+                        and entry.get("agent") == agent and entry.get("env") == env_id):
+                    found_entry = entry
+                    break
+        except OSError:
+            pass
+        if found_entry is not None:
+            if found_entry.get("delivery") == "queued":
+                message_text = (found_entry.get("lead", "") + found_entry.get("words", "")).strip() or None
+                thread_ref = (found_entry["source"] + "/" + found_entry["item"]) if "source" in found_entry else found_entry.get("item")
+            else:
+                cached = self.server.t3.cached_promote(agent, env_id, request_id)
+                if cached is not None:
+                    return self.reply_json(200, cached)
+                return self.reply_json(200, {"ok": False, "status": "not_queued", "reason": "not_queued"})
+        try:
+            raw = self.server.t3.promote_queued(agent, env_id, request_id, turn_id, message_text=message_text, thread_ref=thread_ref)
+        except Exception as error:
+            print("T3 Code promote failed: %s" % type(error).__name__, file=sys.stderr)
+            raw = {"ok": False, "status": "error", "reason": "outcome_unknown"}
+        status = raw.get("status") if isinstance(raw, dict) and raw.get("status") in t3code.PROMOTE_STATUSES else "error"
+        reason = raw.get("reason") if isinstance(raw, dict) and raw.get("reason") in t3code.PROMOTE_REASONS else "unavailable"
+        ok = raw.get("ok") is True and status == "promoted"
+        if ok:
+            try:
+                self.server.threads.promote(request_id)
+            except OSError as error:
+                print("promoted status not recorded: %r" % error, file=sys.stderr)
+        return self.reply_json(200, {"ok": ok, "status": status, "reason": reason})
 
     def send_message(self, op):
         if not self.page_token():
@@ -2368,8 +3195,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise Invalid("send fields")
             if not self.server.is_t3_send({**data, "op": op}):   # RepoPrompt has no stopped threads
                 del data["allow_resume"]
-        # Decode and check everything before the PNG is saved or the CLI is called.
+        # Decode and check everything before any file is saved or the CLI is called.
+        if op == "submit" and "screenshot" in data and "attachment" in data:
+            raise Invalid("send fields")
         png = self.read_screenshot(data) if op == "submit" else None
+        attachment = self.read_attachment(data) if op == "submit" else None
+        record = self.sent_record(data, png or attachment) if op == "submit" and "record" in data else None
         if "task" in data:
             if op != "submit":
                 raise Invalid("send fields")
@@ -2379,24 +3210,211 @@ class Handler(BaseHTTPRequestHandler):
             for field, pattern in (("source", tasks.SLUG), ("id", tasks.SLUG), ("hash", ACK_HASH)):
                 _id(task[field], pattern, "task " + field)
             require_current_task(self.server.entries(), task)
+        if record is not None:
+            return self.reply_json(200, self.deliver_recorded(record, data, png, attachment))
         if png is not None:
             return self.reply_json(200, self.deliver_screenshot(data, png))
+        if attachment is not None:
+            return self.reply_json(200, self.deliver_attachment(data, attachment))
         if op == "receipt":
             self.check_send_payload({**data, "version": 1, "op": op})
             name = self.screenshot_name(data["app_epoch"], data["request_id"])
+            attach_prefix = self.attachment_prefix(data["app_epoch"], data["request_id"])
             with self.server.screenshot_lock(name):
                 result = self.deliver_message(op, data)
                 # A failed lookup is not a refusal of the original submit.
-                if (self.definitive_refusal(result) and result.get("reason", {}).get("code") not in
-                        {"app_unavailable", "receipt_unavailable", "epoch_mismatch", "in_progress"}):
+                refused = (self.definitive_refusal(result) and result.get("reason", {}).get("code") not in
+                           {"app_unavailable", "receipt_unavailable", "epoch_mismatch", "in_progress"})
+                if refused:
                     self.remove_screenshot(name)
+                    self.remove_attachment_prefix(attach_prefix)
+            if refused or result.get("accepted") is True:
+                result = self.settle(data["request_id"], result)
         else:
             result = self.deliver_message(op, data)
         return self.reply_json(200, result)
 
     @staticmethod
+    def launch_title(raw_title, text, has_screenshot=False):
+        """A short safe title for a new session: the caller's title, else the first line of `text` up to 60 chars."""
+        if raw_title is not None:
+            if not isinstance(raw_title, str):
+                raise Invalid("title")
+            clean = tasks._clean_text(tasks._redact_host_paths(raw_title), 120)
+            if clean:
+                return clean
+        first = next((part.strip() for part in text.splitlines() if part.strip()), "")
+        clean = tasks._clean_text(tasks._redact_host_paths(first), 60)
+        if clean:
+            return clean
+        if has_screenshot:
+            return "Screenshot"
+        raise Invalid("title")
+
+    def launch_session(self):
+        """Start a fresh T3 Code session in a known connected project."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode or self.server.t3 is None:
+            self.close_connection = True
+            return self.reply_json(400, {"error": "launch unavailable"})
+        data = self.body(strict=True, screenshot_submit=True)
+        _fields(data, ("project", "env", "title", "text", "request_id", "screenshot"),
+                "launch request", required=("project", "request_id"))
+        project, request_id = data["project"], data["request_id"]
+        if not isinstance(project, str) or not t3code._raw_id(project):
+            raise Invalid("project")
+        if not t3code._uuid(request_id):
+            raise Invalid("request_id")
+        env = data.get("env")
+        if env in (None, ""):
+            env = None
+        elif not isinstance(env, str) or not t3code._raw_id(env):
+            raise Invalid("env")
+        png = self.read_screenshot(data)
+        text = data.get("text", "")
+        if not isinstance(text, str):
+            raise Invalid("text")
+        if png is None:
+            clean_text = text.strip()
+            try:
+                encoded_len = len(clean_text.encode("utf-8"))
+            except UnicodeError:
+                raise Invalid("text") from None
+            if not 1 <= encoded_len <= t3code.MAX_TEXT:
+                raise Invalid("text")
+        title = self.launch_title(data.get("title"), text, has_screenshot=png is not None)
+
+        def run_launch(message_text):
+            try:
+                return self.server.t3.launch_thread(project, title, message_text, request_id, env_id=env)
+            except Exception as error:   # its text could hold a reply or path
+                print("T3 Code launch failed: %s" % type(error).__name__, file=sys.stderr)
+                return t3code._launch_result(False, "uncertain", reason="outcome_unknown")
+
+        if png is not None:
+            name = self.screenshot_name("launch:" + (env or "t3"), request_id)
+            message_text = self.screenshot_message(text, name)
+            with self.server.screenshot_lock(name):
+                try:
+                    with send_screenshots.directory(self.server.store.dir, create=True) as fd:
+                        created = send_screenshots.save(fd, name, png)
+                except OSError:
+                    raise send_screenshots.InvalidScreenshot("Could not save the pasted screenshot.") from None
+                result = run_launch(message_text)
+                if created and result.get("status") == "refused":
+                    self.remove_screenshot(name)
+        else:
+            result = run_launch(clean_text)
+
+        if result.get("ok") is True:
+            return self.reply_json(200, {
+                "ok": True, "status": "launched", "agent_id": result["agent_id"],
+                "env": result["env_id"], "thread_id": result["thread_id"], "title": title,
+            })
+        return self.reply_json(200, {
+            "ok": False, "status": result.get("status", "uncertain"),
+            "reason": result.get("reason") or "outcome_unknown",
+        })
+
+    @staticmethod
+    def sent_record(data, png):
+        """Takes from a submit what the page says about it, checked, as it is written down."""
+        raw, task = data.pop("record"), data.get("task")
+        mark = raw.pop("mark", None) if isinstance(raw, dict) else None
+        stakes = raw.pop("stakes", None) if isinstance(raw, dict) else None
+        try:
+            record = threads.record(raw, data.get("text"))
+        except ValueError as error:
+            raise Invalid("record %s" % error) from None
+        about = {"source": record.get("source"), "id": record.get("item"), "hash": record.get("hash")}
+        # An answer to a task is an answer to one version of it, which require_current_task() then checks.
+        if (task or record["kind"] in threads.ANSWERS - {"acknowledgment"}) and task != about:
+            raise Invalid("record card")
+        if mark is not None:
+            _fields(mark, REPLY_FIELDS, "record mark", required=REPLY_FIELDS)
+            # Only a label, so never a reason to refuse: this Python can call an emoji unprintable that the page let through.
+            summary = mark["summary"] if isinstance(mark["summary"], str) else ""
+            summary = tasks._clean_text(tasks._redact_host_paths(summary), 160) or "Replied"
+            change = reply_change({**about, **mark, "summary": summary})
+            record["mark"] = {field: change[field] for field in REPLY_FIELDS}
+        record["stakes"] = stakes == "high" and record["kind"] in threads.ANSWERS
+        return record
+
+    def deliver_recorded(self, record, data, png, attachment=None):
+        """Write the message down, deliver it, and write down what came of it. An answer that can't be written down does not
+        go out. Anything else does, a "Stop" above all, and the result says that it is not on record."""
+        target, message_id = data.get("target"), data.get("request_id")
+        if record.pop("stakes", False):
+            data = self.with_check_command(record, data)
+        self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"})
+        record["agent"] = target["session_id"]
+        if png is not None:
+            record["screenshot"] = True
+        if attachment is not None:
+            record["attachment"] = attachment[0]
+        if t3code.is_session_id(target["session_id"]):
+            record["env"] = target["persistent_binding_generation"]
+
+        def send_now():
+            if attachment is not None:
+                return self.deliver_attachment(data, attachment)
+            if png is not None:
+                return self.deliver_screenshot(data, png)
+            return self.deliver_message("submit", data)
+
+        try:
+            new = self.server.threads.begin(message_id, record)
+        except OSError as error:
+            print("message not recorded: %r" % error, file=sys.stderr)
+            if record["kind"] in threads.ANSWERS:
+                return {"version": 1, "status": "error", "accepted": False,
+                        "reason": {"code": "not_recorded", "acceptance_unknown": False}}
+            result = send_now()
+            return {**result, "recorded": False}
+        try:
+            result = send_now()
+        except (Invalid, send_screenshots.InvalidScreenshot):   # nothing reached an app
+            self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}})
+            raise
+        # A refused repeat need not describe the original delivery.
+        return self.settle(message_id, result) if new or result.get("accepted") is True else result
+
+    def settle(self, message_id, result):
+        """Write down what came of a message, whatever its card says by now. Returns the result for the page."""
+        try:
+            self.server.threads.settle(message_id, bridge.outcome(result)[0])
+        except OSError as error:   # it stays "sending": the agent may have it
+            print("outcome not recorded: %r" % error, file=sys.stderr)
+            return {**result, "settled": False}
+        return result
+
+    def with_check_command(self, record, data):
+        """An answer with high stakes comes with the command that checks it, when there is room for it."""
+        options = ["--answers", record["source"] + "/" + record["item"]]
+        if os.path.realpath(self.server.store.dir) != os.path.realpath(STATE_DIR):
+            options += ["--state-dir", self.server.store.dir]
+        text = "%s\n\nCheck this answer before you act on it: `%s %s`" % (
+            data.get("text"), app_command(), " ".join(map(shlex.quote, options)))
+        return {**data, "text": text} if len(text.encode("utf-8", "replace")) <= 8192 else data
+
+    def save_reply(self, change):
+        """Reopen, or a dismissed question. A page from before threads.json also saves its answers here."""
+        key = change["source"] + "/" + change["id"]
+        if change["undo"]:
+            return self.server.threads.withdraw(change["source"], change["id"], change["hash"], asks_only="if_kind" in change)
+        if not self.server.demo_mode:
+            require_current_task(self.server.entries(), change)
+        return self.server.threads.save_mark(key, change)
+
+    @staticmethod
     def read_screenshot(data):
         return send_screenshots.decode(data.pop("screenshot")) if "screenshot" in data else None
+
+    @staticmethod
+    def read_attachment(data):
+        return send_screenshots.decode_attachment(data.pop("attachment")) if "attachment" in data else None
 
     @staticmethod
     def definitive_refusal(result):
@@ -2409,6 +3427,14 @@ class Handler(BaseHTTPRequestHandler):
         identity = (epoch.lower() + ":" + request_id.lower()).encode("utf-8")
         return hmac.digest(key, identity, "sha256").hex()[:32] + ".png"
 
+    def attachment_prefix(self, epoch, request_id):
+        key = self.server.screenshot_key
+        identity = (epoch.lower() + ":" + request_id.lower()).encode("utf-8")
+        return hmac.digest(key, identity, "sha256").hex()[:32] + "-"
+
+    def attachment_name(self, epoch, request_id, safe_name):
+        return self.attachment_prefix(epoch, request_id) + safe_name
+
     def remove_screenshot(self, name):
         try:
             with send_screenshots.directory(self.server.store.dir) as fd:
@@ -2416,20 +3442,44 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass  # periodic expiry remains a fallback
 
+    def remove_attachment(self, name):
+        try:
+            with send_screenshots.attach_directory(self.server.store.dir) as fd:
+                send_screenshots.remove(fd, name)
+        except OSError:
+            pass  # periodic expiry remains a fallback
+
+    def remove_attachment_prefix(self, prefix):
+        try:
+            with send_screenshots.attach_directory(self.server.store.dir) as fd:
+                send_screenshots.remove_prefix(fd, prefix)
+        except OSError:
+            pass
+
     def screenshot_message(self, text, name="0" * 32 + ".png"):
         # The placeholder has the same byte length as a real name for preflight.
         if not isinstance(text, str):
             raise Invalid("send text")
         path = os.path.join(self.server.store.dir, send_screenshots.DIRECTORY, name)
-        message = (text + "\n\nPasted screenshot (local PNG, expires in 7 days). "
-                   "If permitted, view just this file read-only with your image viewer. "
-                   "If you can't open it, say so:\n" + path)
+        message = text + "\n\n" + SCREENSHOT_NOTE + path
         try:
             if len(message.encode("utf-8")) <= 8192:
                 return message
         except UnicodeError:
             pass
         raise send_screenshots.InvalidScreenshot('Invalid or too long message (8192 bytes including context and screenshot reference).')
+
+    def attachment_message(self, text, safe_name, disk_name):
+        if not isinstance(text, str):
+            raise Invalid("send text")
+        path = os.path.join(self.server.store.dir, send_screenshots.ATTACH_DIRECTORY, disk_name)
+        message = text + "\n\n" + (ATTACHMENT_NOTE % safe_name) + path
+        try:
+            if len(message.encode("utf-8")) <= 8192:
+                return message
+        except UnicodeError:
+            pass
+        raise send_screenshots.InvalidScreenshot('Invalid or too long message (8192 bytes including context and attachment reference).')
 
     def deliver_screenshot(self, data, png):
         target, request_id = data.get("target"), data.get("request_id")
@@ -2452,6 +3502,29 @@ class Handler(BaseHTTPRequestHandler):
             # is best effort, and must not change the result after handoff.
             if created and self.definitive_refusal(result):
                 self.remove_screenshot(name)
+            return result
+
+    def deliver_attachment(self, data, attachment):
+        safe_name, raw = attachment
+        target, request_id = data.get("target"), data.get("request_id")
+        epoch = target.get("app_epoch") if isinstance(target, dict) else None
+        text = data.get("text", "")
+        self.check_send_payload({**data, "text": "attachment", "version": 1, "op": "submit"})
+        prefix = self.attachment_prefix(epoch, request_id)
+        disk_name = prefix + safe_name
+        state = self.server.store.dir
+        data = {**data, "text": self.attachment_message(text, safe_name, disk_name)}
+        self.check_send_payload({**data, "version": 1, "op": "submit"})
+        lock_name = self.screenshot_name(epoch, request_id)
+        with self.server.screenshot_lock(lock_name):
+            try:
+                with send_screenshots.attach_directory(state, create=True) as fd:
+                    created = send_screenshots.save_attachment(fd, prefix, disk_name, raw)
+            except OSError:
+                raise send_screenshots.InvalidScreenshot('Could not save the attached file.') from None
+            result = self.deliver_message("submit", data)
+            if created and self.definitive_refusal(result):
+                self.remove_attachment(disk_name)
             return result
 
     @staticmethod
@@ -2496,7 +3569,8 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, "rb") as handle:
             body = self.server.brand.render(name, handle.read())
         if inject_send_token:
-            meta = '<meta name="agents-map-token" content="%s">' % self.server.send_token
+            meta = '<meta name="agents-map-token" content="%s"><meta name="agents-map-page" content="%s">' % (
+                self.server.send_token, self.server.page_mark)
             body = body.replace(b"</head>", meta.encode("ascii") + b"</head>", 1)
         if transform:
             body = transform(body)
@@ -2539,44 +3613,50 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(status, content_type="text/plain; charset=utf-8",
                           headers=(("Cache-Control", "no-store"),))
 
+    def task_preview(self, route):
+        """A page that an agent wrote, opened from its card. Its scripts run, so three locks keep it from the map and
+        the network; each one alone leaves a way out.
+        - The sandbox gives it an origin of its own: it cannot read the map, and the map refuses what it asks for.
+        - The content policies let it load nothing, and its frame show no other address: it cannot leave with data in a link.
+        - Connection-Allowlist also stops what no content policy covers: DNS lookups, early connections and WebRTC.
+          Only Chromium knows it, so no other browser gets the page.
+        No lock stops what he has Chrome do with a link or form of the page: Option-click or Option-Enter downloads
+        its address, with whatever the page put in it, and a Cmd-click opens a tab that fails until he reloads it.
+        The page can do neither by itself."""
+        def refuse(status, text):
+            return self.reply(status, text.encode("utf-8"), "text/plain; charset=utf-8")
+
+        chromium = CHROMIUM.search(self.headers.get("Sec-CH-UA") or "")
+        if not chromium or int(chromium.group(1)) < PREVIEW_CHROMIUM:
+            return refuse(403, "Open this page in Chrome %d or newer. This browser can't keep it off the network." % PREVIEW_CHROMIUM)
+        parts, page = route.split("/"), None
+        framed = parts[2:] == ["page"] and self.headers.get("Sec-Fetch-Dest") == "iframe"
+        if not self.server.demo_mode and (framed or len(parts) == 2) and all(tasks.SLUG.fullmatch(part) for part in parts[:2]):
+            entry = task_entry(self.server.entries(), parts[0])
+            page = tasks.task_preview_result(entry["collection"], parts[1]) if entry else None
+        if not page:
+            return refuse(404, "This page is no longer there. Its card was closed or its file was removed.")
+        payload, title = page
+        if framed:
+            return self.reply(200, _inject_preview_guard(payload), CONTENT_TYPES[".html"], headers=(
+                ("Connection-Allowlist", "()"),
+                ("Content-Security-Policy",
+                 "sandbox %s; default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; "
+                 "style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; "
+                 "base-uri 'none'; form-action 'none'; frame-ancestors 'self'" % PREVIEW_SANDBOX),
+            ))
+        address = "/api/task-preview/%s/%s/page" % tuple(parts)
+        return self.reply(200, (PREVIEW_TAB % (html.escape(title), PREVIEW_SANDBOX, address)).encode("utf-8"), CONTENT_TYPES[".html"], headers=(
+            ("Cross-Origin-Opener-Policy", "same-origin"),
+            ("Content-Security-Policy",
+             "default-src 'none'; style-src 'unsafe-inline'; frame-src http://%s%s; "
+             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (self.headers["Host"], address)),
+        ))
+
     def graph(self, recent):
-        # Errors can disclose file paths; log them only to the terminal.
-        try:
-            data = graph_document(self.server.collect, recent,
-                                  known=self.server.store.known_windows(),
-                                  collections_file=self.server.collections_file,
-                                  include_journey=bool(self.server.journeys),
-                                  stale_routes=not self.server.demo_mode)
-        except ValueError as error:
-            print("collection failed: %r" % error, file=sys.stderr)
-            return self.reply_json(503, {"error": "app data is being written; try again"})
-        except Exception as error:  # the server must outlive any unreadable app state
-            print("collection failed: %r" % error, file=sys.stderr)
-            return self.reply_json(503, {"error": "app data unreadable"})
-        try:
-            filter_acks(data, self.server.acks.snapshot())
-        except OSError as error:
-            print("acknowledgment read failed: %r" % error, file=sys.stderr)
-            data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
-        _prune_route_items(data)
-        try:
-            attach_replies(data, self.server.replies.snapshot())
-        except OSError as error:
-            print("reply read failed: %r" % error, file=sys.stderr)
-            data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
-        live = not self.server.demo_mode and not data.get("demo")
-        data["send_hosts"] = {"repoprompt": bool(live and self.server.rpce_can_send()),
-                              "minibrain-agent": bool(live and self.server.minibrain_agent_can_send()),
-                              "t3code": bool(live and self.server.t3_can_send())}
-        data["can_send"] = any(data["send_hosts"].values())
-        if self.server.journeys:
-            data["journeys"] = True
-        # The tag covers everything but the snapshot time, so Live polls of an unchanged
-        # map get an empty 304 (with the new time in X-Generated).
-        generated = data.pop("generated", None)
-        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-        etag = '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()
-        stamp = json.dumps(generated).encode("ascii")
+        status, body, etag, stamp = self.server.collecting.run(lambda: self.graph_answer(recent), ("graph", recent), self.client_gone)
+        if status != 200:
+            return self.reply_json(status, body)
         headers = (("ETag", etag), ("X-Generated", stamp.decode("ascii")))
         if etag_matches(self.headers.get("If-None-Match"), etag):
             self.send_response(304)
@@ -2588,34 +3668,94 @@ class Handler(BaseHTTPRequestHandler):
         body = b'{"generated":' + stamp + (b"}" if body == b"{}" else b"," + body[1:])
         return self.reply(200, body, headers=headers)
 
+    def graph_answer(self, recent):
+        """(status, body, ETag, snapshot time) for every request that asks for this graph. It reads nothing from
+        its own request, and everything after its turn began (see Collecting)."""
+        # Errors can disclose file paths; log them only to the terminal.
+        try:
+            data = graph_document(self.server.collect, recent,
+                                  known=self.server.store.known_windows(),
+                                  collections_file=self.server.collections_file,
+                                  include_journey=bool(self.server.journeys),
+                                  stale_routes=not self.server.demo_mode, closed_ids=self.server.replies.chat_ids())
+        except ValueError as error:
+            print("collection failed: %r" % error, file=sys.stderr)
+            return 503, {"error": "app data is being written; try again"}, None, None
+        except Exception as error:  # the server must outlive any unreadable app state
+            print("collection failed: %r" % error, file=sys.stderr)
+            return 503, {"error": "app data unreadable"}, None, None
+        try:
+            filter_acks(data, self.server.acks.snapshot())
+        except OSError as error:
+            print("acknowledgment read failed: %r" % error, file=sys.stderr)
+            data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
+        _prune_route_items(data)
+        data["threads"] = []
+        try:
+            attach_replies(data, self.server.threads.marks())
+            data["threads"] = self.server.graph_threads(data)
+        except OSError as error:
+            print("reply read failed: %r" % error, file=sys.stderr)
+            data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
+        live = not self.server.demo_mode and not data.get("demo")
+        if not live:
+            for window in data.get("windows", ()):
+                for key in ("can_launch", "project_id", "env", "has_open_agent"):
+                    window.pop(key, None)
+        data["send_hosts"] = {"repoprompt": bool(live and self.server.rpce_can_send()),
+                              "minibrain-agent": bool(live and self.server.minibrain_agent_can_send()),
+                              "t3code": bool(live and self.server.t3_can_send())}
+        data["can_send"] = any(data["send_hosts"].values())
+        if live and self.server.bridges:
+            try:
+                data["bridge_mode"], data["bridges"], data["bridge_mutes"] = self.server.bridges.graph(self.server.t3_env())
+            except OSError as error:
+                print("bridges read failed: %r" % error, file=sys.stderr)
+                data["warnings"] = _cap_graph_warnings(["Bridges are unreadable."] + data["warnings"])
+        if self.server.journeys:
+            data["journeys"] = True
+        # The tag covers everything but the snapshot time, so Live polls of an unchanged
+        # map get an empty 304 (with the new time in X-Generated).
+        generated = data.pop("generated", None)
+        body = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        etag = '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()
+        return 200, body, etag, json.dumps(generated).encode("ascii")
+
     def roadmaps_list(self):
+        return self.reply_json(200, self.server.collecting.run(self.roadmaps_answer, "roadmaps", self.client_gone))
+
+    def roadmaps_answer(self):
         if not self.server.collections_file:
-            return self.reply_json(200, {"roadmaps": [], "collections": 0, "warnings": []})
+            return {"roadmaps": [], "collections": 0, "warnings": []}
         try:
             entries, warnings = tasks.read_registry(self.server.collections_file)
         except Exception as error:
             print("collections registry failed: %r" % error, file=sys.stderr)
             entries, warnings = [], ["Collections registry is unreadable."]
+        saved = {}
         try:
-            data, brains = _snapshot(self.server.collect, False, self.server.store.known_windows())
+            data, brains = _snapshot(self.server.collect, False, self.server.store.known_windows(), saved_tabs=saved)
         except Exception:
             data, brains = {}, []
-        agents = data.get("agents", [])
         entries = all_entries(entries, brains)
         if not entries:
-            return self.reply_json(200, {"roadmaps": [], "collections": 0, "warnings": warnings[:20]})
-        blocks, notes = tasks.load_collections(entries, _open_agents(agents))
+            return {"roadmaps": [], "collections": 0, "warnings": warnings[:20]}
+        blocks, notes = tasks.load_collections(entries, _roster(data, entries, saved))
         summaries = [_roadmap_entry_summary(b) for b in blocks if b["has_graph"]]
-        return self.reply_json(200, {"roadmaps": summaries, "collections": len(entries), "warnings": (warnings + notes)[:20]})
+        return {"roadmaps": summaries, "collections": len(entries), "warnings": (warnings + notes)[:20]}
 
     def roadmap_one(self, roadmap_id):
         if not self.server.collections_file or not tasks.SLUG.match(roadmap_id):
             return self.reply_json(404, {"error": "not found"})
         try:
-            doc = roadmap_document(self.server.collections_file, roadmap_id, self.server.collect,
-                                   known=self.server.store.known_windows())
+            doc = self.server.collecting.run(
+                lambda: roadmap_document(self.server.collections_file, roadmap_id, self.server.collect,
+                                         known=self.server.store.known_windows()),
+                ("roadmap", roadmap_id), self.client_gone)
         except KeyError:
             return self.reply_json(404, {"error": "not found"})
+        except ConnectionAbortedError:
+            raise
         except Exception as error:
             print("roadmap failed: %r" % error, file=sys.stderr)
             return self.reply_json(500, {"error": "roadmap unavailable"})
@@ -2701,6 +3841,10 @@ def login_item_plist(
         "ProgramArguments": argv,
         "RunAtLoad": True,
         "KeepAlive": False,
+        # Otherwise launchd throttles the server like a background job, while the page waits for its answers.
+        "ProcessType": "Interactive",
+        # macOS keeps freed large buffers for the process. After reading large session files that was up to 1 GB.
+        "EnvironmentVariables": {"MallocLargeCache": "0"},
         "StandardOutPath": log_path,
         "StandardErrorPath": log_path,
     }
@@ -2893,10 +4037,22 @@ def _registration_slug(value):
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
 
-def _registry_destination(entry, agents):
-    if entry["lane_link"]:
-        return tasks.resolve_lane_link(entry["lane_link"], agents)
-    return tasks.resolve_lanes([entry["lane"]], agents, exact_only=tasks._is_ack_entry(entry)).get(entry["lane"])
+def _exact_link(roster, agent_id):
+    """The link that names this open agent and no other one, or None. A T3 Code card may be old: then it names nobody."""
+    agent = next((a for a in roster.open if a["id"] == agent_id), None)
+    if not agent or not agent.get("tab") or agent.get("host") == t3code.HOST and agent.get("stale"):
+        return None
+    link = _workspace_open_link(agent)
+    return link if link and roster.linked(link) == agent_id else None
+
+
+def _agent_lines(data, ids):
+    """A line for each of these agents, with what tells it from another one of its name."""
+    windows = {window["id"]: window.get("name") for window in data.get("windows", [])}
+    return ["  %s | %s | %s | %s | %s" % (
+        agent.get("name") or "Untitled", windows.get(agent.get("ws")) or "no project",
+        bridge.HOST_NAMES[agent.get("host") or repoprompt.REPOPROMPT_CE.host], agent["id"], _workspace_open_link(agent) or "no link")
+        for agent in data.get("agents", []) if agent["id"] in ids]
 
 
 def _replace_registry(path, raw):
@@ -2904,12 +4060,12 @@ def _replace_registry(path, raw):
                  too_large="Collections registry would be too large.")
 
 
-def _repair_registry(path, ids, digest, live_link):
+def _repair_registry(path, ids, expected, live_link):
     """Set `lane-link` on exactly these registry entries, all or none, under the registry lock.
 
     `live_link(entries)` returns the new link, or None when any of these entries is not stale now.
-    Returns the updated ids, or None when that happens, or when any entry is gone or no longer
-    carries the link whose digest the page saw. Raises ValueError (fixed texts) for an unusable
+    Returns the updated ids, or None when that happens, or when any entry is gone or its link is no longer
+    the one the caller saw, as `expected(link)` tells. Raises ValueError (fixed texts) for an unusable
     registry, and whatever `live_link` raises."""
     registry_path = os.path.abspath(os.path.expanduser(path))
     with locked_path(registry_path) as real:
@@ -2929,7 +4085,7 @@ def _repair_registry(path, ids, digest, live_link):
         if entries is None or warnings or not isinstance(raw_entries, list) or len(raw_entries) != len(entries):
             raise ValueError("Collections registry contains invalid entries.")
         index = {entry["id"]: i for i, entry in enumerate(entries)}
-        if any(cid not in index or tasks.lane_link_digest(entries[index[cid]]["lane_link"]) != digest for cid in ids):
+        if any(cid not in index or not expected(entries[index[cid]]["lane_link"]) for cid in ids):
             return None
         link = live_link(entries)
         if link is None:
@@ -2940,8 +4096,9 @@ def _repair_registry(path, ids, digest, live_link):
     return list(ids)
 
 
-def _merge_registration(path, collection, cid, title, lane, link, target_sid, agents, *, explicit_id, explicit_title, local=False):
-    """Merge only an exact match or a new entry, under a stable sidecar lock."""
+def _merge_registration(path, collection, cid, title, lane, link, target_sid, owner, *, explicit_id, explicit_title, local=False):
+    """Merge only an exact match or a new entry, under a stable sidecar lock. `owner(entry)`: where a registered
+    collection leads now (see routing.Route)."""
     # Keep the caller's registry pathname for relative collection paths; use the
     # physical file for the lock and atomic replacement, even through an alias.
     registry_path = os.path.abspath(os.path.expanduser(path))
@@ -2975,12 +4132,18 @@ def _merge_registration(path, collection, cid, title, lane, link, target_sid, ag
             if explicit_id and existing["id"] != cid:
                 raise Invalid("Collection path already registered under a different id.")
             cid = existing["id"]
-            if ((lane is not None and lane != existing["lane"])
-                    or (explicit_title and title != existing["title"])
-                    or (link is not None and existing["lane_link"] and link != existing["lane_link"])):
-                raise Invalid("Existing collection registration conflicts with requested fields.")
-            if not local and _registry_destination(existing, agents) != target_sid:
-                raise Invalid("Existing collection destination is different or unresolved; refusing to retarget.")
+            moved = link is not None and existing["lane_link"] and link != existing["lane_link"]
+            if (lane is not None and lane != existing["lane"]) or (explicit_title and title != existing["title"]) or moved:
+                raise Invalid("Existing collection registration conflicts with requested fields." + (
+                    " New session of the same agent? Run --relink %s --lane-link %s --brain DIR." % (
+                        shlex.quote(existing["lane_link"]), shlex.quote(link))
+                    if moved and owner(existing).agent in (None, target_sid) else ""))
+            if not local:
+                now = owner(existing)
+                # The one agent of that name may be in a window that doesn't show this brain: its link settles that.
+                settles = link is not None and not existing["lane_link"] and now.fits == (target_sid,)
+                if now.agent != target_sid and not settles:
+                    raise Invalid("Existing collection destination is different or unresolved; refusing to retarget.")
             if link is not None and not existing["lane_link"]:
                 raw_entries[match]["lane-link"] = link
                 _replace_registry(path, raw)
@@ -3036,23 +4199,26 @@ def register_collection(args, collect):
         raise SystemExit("Invalid or overlong --lane or --lane-link.")
     if (lane is not None and not lane) or (link is not None and not link):
         raise SystemExit("Provide a non-empty --lane or --lane-link.")
-    exact_only = tasks._is_ack_entry({"id": cid, "collection": collection})
+    entry = {"id": cid, "collection": collection, "lane": lane or "", "lane_link": ""}
 
-    def resolve(agents):
-        if link is not None:
-            return tasks.resolve_lane_link(link, agents)
-        return tasks.resolve_lanes([lane], agents, exact_only=exact_only).get(lane)
+    def look(recent):
+        """(graph document, brains, Roster, ID of the agent that --lane or --lane-link names, or None)"""
+        saved = {}
+        data, brains = _snapshot(collect, recent, saved_tabs=saved)
+        # No stand-in app: a new link names its own.
+        roster = routing.Roster(data.get("agents", []), all_entries(tasks.read_registry(args.collections)[0], brains), saved)
+        return data, brains, roster, roster.linked(link) if link is not None else roster.owner(entry).agent
 
     try:
         active_recent, _ = _saved_recent_setting(args.state_dir)
-        snapshot, brains = _snapshot(collect, active_recent)
+        snapshot, brains, roster, target_sid = look(active_recent)
         if any(found.path == brain and own for found, own in brains):
             if name in folders.AUTO_COLLECTIONS:
                 raise Invalid("This collection is discovered in a watched folder and routes to folder cards; no registration is needed. Use --check-collections --brain to verify its route.")
             if lane is not None or link is not None:
                 raise Invalid("This watched brain routes by each record's lane. Omit --lane and --lane-link when registering its collection.")
             status, entry, _ = _merge_registration(
-                args.collections, collection, cid, title, None, None, None, [],
+                args.collections, collection, cid, title, None, None, None, None,
                 explicit_id=args.id is not None, explicit_title=args.title is not None, local=True)
             data = graph_document(collect, active_recent, collections_file=args.collections)
             data["collections"] = [block for block in data["collections"] if block["id"] == entry["id"]]
@@ -3061,30 +4227,38 @@ def register_collection(args, collect):
             return
         if not (lane or link):
             raise Invalid("Provide a non-empty --lane or --lane-link.")
-        agents = [a for a in _open_agents(snapshot.get("agents", [])) if not a.get("brain")]
-        target_sid = resolve(agents)
+        agents = roster.open
         if target_sid is None:
             if not active_recent:
-                alternate_sid = resolve([a for a in _open_agents(collect(recent=True).get("agents", [])) if not a.get("brain")])
+                alternate_sid = look(True)[3]
                 if alternate_sid and not any(a["id"] == alternate_sid for a in agents):
                     raise Invalid('Target session is hidden under the map\'s current "recent hidden" setting.')
+            found = roster.route(entry, lane or "", link or "")
+            if found.why == routing.HIDDEN:
+                raise Invalid("That agent is open, but not on the map, as it has been quiet. Run this again once it is active.")
+            candidates = _agent_lines(snapshot, [found.agent] if found.agent else found.fits)
             if link is not None:
-                raise Invalid("--lane-link must resolve to a unique open session.")
-            raise Invalid("--lane is unmatched or ambiguous; pass --lane-link to identify an open session.")
+                raise Invalid("\n".join(["--lane-link must resolve to a unique open session." + " Candidates:" * bool(candidates), *candidates]))
+            raise Invalid("\n".join([{
+                routing.AMBIGUOUS: "--lane fits several open agents. Pass the --lane-link of the right one:",
+                routing.ELSEWHERE: "No open agent of this --lane is known to be in this brain. Pass the --lane-link of the right one:",
+            }.get(found.why, "No open agent has this --lane. Pass its exact name, or --lane-link."), *candidates]))
         target = next(a for a in agents if a["id"] == target_sid)
         if link is not None:
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query, keep_blank_values=True)
             if "tab_id" in query and (len(query["tab_id"]) != 1 or not query["tab_id"][0].strip()
                     or query["tab_id"][0].strip().lower() != (target.get("tab") or "").strip().lower()):
                 raise Invalid("--lane-link tab_id does not match the target session.")
-            if lane is not None and tasks.resolve_lanes([lane], [target], exact_only=exact_only).get(lane) != target_sid:
+            if lane is not None and not routing.lane_fits(lane, target.get("name"), tasks._is_ack_entry(entry)):
                 raise Invalid("--lane does not match the --lane-link session.")
+            if target.get("host") == t3code.HOST:
+                link = target["open_url"]   # the short form opens nothing in T3 Code
         status, entry, entries = _merge_registration(
-            args.collections, collection, cid, title, lane, link, target_sid, agents,
+            args.collections, collection, cid, title, lane, link, target_sid, roster.owner,
             explicit_id=args.id is not None, explicit_title=args.title is not None)
     except (OSError, ValueError, RecursionError) as error:
         raise SystemExit(str(error)) from None
-    blocks, warnings = tasks.load_collections(entries, agents)
+    blocks, warnings = tasks.load_collections(entries, roster)
     matching = [b for b in blocks if b["id"] == entry["id"]]
     routes = format_collection_routes({"collections": matching, "agents": agents, "warnings": warnings})
     if not matching or matching[0].get("owner_id") != target_sid:
@@ -3092,6 +4266,59 @@ def register_collection(args, collect):
         raise SystemExit("Collection registration destination could not be verified; inspect the route before recording an FYI.")
     print("%s: %s -> %s (%s)" % (status, entry["id"], target.get("name") or target_sid, target_sid))
     print(routes)
+
+
+def relink_collections(args, collect):
+    """--relink: lead an agent's collections in --brain from its old session to its new one, or only say what would
+    change. The registry alone changes. An open record that itself links to the old session is listed: what the user
+    acknowledged or answered belongs to its exact text, so a new link would bring it back."""
+    brain, old = _brain_directory(args.brain), routing.session_of(args.relink)
+    try:
+        if not old:
+            raise Invalid("--relink must be the old session's deep link or ID.")
+        registered, warnings = tasks.read_registry_result(args.collections, missing_ok=False)
+        if registered is None:
+            raise Invalid("; ".join(warnings))
+        owned, _, cut = folders.inspect_collections(brain, {tasks._canonical_path(e["collection"]) for e in registered})
+        if cut:
+            raise Invalid("Could not inspect all collections in --brain.")
+        saved, records = {}, []
+        data, brains = _snapshot(collect, True, saved_tabs=saved)
+        entries = all_entries(registered, brains)
+        roster = routing.Roster(data.get("agents", []), entries, saved)   # no stand-in app: a new link names its own
+        target = roster.linked(args.lane_link)
+        link = _exact_link(roster, target)
+        if not link:
+            raise Invalid("--lane-link must resolve to a unique open session.")
+        inside = set(_brain_paths(brain, entries, owned).values())
+        linked = [e for e in entries if e["id"] in inside and e["lane_link"] and not e.get("scope")]
+        mine = [e for e in linked if routing.session_of(e["lane_link"]) == old
+                and (args.lane is None or e["lane"].lower() == args.lane.strip().lower())]
+        if not mine:
+            raise Invalid("\n".join(["No collection of this brain has that link%s. It has:" % (" and --lane" * (args.lane is not None)),
+                                     *("  %s | %s | %s" % (e["id"], e["lane"] or "no lane", e["lane_link"]) for e in linked)]))
+        lanes = {e["lane"].lower(): e["lane"] or '""' for e in reversed(mine)}
+        if len(lanes) > 1:
+            raise Invalid("That link has several lanes. Pass one as --lane: %s" % ", ".join(sorted(lanes.values())))
+        lane, name = mine[0]["lane"], next(a.get("name") for a in roster.open if a["id"] == target)
+        doubt = ('"%s" fits neither the lane "%s" nor the old session\'s name.' % (name, lane)
+                 if not any(routing.lane_fits(known, name) for known in (lane, roster.called(old)))
+                 else 'That "%s" works in another brain.' % name if roster.elsewhere(target, old) else "")
+        if doubt and args.lane is None:
+            raise Invalid("%s If it is the same agent, pass --lane %s." % (doubt, shlex.quote(lane)))
+        tasks.load_collections(entries, roster, link_refs=records)
+        if not args.dry_run and not _repair_registry(
+                args.collections, [e["id"] for e in mine], lambda raw: routing.session_of(raw) == old, lambda _: link):
+            raise Invalid("The registry changed meanwhile. Run this again.")
+    except (OSError, ValueError, RecursionError) as error:
+        raise SystemExit("%s\nNothing was changed." % error) from None
+    for entry in mine:
+        print("%s: %s (%s) -> %s (%s)" % ("would relink" if args.dry_run else "relinked", entry["id"], entry["lane"] or "no lane", name, target))
+    if any(routing.address(item)[:2] == old and not item.get("closed") for item in (*roster.open, *saved.get("sessions", ()))):
+        print("note: the old session is still open")
+    for ref in records:
+        if ref["source"] in inside and routing.session_of(ref["lane_link"]) == old:
+            print("still links to the old session: %s/%s" % (ref["source"], ref["id"]))
 
 
 def _brain_paths(brain, entries, owned):
@@ -3131,6 +4358,98 @@ def report_scoped_acks(blocks, paths, state_dir):
                 print(f'notice: app acknowledgment for {ref}; review the open record for closure')
 
 
+HINT_WORDS = 90   # a decision card with more visible text than this is slow to read without something to look at
+
+
+def _card_words(item):
+    """How many words a decision card shows."""
+    texts = [item.get(key) for key in ("title", "now_reason", "summary", "next", "impact", "continuing")]
+    for key, fields in (("choices", ("label", "note")), ("checks", ("label", "meta")), ("metrics", ("value", "label"))):
+        texts += [part.get(field) for part in item.get(key) or () for field in fields]
+    return sum(len(text.split()) for text in texts if text)
+
+
+def _shows_something(item):
+    """Whether a card has a picture, a table or a page to open."""
+    return bool(item.get("image") or item.get("prev_image") or item.get("table") or item.get("preview")
+                or any(choice.get("image") for choice in item.get("choices") or ()))
+
+
+def hard_to_read(blocks):
+    """One line for each collection with decisions that wait for the user in long text alone."""
+    lines = []
+    for block in blocks:
+        if block.get("role") == "acknowledgment" or not tasks.SLUG.fullmatch(block["id"]):
+            continue
+        # Now and Backlog hold what the user can decide today; the rest waits for others.
+        refs = [block["id"] + "/" + item["id"] for item in block["items"]
+                if item.get("tier") in ("now", "later") and tasks.SLUG.fullmatch(item["id"])
+                and _card_words(item) > HINT_WORDS and not _shows_something(item)]
+        if refs:
+            lines.append("hint: long text without a picture or table: %s%s" % (
+                ", ".join(refs[:5]), " and %d more" % (len(refs) - 5) if len(refs) > 5 else ""))
+    return lines
+
+
+def report_answers(blocks, state_dir):
+    """Which open records have an answer to the version they show now."""
+    try:
+        marks = threads.ThreadLog(os.path.expanduser(state_dir)).marks()
+    except OSError:
+        print('warning: could not read app answers')
+        return
+    for block in blocks:
+        for item in block['items']:
+            ref = block['id'] + '/' + item['id']
+            mark = marks.get(ref)
+            if mark and mark['kind'] != 'ask' and mark['hash'] == item.get('content_hash'):
+                print(f'notice: app answer for {ref}; read it with --answers {ref}, then update the record')
+
+
+def print_answers(args):
+    """--answers: what the user sent about one card. It reads the record, the registry and that card's own file."""
+    state_dir = os.path.expanduser(args.state_dir or STATE_DIR)
+    source, _, item = args.answers.rpartition("/")
+    if args.brain is None and not source:
+        raise SystemExit("--answers needs --brain, or an ID in the form <collection>/<id>")
+    registered, notes = tasks.read_registry(args.collections or os.path.join(state_dir, "collections.json"))
+    found = folders.scan(folders.read_folders(os.path.join(state_dir, folders.FILE_NAME))[0]).brains
+    entries = all_entries(registered, [(brain, False) for brain in found])
+    sources = {source}
+    if not source:
+        brain = _brain_directory(args.brain)
+        owned = folders.inspect_collections(brain, {tasks._canonical_path(entry["collection"]) for entry in registered})[0]
+        sources = set(_brain_paths(brain, entries, owned).values())
+        if not sources:
+            raise SystemExit("\n".join([*notes, "No collection of this brain is on the map."]))
+    links = [link for entry in entries if entry["id"] in sources
+             for link in (entry["lane_link"], tasks.record_link(entry["collection"], item))]
+    sessions = [":".join(session) for session in map(routing.session_of, links) if session]
+    try:
+        doc = threads.ThreadLog(state_dir).read()
+        if doc is None:
+            raise SystemExit("No record of answers in this state folder: start the app once, or pass its --state-dir.")
+        messages = threads.answers(doc["entries"], item, sources, sessions)
+    except OSError:
+        raise SystemExit("The record of answers is unreadable.") from None
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    print(threads.printed(item, messages))
+
+
+def lanes_unlike_names(data):
+    """One line for each lane whose collections lead to an agent by link alone: its name doesn't fit the lane, so
+    nothing leads there any more once the agent has a new session."""
+    names, found = {a["id"]: a.get("name") for a in data.get("agents", []) if not a.get("brain")}, {}
+    for block in data.get("collections", []):
+        lane, name = block.get("lane"), names.get(block.get("owner_id"))
+        if lane and name and tasks.SLUG.fullmatch(block["id"]) and not routing.lane_fits(
+                lane, name, block.get("role") == "acknowledgment"):
+            found.setdefault((lane, name), []).append(block["id"])
+    return ['hint: lane "%s" doesn\'t fit its agent\'s name "%s": %s' % (lane, name, ", ".join(ids))
+            for (lane, name), ids in found.items()]
+
+
 def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
                             *, state_dir=None):
     owned, invalid, cut = inspection
@@ -3154,12 +4473,220 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
     blocks = cur_data["collections"]
     if state_dir is not None:
         report_scoped_acks(blocks, paths, state_dir)
+        report_answers(blocks, state_dir)
+    for line in (*hard_to_read(blocks), *lanes_unlike_names(cur_data)):
+        print(line)
     discovered = {e["id"] for e in entries if e.get("auto_discovered")}
     failed = cut or missing or ids - {b["id"] for b in blocks} or any(
         any(not item.get("agent") for item in b["items"]) if b["items"] else b["id"] not in discovered and not b.get("owner_id")
         for b in blocks)
     if failed:
         raise SystemExit(1)
+
+
+# ---------------------------------------------------------------- moving to Minibrain Agent
+
+def _minibrain_agent_ids(base, other_base):
+    """(workspace ids, session ids, saved tabs) of Minibrain Agent. The ids are bare, as RepoPrompt CE's copies
+    have them; saved tabs are {id, ws, tab} as repoprompt.collect gives them."""
+    product = repoprompt.MINIBRAIN_AGENT
+    files, _ = repoprompt.workspace_files(base, [other_base])
+    tabs = {}
+    doc = repoprompt.collect(base, recent=True, known={product.id_prefix + wid for wid in files}, saved_tabs=tabs,
+                             product=product, other_bases=[other_base])
+
+    def bare(ids):
+        return {repoprompt.strip_product_prefix(value, product) for value in ids}
+
+    return (files.keys() | bare(tabs["workspaces"]),
+            bare(item["id"] for item in (*doc["agents"], *tabs["sessions"]))
+            | repoprompt.indexed_session_ids(base, files, [other_base]),
+            tabs["sessions"])
+
+
+def _migrated_state(raw, workspaces, sessions):
+    """(a copy of a version 2 state with Minibrain Agent's ids, workspaces renamed, agents renamed).
+
+    While both apps were on the map, a workspace had two ids: the bare one the user arranged, and the prefixed one,
+    placed automatically. Where both appear, the bare one's settings stay and the copy goes."""
+    product = repoprompt.MINIBRAIN_AGENT
+    doc, renamed_workspaces, renamed_agents = deepcopy(raw), set(), set()
+
+    def rename(key, known, renamed):
+        if key not in known:
+            return key
+        renamed.add(key)
+        return product.id_prefix + key
+
+    def is_copy(key, known, present):
+        own = repoprompt.strip_product_prefix(key, product)
+        return own != key and own in known and own in present
+
+    def keyed(items, known=workspaces, renamed=renamed_workspaces):
+        return {rename(key, known, renamed): value for key, value in items.items() if not is_copy(key, known, items)}
+
+    def listed(ids):
+        return list(dict.fromkeys(rename(key, workspaces, renamed_workspaces) for key in ids))
+
+    def grouped(save):
+        return {wid for group in (save or {}).get("groups", ()) for wid in group["members"]}
+
+    def move_save(save):
+        members = grouped(save)
+        if "hidden_windows" in save:
+            hidden, known = set(save.pop("hidden_windows")), members | save.get("windows", {}).keys()
+            kept = set()
+            for wid in hidden:
+                bare = repoprompt.strip_product_prefix(wid, product)
+                twin = product.id_prefix + bare if wid == bare else bare
+                if bare not in workspaces or twin in hidden or twin not in known:   # only one of the two was removed: it stays on the map
+                    kept.add(rename(wid, workspaces, renamed_workspaces))
+            if kept:
+                save["hidden_windows"] = sorted(kept)
+        if "windows" in save:
+            before, save["windows"] = save["windows"], keyed(save["windows"])
+            for wid in before.keys() & workspaces:
+                copy = product.id_prefix + wid
+                if copy in members and wid not in members:   # the user grouped the copy: it keeps its place there
+                    save["windows"][copy].update({key: before[copy][key] for key in ("dx", "dy") if key in before.get(copy, {})})
+        if "agents" in save:
+            save["agents"] = keyed(save["agents"], sessions, renamed_agents)
+        for group in save.get("groups", ()):
+            for part in (group, *group.get("subgroups", ())):
+                part["members"] = listed(wid for wid in part["members"] if not is_copy(wid, workspaces, members))
+            if not all(part["members"] for part in group.get("subgroups", ())):   # an empty one cannot be stored
+                group["subgroups"] = [part for part in group["subgroups"] if part["members"]]
+
+    placed = grouped(Store._save(raw)) & workspaces   # by their group: a copy's own position is a leftover
+    for layout in doc["layouts"]:
+        layout["windows"] = keyed({key: point for key, point in layout["windows"].items()
+                                   if not is_copy(key, workspaces, placed)})
+        layout["hidden"] = keyed(layout["hidden"])
+        if layout.get("include") is not None:
+            layout["include"] = listed(layout["include"])
+        links = layout["links"]
+        links.update(windows=keyed(links["windows"]), agents=keyed(links["agents"], sessions, renamed_agents))
+    for entry in doc["entries"]:
+        move_save(entry["save"])
+        if "layout" in entry:
+            for side in ("before", "after"):
+                entry["layout"][side]["windows"] = keyed(entry["layout"][side]["windows"])
+        if "includes" in entry:
+            entry["includes"]["ids"] = listed(entry["includes"]["ids"])
+            for snap in entry["includes"]["layouts"].values():
+                snap.update({side: listed(snap[side]) for side in ("before", "after")})
+    doc["settings"]["sources"] = {repoprompt.REPOPROMPT_CE.host: False, product.host: True}
+    return doc, len(renamed_workspaces), len(renamed_agents)
+
+
+def _migrated_registry(raw, saved_tabs):
+    """(a copy of collections.json, links moved, links left). A link moves when Minibrain Agent has a saved tab
+    with its session ID, in its workspace when it names one."""
+    raw, moved, left = deepcopy(raw), 0, 0
+    old = repoprompt.REPOPROMPT_CE.scheme
+    for row in raw if isinstance(raw, list) else raw["collections"]:
+        link = row.get("lane-link") if isinstance(row, dict) else None
+        if not isinstance(link, str) or routing.link_scheme(link) != old:
+            continue
+        target = routing.moved_link(link, saved_tabs, {old: repoprompt.MINIBRAIN_AGENT.scheme})
+        if target:
+            row["lane-link"] = target
+            moved += 1
+        else:
+            left += 1
+    return raw, moved, left
+
+
+def _back_up(path, stamp):
+    copy = "%s.pre-minibrain-agent-%s" % (path, stamp)
+    with open(path, "rb") as source, open(copy, "xb") as target:   # never over an earlier backup
+        shutil.copyfileobj(source, target)
+    shutil.copystat(path, copy)
+
+
+def migrate_to_minibrain_agent(args):
+    """--migrate-to-minibrain-agent: give saved layouts and registered lane-links Minibrain Agent's ids, and
+    switch RepoPrompt CE off. Everything is worked out and checked first, then backed up, then written; a second
+    run finds nothing left to change."""
+    other_base, base = _app_folders(args.app_support, args.minibrain_agent_support)
+    if not repoprompt.available(base):
+        raise SystemExit("Minibrain Agent data folder is not available. Nothing was changed.")
+    state_dir = _check_state_dir(args.state_dir or STATE_DIR, forbidden=(other_base, base, HERE))
+    if not os.path.isdir(state_dir):
+        raise SystemExit("State folder not found. Nothing was changed.")
+    # A running map keeps its state in memory and would write the old one back.
+    port = DEFAULT_PORT if args.port is None else args.port
+    if ((args.port is not None or state_dir == os.path.realpath(STATE_DIR)) and map_server_version(port) is not None):
+        raise SystemExit("A map is running at http://127.0.0.1:%d/. Stop it first. Nothing was changed." % port)
+    try:
+        workspaces, sessions, saved_tabs = _minibrain_agent_ids(base, other_base)
+    except (OSError, ValueError):
+        raise SystemExit("Minibrain Agent data is unreadable. Nothing was changed.") from None
+
+    state_path = os.path.join(state_dir, "state.v2.json")
+    stored = os.path.lexists(state_path)
+    legacy = os.path.join(state_dir, "history.json")
+    if stored:
+        state = Store._read_state(state_path, lambda raw: _load_v2(raw) and raw)
+    elif os.path.lexists(legacy):
+        state = Store._read_state(legacy, _migrate)
+    else:
+        state = _migrate({"version": 1, "rev": 0, "cursor": -1, "entries": []})
+    new_state, workspace_count, agent_count = _migrated_state(state, workspaces, sessions)
+    state_changed = new_state != state
+    if state_changed:
+        new_state["rev"] += 1
+        try:
+            _load_v2(new_state)
+        except (ValueError, KeyError, TypeError) as error:
+            raise SystemExit("The migrated state is invalid: %s. Nothing was changed." % error) from None
+
+    collections = os.path.abspath(args.collections or os.path.join(state_dir, "collections.json"))
+    registered = os.path.isfile(collections)
+    moved = left = 0
+    registry_changed = False
+    with locked_path(collections) if registered else nullcontext() as registry_path:
+        if registered:
+            try:
+                registry = load_json(registry_path)
+            except (OSError, ValueError, RecursionError):
+                raise SystemExit("Collections registry is unreadable. Nothing was changed.") from None
+            entries, notes = tasks.read_registry_result(collections, raw=registry)
+            if entries is None:
+                raise SystemExit(" ".join(notes) + " Nothing was changed.")
+            new_registry, moved, left = _migrated_registry(registry, saved_tabs)
+            registry_changed = moved > 0
+            try:   # before the state is written: both files change, or neither
+                if registry_changed:
+                    json_text(new_registry, tasks.MAX_REGISTRY_BYTES, "Collections registry would be too large.")
+            except ValueError as error:
+                raise SystemExit("%s Nothing was changed." % error) from None
+        try:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            if state_changed and stored:
+                _back_up(state_path, stamp)
+            if registry_changed:
+                _back_up(registry_path, stamp)
+            if state_changed:
+                write_json(state_path, new_state)
+            if registry_changed:
+                _replace_registry(registry_path, new_registry)
+        except (OSError, ValueError) as error:
+            raise SystemExit("Migration not finished: %s. Run it again." % (getattr(error, "strerror", None) or error)) from None
+    print("Migrated: %d workspaces, %d agents, %d collections (%d skipped)" % (workspace_count, agent_count, moved, left))
+    print("state.v2.json: %s" % ("changed" if state_changed else "unchanged"))
+    print("collections.json: %s" % ("changed" if registry_changed else "unchanged" if registered else "not found"))
+
+
+# The commands for agents: {option: (options it needs, options it takes)}. All take --port.
+BRIDGE_COMMANDS = {
+    "bridge_peers": ((), ("as", "peer")),
+    "bridge_send": (("from", "to"), ("idempotency_key", "reply_to")),
+    "bridge_status": (("message",), ()),
+    "bridge_mute": (("as", "peer"), ("duration",)),
+    "bridge_unmute": (("as", "peer"), ()),
+    "bridge_mutes": (("as",), ()),
+}
 
 
 def main(argv=None):
@@ -3173,34 +4700,101 @@ def main(argv=None):
     parser.add_argument("--state-dir", help="where layouts and collections.json live (temporary in demo mode)")
     parser.add_argument("--collections", metavar="FILE", help="JSON registry of collections (default: <state-dir>/collections.json)")
     parser.add_argument("--json", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--closed", action="store_true",
+                        help="with --json: also the RepoPrompt CE and Minibrain Agent sessions closed in the last 7 days, marked closed")
     parser.add_argument("--check-collections", action="store_true", help="print where each registered or discovered collection routes and exit")
+    parser.add_argument("--answers", metavar="ID", help="print what the user answered on a card, as JSON, and exit: "
+                                                         "<id> with --brain, or <collection>/<id>")
     parser.add_argument("--login-item", choices=("on", "off"), help="start at login (on) or stop and remove that (off)")
     parser.add_argument("--register", metavar="DIR", help="safely register a collection inside --brain")
-    parser.add_argument("--brain", metavar="DIR", help="brain directory for registration or scoped collection checks")
+    parser.add_argument("--relink", metavar="OLD", help="lead an agent's collections in --brain from its old session (deep link or ID) "
+                                                        "to the open one at --lane-link, and list its records that still name the old one")
+    parser.add_argument("--dry-run", action="store_true", help="only print what --relink would change")
+    parser.add_argument("--brain", metavar="DIR", help="brain directory for registration, --relink or scoped collection checks")
     parser.add_argument("--id", metavar="SLUG", help="collection id (registration only)")
     parser.add_argument("--title", metavar="TEXT", help="collection title (registration only)")
-    parser.add_argument("--lane", metavar="NAME", help="owning agent name (registration only)")
-    parser.add_argument("--lane-link", metavar="URL", help="owning agent deep link (registration only)")
+    parser.add_argument("--lane", metavar="NAME", help="owning agent name (registration and --relink only)")
+    parser.add_argument("--lane-link", metavar="URL", help="owning agent deep link (registration and --relink only)")
     parser.add_argument("--add-folder", metavar="PATH", action="append", default=[],
                         help="watch a folder for minibrain brains and exit (repeatable; the running app sees it at its next refresh)")
     parser.add_argument("--remove-folder", metavar="PATH", action="append", default=[], help="stop watching a folder and exit")
     parser.add_argument("--list-folders", action="store_true", help="print the watched folders and the brains found in them, and exit")
+    parser.add_argument("--migrate-to-minibrain-agent", action="store_true",
+                        help="back up saved layouts and collections.json, move their RepoPrompt CE ids and links to "
+                             "Minibrain Agent, switch RepoPrompt CE off, and exit (stop the app first)")
     parser.add_argument("--version", action="store_true", help="print the app's version and exit")
     parser.add_argument("--brand-status", action="store_true",
                         help="print, as JSON, the brand profile in <state-dir>/branding that the app applies at its next start, and exit")
+    parser.add_argument("--bridge-peers", action="store_true",
+                        help="print the open agents and whether each takes a message now, the bridges and the mutes as JSON and exit; "
+                             "with --peer only the agents of that name or id, and their app is asked too")
+    parser.add_argument("--bridge-send", action="store_true",
+                        help="send the message on standard input from one agent to another, print its receipt as JSON and exit: "
+                             "0 when an app took it, 1 when refused, 2 when it waits for the user, 3 when uncertain (do not send it again)")
+    parser.add_argument("--bridge-status", action="store_true", help="print the receipt of an earlier bridge message as JSON and exit")
+    parser.add_argument("--bridge-mute", action="store_true", help="take no bridge messages from an agent, and exit")
+    parser.add_argument("--bridge-unmute", action="store_true", help="take bridge messages from a muted agent again, and exit")
+    parser.add_argument("--bridge-mutes", action="store_true", help="print the agents you muted as JSON and exit")
+    parser.add_argument("--from", metavar="AGENT", help="you, by id or unique name (--bridge-send only)")
+    parser.add_argument("--to", metavar="AGENT", help="the agent to message, by id or unique name (--bridge-send only)")
+    parser.add_argument("--as", metavar="AGENT", help="you, by id or unique name (bridge mutes and --bridge-peers only)")
+    parser.add_argument("--peer", metavar="AGENT", help="the agent to mute, unmute or look up, by id or unique name")
+    parser.add_argument("--duration", metavar="MINUTES", type=int, help="end the mute after this long (--bridge-mute only)")
+    parser.add_argument("--idempotency-key", metavar="ID", help="names this message: the same ID never sends it twice (--bridge-send only)")
+    parser.add_argument("--reply-to", metavar="MESSAGE", help="message this one answers (--bridge-send only)")
+    parser.add_argument("--message", metavar="MESSAGE", help="message to look up (--bridge-status only)")
     args = parser.parse_args(argv)
-    if args.register is not None:
+    given = {name for name, value in vars(args).items() if value is not None and value is not False and value != []}
+    commands = given & BRIDGE_COMMANDS.keys()
+    if commands:
+        command = sorted(commands)[0]
+        required, optional = BRIDGE_COMMANDS[command]
+        flags = " and ".join("--" + name for name in required)
+        if len(commands) > 1 or given - {command, "port", *required, *optional}:
+            parser.error("--%s takes no other modes or options than %s" % (command.replace("_", "-"), ", ".join(
+                "--" + name.replace("_", "-") for name in (*required, *optional, "port"))))
+        if set(required) - given:
+            parser.error("--%s needs %s" % (command.replace("_", "-"), flags))
+        raise SystemExit(bridge_client(command[len("bridge_"):], vars(args)))
+    stray = given & {name for options in BRIDGE_COMMANDS.values() for names in options for name in names}
+    if stray:
+        parser.error("%s: for bridges only" % ", ".join("--" + name.replace("_", "-") for name in sorted(stray)))
+    if args.answers is not None:
+        # The installed options may come along, as with --check-collections.
+        if given - {"answers", "brain", "state_dir", "collections", "app_support", "minibrain_agent_support", "t3_home", "port", "no_open"}:
+            parser.error("--answers cannot be combined with other modes")
+        print_answers(args)
+        return
+    if args.migrate_to_minibrain_agent and (
+            args.register is not None or args.login_item or args.json or args.check_collections or args.demo or args.version
+            or args.add_folder or args.remove_folder or args.list_folders or args.brand_status):
+        raise SystemExit("--migrate-to-minibrain-agent cannot be combined with other modes")
+    if args.relink is not None:
+        if given - {"relink", "dry_run", "brain", "lane", "lane_link", "port", "state_dir", "collections", "app_support",
+                    "minibrain_agent_support", "t3_home"}:
+            raise SystemExit("--relink cannot be combined with other modes")
+        if args.brain is None or args.lane_link is None:
+            raise SystemExit("--relink requires --brain and --lane-link")
+    elif args.dry_run:
+        raise SystemExit("--dry-run requires --relink")
+    elif args.register is not None:
         if args.login_item or args.json or args.check_collections or args.demo or args.version or args.add_folder or args.remove_folder or args.list_folders or args.brand_status:
             raise SystemExit("--register cannot be combined with other modes")
         if args.brain is None:
             raise SystemExit("--register requires --brain")
     elif any(value is not None for value in (args.id, args.title, args.lane, args.lane_link)):
         raise SystemExit("--id, --title, --lane and --lane-link require --register")
-    if args.brain is not None and (args.login_item or args.json or not (args.register is not None or args.check_collections)):
+    if args.brain is not None and args.relink is None and (
+            args.login_item or args.json or not (args.register is not None or args.check_collections)):
         raise SystemExit("--brain requires --register or --check-collections, not --login-item or --json")
+    if args.closed and not args.json:
+        raise SystemExit("--closed requires --json")
     explicit_registry = args.collections is not None
     args.collections = os.path.expanduser(args.collections) if args.collections else None
 
+    if args.migrate_to_minibrain_agent:
+        migrate_to_minibrain_agent(args)
+        return
     if args.version:
         if args.add_folder or args.remove_folder or args.list_folders or args.demo or args.json or args.check_collections or args.login_item or args.brand_status:
             raise SystemExit("--version cannot be combined with other modes")
@@ -3266,21 +4860,32 @@ def main(argv=None):
                 args.collections = os.path.join(args.state_dir, "collections.json")
             collect = Sources(args.app_support, os.path.join(os.path.realpath(os.path.expanduser(args.state_dir)), folders.FILE_NAME),
                               args.collections, t3code.T3Source(args.t3_home or os.environ.get("T3CODE_HOME") or "~/.t3", args.state_dir),
-                              args.minibrain_agent_support)
+                              args.minibrain_agent_support, lambda: _saved_sources_setting(args.state_dir))
         if args.json:
             doc = graph_document(collect, False, collections_file=args.collections,
                                  include_journey=_journeys_enabled(args.state_dir))
             for agent in doc["agents"]:
                 agent.pop("t3_questions", None)   # these references work only in the server that made them
+                link = None if args.demo else _workspace_open_link(agent)   # sample agents have no chat to open
+                if link:
+                    agent["deep_link"] = link
+            if args.closed and not args.demo:   # last, so that nothing is routed to them and none gets a link to open
+                sessions, notes = collect.closed()
+                doc["agents"] = [*doc["agents"], *sessions]
+                doc["warnings"] = [*doc["warnings"], *notes]
             json.dump(doc, sys.stdout, ensure_ascii=False, indent=1)
             print()
             return
         if args.register is not None:
             register_collection(args, collect)
             return
+        if args.relink is not None:
+            relink_collections(args, collect)
+            return
         if args.check_collections:
             brain = _brain_directory(args.brain) if args.brain is not None else None
             active_recent, from_state = (SWITCH_DEFAULTS["recent"], False) if args.demo else _saved_recent_setting(args.state_dir)
+            known = () if args.demo else Store.saved_windows(args.state_dir)   # the page shows closed ones as well
             registry = tasks.read_registry_result(args.collections, missing_ok=brain is not None or not explicit_registry)
             if registry[0] is None:
                 raise SystemExit("\n".join(registry[1]))
@@ -3293,14 +4898,18 @@ def main(argv=None):
                     return set(_brain_paths(brain, entries, inspection[0]).values())
 
             entries = []
-            cur_data = graph_document(collect, active_recent, registry=registry, entries_out=entries,
+            cur_data = graph_document(collect, active_recent, known, registry=registry, entries_out=entries,
                                       warning_scope=warning_scope)
-            alt_data = graph_document(collect, not active_recent, registry=registry, warning_scope=warning_scope)
+            alt_data = graph_document(collect, not active_recent, known, registry=registry, warning_scope=warning_scope)
+            in_scope = warning_scope(entries) if warning_scope else {entry["id"] for entry in entries}
+            cur_data["warnings"] += tasks.preview_problems([entry for entry in entries if entry["id"] in in_scope])
             if brain is not None:
                 check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
                                         state_dir=None if args.demo else args.state_dir)
             else:
                 print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
+                for line in (*hard_to_read(cur_data.get("collections", [])), *lanes_unlike_names(cur_data)):
+                    print(line)
             return
         if args.demo:
             previous = signal.signal(signal.SIGTERM, stop_demo)
@@ -3310,6 +4919,51 @@ def main(argv=None):
                 signal.signal(signal.SIGTERM, previous)
         else:
             serve(args, collect, forbidden)
+
+
+def bridge_client(op, options):
+    """Ask the running app over loopback, print its reply as one line of JSON, return the exit status."""
+    def finish(result):
+        print(json.dumps(result, ensure_ascii=False))
+        return {"refused": 1, "pending": 2, "uncertain": 3}.get(result["status"], 0)
+
+    data = {name: options[name] for name in ("from", "to", "as", "peer", "message", "reply_to") if options[name] is not None}
+    if options["duration"] is not None:
+        data["minutes"] = options["duration"]
+    lost = bridge.receipt("refused", "app_unavailable")   # what no answer means: nothing changed, or
+    if op == "send":
+        key = options["idempotency_key"]
+        data["idempotency_key"] = str(uuid.uuid4()) if key is None else key   # an empty one is refused, never replaced
+        lost = bridge.receipt("uncertain", idempotency_key=data["idempotency_key"])   # it may have been sent
+        try:
+            data["body"] = sys.stdin.buffer.read(bridge.MAX_BODY + 1).decode("utf-8")
+        except UnicodeDecodeError as error:
+            # Cut inside a character by the limit, or not UTF-8 at all.
+            return finish(bridge.receipt("refused", "body_too_large" if error.end > bridge.MAX_BODY else "invalid_request"))
+        if not data["body"].strip():
+            print("the message goes on standard input", file=sys.stderr)
+    try:
+        payload = json.dumps(data).encode("ascii")
+        # Longer than both steps of a send may take.
+        port = DEFAULT_PORT if options["port"] is None else options["port"]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=150)
+        try:
+            connection.connect()
+        except (OSError, OverflowError):
+            return finish(bridge.receipt("refused", "app_unavailable"))
+        try:
+            connection.request("POST", "/api/bridge/" + op, payload, {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            result = json.loads(response.read().decode("utf-8"))
+        finally:
+            connection.close()
+    except (OSError, http.client.HTTPException, ValueError):
+        return finish(lost)
+    if isinstance(result, dict) and result.get("status") in bridge.REPLIES:
+        return finish(result)
+    if response.status in (400, 403, 404, 413, 415):   # refused before the bridge: also by an app without bridges
+        return finish(bridge.receipt("refused", "invalid_request" if response.status == 400 else "bridge_unavailable"))
+    return finish(lost)
 
 
 def manage_folders(args):

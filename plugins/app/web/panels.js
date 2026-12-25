@@ -1,21 +1,23 @@
 // Everything around the map: the bar (stats, status, history, saves), the tooltip,
 // the filter, the table, the group index and the legend's notes.
 
-import { app, currentLayout, findSubgroup, groupOf, topLevelIds, visible } from './state.js';
-import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, rawId, store, svg, t3Env, uiScale } from './util.js';
-import { groupByPrefix, openMembers } from './layout.js';
-import { cliOrder, duration, groupName, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
-import { addSave, changeFolders, deleteSave, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitWindow, frames, subframes, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
-import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, formatCalendarDay, formatRecordDay, formatTimeHHMM, setSnooze, topUserItems } from './attention.js';
-import { canEdit, changeLayout, changeReply, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, topLevelIds, visible } from './state.js';
+import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, store, svg, t3Env, uiScale } from './util.js';
+import { groupByPrefix, openMembers, restoreToMap } from './layout.js';
+import { cliOrder, duration, groupName, hasOversight, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
+import { addSave, changeBridges, changeFolders, commitSource, deleteSave, listBridges, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
+import { CRIT, WARN, centerOn, fit, fitWindow, frames, soloView, subframes, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
+import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, formatCalendarDay, formatTimeHHMM, setSnooze, topUserItems } from './attention.js';
+import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { acceptedText, isSavedNotStarted, noticeText, sendNotice, sentStatus, taskStaleNotice } from './delivery.js';
-import { clearSentHistory, hasSentHistory, isT3Target, loadSentForAgent, onSentChange, recordSent, sameSession, screenshotMark, sentTarget } from './sent.js';
-import { clearScreenshot, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
+import { bridgeNotice, bridgeOutcomes, noticeText, sendNotice, taskStaleNotice } from './delivery.js';
+import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, sameSession } from './sent.js';
+import { clearScreenshot, keepScreenshotFor, screenshotScope } from './screenshot.js';
+import { holdsReload, keepsPlace, placeOf, tellsUpdate } from './reload.js';
+import { keptMap } from './drafts.js';
 import {
-  clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, holdingFocusStage,
-  isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState,
+  clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage,
+  isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState, unreadTalks,
 } from './focus.js';
 
 const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
@@ -37,11 +39,23 @@ let tipPointerId = null, tipRefreshDeferred = false, tipObfuscated = false;
 let popPointerId = null, popRefreshDeferred = false, popObfuscated = false;
 // The one open snooze picker, in Focus Stage: {trigger, picker}.
 let snoozePicker = null, snoozePickerSeq = 0;
-const composerDrafts = new Map();
+const composerDrafts = keptMap('composer');
 // By delivery key: a choice belongs to one card revision and, for T3 Code, one environment.
-const cardModes = new Map(), cardChoices = new Map(), cardHashes = new Map();
+const cardChoices = new Map(), cardHashes = new Map();
+const cardKeys = new Map();   // item key -> the delivery key its card had last, with an agent
+// A picked option comes back after a reload, with the version of the card it was picked on: on a changed card none is selected.
+keepsPlace('picks', () => [...cardChoices].map(([key, choice]) => [key, choice, cardHashes.get(key)]));
+for (const [key, choice, hash] of placeOf('picks') || []) {
+  cardChoices.set(key, choice);
+  cardHashes.set(key, hash);
+}
+// With the key each card had, so that one whose agent has moved meanwhile shows nothing selected either.
+keepsPlace('card-keys', () => [...cardKeys]);
+for (const [item, key] of placeOf('card-keys') || []) cardKeys.set(item, key);
 const lightbox = $('task-lightbox');
 let lightboxTrigger = null;
+let lightboxItems = [];
+let lightboxIndex = 0;
 const staleImageUrls = new Set();
 
 function refreshTaskImage(url) {
@@ -59,11 +73,33 @@ $('task-lightbox-image').addEventListener('error', event => {
   flash(refreshTaskImage(url) ? 'Preview updated; refreshing' : 'Preview unavailable');
 });
 
-function openLightbox(url, name, trigger) {
+function syncLightboxSlide() {
+  const cur = lightboxItems[lightboxIndex];
+  if (!cur) return;
+  $('task-lightbox-name').textContent = cur.name || '';
+  $('task-lightbox-image').src = cur.url;
+  const nav = $('task-lightbox-nav');
+  if (nav) {
+    const multi = lightboxItems.length > 1;
+    nav.hidden = !multi;
+    if (multi) $('task-lightbox-pos').textContent = `${lightboxIndex + 1} / ${lightboxItems.length}`;
+  }
+}
+
+function stepLightbox(delta) {
+  if (!lightbox.open || lightboxItems.length <= 1) return false;
+  lightboxIndex = (lightboxIndex + delta + lightboxItems.length) % lightboxItems.length;
+  syncLightboxSlide();
+  return true;
+}
+
+function openLightbox(url, name, trigger, items = null) {
   if (app.ui.obfuscate || lightbox.open) return;
   lightboxTrigger = trigger;
-  $('task-lightbox-name').textContent = name;
-  $('task-lightbox-image').src = url;
+  lightboxItems = Array.isArray(items) && items.length ? items : [{url, name}];
+  const idx = lightboxItems.findIndex(item => item.url === url);
+  lightboxIndex = idx >= 0 ? idx : 0;
+  syncLightboxSlide();
   lightbox.hidden = false;
   lightbox.showModal();
 }
@@ -72,10 +108,14 @@ export function closeLightbox(restoreFocus = true) {
   if (!lightbox.open) return false;
   const trigger = lightboxTrigger;
   lightboxTrigger = null;
+  lightboxItems = [];
+  lightboxIndex = 0;
   lightbox.close();
   lightbox.hidden = true;
   $('task-lightbox-image').removeAttribute('src');
   $('task-lightbox-name').textContent = '';
+  const nav = $('task-lightbox-nav');
+  if (nav) nav.hidden = true;
   if (restoreFocus && trigger?.isConnected) trigger.focus({preventScroll: true});
   if (!restoreFocus && document.activeElement === trigger) trigger.blur();
   if (restoreFocus) setTimeout(() => { if (popRefreshDeferred) fillTierPopover(); }, 0);
@@ -84,36 +124,26 @@ export function closeLightbox(restoreFocus = true) {
 
 lightbox.addEventListener('click', e => {
   if (e.target === lightbox || e.target === $('task-lightbox-close')) closeLightbox();
+  else if (e.target === $('task-lightbox-prev')) stepLightbox(-1);
+  else if (e.target === $('task-lightbox-next')) stepLightbox(1);
 });
+document.addEventListener('keydown', e => {
+  if (!lightbox.open || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'ArrowLeft' && stepLightbox(-1)) { e.preventDefault(); e.stopPropagation(); }
+  else if (e.key === 'ArrowRight' && stepLightbox(1)) { e.preventDefault(); e.stopPropagation(); }
+}, true);
 lightbox.addEventListener('cancel', e => { e.preventDefault(); closeLightbox(); });
-
-// The last message sent from the Subagents list, shown as a one-line receipt in its row:
-// {agentId, agentName, href, text}.
-let sentReceipt = null;
-let miniChat = null;
-onSentChange(sessionId => {
-  if (miniChat && !tip.hidden && (!sessionId || sameSession(sessionId, miniChat.agentId))) {
-    miniChat.refreshThread(true);
-  }
-});
 
 function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   closeLightbox(false);
   clearAllFocusEphemeral();
-  cardChoices.clear();
-  cardModes.clear();
-  composerDrafts.clear();
+  // Drafts, their images and the picks stay for when names are shown again.
   for (const [k, s] of pendingSends) {
-    clearScreenshot(s);
     if (s.marking) s.notice = '';
-    if (s.request || s.busy) {
-      // Keep delivery tracking, but never restore this draft after names are shown again.
-      s.draft = '';
-      s.obfuscated = true;
-    } else if (!s.marking) pendingSends.delete(k);
+    if (s.request || s.busy) s.obfuscated = true;
+    else if (!s.marking) { forgetOutcome(k, s); releasePending(k, s); }
   }
-  clearSentReceipt();
   // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
   if (app.flash?.sensitive) {
     app.flash = null;
@@ -179,10 +209,9 @@ function updateCopyControls(key) {
 }
 
 const pendingSends = new Map();
-let composer = null;
 
-// A direct message can move between the Subagents list and Mini Chat while the
-// request is in flight. Only the currently mounted editor renders its result.
+// The conversation can close and open again while a message is in flight.
+// Only the currently mounted editor renders its result.
 function composerKey(agent) { return JSON.stringify([agent.ws, agent.id, t3Env(agent)]); }
 
 function attachDeliveryView(state, render) {
@@ -190,8 +219,9 @@ function attachDeliveryView(state, render) {
   return () => { if (state.render === render) state.render = null; };
 }
 
-// T3 Code cannot be asked about a delivery later, so there an uncertain one leaves the message open to edits.
-const canCheck = state => !!state.uncertain && !isT3Target(state.request?.target);
+// T3 Code cannot be asked about a delivery later, nor can an app that has restarted since (`untold`), so there an uncertain
+// one leaves the message open to edits.
+const canCheck = state => !!state.uncertain && !state.untold && !isT3Target(state.request?.target);
 const deliveryLocked = state => !!(state.busy || (state.request && (!state.uncertain || canCheck(state))));
 
 // A changed message is a new one: forget the last outcome, so the next send gets a fresh request ID.
@@ -248,7 +278,7 @@ function releasePending(key, state) {
   if (!state.screenshot && !state.screenshotPending) pendingSends.delete(key);
 }
 
-// An open composer can hold an older snapshot of its agent than the graph does.
+// An open conversation can hold an older snapshot of its agent than the graph does.
 function liveAgent(agent) { return app.model?.allById.get(agent.id) || agent; }
 
 // A cached target serves only the workspace, session and tab it was resolved for.
@@ -302,21 +332,6 @@ const sendEnabled = agent => canSendAgent(agent);
 // agentLink returns a URL, with its ids, even while names are masked.
 function unmaskedLink(a) { return app.ui.obfuscate ? null : agentLink(a); }
 
-export function closeComposer(restoreFocus = true) {
-  if (!composer) return false;
-  const {form, trigger} = composer;
-  composer.detach();
-  composer = null;
-  form.remove();
-  trigger.setAttribute('aria-expanded', 'false');
-  if (restoreFocus) trigger.focus({preventScroll: true});
-  if (tipTarget && !tip.hidden) {
-    placeTip(tipTarget);
-    if (tipRefreshDeferred) setTimeout(() => { if (!composer && tipRefreshDeferred) refreshTip(); }, 0);
-  }
-  return true;
-}
-
 function requestId() {
   if (crypto.randomUUID) return crypto.randomUUID();
   const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -326,27 +341,15 @@ function requestId() {
   return hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
 }
 
-function sendButton(agent, container) {
+function chatButton(agent) {
   if (!sendEnabled(agent)) return null;
-  const trigger = el('button', 'message-agent');
-  trigger.type = 'button';
-  trigger.setAttribute('aria-expanded', 'false');
-  trigger.setAttribute('aria-label', 'Message ' + agent.name);
-  const icon = svg('svg', {width: 12, height: 12, viewBox: '0 0 12 12', 'aria-hidden': 'true'});
-  icon.appendChild(svg('path', {d: 'M2 2h8v6H5l-3 2z', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linejoin': 'round'}));
-  trigger.appendChild(icon);
-  trigger.addEventListener('click', () => {
-    const open = composer?.trigger === trigger;
-    closeComposer(false);
-    if (!open && sendEnabled(agent)) openComposer(agent, container, trigger);
-  });
-  return trigger;
-}
-
-function clearSentReceipt() {
-  if (!sentReceipt) return;
-  sentReceipt = null;
-  tip.querySelector('.sent-receipt')?.remove();
+  const button = el('button', 'message-agent');
+  button.type = 'button';
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-label', 'Chat with ' + agent.name);
+  button.appendChild(chatIcon());
+  button.addEventListener('click', () => openFocusStage('chat', {agentId: agent.id}));
+  return button;
 }
 
 function openRef(href, name) {
@@ -359,21 +362,6 @@ function openRef(href, name) {
     stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'}));
   link.appendChild(icon);
   return link;
-}
-
-function sentReceiptEl(receipt) {
-  const box = el('div', 'sent-receipt');
-  box.appendChild(el('span', 'sent-receipt-text', receipt.text));
-  box.setAttribute('role', 'status');
-  if (receipt.href) {
-    const controls = el('span', 'item-controls');
-    const open = openRef(receipt.href, receipt.agentName);
-    open.classList.add('sent-receipt-open');
-    open.dataset.tierControl = 'receipt-open';
-    controls.appendChild(open);
-    box.appendChild(controls);
-  }
-  return box;
 }
 
 function failDelivery(state, result, host) {
@@ -440,24 +428,27 @@ function stoppedMeanwhile(key, state, result) {
 }
 
 // True when the thread turned out to be stopped.
-async function submitDelivery(key, state, text, accept, itemKey, screenshot = null) {
+async function submitDelivery(key, state, text, accept, itemKey, media = null) {
+  const screenshot = typeof media === 'string' ? media : (media?.kind === 'file' ? null : media?.base64 || null);
+  const attachment = media?.kind === 'file' ? {name: media.name, data: media.data} : null;
   pendingSends.set(key, state);
+  state.untold = false;
   state.notice = 'Sending...';
   state.render?.();
   let result;
-  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume); }
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume, state.request.record, attachment); }
   catch (error) {
     if (error.status === 409 && error.data?.code === 'task_stale') {
       result = {accepted: false, reason: {code: 'task_stale'}};
-      cardChoices.delete(key);
       flash(taskStaleNotice);
       const active = document.activeElement;
-      if (active?.matches('.card-note-in') && ['note:' + itemKey, 'message:' + itemKey].includes(active.dataset.tierControl)) {
+      if (active?.matches('.card-note-in') && active.dataset.tierControl === 'message:' + itemKey) {
         active.closest('.fs-card')?.focus({preventScroll: true});
       }
       refresh();
-    } else result = refusedSubmit(error, screenshot);
+    } else result = refusedSubmit(error, !!(screenshot || attachment));
   }
+  if (result?.recorded === false) state.request.unrecorded = true;
   if (result?.accepted === true) { await accept(result); return false; }
   state.busy = false;
   const stopped = stoppedMeanwhile(key, state, result);
@@ -478,182 +469,42 @@ async function checkDelivery(key, state, accept, unsettledNotice) {
   let result;
   try { result = await receiptSend(state.request.id, state.request.epoch); }
   catch { /* A failed lookup does not settle delivery. */ }
-  if (result?.accepted === true) { await accept(result); return; }
+  if (result?.accepted === true) { await accept(state.request.unrecorded ? {...result, recorded: false} : result); return; }
   state.busy = false;
   if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
     resetDelivery(key, state, result);
   } else if (result?.reason?.code === 'in_progress') state.notice = 'Still delivering...';
-  else state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
-    ? unsettledNotice : 'Delivery uncertain';
+  else {
+    state.untold = result?.reason?.code === 'epoch_mismatch';
+    state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
+      ? unsettledNotice : 'Delivery uncertain';
+  }
   state.render?.();
 }
 
-function openComposer(agent, container, trigger) {
-  clearSentReceipt();
-  const key = composerKey(agent);
-  const state = pendingSends.get(key) || {draft: composerDrafts.get(key) || ''};
-  const form = el('form', 'send-composer');
-  const label = el('label', 'send-label', 'To ' + agent.name);
-  const input = el('textarea');
-  input.rows = 2;
-  input.value = state.draft;
-  label.appendChild(input);
-  const controls = el('div', 'item-controls send-actions');
-  const send = el('button', '', 'Send');
-  const check = el('button', '', 'Check status');
-  check.type = 'button';
-  const cancel = el('button', 'send-cancel', 'Cancel');
-  cancel.type = 'button';
-  cancel.addEventListener('click', () => {
-    composerDrafts.delete(key);
-    if (!deliveryLocked(state)) {
-      clearScreenshot(state);
-      pendingSends.delete(key);
-    }
-    closeComposer();
-  });
-  const open = el('a', '', 'Open ' + agent.name);
-  const openHref = agentLink(agent);
-  if (openHref) open.href = openHref;
-  const notice = el('span', 'send-notice');
-  notice.setAttribute('role', 'status');
-  controls.append(send, check, cancel, open, notice);
-  const stopped = stoppedNote();
-  if (!state.busy && !state.request) keepScreenshotFor(state, screenshotScope(agent));
-  const attachment = screenshotControl(input, state, {
-    enabled: () => sendEnabled(agent), locked: () => deliveryLocked(state),
-    change: () => { if (sendEnabled(agent)) render(); },
-    onPaste: () => stageScreenshot(key, state, screenshotScope(liveAgent(agent))),
-  });
-  form.append(label, stopped, attachment.box, controls);
-  const current = {form, trigger, agentId: agent.id, detach: attachDeliveryView(state, render)};
-  composer = current;
-  trigger.setAttribute('aria-expanded', 'true');
-  container.appendChild(form);
-
-  function render({resetDraft = false} = {}) {
-    if (resetDraft) input.value = '';
-    const tooLong = new TextEncoder().encode(input.value).length > 8192;
-    const busy = !!state.busy;
-    input.readOnly = deliveryLocked(state);
-    send.textContent = syncStopped(stopped, state, agent) ? 'Send & resume' : 'Send';
-    send.hidden = !!state.uncertain;
-    send.disabled = busy || !!state.request || tooLong || !!state.screenshotPending ||
-      (!input.value.trim() && !state.screenshot);
-    attachment.draw();
-    check.hidden = !canCheck(state);
-    check.disabled = busy;
-    cancel.disabled = busy;
-    open.hidden = !openHref || (!state.failed && !state.uncertain);
-    notice.textContent = tooLong ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
-    if (composer === current && tipTarget) placeTip(tipTarget);
-  }
-
-  async function accept(result) {
-    const request = clearAcceptedSend(key, state);
-    if (request && sentAvailable()) {
-      void recordSent({id: request.id, name: request.name, target: sentTarget(request.target, agent), text: request.text,
-        status: sentStatus(result), context: request.context, subject: request.subject, attached: request.attached});
-    }
-    state.busy = false;
-    state.render?.({resetDraft: true});
-    const text = acceptedText(result, agent.name, agent.host);
-    const href = agentLink(agent);
-    let receipt = null;
-    if (composer?.trigger === state.trigger) {
-      closeComposer();
-      if (!app.ui.obfuscate) receipt = sentReceipt = {agentId: agent.id, agentName: agent.name, href, text};
-    }
-    if (!app.ui.obfuscate) {
-      flash(text, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
-    }
-    if (receipt && !tip.hidden) {
-      refreshTip();
-      const active = document.activeElement;
-      if (!active || active === document.body || !active.isConnected) {
-        tip.querySelector('.sent-receipt a')?.focus({preventScroll: true});
-      }
-    }
-    setTimeout(refresh, 400);
-  }
-  state.trigger = trigger;
-
-  input.addEventListener('input', () => {
-    state.obfuscated = false;
-    state.draft = input.value;
-    if (input.value) composerDrafts.set(key, input.value);
-    else composerDrafts.delete(key);
-    forgetOutcome(key, state);
-    render();
-  });
-  input.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-    e.preventDefault();
-    if (state.uncertain) return;
-    form.requestSubmit();
-  });
-  form.addEventListener('submit', async e => {
-    e.preventDefault();
-    const text = input.value, image = state.screenshot;
-    if (!sendEnabled(agent) || state.busy || state.request || state.screenshotPending || (!text.trim() && !image) ||
-        new TextEncoder().encode(text).length > 8192) return;
-    const warned = stoppedShown(stopped);
-    state.obfuscated = false;
-    state.busy = true;
-    state.draft = text;
-    pendingSends.set(key, state);
-    state.render?.();
-    const ready = await freshTarget(state, () => liveAgent(agent), a => resolveDelivery(state, a),
-      () => sendEnabled(agent) && !state.obfuscated && t3Env(liveAgent(agent)) === t3Env(agent), warned);
-    dropMovedScreenshot(state, agent.id);
-    if (!ready || state.obfuscated || !sendEnabled(agent) || state.screenshot !== image) {
-      state.busy = false;
-      if (!state.failed && !state.obfuscated && sendEnabled(agent) && !isStopped(state, agent)) {
-        state.failed = true;
-        if (!state.notice) state.notice = 'Could not send';
-      }
-      if (!state.failed || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
-      state.render?.();
-      return;
-    }
-    state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target,
-      name: agent.name, text, subject: '', context: 'Agents Map', attached: !!image, allowResume: warned};
-    await submitDelivery(key, state, text, accept, undefined, image?.base64);
-    dropMovedScreenshot(state, agent.id);
-  });
-  check.addEventListener('click', () => {
-    if (sendEnabled(agent)) checkDelivery(key, state, accept, 'Delivery uncertain; check ' + hostName(agent))
-      .then(() => dropMovedScreenshot(state, agent.id));
-  });
-  if (!state.request && !state.busy && !state.resolving && !state.failed) {
-    state.resolving = resolveDelivery(state, agent).finally(() => { state.resolving = null; state.render?.(); });
-  }
-  render();
-  input.focus();
-}
-
 function names(list, pick, hiddenCount) {
-  const shown = list.slice(0, 6).map(function (l) { return pick(l).name; }).join(', ');
+  const shown = list.slice(0, 6).map(function (l) { return pick(l).label; }).join(', ');
   const more = list.length > 6 ? ', +' + (list.length - 6) + ' more' : '';
   const hid = hiddenCount ? ' (+' + hiddenCount + ' not shown)' : '';
   return list.length ? list.length + ': ' + shown + more + hid : (hiddenCount ? 'none drawn' + hid : 'none');
 }
 
 function snoozeBadge(it) {
-  const text = 'snoozed until ' + formatSnoozeUntil(it.snoozedUntil);
-  const btn = el('button', 'snooze-badge', text);
+  const wrap = el('span', 'snooze-group');
+  const label = el('span', 'snooze-label', 'Snoozed until ' + formatSnoozeUntil(it.snoozedUntil));
+  const btn = el('button', 'fs-quiet-btn snooze-unsnooze', 'Unsnooze');
   btn.type = 'button';
-  btn.setAttribute('aria-label', 'Unsnooze, ' + text);
   btn.dataset.tierControl = 'snooze:' + ackItemKey(it);
   btn.addEventListener('click', () => applySnooze(it, null));
-  return btn;
+  wrap.append(label, btn);
+  return wrap;
 }
 
 const localDate = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()]
   .map((n, i) => String(n).padStart(i ? 2 : 4, '0')).join('-');
 
-// The 1 day / 1 week / Custom choices, inline in the card's slot.
-function openSnoozePicker(trigger, it, slot) {
+// The 1 day / 1 week / Custom choices, inline in the card's slot. `done` runs once one of them has snoozed the item.
+function openSnoozePicker(trigger, it, slot, done = () => {}) {
   const picker = el('div', 'snooze-picker');
   picker.id = 'snooze-picker-' + (++snoozePickerSeq);
   picker.setAttribute('role', 'group');
@@ -663,7 +514,7 @@ function openSnoozePicker(trigger, it, slot) {
     const b = presets.appendChild(el('button', '', label));
     b.type = 'button';
     b.dataset.snoozePreset = value;
-    if (value !== 'custom') b.addEventListener('click', () => applySnooze(it, value));
+    if (value !== 'custom') b.addEventListener('click', () => { if (applySnooze(it, value)) done(); });
     return b;
   };
   preset('day', '1 day');
@@ -715,7 +566,9 @@ function openSnoozePicker(trigger, it, slot) {
   form.addEventListener('submit', e => {
     e.preventDefault();
     sync();
-    if (!apply.disabled && !applySnooze(it, customUntil())) sync();
+    if (apply.disabled) return;
+    if (applySnooze(it, customUntil())) done();
+    else sync();
   });
   custom.addEventListener('click', () => {
     form.hidden = !form.hidden;
@@ -787,6 +640,8 @@ function agentSubEl(a) {
   const sub = el('div', 't-sub agent-sub');
   const tag = cliTag(a.abbr, a.cliClass);
   if (tag) sub.appendChild(tag);
+  const badge = app.ui.multiHost && hostBadge(a);
+  if (badge) sub.appendChild(badge);
   const label = [a.cliName, modelLabel(a.model, a.effort)].filter(Boolean).join(' · ');
   if (label) sub.appendChild(el('span', '', label));
   return sub;
@@ -825,33 +680,15 @@ function replyTime(reply) {
   return time;
 }
 
-function askedNote(it, key) {
-  const note = el('div', 'asked-note');
-  const summary = it.reply.summary.replace(/^Asked: /, '');
-  note.appendChild(el('span', '', app.ui.obfuscate ? 'Asked' : 'Asked · ' + summary));
-  if (!app.ui.obfuscate) note.appendChild(replyTime(it.reply));
-  const dismiss = el('button', '', '×');
-  dismiss.type = 'button';
-  dismiss.setAttribute('aria-label', 'Dismiss question');
-  dismiss.dataset.tierControl = 'dismiss-question:' + key;
-  dismiss.disabled = !canEdit();
-  dismiss.addEventListener('click', async () => {
-    dismiss.disabled = true;
-    const {failed} = await changeReply({source: it.source, id: it.id, hash: it.content_hash, undo: true, if_kind: 'ask'}, {silent: true});
-    if (failed) flash('Could not dismiss question');
-    dismiss.disabled = !canEdit();
-  });
-  note.appendChild(dismiss);
-  return note;
-}
-
-function syncCardRevision(it, key, delivery) {
+// An unsent answer was made for the card as it was. Once that changes, his words stay, and an empty choice says that no
+// option is selected, not even the recommended one, until he picks again. The same goes for a card that comes under another
+// key with its agent, but his words stay with the old one. `written`: there are words, an image or pins for it.
+function syncCardRevision(it, key, delivery, written = false) {
   if (delivery?.busy || delivery?.request || delivery?.marking) return;
-  if (cardHashes.has(key) && cardHashes.get(key) !== it.content_hash) {
-    cardChoices.delete(key);
-    const keepMode = cardModes.get(key) === 'none' && it.choices?.length > 0 && !(it.actions?.length > 0);
-    if (!keepMode) cardModes.delete(key);
-  }
+  const item = ackItemKey(it), last = it.agentId && cardKeys.get(item) || key;
+  if ((last !== key || (cardHashes.has(key) && cardHashes.get(key) !== it.content_hash)) &&
+      ((written && !it.chatOnly) || cardChoices.has(key) || cardChoices.has(last))) cardChoices.set(key, '');   // what he writes on a chat-only task is no answer
+  if (it.agentId) cardKeys.set(item, key);
   cardHashes.set(key, it.content_hash);
 }
 
@@ -873,13 +710,12 @@ async function copyBrainPath(windowId) {
 }
 
 function resolveAgentTipMode(agent, mode) {
-  if (mode === 'chat' && sendEnabled(agent)) return 'chat';
   if (mode === 'subagents' && agent.subagents.length) return 'subagents';
   return 'details';
 }
 
-// Chat, Subagents and Details switch what the card shows. The tier buttons beside them carry the
-// map pills' counts and leave the card for Focus Stage, scoped to this agent.
+// Subagents and Details switch what the card shows. Chat and the tier buttons, which carry the
+// map pills' counts, leave the card for Focus Stage, scoped to this agent.
 function tipTabs(agentObj, activeMode, current = null) {
   const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
   const canChat = sendEnabled(agentObj), subs = agentObj.subagents.length, jumps = [];
@@ -897,16 +733,23 @@ function tipTabs(agentObj, activeMode, current = null) {
 
   const bar = el('div', 'tip-tabs');
   bar.dataset.signature = signature;
+  if (canChat) {
+    const chat = bar.appendChild(el('button', 'tip-tab t-chat'));
+    chat.type = 'button';
+    chat.dataset.tipJump = 'chat';
+    chat.setAttribute('aria-haspopup', 'dialog');
+    chat.append(chatIcon(), 'Chat');
+    chat.addEventListener('click', () => openFocusStage('chat', {agentId: agentObj.id}));
+  }
   const tabs = bar.appendChild(el('div', 'tip-tab-list'));
   tabs.setAttribute('role', 'tablist');
-  function addTab(mode, label, {icon = null, count = null} = {}) {
+  function addTab(mode, label, count = null) {
     const btn = el('button', 'tip-tab t-' + mode);
     btn.type = 'button';
     btn.dataset.tipTab = mode;
     btn.setAttribute('role', 'tab');
     btn.setAttribute('aria-selected', String(activeMode === mode));
     btn.classList.toggle('active', activeMode === mode);
-    if (icon) btn.appendChild(icon());
     btn.append(label);
     if (count != null) {
       btn.setAttribute('aria-label', label + ' (' + count + ')');
@@ -914,15 +757,14 @@ function tipTabs(agentObj, activeMode, current = null) {
     }
     btn.addEventListener('click', () => {
       if (activeMode === mode) return;
-      const restoreFocus = mode !== 'chat' && document.activeElement === btn;
+      const restoreFocus = document.activeElement === btn;
       keptId = agentObj.id;
       showTip({kind: 'agent', id: agentObj.id, mode});
       if (restoreFocus) tip.querySelector('[data-tip-tab="' + mode + '"]')?.focus({preventScroll: true});
     });
     tabs.appendChild(btn);
   }
-  if (canChat) addTab('chat', 'Chat', {icon: chatIcon});
-  if (subs) addTab('subagents', 'Subagents', {count: subs});
+  if (subs) addTab('subagents', 'Subagents', subs);
   addTab('details', 'Details');
 
   if (jumps.length) {
@@ -956,385 +798,6 @@ function focusTipTab(selector) {
   (tip.querySelector(selector) || tip.querySelector('.tip-tab.active'))?.focus({preventScroll: true});
 }
 
-function formatChatTime(ms) {
-  const d = new Date(ms);
-  if (!Number.isFinite(d.getTime())) return '';
-  const hhmm = formatTimeHHMM(ms / 1000);
-  const pad2 = n => String(n).padStart(2, '0');
-  const iso = `${String(d.getFullYear()).padStart(4, '0')}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-  const day = formatRecordDay(iso);
-  return day === 'Today' ? hhmm : day + ' · ' + hhmm;
-}
-
-function buildChatTimeline(sentEntries, replyTimestamps, runState) {
-  const replies = Array.isArray(replyTimestamps) ? replyTimestamps : [];
-  const items = [];
-  if (sentEntries.length) {
-    let lastUsed = -Infinity;
-    for (let i = 0; i < sentEntries.length; i++) {
-      const entry = sentEntries[i];
-      items.push({ type: 'out', entry });
-      const sentSec = Math.floor(entry.at / 1000);
-      const nextSec = i + 1 < sentEntries.length ? Math.floor(sentEntries[i + 1].at / 1000) : Infinity;
-      let latest = null;
-      for (const r of replies) {
-        if (r > lastUsed && r >= sentSec && r < nextSec) latest = r;
-      }
-      if (latest != null) {
-        lastUsed = latest;
-        items.push({ type: 'in', at: latest * 1000 });
-      }
-    }
-  } else if (replies.length) {
-    items.push({ type: 'in', at: replies[replies.length - 1] * 1000 });
-  }
-  if (runState === 'running') items.push({ type: 'typing' });
-  return items;
-}
-
-function renderMiniChat(agent) {
-  tipVolatile.clear();
-  if (miniChat?.agentId === agent.id) miniChat.leave(agent);
-  miniChat?.detach?.();
-  tip.textContent = '';
-  tip.classList.add('mini-chat');
-  let cur = agent;
-  const key = composerKey(agent);
-  const state = pendingSends.get(key) || { draft: composerDrafts.get(key) || '' };
-
-  const head = el('div', 't-head');
-  const nameWrap = el('div', 't-name mini-chat-title');
-  nameWrap.id = 'tip-name';
-  const stateDot = el('span', 'chat-state-dot');
-  stateDot.setAttribute('aria-hidden', 'true');
-  const nameSpan = el('span', '', agent.name);
-  nameWrap.append(stateDot, nameSpan);
-  head.appendChild(nameWrap);
-  const openBtn = el('a', 't-open', 'Open ↗');
-  openBtn.draggable = false;
-  head.appendChild(openBtn);
-  tip.appendChild(head);
-
-  let subEl = agentSubEl(agent);
-  tip.appendChild(subEl);
-
-  let tabs = null;
-
-  const waitBanner = el('div', 'mini-chat-wait');
-  const waitText = el('span', 'mini-chat-wait-text');
-  const waitOpen = el('a', 'mini-chat-wait-open', 'Open ↗');
-  waitOpen.draggable = false;
-  waitBanner.append(waitText, waitOpen);
-  waitBanner.hidden = true;
-  tip.appendChild(waitBanner);
-
-  const body = el('div', 'mini-chat-body');
-  body.setAttribute('role', 'log');
-  body.setAttribute('aria-live', 'polite');
-  body.setAttribute('aria-label', 'Sent messages');
-  tip.appendChild(body);
-
-  const form = el('form', 'mini-chat-foot');
-  const inputRow = el('div', 'mini-chat-input-row');
-  const input = el('textarea');
-  input.rows = 1;
-  input.value = state.draft || '';
-  const sendBtn = el('button', 'mini-chat-send', 'Send');
-  sendBtn.type = 'submit';
-  inputRow.append(input, sendBtn);
-
-  const statusRow = el('div', 'mini-chat-status');
-  const notice = el('span', 'send-notice');
-  notice.setAttribute('role', 'status');
-  const checkBtn = el('button', 'mini-chat-check', 'Check status');
-  checkBtn.type = 'button';
-  const failOpen = el('a', 'mini-chat-open');
-  failOpen.draggable = false;
-  statusRow.append(notice, checkBtn, failOpen);
-  const attachment = screenshotControl(input, state, {
-    enabled: () => sendEnabled(cur), locked: () => deliveryLocked(state),
-    change: () => {
-      if (!sendEnabled(cur)) return;
-      renderControls();
-      placeIfLive();
-    },
-    onPaste: () => stageScreenshot(key, state, screenshotScope(liveAgent(cur))),
-  });
-  const stopped = stoppedNote();
-  form.append(stopped, attachment.box, inputRow, statusRow);
-  tip.appendChild(form);
-
-  let generation = 0, lastSignature = '';
-  function syncView({resetDraft = false} = {}) {
-    if (miniChat !== current || tip.hidden) return;
-    if (resetDraft) { input.value = ''; autosize(); }
-    renderControls();
-    if (resetDraft) {
-      void refreshThread(true);
-      input.focus({ preventScroll: true });
-    }
-  }
-  const current = { agentId: agent.id, env: t3Env(agent), form, input, sync, refreshThread, detach: attachDeliveryView(state, syncView),
-    // Its image does not follow the thread's id into another T3 Code environment.
-    leave: next => { if (!state.request) keepScreenshotFor(state, screenshotScope(next)); } };
-  miniChat = current;
-
-  function placeIfLive() {
-    if (miniChat === current && !tip.hidden && tipTarget) placeTip(tipTarget);
-  }
-
-  function autosize() {
-    const before = input.style.height;
-    input.style.height = 'auto';
-    const next = Math.min(input.scrollHeight, 96) + 'px';
-    input.style.height = next;
-    if (before && before !== next) placeIfLive();
-  }
-
-  function applyAgentHeader(a) {
-    cur = a;
-    if (!state.request) keepScreenshotFor(state, screenshotScope(a));
-    if (!state.request && !state.busy && !targetFits(state, a)) state.target = null;
-    nameSpan.textContent = a.name;
-    stateDot.className = 'chat-state-dot ' + (a.run || 'idle');
-    const href = agentLink(a);
-    openBtn.hidden = !href;
-    if (href) openBtn.href = href;
-    const nextSub = agentSubEl(a);
-    subEl.replaceWith(nextSub);
-    subEl = nextSub;
-    const nextTabs = tipTabs(a, 'chat', tabs);
-    if (nextTabs !== tabs && tipPointerId !== null && !(app.ui.obfuscate && !tipObfuscated)) {
-      tipRefreshDeferred = true;
-    } else if (nextTabs !== tabs) {
-      const focusedTab = focusedTipTab();
-      if (nextTabs) {
-        if (tabs) tabs.replaceWith(nextTabs);
-        else subEl.after(nextTabs);
-        if (focusedTab) focusTipTab(focusedTab);
-      } else tabs?.remove();
-      tabs = nextTabs;
-    }
-    tip.classList.toggle('has-tabs', !!tabs);
-    const waiting = a.run === 'waiting';
-    waitBanner.hidden = !waiting;
-    if (waiting) {
-      const msg = stateText(a);
-      waitText.textContent = msg ? msg[0].toUpperCase() + msg.slice(1) : 'Waiting in ' + hostName(a);
-      waitOpen.hidden = !href;
-      if (href) waitOpen.href = href;
-    }
-    input.placeholder = 'Message ' + a.name + '…';
-    input.setAttribute('aria-label', 'Message ' + a.name);
-    failOpen.textContent = 'Open ' + a.name + ' ↗';
-    if (href) failOpen.href = href;
-  }
-
-  function renderControls() {
-    const tooLong = new TextEncoder().encode(input.value).length > 8192;
-    const busy = !!state.busy;
-    const href = agentLink(cur);
-    const wasHidden = statusRow.hidden, wasStopped = !stopped.hidden;
-    input.readOnly = deliveryLocked(state);
-    sendBtn.textContent = syncStopped(stopped, state, cur) ? 'Send & resume' : 'Send';
-    sendBtn.hidden = !!state.uncertain;
-    sendBtn.disabled = busy || !!state.request || tooLong || !!state.screenshotPending ||
-      (!input.value.trim() && !state.screenshot);
-    attachment.draw();
-    checkBtn.hidden = !canCheck(state);
-    checkBtn.disabled = busy;
-    failOpen.hidden = !href || (!state.failed && !state.uncertain);
-    notice.textContent = tooLong ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
-    statusRow.hidden = !notice.textContent && checkBtn.hidden && failOpen.hidden;
-    if (wasHidden !== statusRow.hidden || wasStopped === stopped.hidden) placeIfLive();
-  }
-
-  async function accept(result) {
-    // Clear pending state synchronously before awaiting storage so concurrent clicks cannot re-enter.
-    const request = clearAcceptedSend(key, state);
-    try {
-      if (request && sentAvailable()) {
-        await recordSent({
-          id: request.id, name: request.name, target: sentTarget(request.target, cur),
-          text: request.text, status: sentStatus(result), context: request.context,
-          at: request.at, attached: request.attached,
-        });
-      }
-    } finally {
-      state.busy = false;
-    }
-    state.render?.({resetDraft: true});
-    if (request && isSavedNotStarted(result) && !app.ui.obfuscate) {
-      const href = agentLink(cur);
-      flash(acceptedText(result, request.name, cur.host), href ? {label: 'Open ' + request.name + ' ↗', href} : null, 15000, {sensitive: true});
-    }
-    setTimeout(refresh, 400);
-  }
-
-  async function refreshThread(scrollToBottom = false) {
-    const turn = ++generation;
-    const entries = await loadSentForAgent(cur.id, t3Env(cur));
-    if (turn !== generation || miniChat !== current || tip.hidden || !sendEnabled(cur)) return;
-    const timeline = buildChatTimeline(entries, cur.replies, cur.run);
-    const href = agentLink(cur);
-    const sig = JSON.stringify([href, cur.run, timeline.map(item =>
-      item.type === 'out' ? ['o', item.entry.id, item.entry.at, item.entry.status, item.entry.subject || '', item.entry.attached === true]
-        : item.type === 'in' ? ['i', item.at] : ['t'])]);
-    if (sig === lastSignature) {
-      if (scrollToBottom) body.scrollTop = body.scrollHeight;
-      return;
-    }
-    const nearBottom = scrollToBottom || !lastSignature || (body.scrollHeight - body.scrollTop - body.clientHeight < 28);
-    lastSignature = sig;
-    body.textContent = '';
-    if (!timeline.length) {
-      body.appendChild(el('p', 'chat-empty', 'Nothing sent yet.'));
-    } else {
-      for (const item of timeline) {
-        const group = el('div', 'chat-msg ' + (item.type === 'out' ? 'out' : 'in'));
-        if (item.type === 'out') {
-          const entry = item.entry;
-          const bubble = el(href ? 'a' : 'div', 'chat-bubble out');
-          if (href) { bubble.href = href; bubble.draggable = false; }
-          const ctx = entry.context && entry.context !== 'Agents Map'
-            ? entry.context.replace(/^Agents Map\s*·\s*/, '') : '';
-          const label = entry.subject ? 'Re: ' + entry.subject : ctx;
-          if (label) bubble.appendChild(el('span', 'chat-ctx', label));
-          const text = el('span', 'chat-text', entry.text);
-          if (entry.attached === true) {
-            text.prepend(screenshotMark(), ' ');
-            if (!entry.text) text.append('Screenshot');
-          }
-          bubble.appendChild(text);
-          group.appendChild(bubble);
-          const outcome = {queued: 'Queued', not_started: 'Saved · did not start'}[entry.status] || 'Sent';
-          const meta = [formatChatTime(entry.at), outcome].filter(Boolean).join(' · ');
-          group.appendChild(el('div', 'chat-meta', meta));
-        } else {
-          const typing = item.type === 'typing';
-          const bubble = el(href ? 'a' : 'div', 'chat-bubble in-redacted' + (typing ? ' typing' : ''));
-          if (href) {
-            bubble.href = href;
-            bubble.draggable = false;
-            bubble.setAttribute('aria-label', (typing ? 'Running in ' : 'Open reply in ') + hostName(cur));
-          }
-          const dots = el('span', 'chat-dots');
-          dots.setAttribute('aria-hidden', 'true');
-          dots.append(el('i'), el('i'), el('i'));
-          bubble.append(dots, el('span', 'chat-jump', '↗'));
-          group.appendChild(bubble);
-          group.appendChild(el('div', 'chat-meta', typing ? 'Running' : formatChatTime(item.at)));
-        }
-        body.appendChild(group);
-      }
-    }
-    placeIfLive();
-    if (nearBottom) body.scrollTop = body.scrollHeight;
-  }
-
-  function sync(nextAgent) {
-    applyAgentHeader(nextAgent);
-    autosize();
-    renderControls();
-    void refreshThread(false);
-  }
-
-  input.addEventListener('input', () => {
-    state.obfuscated = false;
-    state.draft = input.value;
-    if (input.value) composerDrafts.set(key, input.value);
-    else composerDrafts.delete(key);
-    forgetOutcome(key, state);
-    autosize();
-    renderControls();
-  });
-  input.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
-    e.preventDefault();
-    // A held Enter that opened this chat from the search results must not send its saved draft.
-    if (e.repeat || state.uncertain) return;
-    form.requestSubmit();
-  });
-  form.addEventListener('submit', async e => {
-    e.preventDefault();
-    const words = input.value, image = state.screenshot;
-    if (!sendEnabled(cur) || state.busy || state.request || state.screenshotPending || (!words.trim() && !image) ||
-        new TextEncoder().encode(words).length > 8192) return;
-    const warned = stoppedShown(stopped);
-    state.obfuscated = false;
-    state.busy = true;
-    state.render?.();
-    const ready = await freshTarget(state, () => liveAgent(cur), a => resolveDelivery(state, a),
-      () => miniChat === current && sendEnabled(cur) && t3Env(liveAgent(cur)) === current.env, warned);
-    dropMovedScreenshot(state, cur.id);
-    if (miniChat !== current || !ready || !sendEnabled(cur) || state.screenshot !== image) {
-      state.busy = false;
-      state.render?.();
-      return;
-    }
-    state.request = {
-      id: requestId(), epoch: state.target.app_epoch, target: state.target,
-      name: cur.name, text: words, context: 'Agents Map', at: Date.now(), attached: !!image,
-    };
-    state.draft = words;
-    pendingSends.set(key, state);
-    state.notice = 'Sending...';
-    state.render?.();
-    let result;
-    try { result = await submitSend(state.request.id, state.request.target, words, null, image?.base64, warned); }
-    catch (error) { result = refusedSubmit(error, image); }
-    if (result?.accepted === true) { await accept(result); return; }
-    state.busy = false;
-    if (stoppedMeanwhile(key, state, result)) dropMovedScreenshot(state, cur.id);
-    else if (!result || result.reason?.acceptance_unknown === true) {
-      state.uncertain = true;
-      state.notice = uncertainNotice(cur.host, result);
-    } else {
-      state.request = null;
-      failDelivery(state, result, cur.host);
-      dropMovedScreenshot(state, cur.id);
-      if (state.render || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
-    }
-    state.render?.();
-  });
-  checkBtn.addEventListener('click', async () => {
-    if (state.busy || !canCheck(state) || !state.request || !sendEnabled(cur)) return;
-    state.busy = true;
-    state.notice = 'Checking...';
-    state.render?.();
-    let result;
-    try { result = await receiptSend(state.request.id, state.request.epoch); }
-    catch { /* A failed lookup does not settle delivery. */ }
-    if (result?.accepted === true) { await accept(result); return; }
-    state.busy = false;
-    if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
-      state.uncertain = false;
-      state.request = null;
-      failDelivery(state, result, cur.host);
-      dropMovedScreenshot(state, cur.id);
-      if (state.render || app.ui.obfuscate || state.obfuscated) releasePending(key, state);
-    } else if (result?.reason?.code === 'in_progress') {
-      state.notice = 'Still delivering...';
-    } else {
-      state.notice = !result || ['epoch_mismatch', 'receipt_unavailable'].includes(result.reason?.code)
-        ? 'Delivery uncertain; check ' + hostName(cur) : 'Delivery uncertain';
-    }
-    state.render?.();
-  });
-
-  applyAgentHeader(agent);
-  renderControls();
-  if (!state.request && !state.target) {
-    state.resolving = resolveDelivery(state, cur, true).finally(() => { state.resolving = null; state.render?.(); });
-  }
-  void refreshThread(true);
-  requestAnimationFrame(() => {
-    if (miniChat !== current || tip.hidden) return;
-    autosize();
-    input.focus({ preventScroll: true });
-  });
-}
-
 function subagentPercent(a) { return a.pct == null ? '–' : Math.round(a.pct) + '%'; }
 
 function listedSubagents(parent) {
@@ -1360,7 +823,7 @@ function renderSubagents(parent) {
     identity.append(name, el('span', 'subagent-model', modelLabel(a.model, a.effort)));
     const percent = el('span', 'pct', subagentPercent(a));
     const controls = el('span', 'item-controls');
-    const chat = sendButton(a, row);
+    const chat = chatButton(a);
     if (chat) {
       chat.dataset.tierControl = 'message:' + a.id;
       controls.appendChild(chat);
@@ -1372,7 +835,6 @@ function renderSubagents(parent) {
       controls.appendChild(open);
     }
     row.append(dot, cliTag(a.abbr || '–', a.cliClass), identity, percent, controls);
-    if (!app.ui.obfuscate && sentReceipt?.agentId === a.id) row.appendChild(sentReceiptEl(sentReceipt));
     list.appendChild(row);
   }
   tip.appendChild(list);
@@ -1380,9 +842,6 @@ function renderSubagents(parent) {
 
 function tipRows(title, sub, rows, cls, roadmaps = null, laneHref = null, agentObj = null, mode = 'details') {
   tipVolatile.clear();
-  miniChat?.detach?.();
-  miniChat = null;
-  tip.classList.remove('mini-chat');
   tip.textContent = '';
   const head = el('div', 't-head');
   const heading = el('div', 't-name', title);
@@ -1438,12 +897,6 @@ export function updateTipVolatile() {
   if (tip.hidden || tipTarget?.kind !== 'agent') return;
   const a = tipAgent(tipTarget.id);
   if (!a) return;
-  if (tipTarget.mode === 'chat') {
-    if (miniChat?.agentId !== a.id || !tip.contains(miniChat.form)) return;
-    if (miniChat.env === t3Env(a)) miniChat.sync(a);
-    else refreshTip();
-    return;
-  }
   if (tipTarget.mode === 'subagents') {
     const rows = tip.querySelector('.subagent-list')?.children, children = listedSubagents(a);
     if (rows?.length !== children.length) { refreshTip(); return; }
@@ -1465,10 +918,6 @@ export function fillTip(target) {
   if (target.kind === 'agent') {
     const a = tipAgent(target.id);
     const mode = resolveAgentTipMode(a, target.mode);
-    if (mode === 'chat') {
-      renderMiniChat(a);
-      return;
-    }
     if (mode === 'subagents') {
       tipRows(a.name, a.brain ? '' : agentSubEl(a), null, '', null, unmaskedLink(a), a, mode);
       return;
@@ -1487,18 +936,23 @@ export function fillTip(target) {
       ['Window', a.win.name]
     ];
     if (a.win.minibrain?.length) rows.push(['minibrain', minibrainVersions(a.win)]);
-    if (a.linked) {
+    if (hasOversight(a)) {
       rows.push(['Oversees', names(a.out, function (l) { return l.dst; }, a.out_hidden)]);
       rows.push(['Overseen by', names(a.inn, function (l) { return l.src; }, a.in_hidden)]);
-    } else rows.push(['Links', 'no oversight links']);
+    } else if (!a.linked) rows.push(['Links', 'no oversight links']);
+    if (a.talks.length || a.talks_hidden) rows.push(['Talks with', names(a.talks, l => l.src === a ? l.dst : l.src, a.talks_hidden)]);
+    const bridged = app.model.bridges.flatMap(l => l.src === a ? [l.dst.label] : l.dst === a ? [l.src.label] : []);
+    if (bridged.length) rows.push(['Bridged with', bridged.join(', ')]);
     const creator = a.lane_of && tipAgent(a.lane_of);
-    if (creator) rows.push(['Created by', creator.name]);
-    if (a.subagentParent) rows.push(['Subagent of', a.subagentParent.name]);
+    if (creator) rows.push(['Created by', creator.label]);
+    const starter = a.subagent_of && tipAgent(a.subagent_of);   // in another window it has no strip of its own
+    const owner = a.subagentParent || (starter?.win !== a.win && starter);
+    if (owner) rows.push(['Subagent of', owner.label]);
     if (a.pinned) rows.push(['Pinned', 'yes, in the sidebar']);
     if (a.wakeText) {
       const w = a.wake, chosen = wakingLanes(a);
       rows.push(['Wakes on', w.all ? 'updates from every lane'
-        : chosen.length ? 'updates from ' + chosen.map(function (l) { return l.dst.name; }).join(', ') : 'no lane updates (auto-wake off)']);
+        : chosen.length ? 'updates from ' + chosen.map(function (l) { return l.dst.label; }).join(', ') : 'no lane updates (auto-wake off)']);
       if (w.all || chosen.length) rows.push(['At most', w.limit ? 'once every ' + duration(w.limit) : 'no delay']);
       rows.push(['Idle wake', w.idle ? 'after ' + duration(w.idle) + ' idle' : 'off']);
     }
@@ -1516,9 +970,11 @@ export function fillTip(target) {
     a.out.forEach(function (l) { if (inside.has(l.dst)) within++; else out++; });
     a.inn.forEach(function (l) { if (!inside.has(l.src)) inn++; });
   });
+  const talks = new Set([...inside].flatMap(a => a.talks)).size;
   tipRows(title, sub, [
     ['Agents', linked + ' linked' + (unlinked ? ', ' + unlinked + ' without links' : '')],
-    ['Links out', String(out)], ['Links in', String(inn)], ['Links inside', String(within)]
+    ['Links out', String(out)], ['Links in', String(inn)], ['Links inside', String(within)],
+    ...(talks ? [['Talks', String(talks)]] : [])
   ]);
 }
 
@@ -1602,8 +1058,8 @@ function placeTip(target) {
   });
   if (pick) { tip.style.left = pick.left + 'px'; tip.style.top = pick.top + 'px'; return; }
 
-  // When a large window leaves no full-size side, keep the chat or list usable beside its anchor chip.
-  if (target.kind === 'agent' && (target.mode === 'chat' || target.mode === 'subagents')) {
+  // When a large window leaves no full-size side, keep the list usable beside its anchor chip.
+  if (target.kind === 'agent' && target.mode === 'subagents') {
     const agent = tipAgent(target.id);
     const chipBox = (agent?.el || agent?.subagentParent?.el)?.getBoundingClientRect();
     if (chipBox) {
@@ -1661,31 +1117,13 @@ export function showTip(target) {
   if (agent) target = {...target, mode: resolveAgentTipMode(agent, target.mode)};
   if (target.mode === 'subagents') target.query = filterQuery();
   const sameTarget = !tip.hidden && tipTarget?.kind === target.kind && tipTarget.id === target.id && tipTarget.mode === target.mode;
-  if (target.kind === 'agent' && target.mode === 'chat' && sameTarget && miniChat?.agentId === target.id &&
-      miniChat.env === t3Env(agent) && tip.contains(miniChat.form)) {
-    // Keep the focused Mini Chat textarea intact during live refreshes.
-    miniChat.sync(agent);
-    placeTip(target);
-    return;
-  }
-  if (composer) {
-    // Do not detach a focused textarea during live refresh.
-    if (sameTarget && sendEnabled(app.model.allById.get(composer.agentId)) &&
-        (target.mode !== 'subagents' || app.model.allById.get(composer.agentId)?.subagentParent === agent)) {
-      if (target.mode === 'subagents') tipRefreshDeferred = true;
-      placeTip(target); return;
-    }
-    closeComposer(false);
-  }
   const scrollTop = sameTarget ? tip.scrollTop : 0;
   const snapshot = sameTarget ? captureTipView() : null;
-  // Reset only the replacement list. A pending refresh must not move an open editor.
   if (snapshot && target.query !== tipTarget.query) snapshot.subScroll = 0;
   if (!sameTarget) {
     closeSearchResults();
     tipPointerId = null;
     tipRefreshDeferred = false;
-    sentReceipt = null;
   }
   clearObfuscatedAcks();
   tipTarget = target;
@@ -1725,6 +1163,15 @@ export function toggleTip(id, mode = null) {
   if (nextMode === 'subagents') tip.querySelector('.t-subagents')?.focus({preventScroll: true});
 }
 
+// Opens the conversation of the focused agent, or of the one whose card is open.
+export function openMapChat() {
+  const id = document.activeElement?.closest?.('.agent')?.dataset.id || keptId;
+  const agent = id && tipAgent(id);
+  if (!agent || !sendEnabled(agent)) return false;
+  openFocusStage('chat', {agentId: id});
+  return true;
+}
+
 export function dismissTipOutside(chip) {
   if (keptId !== null && chip?.dataset.id !== keptId) hideTip();
 }
@@ -1748,11 +1195,7 @@ export function hideTip() {
   tipPointerId = null;
   tipRefreshDeferred = false;
   tipVolatile.clear();
-  closeComposer(false);
-  miniChat?.detach?.();
-  miniChat = null;
-  tip.classList.remove('mini-chat', 'has-tabs');
-  sentReceipt = null;
+  tip.classList.remove('has-tabs');
   tip.hidden = true;
   tip.textContent = '';
   tipTarget = null;
@@ -1793,7 +1236,8 @@ export function applyFilter() {
     // All terms must match the same session (or its window), never two different children.
     for (const child of a.compactedSubagents) child.match = !active || matches(child);
     a.match = !active || matches(a) || a.compactedSubagents.some(child => child.match);
-    a.el.classList.toggle('nomatch', !a.match);
+    // A parent stays readable above a subagent that runs, without counting as running itself.
+    a.el.classList.toggle('nomatch', !a.match && !(runOnly && a.subagents.some(child => child.run === 'running')));
     if (a.match && shown.has(a)) hits++;
   });
   for (const w of m.wins) {
@@ -1813,7 +1257,7 @@ export function applyFilter() {
     f.el.classList.toggle('nomatch', active && !(hit || f.members.some(w => w.match) || (!f.sg && subHit.has(f.g.id))));
     f.el.classList.toggle('filter-hit', hit);
   }
-  m.links.forEach(function (l) { l.path.classList.toggle('nomatch', !(l.src.match && l.dst.match)); });
+  [...m.links, ...m.bridges].forEach(function (l) { l.path.classList.toggle('nomatch', !(l.src.match && l.dst.match)); });
   $('world').classList.toggle('filtering', terms.length > 0);
   $('btn-active').setAttribute('aria-pressed', String(isActiveQuery(q)));
   $('match').textContent = active ? `${hits} of ${shown.size} match${winHits ? ' · ' + plural(winHits, 'window', 'windows') : ''}` : '';
@@ -1853,7 +1297,7 @@ function searchMatches() {
   }).map(f => f.a);
 }
 
-function resultRow(a, index) {
+function resultRow(a, index, marked) {
   const row = el('div', 'sr-row');
   row.id = 'sr-' + index;
   row.dataset.id = a.id;
@@ -1874,7 +1318,7 @@ function resultRow(a, index) {
     line.appendChild(dot);
   }
   meta.appendChild(el('span', '', a.win.name));
-  const badge = hostBadge(a);
+  const badge = marked && hostBadge(a);
   if (badge) meta.appendChild(badge);
   if (a.subagentCompacted) meta.appendChild(el('span', '', '↳ ' + a.subagentParent.name));
   if (a.closed) meta.appendChild(el('span', 'sr-closed', 'closed'));
@@ -1936,15 +1380,16 @@ function renderSearchResults() {
   const found = resultLayoutId === currentLayout()?.id && $('table-panel').hidden ? searchMatches() : [];
   if (!found.length) { closeSearchResults(); return; }
   if (!found.some(a => a.id === resultActiveId)) resultActiveId = found[0].id;
-  const signature = JSON.stringify(found.map(a => [a.id, a.name, a.win.name, a.abbr, a.cliClass, a.run, stateText(a, true), a.closed,
-    a.subagentCompacted && a.subagentParent.name, sendEnabled(a), unmaskedLink(a)]));
+  const marked = mixedHosts(found);
+  const signature = JSON.stringify([marked, ...found.map(a => [a.id, a.name, a.win.name, a.abbr, a.cliClass, a.run, stateText(a, true), a.closed,
+    a.subagentCompacted && a.subagentParent.name, sendEnabled(a), unmaskedLink(a)])]);
   searchResults.hidden = false;
   search.setAttribute('aria-expanded', 'true');
   const redrawn = signature !== resultSignature;
   if (redrawn) {
     resultSignature = signature;
     const top = searchResults.scrollTop;
-    searchResults.replaceChildren(...found.map(resultRow));
+    searchResults.replaceChildren(...found.map((a, i) => resultRow(a, i, marked)));
     searchResults.scrollTop = top;
     if (resultHover && !found.some(a => a.id === app.ui.hover?.id)) hoverResult(null);
   }
@@ -1990,17 +1435,16 @@ function returnFocus(node) {
   if (node === search) closeSearchResults();
 }
 
-function openResult(id, mode) {
+function openResult(id, chat = false) {
   closeSearchResults();
   const a = tipAgent(id);
   if (!a) return;
+  if (chat && sendEnabled(a)) { openFocusStage('chat', {agentId: id, trigger: search}); return; }
   keptId = id;
-  showTip({kind: 'agent', id, mode});
-  if (mode === 'chat') miniChat?.input.focus({preventScroll: true});
+  showTip({kind: 'agent', id, mode: 'details'});
 }
 
-// Leaves Focus Stage for one agent: its chat, or its details where it takes no messages.
-// The camera moves only when the agent is out of sight.
+// Leaves Focus Stage for the details of one agent that takes no messages. The camera moves only when the agent is out of sight.
 function openAgentOnMap(a) {
   closePopover();
   const only = zoomWinIds(), card = a.el ? a : a.subagentParent;   // a compacted subagent is inside its parent
@@ -2013,9 +1457,8 @@ function openAgentOnMap(a) {
       $('world').classList.remove('anim');   // at once: the card is placed by where the agent is now
     }
   }
-  const mode = resolveAgentTipMode(a, 'chat');
-  openResult(a.id, mode);
-  if (mode !== 'chat') card?.el?.focus({preventScroll: true});
+  openResult(a.id);
+  card?.el?.focus({preventScroll: true});
 }
 
 // A window that regains focus focuses its box again; that is not the user going back to it.
@@ -2037,7 +1480,7 @@ search.addEventListener('keydown', e => {
     e.preventDefault();
     if (e.repeat) return;
     const a = app.model?.allById.get(resultActiveId);
-    if (a) openResult(a.id, sendEnabled(a) ? 'chat' : 'details');
+    if (a) openResult(a.id, true);
   }
 });
 // A press in the list leaves the focus in the search box.
@@ -2058,7 +1501,7 @@ searchResults.addEventListener('pointerleave', () => hoverResult(null));
 searchResults.addEventListener('click', e => {
   const row = e.target.closest('.sr-row');
   if (!row || e.target.closest('.sr-open')) return;
-  openResult(row.dataset.id, e.target.closest('.sr-chat') ? 'chat' : 'details');
+  openResult(row.dataset.id, !!e.target.closest('.sr-chat'));
 });
 
 /* ---------- table ---------- */
@@ -2125,7 +1568,7 @@ function renderHead() {
 
 export function renderTable() {
   if ($('table-panel').hidden || !app.model) return;
-  const m = app.model, rows = tableRows();
+  const rows = tableRows(), marked = mixedHosts(rows);
   const body = $('tbody');
   body.textContent = ''; rowById.clear(); volatileCells.clear();
   rows.forEach(function (a) {
@@ -2148,7 +1591,10 @@ export function renderTable() {
     const cli = el('td'), k = el('span', 'k');
     if (!a.brain) { k.appendChild(el('span', 'sw ' + a.cliClass)); k.appendChild(el('span', '', a.cliName)); cli.appendChild(k); }
     tr.appendChild(cli);
-    tr.appendChild(el('td', '', a.brain ? '' : a.model + (a.effort ? ' · ' + a.effort : '')));
+    const model = el('td'), badge = marked && !a.brain && hostBadge(a);
+    if (badge) model.appendChild(badge);
+    if (!a.brain) model.append(a.model + (a.effort ? ' · ' + a.effort : ''));
+    tr.appendChild(model);
     const pct = el('td', 'num', pctCell(a)), last = el('td', 'num', ago(a.last, true));
     tr.appendChild(pct);
     tr.appendChild(el('td', 'num', String(a.out.length)));
@@ -2190,12 +1636,20 @@ export function toggleTable(show) {
 
 /* ---------- bar: stats, status, history, snapshot age ---------- */
 let lastStatus;
+let updateWaits = null;
+tellsUpdate(reload => { updateWaits = reload; renderStatus(); });
+// Reading the map can take a while. The notice takes the button's place, so it can't be pressed twice.
+async function reloadNow() {
+  flash('Checking the map…', null, 60_000);
+  flash(await updateWaits() ? 'Reloading…' : 'Not reloaded: the map can’t be read');
+}
 export function renderStatus() {
   const s = $('status');
   let text = null, action = null;
   const flashed = app.flash?.sensitive && app.ui.obfuscate ? null : app.flash;
   if (app.unsaved) { text = 'Not saved: ' + app.unsaved.reason; action = ['Retry', retry]; }
   else if (flashed) ({text, action} = flashed);
+  else if (updateWaits) { text = 'Update waits for something unsent'; action = ['Reload anyway', reloadNow]; }
   else if (app.tooClose) text = plural(app.tooClose, 'box is', 'boxes are') + ' too close';
   // An action is [label, fn] for a button or {label, href} for a link.
   const link = action && !Array.isArray(action) ? action : null;
@@ -2232,6 +1686,7 @@ function placeAge(age) {
 }
 
 export function renderAge() {
+  syncBridges?.times();
   const age = $('age'), m = app.model;
   if (!m) {   // Before the first load, show only refresh errors.
     age.textContent = app.ui.refreshError ? 'Refresh failed: ' + app.ui.refreshError : '';
@@ -2407,9 +1862,9 @@ export function groupByName() {
 /* ---------- popover: Focus Stage (Now, Backlog, FYI, Activity), Save, Saves, Layouts and Settings ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
-const tierButtons = { now: $('bar-now'), backlog: $('bar-backlog'), fyi: $('bar-fyi') };   // in visual order
-const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity');
-let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [];
+const tierButtons = { now: $('bar-now'), backlog: $('bar-backlog'), fyi: $('bar-fyi'), chat: $('bar-replies') };   // in visual order
+const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' || kind === 'chat');
+let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [], inScope = () => true;
 
 configureFocus({
   openLightbox,
@@ -2437,11 +1892,11 @@ configureFocus({
   stageScreenshot,
   composerDrafts,
   cardChoices,
-  cardModes,
   cardHashes,
   syncCardRevision,
   openSnoozePicker,
   closeSnoozePicker,
+  applySnooze,
   snoozeBadge,
   getSnoozePicker: () => snoozePicker,
   prepareFocusStage,
@@ -2452,7 +1907,8 @@ configureFocus({
   tierFocusTarget,
   agentInView: tipAgent,
   openAgentOnMap,
-  getScopes: () => ({scopeNow, scopeLater, scopeAck, scopeTeam}),
+  getScopes: () => ({scopeNow, scopeLater, scopeAck, scopeTeam, inScope}),
+  syncRepliesPill,
   syncSeenAcks,
   syncDueCountdown,
   dueChip,
@@ -2461,7 +1917,13 @@ configureFocus({
   taskLink,
   openRef,
   replyTime,
-  askedNote,
+  composerKey,
+  attachDeliveryView,
+  freshTarget,
+  resolveDelivery,
+  dropMovedScreenshot,
+  liveAgent,
+  targetFits,
 });
 
 tip.addEventListener('pointerdown', e => {
@@ -2474,6 +1936,9 @@ popover.addEventListener('pointerdown', e => {
 popover.addEventListener('focusout', e => {
   if (!e.target.matches('.card-note-in, .rc-pin-in, .fs-followup-in, .fs-question-in')) return;
   setTimeout(() => { if (popRefreshDeferred) fillTierPopover(); }, 0);
+});
+document.addEventListener('selectionchange', () => {
+  if (popRefreshDeferred && popPointerId === null && !holdingFocusStage()) fillTierPopover();
 });
 for (const type of ['pointerup', 'pointercancel', 'blur']) {
   window.addEventListener(type, e => {
@@ -2547,38 +2012,52 @@ export function renderBarTiers() {
         .filter(it => names.has((it.lane || '').toLowerCase())).map(it => it.id)));
     }
   }
-  // A box this View draws, open or closed, counts its items while it is on screen. A closed owner without a box
-  // counts on the whole main map alone; only items with no known owner go by lane name.
-  const inScope = it => it.agentId ? agentIds.has(it.agentId)
-    : it.closedAgentId && m.byId.has(it.closedAgentId) ? agentIds.has(it.closedAgentId)
-    : !scoped || (!it.closedAgentId &&
-      (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase())));
+  // A box this View draws, open or closed, counts its items while it is on screen. A closed owner without a box and
+  // the agent of a window removed from the map count on the whole main map alone, also when a single group is all
+  // that is on it. Only items with no known owner go by lane name.
+  const wholeMap = currentLayout().id === 'main' && (!focusedGroupId || (!app.ui.zoom && soloView()));
+  inScope = it => it.agentId ? agentIds.has(it.agentId) || (wholeMap && m.allById.get(it.agentId)?.win.removed)
+    : it.closedAgentId ? (m.byId.has(it.closedAgentId) ? agentIds.has(it.closedAgentId) : wholeMap)
+    : !scoped || (app.ui.obfuscate ? matching.get(it.source)?.has(it.id) : names.has((it.lane || '').toLowerCase()));
   renderActiveCount(m.agents.filter(a => agentIds.has(a.id)));
   scopeAck = m.attention.allAck.filter(inScope);
   scopeTeam = m.attention.allTeam.filter(inScope);
   const {topNow, topLater} = topBarItems(m.attention.allNow.filter(inScope), m.attention.allLater.filter(inScope));
   scopeNow = topNow;
   scopeLater = topLater;
-  const {backlog, fyi, now} = tierButtons;
+  const {fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
-  const activeNow = activeNowCount(scopeNow), {count, cue} = backlogSummary(scopeNow, scopeLater, scopeTeam);
-  renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
+  const activeNow = activeNowCount(scopeNow);
   renderTierPill(fyi, infoIcon, scopeAck.length, 'FYI');
   renderTierPill(now, bellIcon, activeNow, 'now');
   syncUnseenBar();
   now.classList.toggle('alert', activeNow > 0);
-  backlog.classList.toggle('prio-high', !!cue);
-  backlog.hidden = !scopeLater.length && !count;
   fyi.hidden = !scopeAck.length;
   now.hidden = !scopeNow.length;
-  $('bar-tiers').hidden = backlog.hidden && fyi.hidden && now.hidden;
-  $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
+  syncBacklogPill();
+  syncRepliesPill();
   if (isTierPopoverKind(popover.dataset.kind)) fillTierPopover();
   if (Object.values(tierButtons).includes(focusedPill) && focusedPill.hidden && !popover.contains(document.activeElement)) {
     returnFocus(tierFocusTarget());
   }
 }
 
+// Counts what the Backlog tab lists for this View.
+function syncBacklogPill() {
+  const {backlog, fyi, now} = tierButtons, {count, cue} = backlogSummary(scopeNow, scopeLater, scopeTeam);
+  renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
+  backlog.classList.toggle('prio-high', !!cue);
+  backlog.hidden = !scopeLater.length && !count;
+}
+
+// The conversations with something new, only while there are some. This pill is the last to be set.
+function syncRepliesPill() {
+  const {chat} = tierButtons, count = unreadTalks(inScope);
+  renderTierPill(chat, chatIcon, count, count === 1 ? 'new reply' : 'new replies');
+  chat.hidden = !count;
+  $('bar-tiers').hidden = Object.values(tierButtons).every(button => button.hidden);
+  $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
+}
 
 function syncUnseenBar() {
   tierButtons.fyi.classList.toggle('unseen', scopeAck.some(it => !it.ackSeen));
@@ -2597,6 +2076,7 @@ export function closePopover(restoreFocus = false) {
   popPointerId = null;
   popRefreshDeferred = t3DrawDeferred = false;
   const kind = popover.dataset.kind;
+  if (kind === 'settings') hideDisplay(false);
   popoverTurn++;
   popover.hidden = true;
   closeSnoozePicker(false);
@@ -2655,7 +2135,7 @@ function fillTierPopover() {
   popRefreshDeferred = false;
   closeSnoozePicker(false);   // the card it belongs to is redrawn
   popObfuscated = !!app.ui.obfuscate;
-  renderFocusStage();
+  renderFocusStage(!revised);
 }
 
 // Leaves nothing else open behind Focus Stage, which reuses the popover.
@@ -2674,7 +2154,7 @@ function prepareFocusStage() {
 // and pressing one over an agent's own list widens it.
 export function openTierPopover(kind, anchor) {
   syncBarHeight();
-  if (isFocusStageViewWide(kind)) closePopover(true);
+  if (kind !== 'chat' && isFocusStageViewWide(kind)) closePopover(true);   // a new reply always leads to that reply
   else if (!anchor?.hidden) openFocusStage(kind);
 }
 
@@ -2889,29 +2369,89 @@ export function openSaveForm() {
   input.focus(); input.select();
 }
 
-/* ---------- Settings: T3 Code, watched folders and the sent history ---------- */
-// Each section has a box of its own and redraws only that: what arrives for one leaves the text being
-// typed and the step being confirmed in another alone.
+/* ---------- Settings: desktop apps, T3 Code, bridges, watched folders and the sent history ---------- */
+// A menu beside one section at a time. Each section has a box of its own and redraws only that, and one that is
+// not on screen stays in the page: the text being typed and the step being confirmed in it are left alone.
 const settingSections = {
-  t3: {shown: () => !!t3State(), mount: mountT3},
-  folders: {shown: () => !!app.graph?.watch, mount: mountFolders},
-  sent: {shown: sentAvailable, mount: mountSent},
+  sources: {label: 'Sources', shown: () => sourcesAvailable().length > 0, mount: mountSources, sync: () => syncSources?.()},
+  t3: {label: 'T3 Code', shown: () => !!t3State(), mount: mountT3},
+  bridges: {label: 'Bridges', shown: bridgesAvailable, mount: mountBridges, sync: () => syncBridges?.(),
+    waiting: () => app.graph.bridges.filter(link => link.pending_from).length},
+  folders: {label: 'Folders', shown: () => !!app.graph?.watch, mount: mountFolders},
+  hidden: {label: 'Hidden', shown: () => !app.ui.obfuscate && !app.graph?.demo && hiddenWindows().length > 0, mount: mountHidden,
+    sync: () => syncHidden?.()},
+  sent: {label: 'Sent history', shown: sentAvailable, mount: mountSent},
 };
 const settingBox = id => popover.querySelector('[data-setting="' + id + '"]');
-let settingInUse = '';   // the section that has the focus, or had it when a redraw removed the focused control
-popover.addEventListener('focusin', e => { settingInUse = e.target.closest('[data-setting]')?.dataset.setting || settingInUse; });
+const settingTab = id => popover.querySelector('[data-setting-tab="' + id + '"]');
+let settingOpen = '';     // the section on screen
+let settingChosen = '';   // the one last asked for: Settings opens on it again while the map still has it
+// The section has the focus, or had it when a redraw removed the focused control.
 const settingFocused = id => settingBox(id)?.contains(document.activeElement) ||
-  (settingInUse === id && [document.body, $('settings-title')].includes(document.activeElement));
+  (settingOpen === id && [document.body, $('settings-title')].includes(document.activeElement));
+
+function showSetting(id) {
+  settingOpen = id;
+  for (const tab of popover.querySelectorAll('[data-setting-tab]')) {
+    const on = tab.dataset.settingTab === id;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+  }
+  for (const box of popover.querySelectorAll('[data-setting]')) box.hidden = box.dataset.setting !== id;
+}
+
+function chooseSetting(id) {
+  settingChosen = id;
+  if (id === settingOpen) return;
+  showSetting(id);
+  popover.querySelector('.settings-pane').scrollTop = 0;
+  placeSettings();
+}
+
+function settingTabFor(id) {
+  const tab = el('button', 'settings-tab');
+  tab.type = 'button';
+  tab.id = 'settings-tab-' + id;
+  tab.dataset.settingTab = id;
+  tab.setAttribute('role', 'tab');
+  tab.setAttribute('aria-controls', 'settings-' + id);
+  tab.append(el('span', '', settingSections[id].label));
+  tab.addEventListener('click', () => chooseSetting(id));
+  return tab;
+}
+
+function settingsNav() {
+  const nav = el('div', 'settings-nav');
+  nav.setAttribute('role', 'tablist');
+  nav.setAttribute('aria-labelledby', 'settings-title');
+  nav.addEventListener('keydown', e => {
+    const step = {ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1}[e.key];
+    if (!step) return;
+    e.stopPropagation();   // Left and Right undo and redo on the map, also with Shift
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+    e.preventDefault();
+    const tabs = [...nav.children], next = tabs[(tabs.indexOf(settingTab(settingOpen)) + step + tabs.length) % tabs.length];
+    chooseSetting(next.dataset.settingTab);
+    next.focus({preventScroll: true});
+  });
+  return nav;
+}
 
 // Opened from the bar, or from a button that needs one section: focus names it.
 export function openSettings(anchor = $('btn-settings'), {focus = '', choose = false} = {}) {
-  if (!Object.values(settingSections).some(s => s.shown())) return;
-  if (popover.dataset.kind === 'settings' && focus === 't3' && t3Open()) {   // open already: only the focus moves
-    settingInUse = 't3';
-    (settingBox('t3').querySelector('button:not(:disabled)') || $('settings-title')).focus();
+  const shown = Object.keys(settingSections).filter(id => settingSections[id].shown());
+  if (!shown.length) return;
+  const focusSetting = () => ([...settingBox(settingOpen).querySelectorAll(':is(button, input):not(:disabled)')].find(rendered) ||
+    $('settings-title')).focus({preventScroll: true});
+  if (popover.dataset.kind === 'settings' && focus && !choose && settingBox(focus)) {   // open already: what is typed there stays
+    chooseSetting(focus);
+    focusSetting();
     return;
   }
   openPopover(anchor);
+  hideDisplay(true);
+  if (shown.includes(focus)) settingChosen = focus;
+  settingOpen = settingChosen;
   popover.dataset.kind = 'settings';
   popover.setAttribute('role', 'dialog');
   popover.setAttribute('aria-labelledby', 'settings-title');
@@ -2921,48 +2461,75 @@ export function openSettings(anchor = $('btn-settings'), {focus = '', choose = f
   const title = el('div', 'p-title', 'Settings');
   title.id = 'settings-title';
   title.tabIndex = -1;
-  popover.appendChild(title);
+  const head = el('div', 'settings-head'), close = el('button', 'settings-close', '×'), body = el('div', 'settings-body');
+  close.type = 'button';
+  close.setAttribute('aria-label', 'Close Settings');
+  close.addEventListener('click', () => closePopover(true));
+  head.append(title, close);
+  body.append(settingsNav(), el('div', 'settings-pane'));
+  popover.append(head, body);
   syncSettings({focus, choose});
-  const button = focus !== 'folders' && settingBox('t3')?.querySelector('button:not(:disabled)');
-  settingInUse = button || focus === 't3' || !settingBox('folders') ? 't3' : 'folders';
-  (button || title).focus({preventScroll: true});   // the folder path takes it over once the folders are listed
+  focusSetting();   // from the title, the folder path takes it over once the folders are listed
 }
 
-// The sections follow what the map has to set up; without any, Settings goes away.
+// The sections follow what the map has to set up; without any, Settings goes away. When the one on screen goes, the first takes its place.
 export function syncSettings(options = {}) {
   const shown = Object.keys(settingSections).filter(id => settingSections[id].shown());
   $('btn-settings').hidden = !shown.length;
   if (popover.dataset.kind !== 'settings') return;
   if (!shown.length) { closePopover(true); return; }
-  let last = $('settings-title');
+  if (!shown.includes(settingOpen)) settingOpen = shown[0];
+  const nav = popover.querySelector('.settings-nav'), pane = popover.querySelector('.settings-pane');
+  let at = 0, dropped = false;
   for (const id of Object.keys(settingSections)) {
-    let box = settingBox(id);
+    let box = settingBox(id), tab = settingTab(id);
     if (!shown.includes(id)) {
-      const held = box?.contains(document.activeElement);
+      dropped ||= !!box && [box, tab].some(node => node.contains(document.activeElement));
       box?.remove();
-      if (held) $('settings-title').focus({preventScroll: true});
+      tab?.remove();
       continue;
     }
     if (!box) {
+      tab = settingTabFor(id);
+      nav.insertBefore(tab, nav.children[at] || null);
       box = el('section', 'p-setting');
+      box.id = 'settings-' + id;
       box.dataset.setting = id;
+      box.setAttribute('role', 'tabpanel');
       box.setAttribute('aria-labelledby', id + '-title');
-      last.after(box);
+      box.hidden = id !== settingOpen;
+      pane.insertBefore(box, pane.children[at] || null);
       settingSections[id].mount(box, options);
-    }
-    last = box;
+    } else settingSections[id].sync?.();
+    countWaiting(tab, settingSections[id].waiting?.() || 0);
+    at++;
   }
+  showSetting(settingOpen);
+  if (dropped) settingTab(settingOpen).focus({preventScroll: true});
   placeSettings();
+}
+
+// How many requests wait for an answer in a section, on its menu item.
+function countWaiting(tab, count) {
+  let pill = tab.querySelector('.settings-count');
+  if (!count) { pill?.remove(); tab.removeAttribute('aria-label'); return; }
+  if (!pill) pill = tab.appendChild(el('span', 'settings-count'));
+  if (pill.textContent === String(count)) return;
+  pill.textContent = count;
+  tab.setAttribute('aria-label', tab.firstChild.textContent + ', ' + count + ' waiting for approval');
 }
 
 // The button it was opened from can go away while it is open: reconnected, or the first folder added.
 // Opened from the middle of the page it moves up as far as it takes to fit the window.
-// It never goes behind the bar, which paints over it, and scrolls when the rest of the window is too short.
+// It never goes behind the bar, which paints over it, and its section scrolls when the rest of the window is too short.
 function placeSettings() {
   const minTop = Math.ceil($('bar').getBoundingClientRect().bottom) + 6;
   popover.style.maxHeight = Math.max(120, window.innerHeight - minTop - 8) + 'px';
   placePopover(rendered(popoverAnchor) ? popoverAnchor : $('btn-settings'));
   popover.style.top = Math.max(minTop, Math.min(parseFloat(popover.style.top), window.innerHeight - popover.offsetHeight - 8)) + 'px';
+  // On a narrow page, or with large text, the menu is a row above the section.
+  const nav = popover.querySelector('.settings-nav');
+  nav.setAttribute('aria-orientation', getComputedStyle(nav).flexDirection === 'row' ? 'horizontal' : 'vertical');
 }
 // A held Enter must not answer the question its first press asked.
 popover.addEventListener('keydown', e => {
@@ -2973,6 +2540,321 @@ function settingTitle(id, text) {
   const title = el('div', 'p-title', text);
   title.id = id + '-title';
   return title;
+}
+
+// The desktop apps whose data is on this Mac; the map reads those that are ticked.
+const sourceNames = {'minibrain-agent': 'Minibrain Agent', repoprompt: 'RepoPrompt CE'};
+function sourcesAvailable() {
+  if (app.ui.obfuscate || app.graph?.demo) return [];
+  return Object.keys(sourceNames).filter(host => app.graph?.sources?.[host]?.available);
+}
+const sourcesBusy = new Map();   // host -> the choice being saved; kept while Settings is closed
+let syncSources = null;
+function mountSources(box) {
+  const rows = new Map(), list = el('div'), status = el('div', 'p-status');
+  status.setAttribute('role', 'status');
+  box.append(settingTitle('sources', 'Sources'), list, status);
+
+  function row(host) {
+    const label = el('label', 'p-check'), input = el('input');
+    input.type = 'checkbox';
+    input.dataset.source = host;
+    input.addEventListener('change', () => choose(host, input));
+    label.append(input, sourceNames[host]);
+    rows.set(host, {label, input});
+    return rows.get(host);
+  }
+  // Follows the map, except for a choice still being saved.
+  function sync() {
+    if (!box.isConnected) return;
+    const hosts = sourcesAvailable();
+    for (const [host, {label}] of rows) if (!hosts.includes(host)) { label.remove(); rows.delete(host); }
+    for (const host of hosts) {
+      const {label, input} = rows.get(host) || row(host);
+      if (!label.isConnected) list.append(label);
+      input.disabled = sourcesBusy.has(host);
+      input.checked = sourcesBusy.has(host) ? sourcesBusy.get(host) : app.graph.sources[host].enabled;
+    }
+  }
+  async function choose(host, input) {
+    const enabled = input.checked, held = document.activeElement === input;
+    status.textContent = '';
+    sourcesBusy.set(host, enabled);
+    sync();
+    const problem = await commitSource(host, enabled);
+    if (!problem) {
+      if (app.graph?.sources?.[host]) app.graph.sources[host].enabled = enabled;   // also when the reload below fails
+      await refreshAfterChange();
+    }
+    sourcesBusy.delete(host);
+    if (!box.isConnected) {   // closed meanwhile, or opened again
+      syncSources?.();
+      if (problem) flash('Not changed: ' + problem);
+      return;
+    }
+    if (problem) status.textContent = 'Not changed: ' + problem;
+    sync();
+    // Disabling it dropped the focus to the page; anywhere else the user has moved on.
+    if (held && document.activeElement === document.body) rows.get(host)?.input.focus({preventScroll: true});
+  }
+  syncSources = sync;
+  sync();
+}
+
+/* ---------- windows removed from the map ---------- */
+let syncHidden = null;
+function mountHidden(box) {
+  const list = el('div'), all = el('button', 'p-choose', 'Restore all');
+  all.type = 'button';
+  all.addEventListener('click', () => restore(hiddenWindows().slice()));
+  box.append(settingTitle('hidden', 'Hidden'), list, all);
+  let drawn = '', names = new Map();
+
+  function restore(ids) {
+    if (!canEdit()) return;
+    const label = ids.length === 1 ? 'Restored ' + (names.get(ids[0]) || 'closed window') : 'Restored ' + ids.length + ' windows';
+    restoreToMap(ids);
+    changed(label, true);
+  }
+  function sync() {
+    if (!box.isConnected) return;
+    const known = new Map((app.graph?.windows || []).map(w => [w.id, {brain: w.brain === true, host: w.host || 'repoprompt'}]));
+    names = new Map((app.graph?.windows || []).map(w => [w.id, String(w.name)]));
+    const rows = hiddenWindows().map(id => ({id, name: names.get(id) || 'Closed window', gone: !names.has(id), ...known.get(id)}))
+      .sort((a, b) => a.gone - b.gone || byName(a, b));
+    const marked = mixedHosts(rows.filter(row => !row.gone));   // an app's copy of a workspace has the same name
+    const signature = JSON.stringify([marked, rows]);
+    if (signature === drawn) return;
+    drawn = signature;
+    const at = [...list.children].findIndex(row => row.contains(document.activeElement)), held = at >= 0 || document.activeElement === all;
+    list.replaceChildren(...rows.map(win => {
+      const {id, name} = win, row = el('div', 'p-row'), button = el('button', '', 'Restore');
+      const told = marked && !win.gone && !win.brain, badge = told && hostBadge(win);
+      row.dataset.id = id;
+      button.type = 'button';
+      button.setAttribute('aria-label', 'Restore ' + name + (told ? ', ' + hostName(win) : ''));
+      button.addEventListener('click', () => restore([id]));
+      row.append(el('span', 'p-name', name), ...(badge ? [badge] : []), button);
+      return row;
+    }));
+    all.hidden = rows.length < 2;
+    if (held && rows.length) (at >= 0 || all.hidden ? list.children[Math.min(Math.max(at, 0), rows.length - 1)].querySelector('button') : all).focus({preventScroll: true});
+  }
+  syncHidden = sync;
+  sync();
+}
+
+/* ---------- bridges: agents that may write to each other ---------- */
+// There once two agents could use one, and as long as there is something to manage.
+function bridgesAvailable() {
+  const g = app.graph;
+  return !app.ui.obfuscate && !!g && !g.demo && 'bridge_mode' in g && (g.bridge_mode !== 'off' || !!g.bridges.length ||
+    !!g.bridge_mutes.length || g.agents.filter(a => a.tab && !a.brain && !a.closed).length > 1);
+}
+const bridgeModes = {off: 'Off', ask: 'Ask on new pair', open: 'Open'};
+const bridgeStates = {active: 'Active', paused: 'Paused', limited: 'Rate-limited', changed: 'Environment changed', off: 'Off'};
+let syncBridges = null;
+function mountBridges(box) {
+  const modes = el('div', 'p-modes'), list = el('div'), form = el('form');
+  const first = el('select'), second = el('select'), create = el('button', '', 'Create'), status = el('div', 'p-status');
+  modes.setAttribute('role', 'group');
+  modes.setAttribute('aria-labelledby', 'bridges-title');
+  for (const [mode, label] of Object.entries(bridgeModes)) {
+    const button = modes.appendChild(el('button', '', label));
+    button.type = 'button';
+    button.dataset.part = 'mode-' + mode;
+    button.addEventListener('click', () => { if (doc?.mode !== mode) run('mode', {mode}); });
+  }
+  first.setAttribute('aria-label', 'First agent');
+  second.setAttribute('aria-label', 'Second agent');
+  create.type = 'submit';
+  create.dataset.part = 'create';
+  status.setAttribute('role', 'status');
+  form.append(first, second, create);
+  box.append(settingTitle('bridges', 'Bridges'), modes, list, form, status);
+  let doc = null, seen = '', turn = 0, busy = false, drawn = '', ages = [];
+
+  // In another T3 Code environment the thread with this id is another one: its name is not the bridge's or the mute's.
+  const nameOf = (end, changed = false) => {
+    const live = app.model?.allById.get(end.id);
+    return ((changed && end.host === 't3code') || (end.env_id && live?.env !== end.env_id) ? null : live?.label) || end.name;
+  };
+  const stateOf = link => doc.mode === 'off' ? 'off' : !link.paused ? link.env_mismatch ? 'changed' : 'active' : link.paused_reason === 'rate_limit' ? 'limited' : 'paused';
+  function lastOf(link) {
+    if (!link.last_status) return 'No messages yet';
+    const outcome = bridgeOutcomes[link.last_status], when = ago(link.last_at);
+    const reason = link.last_status === 'refused' && noticeText(bridgeNotice(link.last_code, link.last_to_host), app.ui.obfuscate);
+    return reason ? [outcome, reason, when].join(' · ') : outcome + ' ' + when;
+  }
+  const between = (mute, link) => [mute.by.id, mute.blocked.id].every(id => id === link.a.id || id === link.b.id);
+
+  function rowOf(kind, id, text, ...controls) {
+    const line = el('div', 'p-row'), name = el('span', 'p-name', text);
+    line.dataset[kind] = id;
+    name.title = text;
+    line.append(name, ...controls);
+    return line;
+  }
+  function button(part, label, press) {
+    const node = el('button', '', label);
+    node.type = 'button';
+    node.dataset.part = part;
+    node.addEventListener('click', () => press(node));
+    return node;
+  }
+  function pill(state, label) {
+    const node = el('span', 'bridge-pill', label);
+    node.dataset.state = state;
+    return node;
+  }
+
+  function requestRow(link) {
+    const [from, to] = link.pending_from === 'a' ? [link.a, link.b] : [link.b, link.a];
+    const allow = button('approve', 'Allow', () => run('approve', {id: link.id}));
+    allow.disabled = doc.mode === 'off';
+    return [rowOf('bridge', link.id, nameOf(from, link.env_mismatch) + ' → ' + nameOf(to, link.env_mismatch), allow,
+      button('deny', 'Deny', () => run('deny', {id: link.id}))), el('div', 'p-found', link.pending_preview)];
+  }
+  function linkRow(link) {
+    const state = stateOf(link), last = el('div', 'p-found', lastOf(link));
+    ages.push([last, link]);
+    return [rowOf('bridge', link.id, nameOf(link.a, link.env_mismatch) + ' ↔ ' + nameOf(link.b, link.env_mismatch), pill(state, bridgeStates[state]),
+      button('pause', link.paused ? 'Resume' : 'Pause', () => run(link.paused ? 'resume' : 'pause', {id: link.id})),
+      button('remove', 'Remove', node => {
+        if (node.textContent === 'Remove') { node.textContent = 'Really remove?'; return; }
+        run('remove', {id: link.id});
+      })), last, ...doc.mutes.filter(mute => between(mute, link)).map(muteRow)];
+  }
+  // The arrow is the way that is shut.
+  const muteRow = mute => rowOf('mute', mute.id, nameOf(mute.blocked) + ' → ' + nameOf(mute.by),
+    pill('muted', mute.until ? 'Muted until ' + formatSnoozeUntil(mute.until * 1000) : 'Muted'),
+    button('unmute', 'Unmute', () => run('unmute', {id: mute.id})));
+  function rows() {
+    const waiting = doc.links.filter(link => link.pending_from), linked = doc.links.filter(link => !link.pending_from);
+    return [...waiting.flatMap(requestRow), ...linked.flatMap(linkRow),
+      ...doc.mutes.filter(mute => !linked.some(link => between(mute, link))).map(muteRow)];
+  }
+
+  function options(select, agents) {
+    const chosen = select.value, blank = el('option', '', 'Agent');
+    const apps = new Set(agents.map(a => a.host)).size > 1;   // the same names can be in two apps
+    blank.value = '';
+    select.replaceChildren(blank, ...agents.map(a => {
+      const option = el('option', '', a.name + ' · ' + a.win.name + (apps ? ' · ' + hostName(a) : ''));
+      option.value = a.id;
+      return option;
+    }));
+    select.value = agents.some(a => a.id === chosen) ? chosen : '';
+  }
+
+  // On every tick of the clock, also when nothing else is drawn.
+  function times() {
+    for (const [node, link] of ages) {
+      const text = lastOf(link);
+      if (node.textContent !== text) node.textContent = text;
+    }
+  }
+
+  // The control in use, by what it does: a button is another one after each drawing, and a disabled one drops the focus.
+  function heldControl() {
+    const held = document.activeElement;
+    if (!box.contains(held) || !held.dataset.part) return null;
+    const row = held.closest('.p-row')?.dataset;
+    return {part: held.dataset.part, id: row?.bridge || row?.mute};
+  }
+  function hold(held) {
+    if (!held || document.activeElement !== document.body) return;   // not dropped, or the user has moved on
+    const row = held.id ? list.querySelector('[data-bridge="' + held.id + '"], [data-mute="' + held.id + '"]') : box;
+    const control = row?.querySelector('[data-part="' + held.part + '"]:not(:disabled)');
+    (control || modes.querySelector('[aria-pressed="true"]')).focus({preventScroll: true});
+  }
+
+  // Live polls come every second: only a change is drawn, so an open list or a pressed Remove stays.
+  let offered = '';
+  function draw() {
+    if (!box.isConnected) return;
+    const open = [...(app.model?.allAgents || [])].filter(a => a.tab && !a.brain && !a.closed && !a.win.closed && !a.subagent_of && !(isT3(a) && a.stale)).sort(byName);
+    const offer = JSON.stringify(open.map(a => [a.id, a.name, a.win.name]));
+    if (offer !== offered) {
+      offered = offer;
+      for (const select of [first, second]) options(select, open);
+    }
+    create.disabled = busy || !doc || !first.value || !second.value || first.value === second.value;
+    for (const button of modes.children) {
+      button.disabled = busy || !doc;
+      button.setAttribute('aria-pressed', String(button.dataset.part === 'mode-' + doc?.mode));
+    }
+    if (!doc) return;
+    const now = JSON.stringify([doc, busy, [...doc.links.flatMap(l => [l.a, l.b]), ...doc.mutes.flatMap(m => [m.by, m.blocked])].map(end => nameOf(end))]);
+    if (now === drawn) { times(); return; }
+    drawn = now;
+    const held = heldControl();
+    ages = [];
+    list.replaceChildren(...rows());
+    if (busy) for (const button of list.querySelectorAll('button')) button.disabled = true;
+    if (held?.id && !busy) hold(held);
+    placeSettings();
+  }
+
+  async function load() {
+    const mine = ++turn;
+    try {
+      const found = await listBridges();
+      if (mine !== turn || busy) return;
+      doc = found;
+      if (status.textContent.startsWith('Could not load')) status.textContent = '';
+      draw();
+    } catch (error) {
+      if (mine !== turn || !box.isConnected) return;
+      status.textContent = 'Could not load: ' + error.message;
+      seen = '';   // the next tick of the clock tries again
+    }
+  }
+
+  // Resolves to whether it was done.
+  async function run(op, body) {
+    if (busy) return false;
+    const held = heldControl();   // before it is disabled
+    let problem = '';
+    busy = true;
+    turn++;
+    status.textContent = '';
+    draw();
+    try { doc = await changeBridges(op, body); }
+    catch (error) { problem = 'Not changed: ' + error.message; }
+    busy = false;
+    seen = '';   // what Live brought meanwhile was not loaded
+    draw();
+    if (box.isConnected) {
+      hold(held);
+      status.textContent = problem;
+    } else if (problem) flash(problem, null, null, {sensitive: true});   // Settings closed meanwhile
+    await refreshAfterChange();
+    sync();
+    return !problem;
+  }
+
+  function sync() {
+    if (!box.isConnected) return;
+    const now = JSON.stringify([app.graph.bridge_mode, app.graph.bridges, app.graph.bridge_mutes]);
+    if (!busy && now !== seen) { seen = now; void load(); }
+    draw();
+  }
+
+  for (const select of [first, second]) select.addEventListener('change', draw);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (create.disabled || !await run('create', {a: first.value, b: second.value})) return;
+    first.value = second.value = '';
+    draw();
+  });
+  sync.times = () => {
+    if (!box.isConnected) return;
+    times();
+    if (!seen) sync();   // the last load failed, and a poll that finds nothing new draws nothing
+  };
+  syncBridges = sync;
+  sync();
 }
 
 let syncFolders = null;   // reloads the list on screen, after a change asked for in an earlier opening
@@ -3056,7 +2938,7 @@ function mountFolders(box, {focus = '', choose = false} = {}) {
   load().then(function (doc) { if (choose && doc?.choose && box.isConnected) startChooser(); });
 }
 
-// What Mini Chat keeps in this browser of the messages sent. Activity has a history and a Clear of its own.
+// What this browser keeps of the messages sent. Activity has a history and a Clear of its own.
 let syncSent = null;
 onSentChange(() => syncSent?.());
 function mountSent(box) {
@@ -3357,17 +3239,18 @@ function staleRoutes() {
 
 function routeSessions() {
   const spaces = new Map((app.graph?.windows || []).map(w => [w.id, w.name]));
-  const sessions = (app.graph?.agents || []).filter(a => !a.closed && !a.brain && !isT3(a) && a.ws && a.tab)
-    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isMinibrainAgent(a) ? ' · Minibrain Agent' : '')}))
+  const bare = id => id.slice(id.indexOf(':') + 1);   // without the app in front of it
+  const sessions = (app.graph?.agents || []).filter(a => !a.closed && !a.brain && !(isT3(a) && a.stale) && a.ws && a.tab)
+    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isT3(a) || isMinibrainAgent(a) ? ' · ' + hostName(a) : '')}))
     .sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byLabel = new Map();
   for (const s of sessions) byLabel.set(s.label, [...(byLabel.get(s.label) || []), s]);
   for (const same of byLabel.values()) {
     if (same.length < 2) continue;
-    const longest = Math.max(...same.map(s => rawId(s.id).length));
+    const longest = Math.max(...same.map(s => bare(s.id).length));
     let n = 8;   // more only when the short IDs match too
-    while (n < longest && new Set(same.map(s => rawId(s.id).slice(0, n))).size < same.length) n++;
-    for (const s of same) s.label += ' (' + rawId(s.id).slice(0, n) + ')';
+    while (n < longest && new Set(same.map(s => bare(s.id).slice(0, n))).size < same.length) n++;
+    for (const s of same) s.label += ' (' + bare(s.id).slice(0, n) + ')';
   }
   return sessions;
 }
@@ -3528,6 +3411,9 @@ export function openSaves() {
     fit();
   });
 }
+
+// A form or a menu that is open, a step of T3 Code's sign-in, and an agent picked for stale links, which stays when they are closed.
+holdsReload(() => (!popover.hidden && !isFocusStageOpen()) || !!snoozePicker || !!t3.busy || t3.waiting || routeChoice.size > 0);
 
 export function initLegend() {
   $('lg-warn').textContent = WARN + '% or more';

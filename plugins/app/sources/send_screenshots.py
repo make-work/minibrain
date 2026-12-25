@@ -9,7 +9,10 @@ import zlib
 from contextlib import contextmanager
 
 DIRECTORY = 'send-screenshots'
+ATTACH_DIRECTORY = 'send-attachments'
 NAME = re.compile(r'[0-9a-f]{32}\.png')
+SAFE_FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+ATTACH_NAME = re.compile(r'[0-9a-f]{32}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 LIMIT = 8 << 20
 BASE64_LIMIT = 4 * ((LIMIT + 2) // 3)
 MAX_AGE = 7 * 24 * 60 * 60
@@ -18,6 +21,48 @@ SIGNATURE = b'\x89PNG\r\n\x1a\n'
 
 class InvalidScreenshot(ValueError):
     pass
+
+
+def sanitize_filename(name):
+    """Return a safe ASCII basename with safe extension, no path traversal, max 64 chars."""
+    if not isinstance(name, str) or not name or '\0' in name or len(name) > 256:
+        raise InvalidScreenshot('Attachment filename is invalid.')
+    base = re.split(r'[/\\]+', name.strip())[-1].strip()
+    if not base or base in ('.', '..'):
+        raise InvalidScreenshot('Attachment filename is invalid.')
+    stem, ext = os.path.splitext(base)
+    if ext and re.fullmatch(r'\.[A-Za-z0-9]{1,12}', ext):
+        safe_ext = ext
+    else:
+        safe_ext = ''
+    safe_stem = re.sub(r'[^A-Za-z0-9_-]+', '-', stem).strip('.-_')
+    if not safe_stem:
+        safe_stem = 'file'
+    max_stem = 64 - len(safe_ext)
+    safe_stem = safe_stem[:max_stem].rstrip('.-_') or 'file'
+    cleaned = safe_stem + safe_ext
+    if not SAFE_FILENAME.fullmatch(cleaned) or '..' in cleaned:
+        raise InvalidScreenshot('Attachment filename is invalid.')
+    return cleaned
+
+
+def decode_attachment(value):
+    """Validate and decode a regular file attachment payload: {name, data} (up to 8 MiB)."""
+    if not isinstance(value, dict) or set(value.keys()) != {'name', 'data'}:
+        raise InvalidScreenshot('Attachment must include a filename and base64 data.')
+    safe_name = sanitize_filename(value['name'])
+    encoded = value['data']
+    if not isinstance(encoded, str):
+        raise InvalidScreenshot('Attachment data must be base64.')
+    if len(encoded) > BASE64_LIMIT:
+        raise InvalidScreenshot('Attached file must be at most 8 MiB.')
+    try:
+        raw = base64.b64decode(encoded, validate=True) if encoded else b''
+    except ValueError:
+        raise InvalidScreenshot('Attachment data must be valid base64.') from None
+    if len(raw) > LIMIT:
+        raise InvalidScreenshot('Attached file must be at most 8 MiB.')
+    return safe_name, raw
 
 
 def decode(value):
@@ -100,20 +145,20 @@ def _png(raw):
 
 
 @contextmanager
-def directory(state, *, create=False):
+def directory(state, *, create=False, folder=DIRECTORY):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     root = os.open(state, flags)
     try:
         if create:
             try:
-                os.mkdir(DIRECTORY, mode=0o700, dir_fd=root)
+                os.mkdir(folder, mode=0o700, dir_fd=root)
             except FileExistsError:
                 pass
-        fd = os.open(DIRECTORY, flags, dir_fd=root)
+        fd = os.open(folder, flags, dir_fd=root)
         try:
             info = os.fstat(fd)
             if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise PermissionError('unsafe screenshot directory')
+                raise PermissionError('unsafe attachment directory')
             yield fd
         finally:
             os.close(fd)
@@ -121,7 +166,11 @@ def directory(state, *, create=False):
         os.close(root)
 
 
-def save(fd, name, png):
+def attach_directory(state, *, create=False):
+    return directory(state, create=create, folder=ATTACH_DIRECTORY)
+
+
+def save(fd, name, raw, *, kind='screenshot'):
     """Return whether this attempt created the file (not an idempotent replay)."""
     try:
         handle = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
@@ -129,16 +178,25 @@ def save(fd, name, png):
         handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         with os.fdopen(handle, 'rb') as file:
             info = os.fstat(file.fileno())
-            if (not _artifact(info) or info.st_size != len(png) or file.read(len(png) + 1) != png):
-                raise InvalidScreenshot('This send request already has a different screenshot.')
+            if (not _artifact(info) or info.st_size != len(raw) or file.read(len(raw) + 1) != raw):
+                raise InvalidScreenshot('This send request already has a different %s.' % kind)
         return False
     try:
         with os.fdopen(handle, 'wb') as file:
-            file.write(png)
+            file.write(raw)
     except OSError:
         os.unlink(name, dir_fd=fd)
         raise
     return True
+
+
+def save_attachment(fd, prefix, name, raw):
+    """Save an attachment, rejecting a replay with the same request id and a different filename."""
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.name.startswith(prefix) and entry.name != name and ATTACH_NAME.fullmatch(entry.name):
+                raise InvalidScreenshot('This send request already has a different attachment.')
+    return save(fd, name, raw, kind='attachment')
 
 
 def _artifact(info):
@@ -154,14 +212,29 @@ def remove(fd, name):
         pass
 
 
-def expire(state, lock_for):
-    cutoff = time.time() - MAX_AGE
+def remove_prefix(fd, prefix):
+    """Remove any attachment artifact matching `<32-hex>-...` for a refused send receipt."""
     try:
-        with directory(state) as fd, os.scandir(fd) as entries:
+        with os.scandir(fd) as entries:
             for entry in entries:
-                if not NAME.fullmatch(entry.name):
+                if entry.name.startswith(prefix) and ATTACH_NAME.fullmatch(entry.name):
+                    remove(fd, entry.name)
+    except OSError:
+        pass
+
+
+def lock_key(name):
+    """Canonical lock key shared across screenshot/attachment submit, receipt, and expiry."""
+    return name[:32] + '.png'
+
+
+def _expire_folder(state, lock_for, folder, pattern, cutoff):
+    try:
+        with directory(state, folder=folder) as fd, os.scandir(fd) as entries:
+            for entry in entries:
+                if not pattern.fullmatch(entry.name):
                     continue
-                lock = lock_for(entry.name)
+                lock = lock_for(lock_key(entry.name))
                 if not lock.acquire(blocking=False):
                     continue
                 try:
@@ -174,3 +247,9 @@ def expire(state, lock_for):
                     lock.release()
     except FileNotFoundError:
         pass
+
+
+def expire(state, lock_for):
+    cutoff = time.time() - MAX_AGE
+    _expire_folder(state, lock_for, DIRECTORY, NAME, cutoff)
+    _expire_folder(state, lock_for, ATTACH_DIRECTORY, ATTACH_NAME, cutoff)

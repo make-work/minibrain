@@ -5,6 +5,7 @@ import { $, clamp, store } from './util.js';
 import { fit, fitWindow, centerOn } from './render.js';
 import { rebuild, setPin } from './actions.js';
 import { closeSearchResults, hideTip, syncTableSelection } from './panels.js';
+import { keepsPlace, placeOf } from './reload.js';
 
 const WIDTH_KEY = 'agents-map.drawer-width.v1';
 const PRESETS = [25, 50, 90];
@@ -163,6 +164,17 @@ export async function openRoadmapDrawer(roadmapId, lane = null, nodeId = null) {
     if (wasHidden) requestAnimationFrame(() => controller && controller.fit());
   }
   if (wasHidden && app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
+}
+
+keepsPlace('roadmap', () => {
+  const {roadmapId, lane, sel} = controller?.current() || {};
+  return roadmapId ? {roadmapId, lane, sel, collapsed} : null;
+});
+export async function restoreDrawer() {
+  const place = placeOf('roadmap');
+  if (!app.model?.roadmaps?.some(roadmap => roadmap.id === place?.roadmapId)) return;
+  await openRoadmapDrawer(place.roadmapId, place.lane, place.sel);
+  if (place.collapsed) collapseRoadmapDrawer();
 }
 
 export function closeRoadmapDrawer() {

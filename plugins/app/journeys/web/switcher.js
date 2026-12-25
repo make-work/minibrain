@@ -1,5 +1,7 @@
 // Only loaded by the server when Journeys is mounted. Keep both documents alive,
 // but do not start either view until it is visited.
+import { holdsReload, holdsWritten, keepsPlace, placeOf, watchPage } from '/static/reload.js';
+
 const isJourneys = () => /^\/journeys\/?$/.test(location.pathname);
 const plainClick = e => !e.defaultPrevented && e.button === 0 && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey;
 const nav = document.createElement('nav');
@@ -13,8 +15,13 @@ document.getElementById('bar-left').prepend(nav);
 
 const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
 const map = new URLSearchParams(location.search).get('map');
-let agentsURL = '/', journeysURL = '/journeys' + (map ? '?' + new URLSearchParams({map}) : '');
+let agentsURL = '/', journeysURL = placeOf('journeys-url') || '/journeys' + (map ? '?' + new URLSearchParams({map}) : '');
 let frame, startedAgents, agentsModule;
+// Journeys puts what its own page holds on the frame, once it has loaded, and finds its place there.
+holdsReload(() => !!frame && (!frame.journeys || frame.journeys.unsent()));
+holdsWritten(() => !!frame?.journeys?.hasWritten());
+keepsPlace('journeys', () => frame?.journeys.place());
+keepsPlace('journeys-url', () => journeysURL);
 let showingJourneys, viewSwitchTurn = 0;
 const obfuscationKey = 'agents-map.obfuscate.v1';
 const root = document.documentElement;
@@ -84,12 +91,14 @@ function showView(moveFocus = false) {
     frame.title = 'Journeys';
     frame.dataset.active = 'true';
     frame.src = '/journeys/embedded' + location.search;
+    frame.place = placeOf('journeys');
     frame.addEventListener('show-agents', e => {
       if (Number.isInteger(e.detail?.viewIndex)) {
         void switchToAgentsView(e.detail.viewIndex);
       } else if (showingJourneys) go(agentsURL);
     });
     frame.addEventListener('load', () => {
+      watchPage(frame.contentWindow);
       if (showingJourneys) focusJourneys();
     });
     document.body.append(frame);

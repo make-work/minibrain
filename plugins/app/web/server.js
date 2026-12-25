@@ -2,11 +2,18 @@
 // copy; write acknowledgments never do.
 
 import { app, compose, currentLayout, decompose, emptyArrangement, reconcileViewMembership } from './state.js';
+import { holdsReload } from './reload.js';
 
 let sendToken = document.querySelector('meta[name="agents-map-token"]')?.content || '';
 
-async function api(method, path, body, headers = {}) {
-  const init = { method: method, headers: {...headers} };
+let changing = 0;   // requests on their way that are more than a look
+async function api(method, ...rest) {
+  if (method === 'GET') return request(method, ...rest);
+  changing++;
+  try { return await request(method, ...rest); } finally { changing--; }
+}
+async function request(method, path, body, headers = {}, signal) {
+  const init = { method: method, headers: {...headers}, signal };
   if (method !== 'GET') { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body || {}); }
   let res;
   try { res = await fetch(path, init); }
@@ -24,6 +31,7 @@ async function api(method, path, body, headers = {}) {
 // Only a full state replaces the working copy, invalidating queued captures.
 let generation = 0, turn = 0, pending = 0;
 let queue = Promise.resolve();
+holdsReload(() => changing > 0 || pending > 0 || !!app.unsaved);
 const dirtySettings = new Map(), pendingDiscovery = {}, discoveredPoints = {};
 
 function acknowledge({rev, undo, redo}) { Object.assign(app, {rev, undo, redo}); }
@@ -52,15 +60,36 @@ async function refreshSendToken() {
 }
 
 // Requests that act beyond the layout files carry the page's token.
-async function guarded(path, body, method = 'POST') {
-  try { return await api(method, path, body, {'X-Agents-Map-Token': sendToken}); }
+async function guarded(path, body, method = 'POST', signal) {
+  try { return await api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal); }
   catch (err) {
     if (err.status !== 403 || !await refreshSendToken().catch(() => false)) throw err;
-    return api(method, path, body, {'X-Agents-Map-Token': sendToken});
+    return api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal);
   }
 }
 
 function send(path, body) { return guarded('/api/send' + path, body); }
+
+// One page of an agent's conversation, or of what came before it: `before` is an earlier reply's `earlier`,
+// `env` the T3 Code environment its thread is known in.
+export function readChat(agent, {env = '', limit, before = null, signal} = {}) {
+  const query = new URLSearchParams({agent, limit, ...(env ? {env} : {}), ...(before === null ? {} : {before})});
+  return guarded('/api/chat?' + query, null, 'GET', signal);
+}
+
+// Open or reveal a chat-mentioned file by ephemeral server id.
+export function openChatFile(fileId, obfuscate = false) {
+  return guarded('/api/open-file', {file_id: fileId, ...(obfuscate ? {obfuscate: true} : {})});
+}
+
+// All that one agent and the user said about one card or in one chat, oldest first. `thread` is `<collection>/<id>` or a chat's id.
+export function readThread(agent, {env = '', thread, signal} = {}) {
+  return guarded('/api/chat?' + new URLSearchParams({agent, thread, ...(env ? {env} : {})}), null, 'GET', signal);
+}
+
+// His chats with their titles, and closing one. Writing in it opens it again.
+export function listChats() { return guarded('/api/chats', null, 'GET'); }
+export function closeChat(agent, env, thread) { return guarded('/api/chats/close', {agent, ...(env ? {env} : {}), thread}); }
 
 // Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
@@ -72,6 +101,11 @@ export function t3Connect() { return guarded('/api/t3/connect', {}); }
 export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback', {}); }
 export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
 export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
+// Bridges between agents, and who muted whom. op: mode, create, approve, deny, pause, resume, remove or unmute.
+// Every reply is the new list; that to approve also has the receipt of the message it sent.
+export function listBridges() { return guarded('/api/bridges', null, 'GET'); }
+export function changeBridges(op, body) { return guarded('/api/bridges', {op, ...body}); }
+
 // A question a T3 Code agent waits on, by its opaque ref. `answers`: one {choices: [option index], text} per question.
 export function readQuestion(ref) { return guarded('/api/t3/question/read', {ref}); }
 export function respondQuestion(ref, revision, answers) { return guarded('/api/t3/question/respond', {ref, revision, answers}); }
@@ -83,18 +117,32 @@ export function repairRoute(collections, expected_digest, target_agent_id) {
 
 export function resolveSend(target) { return send('/resolve', {target}); }
 // `allowResume`: the user was told that the T3 Code thread is stopped, and that this starts it again.
-export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false) {
+// `record`: what the server writes down before it sends this, for agents to check (threads.py).
+export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false, record = null, attachment = null) {
   return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {}),
-    ...(allowResume ? {allow_resume: true} : {})});
+    ...(attachment ? {attachment} : {}),
+    ...(allowResume ? {allow_resume: true} : {}), ...(record ? {record} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
+export function launchSession({project, env = '', title = null, text = '', request_id, screenshot = null}) {
+  return guarded('/api/launch', {project, ...(env ? {env} : {}), ...(title ? {title} : {}), text, request_id,
+    ...(screenshot ? {screenshot} : {})});
+}
+export function promoteSend(agent, {env = '', requestId, turnId = null} = {}) {
+  return send('/promote', {agent, ...(env ? {env} : {}), request_id: requestId, ...(turnId ? {turn_id: turnId} : {})});
+}
+export function stopAgent(agent, {env = '', turnId, requestId} = {}) {
+  return guarded('/api/stop', {agent, ...(env ? {env} : {}), turn_id: turnId, request_id: requestId});
+}
 
-export function saveReply(payload) { return api('POST', '/api/replies', payload); }
+// Takes back the answers to one version of a card, or only its Asked mark.
+export function undoReply(payload) { return api('POST', '/api/replies', {...payload, undo: true}); }
 
 export function ackItems(items, undo = false) { return api('POST', '/api/ack', {items, undo}); }
 
 // {status: 200, data, etag} or, when the map is unchanged since `etag`, {status: 304, generated, etag}.
 // An abort through `signal` rejects with the browser's AbortError.
+// `closed`: ids of tasks to be told about when they are closed.
 export async function fetchGraph(recent, { etag = null, signal = null } = {}) {
   const init = { cache: 'no-store', headers: etag ? { 'If-None-Match': etag } : {} };
   if (signal) init.signal = signal;
@@ -117,6 +165,23 @@ export async function fetchGraph(recent, { etag = null, signal = null } = {}) {
     throw err;
   }
   return { status: 200, data, etag: tag };
+}
+
+// Ends the request of `ctrl` with a TimeoutError once the server is stuck: too slow with something small as well.
+// A slow answer is waited for, as asking again would only give a busy server more to do.
+// Returns the function that stops watching, for when the request has ended.
+const CHECK_MS = 5000, STUCK_MS = 10000;
+export function endWhenStuck(ctrl) {
+  let ended = false, timer = setTimeout(look, CHECK_MS);
+  async function look() {
+    let answers = true;
+    try { await fetch('/api/brand', { method: 'HEAD', cache: 'no-store', signal: AbortSignal.timeout(STUCK_MS) }); }
+    catch (e) { answers = false; }
+    if (ended || ctrl.signal.aborted) return;
+    if (answers) timer = setTimeout(look, CHECK_MS);
+    else ctrl.abort(new DOMException('request timed out', 'TimeoutError'));
+  }
+  return () => { ended = true; clearTimeout(timer); };
 }
 
 function enqueue(run) {
@@ -205,7 +270,7 @@ export function forgetWindow(id, label) {
       if (layout.include) layout.include = layout.include.filter(key => !removed.has(key));
       delete layout.links.windows[id];
     }
-    delete discoveredPoints[id];
+    forgetPoint(id);
     app.arr = compose(app.shared, currentLayout());
     return 'ok';
   });
@@ -228,6 +293,17 @@ export function commitSettings(patch) {
   return mutation({ op: 'settings', patch }, 'Settings').then(status => {
     if (status === 'ok') saved();
     return status;
+  });
+}
+
+// Puts a desktop app on the map or takes it off. Resolves to '' or to what went wrong: unlike the
+// other settings nothing here is kept to be saved later.
+export function commitSource(host, enabled) {
+  return enqueue(async () => {
+    try { await write({ op: 'settings', patch: { sources: { [host]: enabled } } }); }
+    catch (e) { return e.message; }
+    app.settings.sources = {...app.settings.sources, [host]: enabled};
+    return '';
   });
 }
 
@@ -262,6 +338,7 @@ export function retryUnsaved() {
 function forgetDiscovery(points, target = pendingDiscovery) {
   for (const id of Object.keys(points)) delete target[id];
 }
+export function forgetPoint(id) { delete discoveredPoints[id]; delete pendingDiscovery[id]; }
 export function discoveryPoint(id) { return discoveredPoints[id]; }
 export function discover(seeds) {
   const points = seeds.main_windows || {};

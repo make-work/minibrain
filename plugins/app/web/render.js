@@ -2,10 +2,10 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 // Everything drawn on the map: boxes, chips, group frames, links, the view transform
 // and the highlight. The only module that creates map DOM.
 
-import { groupName, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, subgroupName } from './model.js';
+import { groupName, hasOversight, hostName, isIdle, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, subgroupName } from './model.js';
 import { app, currentLayout, findSubgroup, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, phaseDelay, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, t3ThreadLink, uiScale, workspaceHref } from './util.js';
 import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
@@ -27,7 +27,8 @@ function chipLabel(a, counts) {
   return a.name + ', ' + (a.brain ? a.model + ' in watched folder brain ' + a.win.name
     : a.cliName + ' ' + a.model + (a.effort ? ' ' + a.effort : '') +
     ', context ' + contextText(a.pct, ' percent', 'unknown') + (a.pinned ? ', pinned' : '') +
-    (a.linked ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : ', no oversight links') +
+    (hasOversight(a) ? ', oversees ' + a.out.length + ', overseen by ' + a.inn.length : a.linked ? '' : ', no oversight links') +
+    (a.talks.length ? ', talks with ' + a.talks.length : '') +
     ', window ' + a.win.name + ', ' + stateText(a, true)) +
     (a.subagentParent ? ', subagent of ' + a.subagentParent.name : '') +
     (a.subagents.length ? ', ' + plural(a.subagents.length, 'subagent', 'subagents') : '') +
@@ -45,25 +46,47 @@ export function updateChipContext(a, before) {
   node.setAttribute('aria-label', chipLabel(a, a.chipCounts));
 }
 
-const SYNCED_ANIMATIONS = new Set(['urgency-blink', 'live-march', 'live-snap-wait', 'live-snap-err']);
+// What moves on the map: the dashes of active lines and running borders, the blink of waiting and failed ones, and the halo
+// of the ! badge. All of it changes at the same moments: one timer sets the rules of this one style sheet, so the page
+// restyles only what moves and paints nothing in between. The clock gives the place in each cycle, so a redraw never starts
+// one again, and what was paused is back in step at once.
+const BEAT = 150;   // ms; whole beats in each cycle below, and a step well under half a dash and gap, or it seems to run back
+const MOVING = '#world:not(.links-never) .edge.active:is(:not(.off), .on), #world :is(.live-border, .urgency-badge)';
+const still = window.matchMedia('(prefers-reduced-motion: reduce)');
+const motion = new CSSStyleSheet({media: '(prefers-reduced-motion: no-preference)'});
+motion.replaceSync(`.edge.active {} .edge.active.up {} .live-border.running .lb-stroke {}
+  .live-border.waiting .lb-stroke {} .live-border.failed .lb-stroke {} .urgency-badge::before {}`);
+document.adoptedStyleSheets.push(motion);
+const [lineDown, lineUp, running, waiting, failed, halo] = Array.from(motion.cssRules, rule => rule.style);
+let beatTimer = 0;
 
-// A Journeys pause freezes elapsed time. Rejoin the redraw clock before painting again.
-export function resyncPillGlows() {
-  const now = Date.now();
-  for (const animation of stage.getAnimations({subtree: true})) {
-    if (!SYNCED_ANIMATIONS.has(animation.animationName)) continue;
-    const {duration, delay} = animation.effect.getTiming();
-    animation.currentTime = (now % duration + delay + duration) % duration;
-  }
+function beat() {
+  beatTimer = 0;
+  if (document.hidden || still.matches || document.documentElement.classList.contains('show-journeys') || !document.querySelector(MOVING)) return;
+  const now = Date.now(), n = Math.floor(now / BEAT), done = beats => n % beats / beats;
+  const dash = 10 * done(8);   // 6 px dash + 4 px gap, or two dots of a bridge
+  lineDown.strokeDashoffset = `calc(${-dash}px * var(--inv-k))`;
+  lineUp.strokeDashoffset = `calc(${dash}px * var(--inv-k))`;
+  running.strokeDashoffset = String(-28 * done(9));
+  const tone = done(6) < 0.5 ? 'hi' : 'lo';
+  waiting.stroke = `var(--wait-${tone})`;
+  failed.stroke = `var(--err-${tone})`;
+  halo.opacity = String((1 - Math.cos(2 * Math.PI * done(10))) / 2);
+  beatTimer = setTimeout(beat, BEAT - now % BEAT);
 }
 
+// After anything that can start movement: a redraw, a hidden line lit, the map in view again, or motion allowed again. It
+// stops by itself.
+export function keepMoving() { if (!beatTimer) beat(); }
+still.addEventListener('change', keepMoving);
+
 function subagentPill(a) {
-  const total = a.subagents.length, idle = a.compactedSubagents.length;
-  const text = idle && idle < total ? '+' + idle + ' idle' : total + ' sub';
+  const total = a.subagents.length, folded = a.compactedSubagents.length, idle = a.compactedSubagents.every(isIdle);
+  const text = folded && folded < total ? '+' + folded + (idle ? ' idle' : ' more') : total + ' sub';
   const pill = el('button', 'sub-pill', text);
   pill.type = 'button';
   pill.setAttribute('aria-controls', 'tip');
-  pill.setAttribute('aria-label', plural(total, 'subagent', 'subagents') + ' of ' + a.name + (idle ? ', ' + idle + ' idle' : ''));
+  pill.setAttribute('aria-label', plural(total, 'subagent', 'subagents') + ' of ' + a.name + (folded ? ', ' + folded + (idle ? ' idle' : ' hidden') : ''));
   return pill;
 }
 
@@ -109,6 +132,8 @@ function buildChip(a, bandY = 0) {
   const meta = el('span', 'meta');
   if (a.subagents.length) meta.appendChild(subagentPill(a));
   if (!a.brain && !strip) {
+    const badge = hostBadge(a);
+    if (badge) meta.appendChild(badge);
     meta.appendChild(el('span', 'model', a.model + (a.effort ? ' · ' + a.effort : '')));
   }
   if (!a.brain) meta.appendChild(el('span', 'pct', contextText(a.pct, '%', '–')));
@@ -177,7 +202,6 @@ function buildChip(a, bandY = 0) {
   if (a.run === 'waiting' || a.run === 'failed') {   // the card's own label already names the state
     const badge = el('button', 'urgency-badge ' + a.run, '!');
     badge.type = 'button';
-    badge.style.animationDelay = phaseDelay(1600);   // matches urgency-blink in map.css
     badge.setAttribute('aria-controls', 'tip');
     badge.setAttribute('aria-label', a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
     tiers.appendChild(badge);
@@ -236,9 +260,7 @@ function liveBorder(run, strip) {
   if (run === 'running' || run === 'waiting') {
     s.appendChild(svg('rect', { 'class': 'lb-track', ...attrs }));
   }
-  const stroke = svg('rect', { 'class': 'lb-stroke', ...attrs });
-  stroke.style.animationDelay = phaseDelay(run === 'running' ? 1350 : 1000);
-  s.appendChild(stroke);
+  s.appendChild(svg('rect', { 'class': 'lb-stroke', ...attrs }));
   return s;
 }
 
@@ -253,21 +275,47 @@ export function agentLink(a) {
   return workspaceLink(a.ws, a.tab, a.id);
 }
 
-// Each app takes messages on its own terms: one can be ready while the other is not.
+// Whose conversation can be opened, wherever Chat is offered: a session of an open window.
+export const canChatAgent = a => !!a?.id && !!a.ws && !a.brain && !a.closed && !a.win?.closed;
+
+// Who can be written to as well. Each app takes messages on its own terms: one can be ready while the other is not.
 export function canSendAgent(a) {
-  if (!app.model || !app.graph || app.graph.demo || app.ui.obfuscate || !a?.id || !a.ws || a.brain) return false;
+  if (!app.model || !app.graph || app.graph.demo || app.ui.obfuscate || !canChatAgent(a)) return false;
   const hosts = app.graph.send_hosts;
   if (isT3(a)) return hosts?.t3code === true;
   if (isMinibrainAgent(a)) return hosts?.['minibrain-agent'] === true;
   return hosts ? hosts.repoprompt === true : app.graph.can_send === true;
 }
 
-// Marks what comes from T3 Code or Minibrain Agent; null for anything else, and while names are masked.
+// Minibrain Agent's app icon without its dark tile: four fanned cards, the front one holding a gold ring with two
+// crimson crescents. The view box fits the cards; the front one has a faint edge, to stand out from a light page.
+function minibrainAgentLogo() {
+  const s = svg('svg', { viewBox: '75 79 860 860', 'aria-hidden': 'true' });
+  for (const [fill, turn] of [['#b84023', -30], ['#e36d27', -15], ['#e5a131', 0], ['#faf3e3', 15]]) {
+    const card = svg('rect', { x: 331, y: 225, width: 483, height: 601, rx: 84, fill, transform: `rotate(${turn} 339 767)` });
+    if (turn === 15) { card.setAttribute('stroke', 'rgba(46,44,42,0.32)'); card.setAttribute('stroke-width', 22); }
+    s.appendChild(card);
+  }
+  s.appendChild(svg('circle', { cx: 631, cy: 594, r: 173.5, fill: 'none', stroke: '#e09b28', 'stroke-width': 61 }));
+  for (const turn of [0, 180]) {
+    s.appendChild(svg('path', { fill: '#c43721', transform: `rotate(${turn} 631 594)`,
+      d: 'M453 510C490 435 555 390 624 390C725 390 797 460 797 563C797 610 782 650 753 678C770 655 772 635 771 600C771 550 745 497 705 463C672 440 635 427 595 427C535 427 480 462 453 510Z' }));
+  }
+  return s;
+}
+
+// Marks what comes from T3 Code or Minibrain Agent, also while names are masked; null for anything else. It stands
+// beside the model, and is seen only while more than one app is on screen: on the map by the world's multi-host class.
 export function hostBadge(it) {
-  const mark = app.ui.obfuscate ? '' : isT3(it) ? 'T3' : isMinibrainAgent(it) ? 'MA' : '';
-  if (!mark) return null;
-  const badge = el('span', 'host-badge ' + mark.toLowerCase(), mark);
+  const agentApp = isMinibrainAgent(it);
+  if (!agentApp && !isT3(it)) return null;
+  const badge = el('span', 'host-badge ' + (agentApp ? 'ma' : 't3'), agentApp ? '' : 'T3');
   badge.title = hostName(it);
+  if (agentApp) {
+    badge.setAttribute('role', 'img');
+    badge.setAttribute('aria-label', badge.title);
+    badge.appendChild(minibrainAgentLogo());
+  }
   return badge;
 }
 
@@ -402,7 +450,7 @@ export function playViewTransition(snapshot) {
 
 // Rebuilds the map's DOM from app.model. Used at start and by every Refresh, so there
 // is one drawing path.
-export function renderAll(focused = document.activeElement) {
+export function renderAll(focused = document.activeElement, stageW, stageH) {
   cancelViewTransition();
   clearZoomGlide();
   const m = app.model;
@@ -429,11 +477,14 @@ export function renderAll(focused = document.activeElement) {
     const header = el('div', 'win-header');
     w.mbEl = w.minibrain?.length ? minibrainBadge(w) : null;
     if (w.mbEl) header.appendChild(w.mbEl);
-    const badge = hostBadge(w);
-    if (badge) header.appendChild(badge);
     header.appendChild(title);
     w.fg.appendChild(header);
-    if (!w.agents.length) w.fg.appendChild(el('div', 'none', 'no agents shown'));
+    if (!w.agents.length) {
+      const none = el('div', 'none'), badge = w.brain ? null : hostBadge(w);
+      if (badge) none.appendChild(badge);
+      none.append('no agents shown');
+      w.fg.appendChild(none);
+    }
     for (const a of w.agents) if (!a.subagentParent) w.fg.appendChild(buildChip(a));
     for (const {parent, agents, y, h, labelH} of w.subagentBands) {
       const band = el('div', 'subagent-band');
@@ -455,11 +506,15 @@ export function renderAll(focused = document.activeElement) {
     w.titleEl = title;
   });
   m.links.forEach(function (l) {
-    l.path = svg('path', { 'class': l.activity ? 'edge active ' + l.activity : 'edge' });
-    if (l.activity) l.path.style.animationDelay = phaseDelay(1200);   // matches the edge march in map.css
+    l.path = svg('path', { 'class': 'edge' + (l.talk ? ' talk' : '') + (l.activity ? ' active ' + l.activity : '') });
     edgeG.appendChild(l.path);
   });
-  sync();
+  document.getElementById('lg-talks').hidden = !m.links.some(l => l.talk);
+  m.bridges.forEach(function (l) {
+    l.path = svg('path', { 'class': 'edge bridge' + (l.muted ? ' muted' : '') + (l.activity ? ' active ' + l.activity : '') });
+    edgeG.appendChild(l.path);
+  });
+  sync(stageW, stageH);
   const nextAgent = focusedChip && m.allById.get(focusedChip.dataset.id);
   const nextChip = nextAgent?.el;
   if (nextAgent?.subagentCompacted) {
@@ -503,13 +558,14 @@ function linkStyle(l) {
   const A = app.arr.agents, W = app.arr.windows;
   const ends = [endSetting(l.src), endSetting(l.dst)], show = ends.indexOf('show') >= 0;
   let color = null;
-  [A[l.src.id], A[l.dst.id], W[l.src.win.id], W[l.dst.win.id]].forEach(function (e) { if (e && e.color && !color) color = e.color; });
+  const [one, other] = l.talk && l.dst.id < l.src.id ? [l.dst, l.src] : [l.src, l.dst];   // a reply does not recolour a talk
+  [A[one.id], A[other.id], W[one.win.id], W[other.win.id]].forEach(function (e) { if (e && e.color && !color) color = e.color; });
   return { show: show, off: !show && ends.indexOf('hide') >= 0, color: /^c[123]$/.test(color || '') ? color : null };
 }
 
 // Applies the arrangement to what is drawn: box positions, group frames, link styles
 // and the too-close marks. Cheap; called after every arrangement change.
-export function sync() {
+export function sync(stageW, stageH) {
   const m = app.model, mode = theme();
   m.wins.forEach(function (w) {
     const e = app.arr.windows[w.id];
@@ -563,11 +619,16 @@ export function sync() {
     l.path.classList.toggle('force', s.show);
     ['c1', 'c2', 'c3'].forEach(function (slot) { l.path.classList.toggle(slot, s.color === slot); });
   });
+  m.bridges.forEach(function (l) {   // shown and hidden like a link, in a colour of their own
+    const s = linkStyle(l);
+    l.path.classList.toggle('off', s.off);
+    l.path.classList.toggle('force', s.show);
+  });
   applyZoom();
   for (const mode of ['never', 'active', 'hover']) world.classList.toggle('links-' + mode, app.ui.links === mode);
   place();
   refreshHighlight();
-  updateViewportScope(true);
+  updateViewportScope(true, stageW, stageH);
 }
 
 /* ---------- geometry ---------- */
@@ -610,11 +671,15 @@ export function place() {
   app.model.wins.forEach(placeWin);
   for (const f of [...frames, ...subframes]) placeFrame(f);
   placeLinks(app.model.links);
+  placeLinks(app.model.bridges);
 }
 
+// The links and bridges to redraw while these windows move.
 export function linksOf(wins) {
   const seen = new Set();
-  wins.forEach(function (w) { w.agents.forEach(function (a) { a.out.forEach(function (l) { seen.add(l); }); a.inn.forEach(function (l) { seen.add(l); }); }); });
+  wins.forEach(function (w) { w.agents.forEach(function (a) { a.out.forEach(function (l) { seen.add(l); }); a.inn.forEach(function (l) { seen.add(l); }); a.talks.forEach(function (l) { seen.add(l); }); }); });
+  const moved = new Set(wins);
+  for (const l of app.model.bridges) if (moved.has(l.src.win) || moved.has(l.dst.win)) seen.add(l);
   return Array.from(seen);
 }
 
@@ -643,6 +708,8 @@ function applyZoom() {
   reconcileZoom();
   const z = app.ui.zoom, t = zoomTarget();
   zoomIds = t ? new Set(shownMembers(t.sg || t.g).map(w => w.id)) : null;
+  app.ui.multiHost = mixedHosts(zoomIds ? app.model.wins.filter(w => zoomIds.has(w.id)) : app.model.wins);
+  world.classList.toggle('multi-host', app.ui.multiHost);
   const hide = (node, off) => {
     node.classList.toggle('zoom-hidden', off);
     if ('inert' in node && node.inert !== off) node.inert = off;
@@ -653,7 +720,7 @@ function applyZoom() {
   }
   for (const f of frames) hide(f.el, !!z && f.g.id !== z.groupId);
   for (const f of subframes) hide(f.el, !!z && (f.g.id !== z.groupId || (!!z.subgroupId && f.sg.id !== z.subgroupId)));
-  for (const l of app.model.links) {
+  for (const l of [...app.model.links, ...app.model.bridges]) {
     l.path.classList.toggle('zoom-hidden', !!zoomIds && !(zoomIds.has(l.src.win.id) && zoomIds.has(l.dst.win.id)));
   }
 }
@@ -666,11 +733,11 @@ export function soloView() { return frames.length === 1 && app.model.wins.every(
 // After app.ui.zoom changed: glide the neighbours in or out (reduced motion snaps) and
 // redraw the breadcrumb. Opacity and `scale` only, so nothing re-lays out.
 // `moveCamera` runs in the same frame, so the camera, frames and focus change together.
-export function refreshZoom(moveCamera) {
+export function refreshZoom(moveCamera, glide = !reducedMotion()) {
   if (!app.model) return;
   const title = $('focus-title'), titleWasHidden = title.hidden;
   clearZoomGlide();
-  if (!reducedMotion()) {
+  if (glide) {
     world.classList.add('zoom-glide');
     void world.offsetWidth;   // commit the hidden neighbours' start state with the transition rule active
     applyZoom();
@@ -749,6 +816,14 @@ function focusPath(focused, zoomedSg) {
   });
 }
 
+// Cards mark their app only while several are in view. With one in view, the path names it once, unless the whole map has no other.
+function viewBadge() {
+  const {wins, allWins} = app.model;
+  if (app.ui.multiHost || !mixedHosts(allWins.filter(w => !w.closed || app.arr.windows[w.id]))) return null;
+  const win = wins.find(w => !w.brain && (!zoomIds || zoomIds.has(w.id)));
+  return win ? hostBadge(win) : null;
+}
+
 function applyFocusState() {
   const id = scope.focusedGroupId, mode = theme(), title = $('focus-title'), z = app.ui.zoom;
   const focused = frames.find(f => f.g.id === id);
@@ -762,8 +837,9 @@ function applyFocusState() {
     f.el.classList.toggle('visible', !zoomed);
     f.el.classList.toggle('dissolved', zoomed);
   }
-  const path = focusPath(focused, zoomedSg);
+  const path = focusPath(focused, zoomedSg), badge = path.length ? viewBadge() : null;
   title.hidden = !path.length;
+  if (badge) path.push(badge);
   // Unchanged crumbs stay in place: a Live redraw must not swallow a click or drop keyboard focus.
   path.forEach((node, i) => {
     const old = title.childNodes[i];
@@ -1144,8 +1220,7 @@ export function refreshHighlight() {
     if (f) light(f.el, 'hl');
   }
   list.forEach(function (a) { light(a.el, 'hl', t.kind === 'agent' ? 'hl-self' : null); });
-  // Lit links go last so they paint over dimmed ones. A state-preserving move keeps
-  // an active path's CSS animation running.
+  // Lit links go last so they paint over dimmed ones.
   function raise(path) {
     if (edgeG.moveBefore) edgeG.moveBefore(path, null);
     else edgeG.appendChild(path);
@@ -1157,6 +1232,11 @@ export function refreshHighlight() {
       light(l.src.el, 'hl'); light(l.path, 'on', 'in'); raise(l.path);
     });
   });
+  for (const l of [...m.bridges, ...m.links.filter(l => l.talk)]) {   // neither end is above the other
+    if (!set.has(l.src) && !set.has(l.dst)) continue;
+    light(l.src.el, 'hl'); light(l.dst.el, 'hl'); light(l.path, 'on'); raise(l.path);
+  }
+  keepMoving();
 }
 
 export function winOfGroupLabel(wid) { const g = groupOf(wid); return g ? groupName(g) : null; }

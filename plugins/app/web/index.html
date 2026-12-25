@@ -24,6 +24,7 @@
       <button id="bar-now" type="button" class="bar-pill bar-now" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
       <button id="bar-backlog" type="button" class="bar-pill bar-backlog" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
       <button id="bar-fyi" type="button" class="bar-pill bar-fyi" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
+      <button id="bar-replies" type="button" class="bar-pill bar-replies" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
     </div>
   </div>
   <div id="bar-right">
@@ -136,8 +137,9 @@
   <span class="item"><svg class="pin" viewBox="0 0 12 12" aria-hidden="true"><path d="M7.4 0.8 11.2 4.6 10.1 5.2 8 7.3 8.3 9.9 7.5 10.7 5.1 8.3 1.6 11.8 0.9 11.8 0.9 11.1 4.4 7.6 2 5.2 2.8 4.4 5.4 4.7 7.5 2.6Z"/></svg>pinned in the sidebar</span>
   <span class="item"><b>&rarr;n</b> oversees n</span>
   <span class="item"><b>&larr;n</b> overseen by n</span>
-  <span class="item"><span class="ln"></span>oversees</span>
-  <span class="item"><span class="ln in"></span>overseen by (on hover)</span>
+  <span class="item"><span class="ln arrow"></span>oversees</span>
+  <span class="item" id="lg-talks" hidden><span class="ln"></span>talks with</span>
+  <span class="item"><span class="ln in arrow"></span>overseen by (on hover)</span>
 </div>
   <span id="notes"></span>
   <button id="legend-toggle" type="button" aria-expanded="false" aria-label="Legend">&#9662;</button>
@@ -152,6 +154,11 @@
   <div class="task-lightbox-frame">
     <div class="task-lightbox-head">
       <span id="task-lightbox-name"></span>
+      <span id="task-lightbox-nav" class="task-lightbox-nav" hidden>
+        <button type="button" id="task-lightbox-prev" aria-label="Previous image">←</button>
+        <span id="task-lightbox-pos"></span>
+        <button type="button" id="task-lightbox-next" aria-label="Next image">→</button>
+      </span>
       <button type="button" id="task-lightbox-close" aria-label="Close image" autofocus>×</button>
     </div>
     <img id="task-lightbox-image" alt="">
