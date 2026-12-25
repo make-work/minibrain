@@ -34,11 +34,11 @@ You set the purpose of a brain and decide what its agents can do without asking.
 - **Built-in memory rituals.** Session resume keeps startup context lean, checkpoint verifies structure and commits durable changes, and reflect stores new rules and corrections where they apply.
 - **Collections primitive.** Plain-Markdown folders (`collection.<name>/`) scale a brain to structured sets: awaiting-acknowledgment inboxes, tasks, shared assessments and cross-brain roadmaps.
 - **Human judgment where it matters.** Tracks decisions waiting on you and notable outcomes awaiting your acknowledgment.
-- **[RepoPrompt CE](https://github.com/repoprompt/repoprompt-ce) bonus.** Optional overseer guidance helps coordinate multiple agent lanes while preserving responsibilities, progress and pending decisions across sessions.
+- **[Minibrain Agent](https://github.com/make-work/agent) and [RepoPrompt CE](https://github.com/repoprompt/repoprompt-ce) support.** Optional overseer guidance helps coordinate multiple agent lanes while preserving responsibilities, progress and pending decisions across sessions. On Apple Silicon macOS, install Minibrain Agent from the [latest DMG](https://github.com/make-work/agent/releases/latest) or with `brew install --cask make-work/tap/minibrain-agent`.
 
 ## Minibrain app (alpha)
 
-The optional [minibrain app](plugins/app/SETUP.md) adds a local, read-only view over your brains and their collections: **Agents Map** for open tasks and what needs you across brains in folders you add, with live activity and links for RepoPrompt CE sessions on macOS (plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
+The optional [minibrain app](plugins/app/SETUP.md) adds a local, read-only view over your brains and their collections: **Agents Map** for open tasks and what needs you across brains in folders you add, with live activity and links for Minibrain Agent, RepoPrompt CE and local T3 Code sessions (plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
 
 https://github.com/user-attachments/assets/42073b5a-2d26-4132-b1a1-eb0f6cae51bb
 

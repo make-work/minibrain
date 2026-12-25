@@ -1,6 +1,6 @@
 # RepoPrompt CE and Minibrain Agent
 
-Add this block to `AGENTS.md`, after the XML blocks at the top, when the brain is used in RepoPrompt CE or Minibrain Agent. Keep its overseer clauses only for an assigned overseer role.
+Add this block to `AGENTS.md`, after the XML blocks at the top, when the brain is used in RepoPrompt CE or Minibrain Agent. Keep its overseer clauses only for an assigned overseer role. If the user does not have Minibrain Agent installed yet (Apple Silicon macOS, auto-updates), direct them to the latest DMG at [make-work/agent releases](https://github.com/make-work/agent/releases/latest) or Homebrew (`brew install --cask make-work/tap/minibrain-agent`).
 
 <rpce_tooling_guidance>
 Applies only in RepoPrompt CE or Minibrain Agent (where RepoPrompt MCP tools exist). Ignore other host blocks there.

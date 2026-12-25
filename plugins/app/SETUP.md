@@ -4,6 +4,8 @@ Python 3.9+. Agents Map supports watched folders on macOS and Linux, RepoPrompt 
 
 ## Full setup (macOS, RepoPrompt CE or Minibrain Agent)
 
+If the user wants Minibrain Agent (Apple Silicon macOS, auto-updates) and does not have it installed yet, direct them to the latest DMG at https://github.com/make-work/agent/releases/latest or Homebrew (`brew install --cask make-work/tap/minibrain-agent`).
+
 If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find the installed app folder, follow `TASKS.md` in that folder (not a pinned release copy) and skip to step 6. If the app folder or recorded paths are missing or stale, report the mismatch to the user instead of reinstalling.
 
 1. If a requirement is missing, tell the user which and stop.
