@@ -13,7 +13,11 @@ check PROBLEM exits nonzero. Failure after commit does not undo the commit.
 commit --label <label> --amend [-m <message>...]: only a commit recorded by
 this lock acquisition. Without -m, reuse the message. No editor opens.
 Neither command releases the lock. Raw Git bypasses these safeguards.
-A host grant for "python3 tools/minibrain.py *" also permits commits.
+A host grant for "python3 tools/minibrain.py *" also permits commits and
+check-update's network request.
+check-update: manual only. One HTTPS request to GitHub for the public release
+file, then compare it with .minibrain-version. Saves nothing and never upgrades.
+No other command here makes a network request.
 
 Normal dedicated Git working copy. Configuration and limits below.
 Managed Markdown: root *.md, topics/**/*.md, spaces/**/*.md;
@@ -21,6 +25,7 @@ ordinary UTF-8 files, no symlinks.
 
 Links: root-relative; [[spaces/X]] resolves to X.md or X/index.md under spaces/,
 never both. Explicit .md = exact file; bare names = legacy non-space targets.
+Links inside `inline code` are skipped as examples. Links in fences are checked.
 Register spaces once: top-level in MAP_FILE, children under parent ## Spaces,
 using leading "- [[path]]" bullets. Assets aren't registered spaces.
 
@@ -63,6 +68,12 @@ NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]*\Z")  # lock takes a bare writer name;
 
 # Validate file targets, not section anchors or ordinary Markdown/asset links.
 WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
+# A code span: two equal backtick runs on one line, the first unescaped. Staying on one line
+# stops an unpaired backtick from hiding links on later lines. For text outside fences only.
+INLINE_CODE = re.compile(r"(?<![\\`])(`+)(?!`).*?(?<!`)\1(?!`)")
+
+RELEASE_URL = "https://raw.githubusercontent.com/make-work/minibrain/main/RELEASE.json"
+RELEASE_LIMIT = 16384  # bytes
 
 
 def git(*args, input=None, binary=False):
@@ -443,8 +454,8 @@ def resolve_link(target, documents, by_basename):
     return None, "broken"
 
 
-def unfenced_lines(content):
-    """Exclude fenced examples without joining surrounding text."""
+def fence_lines(content):
+    """Each line with whether it belongs to a fenced block, including the fence markers."""
     fence = None
     for line in content.splitlines():
         marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
@@ -452,13 +463,20 @@ def unfenced_lines(content):
             if (marker and marker.group(1)[0] == fence[0] and
                     len(marker.group(1)) >= len(fence) and not marker.group(2).strip()):
                 fence = None
-            yield ""
+            yield line, True
             continue
-        if marker:
+        # With another backtick later on the line, this is inline code rather than an opening fence.
+        if marker and not (marker.group(1)[0] == "`" and "`" in marker.group(2)):
             fence = marker.group(1)
-            yield ""
+            yield line, True
             continue
-        yield line
+        yield line, False
+
+
+def unfenced_lines(content):
+    """Exclude fenced examples without joining surrounding text."""
+    for line, in_fence in fence_lines(content):
+        yield "" if in_fence else line
 
 
 def registration_targets(content, nested=False):
@@ -769,14 +787,16 @@ def check(staged_view=False, allow_unborn=False, base="HEAD"):
         if len(legacy) > 1 and basename not in RESERVED:
             problems.append(f"duplicate Markdown basename {basename}.md: {', '.join(legacy)}")
     # Records have outgoing links too, but no Map or routine-changelog obligations.
-    # Check even in fences; space assets and CHANGELOG history are excluded.
+    # Check links in fences too. Inline code, space assets and CHANGELOG history are excluded.
     # Archived records stay valid targets at their former paths.
     targets = documents.keys() | (records.archived_paths(documents) if records else set())
     for rel in sorted(canonical.keys() | record_paths):
         content = documents[rel]
         if Path(rel).name == "CHANGELOG.md":
             continue
-        for match in WIKILINK.finditer(content):
+        # Rejoin the lines, because a link's label may wrap onto the next one.
+        text = "\n".join(line if in_fence else INLINE_CODE.sub(" ", line) for line, in_fence in fence_lines(content))
+        for match in WIKILINK.finditer(text):
             target = match.group(1).strip()
             _, error = resolve_link(target, targets, by_basename)
             if error:
@@ -1130,6 +1150,76 @@ def commit(args):
     return code
 
 
+def version_tuple(text):
+    match = re.fullmatch(r"([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})", text) if isinstance(text, str) else None
+    return tuple(map(int, match.groups())) if match else None
+
+
+def read_release(raw):
+    """The starter version and summary from RELEASE.json bytes; ValueError if anything is off."""
+    if len(raw) > RELEASE_LIMIT:
+        raise ValueError(f"release file is larger than {RELEASE_LIMIT} bytes")
+    document = json.loads(raw.decode("utf-8"))
+    if not isinstance(document, dict) or type(document.get("schema")) is not int or document["schema"] != 1:
+        raise ValueError("unsupported release file format")
+    starter = document.get("starter")
+    version, summary = (starter.get("version"), starter.get("summary")) if isinstance(starter, dict) else (None, None)
+    if not version_tuple(version):
+        raise ValueError("release file has no valid starter version")
+    # The summary is printed to a terminal and read by agents: one short line, no control or invisible characters.
+    if not isinstance(summary, str) or not summary.strip() or len(summary) > 200 or not summary.isprintable():
+        raise ValueError("release file has no valid starter summary")
+    return version, summary.strip()
+
+
+def check_update():
+    """Compare the installed version with the published one and report the result."""
+    # Imported here so that no other command loads network code.
+    import http.client
+    import ssl
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def http_error_302(self, req, fp, code, msg, headers):
+            if fp is not None:
+                fp.close()
+            raise ValueError("unexpected redirect")
+        http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    try:
+        installed = re.sub(r"\Av", "", (ROOT / ".minibrain-version").read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        installed = ""
+    local = version_tuple(installed)
+    request = urllib.request.Request(RELEASE_URL, headers={"User-Agent": "minibrain-check-update"})
+    try:
+        opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()), NoRedirect)
+        with opener.open(request, timeout=5) as response:
+            if response.geturl() != RELEASE_URL:
+                raise ValueError("unexpected redirect")
+            version, summary = read_release(response.read(RELEASE_LIMIT + 1))
+    except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+        if hasattr(error, "close"):
+            error.close()
+        # An HTTP error repeats the server's own text: drop control and invisible characters, and cap it.
+        print("cannot check for updates: " + "".join(c if c.isprintable() else " " for c in str(error))[:200])
+        if isinstance(getattr(error, "reason", None), ssl.SSLCertVerificationError):
+            print("Python could not verify the server's certificate. On macOS with Python from python.org, run\n"
+                  "\"Install Certificates.command\" in its Applications folder, then retry. Never turn verification off.")
+        else:
+            print("Retry later, or see https://github.com/make-work/minibrain/releases")
+        return 1
+    if local and local >= version_tuple(version):
+        print(f"up to date: installed {installed}, latest starter release {version}")
+        return 0
+    print(f"installed: {installed if local else 'unknown (.minibrain-version is missing or malformed)'}\n"
+          f"available: {version} - {summary}\n"
+          "This never upgrades automatically. Ask the user before upgrading: "
+          "https://github.com/make-work/minibrain/blob/main/SETUP.md#upgrading")
+    return 0
+
+
 if __name__ == "__main__":
     # Keep diagnostics readable even for POSIX filenames with non-UTF-8 bytes.
     sys.stdout.reconfigure(errors="backslashreplace")
@@ -1146,9 +1236,15 @@ if __name__ == "__main__":
             sys.exit(2)
         report_acknowledgments()
         sys.exit(0)
+    if cmd == "check-update":
+        if argv[1:]:
+            print("usage: python3 tools/minibrain.py check-update")
+            sys.exit(2)
+        sys.exit(check_update())
     handler = {"lock": lock, "unlock": unlock, "commit": commit}.get(cmd)
     if handler is None:
-        print("usage: python3 tools/minibrain.py [check [--staged] | acknowledgments | lock <name> | unlock <label> | unlock --force\n"
+        print("usage: python3 tools/minibrain.py [check [--staged] | acknowledgments | check-update\n"
+              "        | lock <name> | unlock <label> | unlock --force\n"
               "        | commit [--label <label>] -m <message> [-m <paragraph>]... [--amend]]")
         sys.exit(2)
     sys.exit(handler(argv[1:]))

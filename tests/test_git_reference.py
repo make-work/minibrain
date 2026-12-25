@@ -2,6 +2,7 @@
 import contextlib
 import errno
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -10,11 +11,16 @@ from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.request
 
 HELPER = Path(__file__).resolve().parents[1] / "starter/tools/minibrain.py"
 
@@ -312,6 +318,166 @@ class GitReferenceTests(unittest.TestCase):
                 self.git("add", "--", "MEMORY.md")
                 for args in (("check",), ("check", "--staged")):
                     self.assertIn("broken wikilink", self.tool(*args, expected=1))
+
+    def test_inline_code_examples_are_not_links_but_fences_and_live_links_are(self):
+        self.stage_outcome()
+        ignored = ("Link like `[[spaces/Missing]]`.", "``a ` [[Missing]]``", "Use ```[[Missing]]```.",
+                   "`[[Missing]]` then [[Project]] then `[[Missing]]`", "```[[Missing]]```")
+        checked = ("```\n[[Missing]]\n```", "~~~\n[[Missing]]\n~~~", "```js\nconst x = `[[Missing]]`;\n```",
+                   "[[Missing|two\nlines]]", "`a` [[Missing]] `b`",
+                   "\\`[[Missing]]\\`", "`unpaired [[Missing]]", "- `unpaired\n- [[Missing]] `b`",
+                   "[[Missing|`label`]]")
+        for text in ignored + checked:
+            with self.subTest(text=text):
+                self.write("MEMORY.md", f"## Focus\n{text}\n## Open threads\n")
+                self.git("add", "--", "MEMORY.md")
+                for args in (("check",), ("check", "--staged")):
+                    out = self.tool(*args, expected=int(text in checked))
+                    self.assertEqual("broken wikilink in MEMORY.md: [[Missing]]" in out, text in checked, out)
+
+    def test_starter_contract_passes_without_the_example_space(self):
+        self.write("AGENTS.md", (HELPER.parents[1] / "AGENTS.md").read_text())
+        self.assertNotIn("PROBLEM", self.tool("check"))
+
+    def release_server(self, body, status=200, reason=None, location=None):
+        """Return a helper that reads RELEASE.json from a loopback server and the list of requests it received."""
+        requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(dict(self.headers))
+                moved = self.path == location
+                self.send_response(200 if moved else status, None if moved else reason)
+                if location and not moved:
+                    self.send_header("Location", location)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        helper = self.load_helper()
+        proxies = mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"})
+        proxies.start()
+        self.addCleanup(proxies.stop)
+        helper.RELEASE_URL = f"http://127.0.0.1:{server.server_port}/RELEASE.json"
+        return helper, requests
+
+    def check_update(self, helper, expected=0):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(helper.check_update(), expected, out.getvalue())
+        return out.getvalue()
+
+    def release(self, version="0.10.25", summary="Shorter contract.", schema=1):
+        return json.dumps({"schema": schema, "starter": {"version": version, "summary": summary}}).encode()
+
+    def test_check_update_compares_versions_as_numbers_and_changes_nothing(self):
+        helper, requests = self.release_server(self.release())
+        for marker, expected in ((None, "installed: unknown"), ("0.10-alpha.5\n", "installed: unknown"),
+                                 ("0.10.24\n", "installed: 0.10.24"), (" v0.9.99 \n", "installed: 0.9.99"),
+                                 ("0.10.25\n", "up to date: installed 0.10.25"),
+                                 ("v0.11.0", "up to date: installed 0.11.0")):
+            with self.subTest(marker=marker):
+                if marker is not None:
+                    self.write(".minibrain-version", marker)
+                before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+                out = self.check_update(helper)
+                self.assertIn(expected, out)
+                self.assertIn("0.10.25", out)
+                current = expected.startswith("up to date")
+                self.assertEqual("Shorter contract." in out, not current)
+                self.assertEqual("never upgrades automatically. Ask the user before upgrading" in out, not current)
+                self.assertEqual({path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}, before)
+        self.assertEqual(len(requests), 6)
+        for headers in requests:
+            self.assertEqual(headers["User-Agent"], "minibrain-check-update")
+            self.assertEqual(set(headers), {"Accept-Encoding", "Host", "User-Agent", "Connection"})
+
+    def test_check_update_refuses_bad_replies(self):
+        self.write(".minibrain-version", "0.10.24\n")
+        for name, body, status in (
+                ("not found", b"", 404), ("server error", self.release(), 500), ("not JSON", b"<html>", 200), ("not UTF-8", b"\xff", 200),
+                ("deep nesting", b"[" * 16000, 200), ("not an object", b"[]", 200),
+                ("oversized", self.release() + b" " * 16384, 200),
+                ("other schema", self.release(schema=2), 200), ("boolean schema", self.release(schema=True), 200),
+                ("no starter", b'{"schema": 1}', 200), ("short version", self.release(version="0.11"), 200),
+                ("version newline", self.release(version="0.11.0\n"), 200),
+                ("numeric version", self.release(version=11), 200), ("empty summary", self.release(summary=" "), 200),
+                ("two lines", self.release(summary="a\nb"), 200),
+                ("terminal escape", self.release(summary="\x1b[2Ja"), 200),
+                ("bidirectional override", self.release(summary="\u202ea"), 200),
+                ("long summary", self.release(summary="a" * 201), 200)):
+            with self.subTest(name=name):
+                helper, requests = self.release_server(body, status)
+                out = self.check_update(helper, expected=1)
+                self.assertEqual(len(requests), 1)
+                self.assertIn("cannot check for updates: ", out)
+                self.assertIn("releases", out)
+                self.assertNotIn("available:", out)
+                self.assertNotIn("\x1b", out)
+
+    def test_check_update_refuses_a_redirect_even_to_a_valid_release(self):
+        for status in (302, 308):
+            with self.subTest(status=status):
+                helper, requests = self.release_server(self.release(), status=status, location="/moved.json")
+                out = self.check_update(helper, expected=1)
+                self.assertIn("cannot check for updates: unexpected redirect", out)
+                self.assertNotIn("available:", out)
+                self.assertEqual(len(requests), 1, "The redirect target must not be contacted")
+
+    def test_check_update_prints_server_errors_without_control_characters(self):
+        helper, _ = self.release_server(b"", status=503, reason="\x1b[2JBusy\x07 \x9bnow" + "x" * 300)
+        out = self.check_update(helper, expected=1)
+        self.assertIn("HTTP Error 503:  [2JBusy   now", out)
+        self.assertTrue(all(line.isprintable() for line in out.splitlines()), repr(out))
+        self.assertEqual(len(out.splitlines()[0]), len("cannot check for updates: ") + 200)
+
+    def test_check_update_command_line_reports_failure_offline(self):
+        for name in ("no_proxy", "NO_PROXY", "HTTPS_PROXY"):
+            self.env.pop(name, None)
+        self.env["https_proxy"] = "http://127.0.0.1:1"  # Nothing listens there, so the request never leaves this machine.
+        self.assertIn("cannot check for updates: ", self.tool("check-update", expected=1))
+        self.assertIn("usage:", self.tool("check-update", "--force", expected=2))
+
+    def test_check_update_verifies_tls_and_explains_connection_failures(self):
+        helper = self.load_helper()
+        certificate = urllib.error.URLError(ssl.SSLCertVerificationError(1, "certificate verify failed"))
+        for error, advice in ((certificate, "Install Certificates.command"), (TimeoutError("timed out"), "Retry later"),
+                              (urllib.error.URLError("no route"), "Retry later")):
+            with self.subTest(error=error), \
+                    mock.patch.object(urllib.request.OpenerDirector, "open", autospec=True, side_effect=error) as opened, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(helper.check_update(), 1)
+                self.assertIn(advice, out.getvalue())
+                (opener, request), options = opened.call_args
+                context = next(handler._context for handler in opener.handlers
+                               if isinstance(handler, urllib.request.HTTPSHandler))
+                self.assertEqual(request.full_url,
+                                 "https://raw.githubusercontent.com/make-work/minibrain/main/RELEASE.json")
+                self.assertEqual(options["timeout"], 5)
+                self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+                self.assertIs(context.check_hostname, True)
+
+    def test_only_check_update_uses_the_network(self):
+        self.stage_change()
+        helper = self.load_helper()
+        refused = AssertionError("network use")
+        with mock.patch.object(socket, "socket", side_effect=refused), \
+                mock.patch.object(socket, "getaddrinfo", side_effect=refused), \
+                mock.patch.object(urllib.request.OpenerDirector, "open", side_effect=refused), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(helper.check(staged_view=True), 0, out.getvalue())
+            self.assertEqual(helper.commit(["-m", "Synthetic save"]), 0, out.getvalue())
+            self.assertEqual(helper.check(), 0, out.getvalue())
+            helper.report_acknowledgments()
+            with self.assertRaisesRegex(AssertionError, "network use"):
+                helper.check_update()
 
     def test_fenced_legacy_map_examples_neither_register_nor_duplicate_topics(self):
         self.stage_outcome()

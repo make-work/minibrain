@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.25](https://github.com/make-work/minibrain/compare/v0.10.24...v0.10.25) | `AGENTS.md`: This brain, Memory rules, Resume and Checkpoint. Also move the truncation check to line 1 by hand, because `upgrade_diff.py` shows it as `have`, and name your own last heading there if it differs. `tools/minibrain.py`: take the helper whole. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance, because map card fields, registration rules and map checks are no longer in `AGENTS.md`. |
 | [0.10.24](https://github.com/make-work/minibrain/compare/v0.10.23...v0.10.24) | `AGENTS.md`: This brain, Memory rules (default collections) and Checkpoint (default `--add-folder` map setup). `SETUP.md`, `plugins/app/SETUP.md` and `plugins/app/TASKS.md` now make collections and adding the brain folder to Agents Map default during setup, and offer priority migration from other memory formats or older brains. |
 | [0.10.23](https://github.com/make-work/minibrain/compare/v0.10.22...v0.10.23) | Nothing. Setup guides and `README.md` now include Minibrain Agent install links (latest DMG and Homebrew cask). |
 | [0.10.22](https://github.com/make-work/minibrain/compare/v0.10.21...v0.10.22) | `AGENTS.md`: truncation check, Memory rules (self-contained cards, `preview:`, `impact:`, `stakes: high`, `--answers` verification) and Resume (app answer notices). Review [hosts/repoprompt.md](hosts/repoprompt.md) (Minibrain Agent + `--json` `deep_link`) and the new [hosts/t3-code.md](hosts/t3-code.md) if used. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) and rerun `python3 -B agents_map.py --login-item on` on existing macOS login-item installs so launchd applies interactive scheduling. |
@@ -60,6 +61,16 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.25
+
+- `starter/AGENTS.md` opens with the truncation check, so a long `<standing_rules>` block can't cut it off. The contract works on its own in brains without Agents Map. It keeps the task, FYI, timing, priority and delivery rules, plus one pointer to the app's `TASKS.md`. That file covers the map's picture, preview, choice, impact and checklist fields, registration, answer checks and map checks. `SETUP.md` still covers adding a brain to the map.
+- Task rules are clearer in both files. Waiting on the user is always `awaiting-user`, never `blocked`. `in-progress` means someone is working on it now, and dormant or future work takes another open state such as `parked` or `planned`. `now: true` applies when one piece of agreed work needs the user, even while the agent continues other work. `priority:` defaults to `medium` and follows the user's own rules. Follow-up dates are never invented, and `lead:` covers reading, weekends and the work after the answer.
+- The owning agent closes delivered or user-closed tasks. Agents Map never edits or closes task files, so its notice "The task stays open" is no reason to leave finished work open. At Checkpoint, agents verify that every needed ask still open in chat has an `awaiting-user` card.
+- `plugins/app/TASKS.md` explains replies to follow-ups on `done` cards, interactive HTML prototypes in `preview:` and which text the `hint: long text` count includes. Setup adds a brain's folder to Agents Map only within local permissions.
+- `python3 tools/minibrain.py check-update` compares `.minibrain-version` with the latest published starter release. It runs only when you call it, saves nothing and never upgrades. Each run sends one HTTPS request to `raw.githubusercontent.com` and rejects redirects. The request has a fixed `User-Agent` and no data about the brain, but GitHub sees your IP address, as with any download. `check`, `commit` and the other helper commands make no network requests.
+- `check` no longer reports wikilinks inside inline code, such as `` `[[spaces/Project]]` `` in `AGENTS.md`, as broken. It still checks links in fenced blocks.
+- New `RELEASE.json` lists the current version and a one-line summary for `starter` and `app`. Each version is the minibrain release (tag `v<version>`) in which that component last changed, so it can be older than `VERSION`.
 
 ## 0.10.24
 

@@ -61,6 +61,12 @@ class AdoptionGuidanceTests(unittest.TestCase):
         parts = re.findall(r"<([a-z_]+)>\n(.*?)\n</\1>", opening, re.DOTALL)
         self.assertEqual([name for name, body in parts], ["standing_rules", "communication_hygiene"])
         self.assertTrue(all(body.strip() for name, body in parts))
+        # The truncation check comes before the blocks, so a long rules block can't cut it off,
+        # and names the contract's last heading.
+        guard = self.core.splitlines()[0]
+        last = re.findall(r"^## .+$", self.core, re.MULTILINE)[-1]
+        self.assertIn(f"stops before `{last}`", guard)
+        self.assertIn("read `AGENTS.md` from disk in full before acting", guard)
         # Host guidance ships separately and is added only for that host.
         host = (ROOT / "hosts/repoprompt.md").read_text(encoding="utf-8")
         blocks = re.findall(r"^<rpce_tooling_guidance>\n.*?\n</rpce_tooling_guidance>$", host, re.MULTILINE | re.DOTALL)

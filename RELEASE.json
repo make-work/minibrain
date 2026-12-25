@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "starter": {
+    "version": "0.10.25",
+    "summary": "Leaner AGENTS.md with its truncation check on line 1, clearer task states, priorities and closing rules, and a manual check-update command."
+  },
+  "app": {
+    "version": "0.10.25",
+    "summary": "TASKS.md is now the only guide to map card fields and checks, with clearer states, timing, priorities, closing and interactive previews."
+  }
+}

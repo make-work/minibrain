@@ -1,5 +1,6 @@
 """Distribution packaging checks, not host-loading or fresh-agent evidence."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -56,6 +57,52 @@ class DistributionLinkTests(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         self.assertIn(f"\n## {version}\n", changelog)
         self.assertIn(f"| [{version}](", changelog)
+
+    def test_release_file_names_the_release_each_component_last_changed_in(self):
+        # Invariant: a component's version is the repository release (tag v<version>) in which it last changed.
+        def numbers(text):
+            self.assertRegex(text, r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
+            return tuple(map(int, text.split(".")))
+
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        release = json.loads((ROOT / "RELEASE.json").read_text(encoding="utf-8"))
+        self.assertIs(type(release["schema"]), int)
+        self.assertEqual(release["schema"], 1)
+        for component in ("starter", "app"):
+            with self.subTest(component=component):
+                self.assertLessEqual(numbers(release[component]["version"]), numbers(version))
+                summary = release[component]["summary"]
+                self.assertTrue(summary.strip())
+                self.assertLessEqual(len(summary), 200)
+                self.assertTrue(summary.isprintable(), "One line, no control characters")
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True)
+
+        # An archive has no .git, and a shallow clone may have no tags.
+        if not shutil.which("git") or not (ROOT / ".git").exists():
+            self.skipTest("Not a Git checkout")
+        tags = [tag[1:] for tag in git("tag", "--list", "v*", "--merged", "HEAD").stdout.split()
+                if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag)]
+        earlier = [tag for tag in tags if numbers(tag) < numbers(version)]
+        if not earlier:
+            self.skipTest("No previous release tag")
+        previous = "v" + max(earlier, key=numbers)
+        # package_app.py restamps these two in every release, so they don't count as an app change.
+        stamps = [":(exclude)plugins/app/VERSION", ":(exclude)plugins/app/MANIFEST.sha256"]
+        for component, paths in (("starter", ["starter"]), ("app", ["plugins/app", *stamps])):
+            with self.subTest(component=component, previous=previous):
+                changed = git("diff", "--quiet", previous, "--", *paths).returncode
+                self.assertIn(changed, (0, 1))
+                if changed:
+                    self.assertEqual(release[component]["version"], version)
+                    continue
+                # Unchanged: keep the earlier version, because a bump would announce an update that changes nothing.
+                shown = git("show", f"{previous}:RELEASE.json")
+                if shown.returncode == 0:
+                    self.assertEqual(release[component]["version"], json.loads(shown.stdout)[component]["version"])
+                else:  # That release predates RELEASE.json.
+                    self.assertNotEqual(release[component]["version"], version)
 
     def test_relative_markdown_links_and_section_anchors_resolve(self):
         # Historical source accounts are prose; template snippets inside fences

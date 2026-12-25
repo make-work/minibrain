@@ -8,20 +8,24 @@ Use `collection.tasks/` and `collection.awaiting-acknowledgment/` by default in 
 
 When a message from Agents Map asks for the line `Re: <id>`, put `Re: <id>` on its own line above every reply about that card or chat, in later turns too. What follows, up to the next `Re:` line, is what the user sees there. When one reply covers several cards or chats, give each its own `Re: <id>` line.
 
+Keep using `Re: <id>` when replying to a follow-up on a `done` card. Leave the record `done` for a question or discussion; reopen it only if the same commitment resumes, or open a new task for separate work.
+
 Write only your own collections. Open the app or another agent's collections only when the user asks.
 
 ## Format
 
 `<id>.md`: `# Title`, single-line `- key: value` headers, optional body.
 
+Fit the card to the decision. If the user has to look at or compare something, add a picture, a `preview` page or a table. List alternatives as choices. For an irreversible or high-stakes call, set `impact` and `stakes: high`.
+
 - `state`: the first word is the state; the rest is detail shown with it (`awaiting-user Choose a cover`, `blocked Release editor`).
   - `done`: closed. Every other state is open.
-  - `in-progress`: work underway.
-  - `blocked`: work cannot proceed.
+  - `in-progress`: someone is working on it now.
+  - `blocked`: another agent, an outside party or a prerequisite must come first. Waiting on the user is always `awaiting-user`, never `blocked`.
   - `awaiting-user`: the user can act now, even if the decision can wait.
-  - Anything else, or none: open.
+  - Anything else, or none: open. Use a state such as `parked` or `planned` for dormant backlog or future preparation, and say in `summary` what brings it back or when preparation starts.
 - `needs`, `serves`: task IDs, space- or comma-separated. `id` is local; `<registry-id>/<id>` reaches another registered collection. Map can display unresolved references, but local checks may reject them. Use only IDs that resolve locally and in Map. Otherwise describe the prerequisite, owner and ID in the body instead, especially across brains.
-- `due`: the real cutoff for this decision or, for `blocked` work and unconfirmed deliveries, your next follow-up date. Separate from `delivery`. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real cutoffs. After a cutoff passes, reassess what the user can still do.
+- `due`: the real cutoff for this decision or, for `blocked` work and unconfirmed deliveries, your next follow-up date if a real one exists. Never invent one. Separate from `delivery`. Use `YYYY-MM-DD` or, when the time is known, `YYYY-MM-DDTHH:MMZ` in UTC (shown locally). Preserve real cutoffs. After a cutoff passes, reassess what the user can still do.
 - `delivery`: the user-agreed delivery date or trigger, up to 160 characters, e.g. `YYYY-MM-DD (by the weekend)`, `YYYY-MM-DDTHH:MMZ (cutoff)` or `after legal signs off`. Agents Map shows it on the card and flags a leading date that has passed as `past delivery`, as does Roadmap. Only Active work ranks by it. It never moves a task to Now. Sending or external action still requires approval. Raise delivery risk while the user can still act. The owner keeps the task open until delivery is confirmed or the user agrees to a change.
 - `summary`: plain-text context under the title. Link relevant evidence with `https://`, `http://127.0.0.1:<port>/...` or `http://localhost:<port>/...`. Bare paths aren't clickable.
 - `choice-a` through `choice-d`: up to four alternatives, 160 characters per label. `recommend:` takes the preferred letter.
@@ -30,18 +34,18 @@ Write only your own collections. Open the app or another agent's collections onl
 - `impact` highlights what the decision changes or blocks in up to 300 characters. It supports clickable `https://` and loopback URLs.
 - `reply: chat-only`: direct the user to respond in chat.
 - `image`: inline visual for a decision, e.g. `work/preview.png`. Use a path inside the brain, relative to its root (collection folder only if no root is found). PNG, JPEG, GIF or WebP, lowercase extension, at most 10 MB.
-- `preview`: a self-contained HTML page the user opens from the card in its own tab, such as a mock-up, a comparison or an explainer, e.g. `work/page.html`. Lowercase `.html` only, with the same path rules and 10 MB limit as `image`, for tasks only. Put all styles, scripts, pictures and fonts inside the one file, because the page has no network, storage, dialogs, downloads or working links to other pages. The page is view-only. Keep choices and answers on the card.
+- `preview`: a self-contained HTML page the user opens from the card in its own tab, such as a mock-up, an interactive HTML and JavaScript prototype, a comparison or an explainer, e.g. `work/page.html`. Lowercase `.html` only, with the same path rules and 10 MB limit as `image`, for tasks only. Put all styles, scripts, pictures and fonts inside the one file, because the page has no network, storage, dialogs, downloads or working links to other pages. Nothing the user does on the page is saved or sent to you, so keep choices and answers on the card.
 - `effort`: optional short effort hint (up to 32 characters, e.g. `~1 min`).
 - `gate`: optional gate badge label (up to 48 characters, e.g. `Ask me first`, `Release gate`).
 - `stakes`: optional `high` (or `irreversible`, normalized to `high`) to flag high-stakes decisions.
 - `actions`: optional pipe-separated (`|`) custom action-verb labels (up to 4, 40 characters each).
 - `metrics`: optional pipe-separated (`|`) KPI tiles formatted `Value :: Label` (up to 4; optional leading `✓ ` for good or `! ` for warning; value up to 32 characters, label up to 48 characters).
-- `continuing`: optional short note (up to 160 characters) on the work you carry on with while this task waits, e.g. `- continuing: tightening the contents list`. The card shows a calm green `Continuing` cue, so the user can tell it from a task that stops you. It supports clickable `https://` and loopback URLs. Remove it when that work ends, and leave it out when you are blocked.
+- `continuing`: optional short note (up to 160 characters) on the work you carry on with while this task waits, e.g. `- continuing: tightening the contents list`. The card shows a calm green `Continuing` cue, so the user can tell it from a task that stops you. It supports clickable `https://` and loopback URLs. Remove it when that work ends, and leave it out when you have no other work to carry on with.
 - Checklist in body: write what you verified as a standard Markdown task list, `- [x] Links checked` for passed and `- [ ] Print test` for not passed. The first list in the body becomes rows on the card (up to 6, label up to 120 characters). Add an optional short detail after `::`, as in `- [x] Links checked :: 42 of 42` (up to 32 characters). An existing `checks:` header still works and replaces the body list.
 - Comparison table in body: the first valid Markdown pipe table in a task body (2 to 6 columns, 1 to 8 data rows) appears on the card; rows whose first cell contains `(recommended)` are marked recommended.
-- `now`: set `now: true` (or `yes`) only when agreed work cannot proceed without the user's answer or required delivery check. An idle agent isn't a blocker. Otherwise omit `now`. Keep `due` and `lead` even when flagged. Existing prose in `now:` still works.
-- `lead`: days of notice or preparation needed before `due` (1 to 3650, default 14).
-- `priority`: `high`, `medium` (default, `med` accepted) or `low`. In Now, it ranks `now` items alongside upcoming deadlines and breaks same-deadline ties. Among later decisions in Backlog, it sorts undated peers. Active work sorts by past delivery, overdue, today, then the rest, with priority ahead of date within each group. Never invent or strip dates or make cosmetic edits to change rank or defeat a snooze.
+- `now`: set `now: true` (or `yes`) only when that agreed piece of work cannot proceed without the user's answer or required delivery check, even while you carry on with other work (name that work in `continuing`). An idle agent isn't a blocker. Otherwise omit `now`. Keep `due` and `lead` even when flagged. Existing prose in `now:` still works.
+- `lead`: days of notice needed before `due` (1 to 3650, default 14). Cover reading time, weekends and the work needed after the answer.
+- `priority`: `high` (ahead of your other open work), `medium` (default when omitted, `med` accepted) or `low` (can wait behind it). Follow the user's priority rules in `<standing_rules>`. In Now, it ranks `now` items alongside upcoming deadlines and breaks same-deadline ties. Among later decisions in Backlog, it sorts undated peers. Active work sorts by past delivery, overdue, today, then the rest, with priority ahead of date within each group. Never invent or strip dates or make cosmetic edits to change rank or defeat a snooze.
 - Record date: first valid `YYYY-MM-DD` or `YYYY-MM-DDTHH:MMZ` in `updated`, `evidenced`, `fact-date`, or `date` (include UTC time on notifications so the map shows when they became ready, and refresh it only for substantive changes; even a timestamp edit invalidates Ack); otherwise one unambiguous date after ` @ ` in `source`.
 - `lane`: the owning agent's exact name; defaults to the collection's. Map looks for it in the collection's brain, so records follow an agent into a new session or another app. An agent of another brain is found by its `lane-link`, or while Map knows no second one of that name. In a watched-folder brain it is the agent's name within that brain.
 - `lane-link`: the owning session's deep link; defaults to the collection's. Your host guidance says how to build it. In T3 Code it is your `deep_link` in `agents_map.py --json` (`t3code://threads/…`), not a `t3-thread://` link from T3 Code's own tools. While that session is open, only the link counts. Once it is closed, Map looks for `lane` where that session was, so write both.
@@ -51,11 +55,12 @@ Write only your own collections. Open the app or another agent's collections onl
 
 Edit the same record as the work moves:
 
-- **Waiting on a person or teammate**: set `blocked`, say who and what you are waiting for, and set `due` to the real date you will follow up, before the promised delivery where possible.
+- **Waiting on a person or teammate**: set `blocked`, say who and what you are waiting for, and set `due` to the date you will follow up if a real one exists, before the promised delivery where possible. If you wait on another agent's question to the user, confirm with that agent that it has an `awaiting-user` card.
 - **Back to the user**: set `awaiting-user`. Replace the follow-up date in `due` with the decision's true cutoff, or remove `due` if there is none.
 - **Leaving `awaiting-user`**: remove `now` in the same edit.
 - **Every stage**: keep the agreed `delivery` date or trigger unless the user agrees to a new one.
-- **Returning the result**: a queued or failed send isn't delivery. Keep the task open with a real follow-up date in `due`, then retry or escalate as appropriate until delivery is confirmed.
+- **Returning the result**: a queued or failed send isn't delivery. Keep the task open, with your follow-up date in `due` if a real one exists, then retry or escalate as appropriate until delivery is confirmed.
+- **Closing**: Agents Map is read-only for task files: it never edits or closes them. A notice such as "The task stays open" describes the map and is no reason to leave finished work open. The owning agent sets `state: done` when the work is delivered or the user closes it. Discussion alone approves no external or irreversible action.
 
 ## Check an answer
 
@@ -139,7 +144,7 @@ In watched folders, Map discovers brains by `.minibrain-version` or the combinat
 
 ## Register a collection
 
-Check discovery first. During brain setup, add this brain's folder with `--add-folder <brain-dir>` (if not already covered by `--list-folders`) and auto-register your own undiscovered `collection.tasks/` and `collection.awaiting-acknowledgment/` without asking. Respect local permissions and intentional omissions. Report sandbox or policy restrictions through a registered owner.
+Check discovery first. During brain setup and within local permissions, add this brain's folder with `--add-folder <brain-dir>` (if not already covered by `--list-folders`) and auto-register your own undiscovered `collection.tasks/` and `collection.awaiting-acknowledgment/` without asking. Respect intentional omissions. Report sandbox or policy restrictions through a registered owner.
 
 Get explicit user approval for private or custom collections, changes to another brain's entries, renames, removals and adding unrelated watched folders.
 
@@ -165,13 +170,13 @@ Check the list, then run it without `--dry-run`. It changes `collections.json` o
 
 ## Verify routes
 
-At adoption and checkpoints, run `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>` with the installed options from `INSTALL.md`.
+On Resume, at adoption and at Checkpoint, run `python3 -B "<app folder>/agents_map.py" --check-collections --brain <brain-dir>` with the installed options from `INSTALL.md`.
 
-- The same non-demo check reports current open FYI acknowledgments and recorded task answers as `collection-id/item-id`, including watched-only inboxes (read task answers with `--answers <collection-id/item-id>`). Use the installed `--state-dir` if customized. A notice is a snapshot, not automatic closure. Recheck after possible edits or undo. No match is inconclusive. If the installed app's `VERSION` predates 0.10.17, use `python3 tools/minibrain.py acknowledgments` in the brain for receipts. It checks only a registered root inbox in default state.
+- The same non-demo check reports current open FYI acknowledgments and recorded task answers as `collection-id/item-id`, including watched-only inboxes (read task answers with `--answers <collection-id/item-id>`). Use the installed `--state-dir` if customized. A notice is a snapshot, not automatic closure. Recheck after possible edits or undo. No match is inconclusive.
 - Scope: defaults and registered collections at the root or one level down. Unregistered custom collections are ignored. The check exits nonzero for existing default collections missing from Map, unrouted items or empty registrations without a destination.
 - Exit 0 cannot establish coverage. Match actual waits and pending FYIs to record IDs, source paths and exact owner cards or sessions. Verify both destinations even when empty. Respect approved omissions. Report mismatches without creating dummy records.
 - The word behind a route without an agent says why: `ambiguous` (several fit), `elsewhere` (only in windows that don't show this brain, or the other desktop app's copy), `hidden` (its session is open but not on the map), `not_open`, or `unnamed` (no `lane`, and no link that Map can place). `--json` has it as `agent_why` and `owner_why`.
-- `hint: long text` names decisions that wait for the user in more than about 90 words with no picture, table or `preview` page. Add one, or cut the text.
+- `hint: long text` names decisions that wait for the user in more than about 90 words with no picture, table or `preview` page. Add one, or cut the text. The count covers all visible card text, including choices, notes, checks and metrics.
 - `hint: lane` names a `lane` that doesn't fit its agent's name, so records won't follow that agent into its next session. To correct a collection's lane, edit `collections.json` by hand, which needs the user's approval, and in the same step change the records that repeat it. Every edited record comes back to the user, even one already acknowledged or answered.
 - A `hint:` never changes the exit code.
 - Old link or ID: `--json --closed` adds the RepoPrompt CE and Minibrain Agent sessions closed in the last 7 days, with `closed: true`. `id` ends with the link's `session_id`. T3 Code doesn't list closed threads. An open session without links is in neither list.
