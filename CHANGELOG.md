@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.30](https://github.com/make-work/minibrain/compare/v0.10.29...v0.10.30) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.29](https://github.com/make-work/minibrain/compare/v0.10.28...v0.10.29) | `AGENTS.md`: Memory rules (Agents Map, and one sentence removed from Tasks). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.28](https://github.com/make-work/minibrain/compare/v0.10.27...v0.10.28) | `AGENTS.md`: Authority and privacy, and Memory rules (Tasks and Closing). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Remove any local rule that asks for `reply: chat-only`. |
 | [0.10.27](https://github.com/make-work/minibrain/compare/v0.10.26...v0.10.27) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -65,6 +66,14 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.30
+
+This release changes only the Agents Map app. Brains on 0.10.29 don't need an upgrade.
+
+- Press Esc in the large chat window to shrink it to a small chat, and again to minimise it to the footer. Your draft and attachments are kept.
+- Chat headers no longer repeat the link that opens the agent in its own app. It stays beside the message field.
+- Fixed: in a very narrow window, a long model name could push the window's buttons out of view.
 
 ## 0.10.29
 

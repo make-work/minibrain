@@ -812,6 +812,10 @@ body.dragging .agent { pointer-events: none; }
 .host-open-link:hover { border-color: var(--muted); color: var(--ink); background: var(--hover-row); }
 .host-open-link:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: 1px; }
 .host-open-link[hidden], html[data-obfuscate] .host-open-link { display: none !important; }
+/* The link beside the message field is enough. A header keeps its own only where there is no field to write in. */
+.chat-slot:has(:is(.chat-foot, .fs-foot) .host-open-link:not([hidden])) .chat-slot-head .host-open-link,
+.focus-stage:has(:is(.chat-foot, .fs-foot) .host-open-link:not([hidden])) .fs-tools .open-ref,
+.nx-shell:has(.nx-say .host-open-link:not([hidden])) > .fs-window .host-open-link { display: none !important; }
 .host-open-link .host-open-arrow { font-size: var(--text-ui); line-height: 1; }
 .host-open-link:hover .host-badge.ma { opacity: 1; }
 .drag-over { outline: 2px dashed var(--cli-codex); outline-offset: 2px; border-radius: 10px; }
@@ -3012,6 +3016,9 @@ body.focus-stage-open:has(#status:not([hidden])) #focus-toast { display: none; }
   }
 }
 @container review (max-width: 460px) {
+  /* The window's buttons share the first line with the way back, so a long name never pushes them out of view. */
+  #popover.chat-expanded.single-pane:not(.next, .review-list) .fs-window-tools { order: -1; }
+  #popover.chat-expanded.single-pane:not(.next, .review-list) .review-back { order: -2; }
   #popover.chat-expanded .fs-scroll .rc-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container review (max-height: 400px) or ((max-width: 480px) and (max-height: 650px)) {

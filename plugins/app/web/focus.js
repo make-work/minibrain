@@ -371,9 +371,14 @@ function resumeLabel(label) {
   return words === 'Send' ? 'Send & resume' : words + ' & resume' + (words === label ? '' : ' ↵');
 }
 
+// The button that turns the large window into a floating chat, when it shows a conversation.
+const shrinkButton = () => INBOX_IN_CHAT && $('popover').querySelector('.review-compact:enabled');
+
 // Escape leaves a field that holds something and keeps it all; from the card, the next one closes the window.
+// A message goes along when the window shrinks, so its field needs no step of its own.
 function leaveOnEscape(field, state = null) {
   field.addEventListener('keydown', e => {
+    if (field.matches('.fs-followup-in, .chat-in') && shrinkButton()) return;
     if (e.key !== 'Escape' || e.isComposing || field.readOnly || !(field.value || state?.attachments || state?.screenshotPending)) return;
     e.stopPropagation();
     e.preventDefault();
@@ -2418,12 +2423,18 @@ export function handleFocusKeydown(e) {
   if (INBOX_IN_CHAT && (e.isComposing || e.keyCode === 229 || e.defaultPrevented)) return true;
   if (e.key === 'Escape') {
     if (INBOX_IN_CHAT && e.repeat) return true;
-    if (INBOX_IN_CHAT && e.target.matches?.('.chat-in, .fs-question-in') &&
+    if (INBOX_IN_CHAT && e.target.matches?.(shrinkButton() ? '.fs-question-in' : '.chat-in, .fs-question-in') &&
         (e.target.value || popover.querySelector('.chat-foot .attachment-list:not([hidden])'))) {
       popover.querySelector('.fs-card, .fs-chat .chat-log')?.focus({preventScroll: true});
       return true;
     }
     if (leaveDeciding()) return true;
+    if (INBOX_IN_CHAT && !list) {
+      if (fs.query) { searchInbox(''); return true; }
+      if (linkReturn()) return true;
+      const shrink = shrinkButton();
+      if (shrink) { shrink.click(); return true; }
+    }
     if (fs.sessionView && !list) {
       leaveSession();
       if (singleDetail) focusReviewList();

@@ -1435,9 +1435,7 @@ export function handleChatKeydown(e) {
     return true;   // Even at either end, the arrows belong to the grip, never map history.
   }
   if (e.key === 'Escape') {
-    if (e.repeat) return true;
-    if (e.target.matches('textarea') && (e.target.value || c.owner.media)) c.root.focus({preventScroll: true});
-    else remove(c, false);
+    if (!e.repeat) remove(c, false);   // Its draft and files stay with it in the footer.
     return true;
   }
   if (e.key === 'Enter' && e.target.matches('.chat-log, .fs-scroll') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
