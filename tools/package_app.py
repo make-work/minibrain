@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Stamp the app bundle from the distribution VERSION and refresh its manifest."""
+"""Stamp the app bundle from VERSION and RELEASE.json (starter.version) and refresh its manifest."""
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -13,17 +15,23 @@ APP = ROOT / 'plugins' / 'app'
 def package(check=False):
     if APP.resolve() != APP or not APP.is_dir():
         raise ValueError('expected a regular plugins/app directory')
-    version = (ROOT / 'VERSION').read_bytes()
-    payload = {'VERSION': version}
+    try:
+        starter = json.loads((ROOT / 'RELEASE.json').read_text(encoding='utf-8'))['starter']['version']
+    except (ValueError, KeyError, TypeError) as error:
+        raise ValueError(f'cannot read starter.version from RELEASE.json: {error}') from error
+    if not isinstance(starter, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', starter):
+        raise ValueError('RELEASE.json starter.version must be N.N.N')
+    stamps = {'VERSION': (ROOT / 'VERSION').read_bytes(), 'STARTER_VERSION': f'{starter}\n'.encode()}
+    payload = stamps.copy()
     for path in sorted(APP.rglob('*')):
         name = path.relative_to(APP).as_posix()
         if path.is_symlink() or not (path.is_dir() or path.is_file()):
             raise ValueError(f'not an ordinary app bundle entry: {name}')
-        if path.is_file() and name not in {'MANIFEST.sha256', 'VERSION'}:
+        if path.is_file() and name != 'MANIFEST.sha256' and name not in stamps:
             payload[name] = path.read_bytes()
     manifest = ''.join(f'{hashlib.sha256(payload[name]).hexdigest()}  {name}\n'
                        for name in sorted(payload)).encode('utf-8')
-    for name, expected in {'VERSION': version, 'MANIFEST.sha256': manifest}.items():
+    for name, expected in {**stamps, 'MANIFEST.sha256': manifest}.items():
         path = APP / name
         if check:
             if not path.is_file() or path.read_bytes() != expected:

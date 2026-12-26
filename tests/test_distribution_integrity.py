@@ -89,8 +89,8 @@ class DistributionLinkTests(unittest.TestCase):
         if not earlier:
             self.skipTest("No previous release tag")
         previous = "v" + max(earlier, key=numbers)
-        # package_app.py restamps these two in every release, so they don't count as an app change.
-        stamps = [":(exclude)plugins/app/VERSION", ":(exclude)plugins/app/MANIFEST.sha256"]
+        # Refreshing version stamps and the manifest alone doesn't count as an app change.
+        stamps = [f":(exclude)plugins/app/{name}" for name in ("VERSION", "STARTER_VERSION", "MANIFEST.sha256")]
         for component, paths in (("starter", ["starter"]), ("app", ["plugins/app", *stamps])):
             with self.subTest(component=component, previous=previous):
                 changed = git("diff", "--quiet", previous, "--", *paths).returncode

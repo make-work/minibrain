@@ -45,11 +45,26 @@ class PluginTests(unittest.TestCase):
             with self.subTest(path=path.relative_to(ROOT)):
                 self.assertNotIn("TODO", path.read_text(encoding="utf-8"))
 
-    def test_packaged_app_matches_the_distribution_version(self):
+    def test_packaged_app_matches_distribution_and_starter_versions(self):
+        starter = json.loads((ROOT / 'RELEASE.json').read_text(encoding='utf-8'))['starter']['version']
+        self.assertEqual((APP / 'STARTER_VERSION').read_bytes(), f'{starter}\n'.encode())
         self.assertEqual((APP / 'VERSION').read_bytes(), (ROOT / 'VERSION').read_bytes())
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'tools/package_app.py'), '--check'],
                                 capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_package_check_rejects_stale_starter_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'tools').mkdir()
+            for name in ('tools/package_app.py', 'VERSION', 'RELEASE.json'):
+                shutil.copyfile(ROOT / name, root / name)
+            app = shutil.copytree(APP, root / 'plugins/app')
+            (app / 'STARTER_VERSION').write_bytes(b'0.0.0\n')
+            result = subprocess.run([sys.executable, '-B', 'tools/package_app.py', '--check'], cwd=root,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('plugins/app/STARTER_VERSION is stale', result.stderr)
 
     def test_plugin_folders_match_their_manifests(self):
         for folder in (APP,):
