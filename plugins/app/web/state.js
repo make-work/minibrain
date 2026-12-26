@@ -1,3 +1,6 @@
+// One cutover for every inbox entrance. Read once when loading the page.
+export const INBOX_IN_CHAT = true;
+
 export const GRID = [60, 31];
 
 export function emptyArrangement() { return { grid: GRID.slice(), windows: {}, agents: {}, groups: [] }; }

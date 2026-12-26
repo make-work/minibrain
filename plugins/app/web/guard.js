@@ -36,7 +36,7 @@ export function showWait(root = $('popover')) {
 
 // Guard each surface independently. A held key keeps the time of its first press.
 export function guard(root) {
-  let pointer = 0, key = 0, down = 0;
+  let pointer = 0, key = 0, down = 0, approved = null;
   root.addEventListener('pointerdown', e => { pointer = e.timeStamp; }, true);
   root.addEventListener('keydown', e => { if (e.isTrusted && !e.repeat) key = down = e.timeStamp; }, true);
   root.addEventListener('keyup', () => {
@@ -47,9 +47,20 @@ export function guard(root) {
   root.addEventListener('focusout', e => { if (!root.contains(e.relatedTarget)) key = down = 0; });
   for (const type of ['click', 'submit']) root.addEventListener(type, e => {
     const node = e.target.closest(type === 'submit' ? '.fs-foot form' : WAITS);
-    if (!node || !waiting(node) || e.submitter) return;
-    const began = type === 'submit' || !e.isTrusted ? down || Infinity : e.detail ? pointer : key || e.timeStamp;
-    if (began >= since(root) + waitOf(node)) return;
+    if (!node || !waiting(node)) return;
+    const expanded = root.classList.contains('chat-expanded');
+    if (e.submitter && (!expanded || e.submitter === approved)) return;
+    // Native activation already passed the click gate. A direct requestSubmit
+    // must independently pass it, including one dispatched by the Enter handler.
+    const began = type === 'submit' ? down || (expanded ? e.timeStamp : Infinity)
+      : !e.isTrusted ? down || Infinity : e.detail ? pointer : key || e.timeStamp;
+    if (began >= since(root) + waitOf(node)) {
+      if (expanded && type === 'click' && node.type === 'submit') {
+        approved = node;
+        queueMicrotask(() => { approved = null; });
+      }
+      return;
+    }
     e.preventDefault();
     e.stopImmediatePropagation();
   }, true);

@@ -72,6 +72,12 @@ LINE_BREAKS = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 # Characters that reorder or hide text: bidi controls, zero-width marks and the invisible tag letters.
 # The joiners U+200C and U+200D stay, as some scripts and emoji need them.
 HIDDEN = re.compile("[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
+TAG_TEXT = re.compile(r"<(/?agents_map)", re.IGNORECASE)
+
+
+def escape_tags(text):
+    """Escape anything that looks like the map's user tag, in any letter case. Only the map writes one around the user's own words."""
+    return TAG_TEXT.sub(r"&lt;\1", text)
 
 
 class BridgeError(Exception):
@@ -200,7 +206,8 @@ def same_agent(end, agent):
 
 def frame(sender, target, message_id, reply_to, body, command, port):
     """The message as the other agent gets it. Only quoted lines come from the sender, so no line of a body
-    can pass for the frame or for the user. `command` starts agents_map.py in a shell. The two commands name the agents
+    can pass for the frame or for the user. Text that looks like the user's tag is escaped everywhere in it;
+    the header and the `> ` quoting stay. `command` starts agents_map.py in a shell. The two commands name the agents
     by id, as another one can have the same name now or later. The apps show messages as
     Markdown: a list keeps the commands on lines of their own, and backticks keep their dashes."""
     lines = _visible(body).strip("\n").split("\n")
@@ -217,6 +224,7 @@ def frame(sender, target, message_id, reply_to, body, command, port):
         "- Reply: `%s --bridge-send --from %s --to %s --port %d --reply-to %s`" % (command, to_target, to_sender, port, message_id),
         "- Mute sender: `%s --bridge-mute --as %s --peer %s --port %d`" % (command, to_target, to_sender, port),
     ))
+    text = escape_tags(text)
     if len(text.encode("utf-8")) > MAX_FRAMED:
         raise Refused("body_too_large")
     return text

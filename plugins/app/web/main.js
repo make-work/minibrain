@@ -1,12 +1,12 @@
 // Start-up and the controls in the bar and on the keyboard.
 
-import { app, staleSnapshot } from './state.js';
+import { app, INBOX_IN_CHAT, staleSnapshot } from './state.js';
 import { $, TEXT_SIZE_KEY, applyTextSize, el, linkDestination, store, t3Env, textSize, uiScale } from './util.js';
 import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { endWhenStuck, idle } from './server.js';
-import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
-import { clearAllFocusEphemeral, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
+import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, dismissMapPopover, expandedChatOpen, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
+import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
 import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
@@ -92,7 +92,7 @@ function renderBar(open) {
 }
 renderBar(store('local', barKey) === true);
 function setBarOpen(open) {
-  closePopover();
+  dismissMapPopover();
   store('local', barKey, open);
   renderBar(open);
   requestLayout();
@@ -245,8 +245,8 @@ $('btn-layouts').addEventListener('click', ready(() => {
 $('btn-refresh').addEventListener('click', refreshFromServer);
 $('btn-undo').addEventListener('click', function () { history('undo'); });
 $('btn-redo').addEventListener('click', function () { history('redo'); });
-$('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden) openSaveForm(); else closePopover(); }));
-$('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden) openSaves(); else closePopover(); }));
+$('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden || expandedChatOpen()) openSaveForm(); else closePopover(); }));
+$('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden || expandedChatOpen()) openSaves(); else closePopover(); }));
 // Settings work before any map is drawn: the first folder is added from an empty page.
 $('btn-settings').addEventListener('click', function () {
   if ($('popover').dataset.kind === 'settings') closePopover(true); else openSettings();
@@ -311,6 +311,7 @@ export async function selectViewIndex(index) {
 }
 
 document.addEventListener('keydown', function (e) {
+  if (INBOX_IN_CHAT && (e.isComposing || e.keyCode === 229 || e.defaultPrevented)) return;
   if (e.key === 'Escape' && (cancelChatDrag() || closeLightbox())) { e.preventDefault(); return; }
   if (showingJourneys() || $('task-lightbox').open) return;
   if (e.key !== 'Escape' && handleChatKeydown(e)) { e.preventDefault(); return; }
@@ -321,7 +322,7 @@ document.addEventListener('keydown', function (e) {
     return;
   }
   const typing = (e.target instanceof HTMLInputElement && e.target.type !== 'checkbox') || e.target instanceof HTMLTextAreaElement ||
-    e.target instanceof HTMLSelectElement;
+    e.target instanceof HTMLSelectElement || e.target.isContentEditable;
   if (e.key === 'Escape') {
     if (closeSearchResults()) { hideTip(); clearFilter(); return; }
     if (closeSnoozePicker()) { e.preventDefault(); return; }
@@ -329,8 +330,12 @@ document.addEventListener('keydown', function (e) {
     const tipOpen = !$('tip').hidden;
     hideTip();
     if (cancelDrag() || closeDecorationSearch() || closeMenu()) return;
-    if (!$('popover').hidden) { if (!handleFocusKeydown(e)) closePopover(true); return; }
-    if (e.target.closest('#chat-slots') && (tipOpen || e.isComposing || e.keyCode === 229)) return;
+    if (!$('popover').hidden && (!expandedChatOpen() || focusOwnsKeys(e))) {
+      if (!handleFocusKeydown(e)) closePopover(true);
+      if (INBOX_IN_CHAT) e.preventDefault();
+      return;
+    }
+    if (e.target.closest?.('#chat-slots') && (tipOpen || e.isComposing || e.keyCode === 229)) return;
     if (handleChatKeydown(e)) { e.preventDefault(); return; }
     if (closeRoadmapDrawer()) return;
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.

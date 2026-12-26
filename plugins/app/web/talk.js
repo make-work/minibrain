@@ -3,7 +3,7 @@
 import { app } from './state.js';
 import { el, t3Env } from './util.js';
 import { promoteSend, stopAgent } from './server.js';
-import { controllers, focusThread, readActivity, sameTarget } from './conversation.js';
+import { cardScroller, controllers, focusThread, readActivity, sameTarget } from './conversation.js';
 import { queuedRead } from './read_queue.js';
 import { holdsReload } from './reload.js';
 import { noticeText, promoteNotice, sendNotice, stopNotice } from './delivery.js';
@@ -243,23 +243,25 @@ function createView(agent, thread, key, local, options) {
     look();
   });
   let scrollHost = null;
+  const cardViewport = () => cardScroller(node.closest('.fs-scroll'));
   const onHostScroll = () => {
     look();
     if (!hasUnseenBelow) return;
-    const scroll = node.closest('.fs-scroll') || node;
+    const scroll = cardViewport() || node;
     if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60) hideNewReply();
   };
   function bindScrollHost() {
-    const nextHost = node.closest('.fs-scroll') || node;
+    // Capture both scroll positions across a resize without remounting this conversation.
+    const nextHost = node.closest('.chat-expanded .fs-detail') || node.closest('.fs-scroll') || node;
     if (scrollHost === nextHost) return;
-    scrollHost?.removeEventListener('scroll', onHostScroll);
+    scrollHost?.removeEventListener('scroll', onHostScroll, true);
     scrollHost = nextHost;
-    scrollHost.addEventListener('scroll', onHostScroll, {passive: true});
+    scrollHost.addEventListener('scroll', onHostScroll, {passive: true, capture: true});
   }
   function toNews() {
     if (!openAt) return;
     requestAnimationFrame(() => {
-      const target = [...list.querySelectorAll('.chat-msg.in')].at(-1) || list.lastElementChild, scroll = node.closest('.fs-scroll');
+      const target = [...list.querySelectorAll('.chat-msg.in')].at(-1) || list.lastElementChild, scroll = cardViewport();
       if (openAt && !disposed && scroll) target?.scrollIntoView({block: target.offsetHeight > scroll.clientHeight ? 'start' : 'nearest'});
       openAt = false;
     });
@@ -439,6 +441,18 @@ function createView(agent, thread, key, local, options) {
     return button;
   }
 
+  // In a short window a reply or Retry can appear above the editor after the
+  // reader has scrolled to it. Keep that field in place while it is in view.
+  function keepEditor() {
+    const scroll = cardViewport();
+    if (!scroll?.matches('.fs-detail')) return;
+    const field = scroll.querySelector('.fs-foot .fs-followup-in');
+    if (!field || (!scroll.scrollTop && document.activeElement !== field)) return;
+    const before = field.getBoundingClientRect(), box = scroll.getBoundingClientRect();
+    if (before.top < box.top || before.bottom > box.bottom + 1) return;
+    return () => { scroll.scrollTop += field.getBoundingClientRect().top - before.top; };
+  }
+
   function draw() {
     if (disposed) return;
     const all = items(), lastMine = all.findLast(message => message.role === 'user'), nodes = [];
@@ -459,7 +473,7 @@ function createView(agent, thread, key, local, options) {
       nodes.push(held.node);
     }
     // Only what changed moves, so selected text survives a new message.
-    const following = atEnd();
+    const restoreEditor = keepEditor(), following = !restoreEditor && atEnd();
     let next = list.firstChild;
     for (const wanted of nodes) {
       if (wanted === next) next = next.nextSibling;
@@ -523,7 +537,8 @@ function createView(agent, thread, key, local, options) {
       if (observedNode) watch.observe(observedNode);
     }
     bindScrollHost();
-    const scroll = node.closest('.fs-scroll') || node;
+    restoreEditor?.();
+    const scroll = cardViewport() || node;
     const overflowsAbove = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 60;
     if (following && (newestChanged || arrivedNewIncoming || !own() || !reads)) {
       toEnd();
@@ -535,7 +550,7 @@ function createView(agent, thread, key, local, options) {
 
   // The end of the card is in view and he scrolled there: it stays in view. A card he has not scrolled never moves.
   function atEnd() {
-    const scroll = node.closest('.fs-scroll') || node, near = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
+    const scroll = cardViewport() || node, near = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
     return own() ? near || !reads : near && scroll.scrollTop > 0;
   }
 
@@ -605,7 +620,7 @@ function createView(agent, thread, key, local, options) {
       promoting.clear();
       sizes.disconnect();
       watch.disconnect();
-      scrollHost?.removeEventListener('scroll', onHostScroll);
+      scrollHost?.removeEventListener('scroll', onHostScroll, true);
       scrollHost = null;
       for (const type of ['wheel', 'pointerdown', 'keydown']) document.removeEventListener(type, touched, {capture: true});
     },

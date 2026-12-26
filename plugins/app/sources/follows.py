@@ -74,7 +74,7 @@ def notice(rows):
     last = "Follow ended."
     if any(not row["event"].get("lost") for row in rows):
         last += " Still need the next stop? Repeat --follow."
-    return "\n".join([NOTICE_MARK, *map(_line, rows), last])
+    return bridge.escape_tags("\n".join([NOTICE_MARK, *map(_line, rows), last]))
 
 
 class Follows:

@@ -1,5 +1,6 @@
 import {endWhenStuck, fetchGraph, ackItems, resolveSend, submitSend, receiptSend} from '/static/server.js';
 import {projectCollections, ackPayload, replyLine, setSnooze} from '/static/attention.js';
+import {messageTag} from '/static/message.js';
 import {appendLinkedText, applyTextSize, namesakePlaces, t3ThreadLink, textSize, TEXT_SIZE_KEY, workspaceHref} from '/static/util.js';
 import {acceptedText, isSavedNotStarted, noticeText, sendNotice, sentStatus} from '/static/delivery.js';
 import {attachSent, recordSent} from '/static/sent.js';
@@ -1039,7 +1040,7 @@ function workActions(entry, canonical, id, it, owner, title) {
   });
   if (eligible(owner)) controls.append(reply);
   entry.append(controls, mount, status);
-  const prefix = `Re: ${it.tier === 'ack' ? 'FYI' : 'task'} ${it.id} - ${it.title}\njourney: ${canonical}\n${replyLine(it, listedWork)}\n\n`;
+  const wireFor = body => messageTag({from: 'user', reply_to: replyLine(it, listedWork), journey: canonical}, body);
   function draw() {
     const focused = entry.contains(document.activeElement);
     rebuild();
@@ -1066,7 +1067,7 @@ function workActions(entry, canonical, id, it, owner, title) {
       attachment.draw();
       status.textContent = !state.request && changed() ? 'Work changed' : noticeText(state.notice, !privateWork());
       send.disabled = !!state.busy || (!state.request && (changed() || state.screenshotPending || (!input.value.trim() && !state.screenshot) ||
-        new TextEncoder().encode(prefix + input.value).length > 8192));
+        new TextEncoder().encode(wireFor(input.value)).length > 8192));
     }
     input.oninput = () => { state.text = input.value; state.revision = revision; state.notice = ''; sync(); };
     input.onkeydown = e => {
@@ -1115,7 +1116,7 @@ function workActions(entry, canonical, id, it, owner, title) {
     const image = state.screenshot, screenshot = image?.base64;
     if (!eligible(owner) || state.request || state.screenshotPending || (!state.text.trim() && !screenshot) ||
         (state.text && state.revision !== revision) || (screenshot && state.screenshotRevision !== revision) ||
-        new TextEncoder().encode(prefix + state.text).length > 8192) return;
+        new TextEncoder().encode(wireFor(state.text)).length > 8192) return;
     const words = state.text, context = sentTitle(title), anchor = panelAnchor;
     act(async () => {
       if (!await refreshWork(true)) return 'Shared work unavailable';
@@ -1140,7 +1141,7 @@ function workActions(entry, canonical, id, it, owner, title) {
       const record = it.tier === 'ack' ? {kind: 'acknowledgment', name: request.name, words, card}
         : {kind: 'chat', name: request.name, words};
       let result;
-      try { result = await submitSend(request.id, target, prefix + words, null, screenshot, false, record); }
+      try { result = await submitSend(request.id, target, wireFor(words), null, screenshot, false, record, null, true); }
       catch (e) {
         if ([400, 403, 413, 415].includes(e.status)) { clearRequest(); return (screenshot && e.data?.error) || 'Not sent'; }
       }

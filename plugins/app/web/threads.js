@@ -1,4 +1,4 @@
-// Chats that begin on the map: the id each one gets, and the lines above his words that bring a reply back to it.
+// Chats that begin on the map: the id each one gets.
 
 const ID_MAX = 24, TITLE_MAX = 60;
 
@@ -19,7 +19,3 @@ export function chatTitle(text, id = '') {
   const words = id.replace(/-[a-z0-9]{5}$/, '').replaceAll('-', ' ');
   return words && words[0].toUpperCase() + words.slice(1);
 }
-
-const rule = id => `Start every reply in this chat with the line "Re: ${id}".`;
-export const openingLines = id => `New chat: ${id}\n${rule(id)} If it becomes a task, use that ID.\n\n`;
-export const chatLines = (id, title) => `Re: chat ${id} - ${title}\n${rule(id)}\n\n`;

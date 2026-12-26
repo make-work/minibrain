@@ -49,7 +49,7 @@ from contextlib import closing
 from functools import lru_cache
 
 import tasks
-from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, outline, own
+from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, outline, own, parse_tag, split_files, tag_message
 
 from .repoprompt import SEND_TARGET_KEYS, minibrain_roots, repo_folder
 from .state_io import replace_json
@@ -659,11 +659,25 @@ def thread_state(facts):
     return state, {"stopped": True} if state == "stopped" else {}
 
 
-def label_user_message(text):
+def is_map_message(text):
+    """Whether a T3 Code user message carries the map's tag, new or legacy."""
+    return isinstance(text, str) and (text.startswith(USER_PREFIX) or parse_tag(text) is not None)
+
+
+def is_raw_command(text):
+    """Whether text is a T3 Code command or skill prefix, which the app runs only when it starts the message."""
     clean = text.strip() if isinstance(text, str) else ""
-    if not clean or clean.startswith("/") or (unicodedata.category(clean[0]) == "Sc" and _SKILL.match(clean, 1)):
+    return bool(clean) and (clean.startswith("/") or (unicodedata.category(clean[0]) == "Sc" and _SKILL.match(clean, 1)))
+
+
+def label_user_message(text, tagged=False):
+    """Wrap text the user typed in plain T3 Code chat, whatever it contains. Only the map's own tagged sends pass tagged=True."""
+    if tagged:
         return text
-    return USER_PREFIX + clean
+    clean = text.strip() if isinstance(text, str) else ""
+    if not clean or is_raw_command(text):
+        return text
+    return tag_message({"from": "user"}, text)
 
 
 def _digest(text):
@@ -677,7 +691,10 @@ def _may_join(facts, text):
     can take it, and then holds later ones back too, so they arrive in order. It stops the turn for some commands, such as
     /goal. A new chat is another topic, and messages from other agents always wait: only the user may cut in."""
     instance = facts["instance"]
+    tag = parse_tag(text)
+    opening = bool(tag and tag["attrs"].get("new") == "true")
     return (isinstance(instance, str) and instance.partition("_")[0] in STEERABLE
+            and not opening
             and not text.removeprefix(USER_PREFIX).startswith(("/", NEW_CHAT, NEW_THREAD, BRIDGE_MARK, NOTICE_MARK)))
 
 
@@ -1033,8 +1050,9 @@ def _map_item(item):
             and not item.get("textTruncated") and isinstance(item.get("text"), str))
 
 
-def _chat_page_from_doc(page, sent=None):
-    """(messages, earlier cursor, {run: when it ended, None while it has not}) from a decoded t3_thread_read document."""
+def _chat_page_from_doc(page, sent=None, display_tags=False):
+    """(messages, earlier cursor, {run: when it ended, None while it has not}) from a decoded t3_thread_read document.
+    With display_tags, verified map tags are shown here and marked parsed; otherwise they stay raw for threads.py."""
     roles = {"user_message": "user", "assistant_message": "assistant"}
     authors = {"user": "user", "agent": "assistant"}
     found = []
@@ -1051,13 +1069,30 @@ def _chat_page_from_doc(page, sent=None):
                  "other": role == "user" and (_raw_id(item.get("senderThreadId")) or text.startswith((BRIDGE_MARK, NOTICE_MARK))),
                  "inherited": item.get("visibility") == "inherited"}
         # itemId identifies the turn item and contains an encoded form of the actual messageId.
-        if (sent and text.startswith(USER_PREFIX) and _map_item(item) and _raw_id(item.get("messageId"))
-                and sent.get(item["messageId"]) == _digest(text)):
+        extra = {}
+        verified = bool(sent and _map_item(item) and _raw_id(item.get("messageId"))
+                        and sent.get(item["messageId"]) == _digest(text))
+        if verified and text.startswith(USER_PREFIX):
             text = text[len(USER_PREFIX):]
+        elif verified and display_tags:
+            tag = parse_tag(text)
+            if tag:
+                _, files = split_files(tag["body"])
+                names = file_names(files)
+                text = display_tag(tag["attrs"], tag["body"])
+                extra["tag_parsed"] = True
+                if None in names:
+                    extra["screenshot"] = True
+                first_file = next((name for name in names if name), None)
+                if first_file:
+                    extra["attachment"] = first_file
+                if len(names) > 1:
+                    extra["attachments"] = names
         found.append((item["position"], {
             "id": item_id if isinstance(item_id, str) and item_id else str(item["position"]), "role": role,
             "text": text + ("\u2026" if item.get("textTruncated") is True else ""), "at": _unix(item.get("updatedAt")),
-            "run": item.get("runId") if isinstance(item.get("runId"), str) else None, **{name: True for name, on in marks.items() if on}}))
+            "run": item.get("runId") if isinstance(item.get("runId"), str) else None,
+            **{name: True for name, on in marks.items() if on}, **extra}))
     runs = page.get("recentRuns") if isinstance(page.get("recentRuns"), list) else ()
     ends = {run["runId"]: _unix(run.get("completedAt")) for run in runs if isinstance(run, dict) and isinstance(run.get("runId"), str)}
     return [shown for _, shown in sorted(found, key=lambda pair: pair[0])], _earlier(page), ends
@@ -2038,7 +2073,7 @@ class T3Source:
 
     def remember_user(self, env_id, tid, message_id, text):
         """Only a successful send from the page calls this. A replay cannot replace the original hash."""
-        if not _raw_id(message_id) or not text.startswith(USER_PREFIX) or os.path.islink(self.sent_file):
+        if not _raw_id(message_id) or not is_map_message(text) or os.path.islink(self.sent_file):
             return
         try:
             if not os.path.exists(self.sent_file):
@@ -2050,9 +2085,9 @@ class T3Source:
         except (sqlite3.Error, OSError):
             pass   # already delivered, but we can't vouch for it
 
-    def _chat_page(self, page, env_id, tid):
+    def _chat_page(self, page, env_id, tid, *, display_tags=False):
         ids = [i["messageId"] for i in page["items"] if isinstance(i, dict) and _map_item(i)
-               and i["text"].startswith(USER_PREFIX) and _raw_id(i.get("messageId"))]
+               and is_map_message(i.get("text")) and _raw_id(i.get("messageId"))]
         sent = {}
         if ids and os.path.isfile(self.sent_file) and not os.path.islink(self.sent_file):
             try:
@@ -2061,7 +2096,7 @@ class T3Source:
                                            % ",".join("?" for _ in ids), (env_id, tid, *ids)))
             except sqlite3.Error:
                 pass   # leave the label visible
-        return _chat_page_from_doc(page, sent)
+        return _chat_page_from_doc(page, sent, display_tags=display_tags)
 
     def _message_pages(self, env_id, tid):
         """Read the original items, without display changes or a conversation cache."""
@@ -2700,7 +2735,7 @@ class T3Source:
                 if before is not None:
                     arguments["beforePosition"] = int(before)
                 page_doc = _conversation(self._read_thread(creds, generation, env_id, arguments))
-                messages, earlier, _ = self._chat_page(page_doc, env_id, tid)
+                messages, earlier, _ = self._chat_page(page_doc, env_id, tid, display_tags=True)
                 active = _active_run_meta(page_doc) if before is None else (None, None, False)
                 progress = self._read_progress(creds, generation, env_id, tid, *active) if active[0] else None
                 found = {"messages": messages, "earlier": earlier, **({"progress": progress} if progress is not None else {})}

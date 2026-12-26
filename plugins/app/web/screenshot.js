@@ -3,10 +3,32 @@ import { svg, t3Env } from './util.js';
 // In-memory only. A draft owns its attachments, not the textarea that displays it.
 const maxBytes = 8 * 1024 * 1024;
 
-// An attachment is staged for one session (and, on a task card, one revision). Anywhere else it is dropped.
+// An attachment is staged for one session (and, on a task card, one revision).
 export const screenshotScope = (agent, ...parts) => JSON.stringify([agent?.ws, agent?.id, agent?.tab, t3Env(agent), ...parts]);
-export function keepScreenshotFor(draft, scope) {
-  if (draft.screenshotScope && draft.screenshotScope !== scope) clearScreenshot(draft);
+export function keepScreenshotFor(draft, scope, retain) {
+  if (!draft.screenshotScope || draft.screenshotScope === scope) return;
+  if (retain && (draft.attachments?.length || draft.screenshotPending)) {
+    const batch = {scope: draft.screenshotScope, files: [...(draft.attachments || [])], preparing: !!draft.screenshotPending};
+    // An in-progress read must finish at the old address, even after the new
+    // editor has started a queue of its own.
+    if (draft.screenshotPending) draft.screenshotPending.retained = batch;
+    retain(batch);
+  }
+  clearScreenshot(draft);
+}
+
+// The only permitted difference when explicitly moving a file is the tab.
+// Keep the actual editor and its normal staging callbacks in charge of edits.
+const receivers = new WeakMap();
+export function moveFilesTo(root, batch) {
+  const box = root?.querySelector('.attachment-list');
+  return receivers.get(box)?.(batch);
+}
+
+function sameDestination(a, b) {
+  if (!a || !b) return false;
+  const withoutTab = scope => JSON.parse(scope).filter((_, index) => index !== 2);
+  return JSON.stringify(withoutTab(a)) === JSON.stringify(withoutTab(b));
 }
 
 export function clearScreenshot(draft) {
@@ -133,7 +155,7 @@ export function attachmentMarks(items) {
     preview: items.map(item => item.preview || null)};
 }
 
-export function screenshotControl(input, draft, {enabled, locked, change, onPaste, onEdit, allowFiles = false, dropTarget = null}) {
+export function screenshotControl(input, draft, {enabled, locked, change, onPaste, onEdit, allowFiles = false, dropTarget = null, scope}) {
   const box = document.createElement('div'), status = document.createElement('span');
   box.className = 'screenshot-attachment attachment-list';
   status.setAttribute('role', 'status');
@@ -165,7 +187,7 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
   }
 
   // Read sequentially, including pastes that arrive while a large PNG is encoding.
-  // A scope change cancels the whole queue. Journeys still takes a single pasted PNG.
+  // Journeys still takes a single pasted PNG.
   async function stage(files, pasted = false) {
     if (!enabled() || locked() || !files.length) return;
     onPaste?.();
@@ -190,26 +212,48 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     }
     draft.screenshotPending = queue;
     while (queue.length) {
-      draft.refreshScreenshot?.();
+      if (!queue.retained) draft.refreshScreenshot?.();
       const {file, picture} = queue[0];
       let item;
       try {
         item = await (picture ? normalize(file) : encodeFile(file));
       } catch (error) {
-        if (draft.screenshotPending !== queue) return;
-        report(error.message || 'Could not prepare attachment');
+        if (queue.retained) queue.retained.notice = error.message || 'Could not prepare attachment';
+        else if (draft.screenshotPending === queue) report(error.message || 'Could not prepare attachment');
       }
-      if (draft.screenshotPending !== queue) return;
+      if (draft.screenshotPending !== queue && !queue.retained) return;
       queue.shift();
-      if (item) {
+      if (queue.retained) {
+        if (item) queue.retained.files.push(item);
+      } else if (item) {
         if (allowFiles) draft.attachments = [...(draft.attachments || []), item];
         else draft.screenshot = item;
         onEdit?.();
       }
     }
+    if (queue.retained) {
+      queue.retained.preparing = false;
+      queue.retained.changed?.();
+      delete queue.retained.changed;
+      return;
+    }
     delete draft.screenshotPending;
     draft.refreshScreenshot?.();
   }
+
+  if (scope) receivers.set(box, batch => {
+    const available = () => enabled() && !locked() && !draft.attachments && !draft.screenshotPending &&
+      !batch.preparing && batch.files.length && sameDestination(batch.scope, scope());
+    if (!available()) return null;
+    return () => {
+      if (!box.isConnected || !available()) return false;
+      onPaste();
+      draft.attachments = batch.files;
+      onEdit?.();
+      draft.refreshScreenshot?.();
+      return true;
+    };
+  });
 
   function draw() {
     const media = draft.attachments || draft.screenshot;

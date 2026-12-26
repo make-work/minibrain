@@ -2,7 +2,7 @@
 // Shared state-free helpers work standalone and inside Agents Map.
 // Every record string is untrusted text: rendered via DOM text nodes, never innerHTML.
 
-import { appendLinkedText, deliveryDay, deliveryLabel, dueWord, formatSnoozeUntil, matchesLegacyNowSnooze, t3ThreadLink } from './util.js';
+import { appendLinkedText, deliveryDay, deliveryLabel, dueWord, formatSnoozeStatus, matchesLegacyNowSnooze, t3ThreadLink } from './util.js';
 
 const SEEN_KEY = 'agents-map.seen.v1';
 const SNOOZE_KEY = 'agents-map.snooze.v1';
@@ -96,7 +96,8 @@ function calmState(source, n) {
   const nk = snoozeKey(src, rid);
   const saved = sn[nk];
   const sig = itemSig(n);
-  const active = Number.isFinite(saved?.until) && saved.until > Date.now();
+  const indefinite = saved?.indefinite === true;
+  const active = indefinite || (Number.isFinite(saved?.until) && saved.until > Date.now());
   if (active && saved.sig !== sig) {
     const legacy = !n.now_reason && !n.now_flag && sigPrio(n.priority) === '' && (n.lead == null || n.lead === 14) && !Number.isFinite(n.due_at) &&
       saved.sig === JSON.stringify([n.due || '', n.title || '', n.state_raw || '']);
@@ -106,7 +107,7 @@ function calmState(source, n) {
       saveStore(SNOOZE_KEY, sn);
     }
   }
-  const until = active && saved.sig === sig ? saved.until : null;
+  const until = active && saved.sig === sig ? (indefinite ? Infinity : saved.until) : null;
   return { seen, until };
 }
 
@@ -852,7 +853,8 @@ export function mountRoadmap(container, opts = {}) {
         bSeen.onclick = () => { setItemSeen(st.doc.id, n, !calm.seen); changed(); };
         acts.append(bSeen);
         if (calm.until) {
-          const bUnsnooze = h('button', '', `Snoozed until ${formatSnoozeUntil(calm.until)}`);
+          aside.append(h('div', 'rm-kv rm-snooze-label', formatSnoozeStatus(calm.until)));
+          const bUnsnooze = h('button', '', 'Unsnooze');
           bUnsnooze.type = 'button';
           bUnsnooze.onclick = () => { setItemSnooze(st.doc.id, n, null); changed(); };
           acts.append(bUnsnooze);

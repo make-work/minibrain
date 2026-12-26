@@ -3,7 +3,7 @@
 
 import { app, groupOf } from './state.js';
 import { hostOfId, hostTitle, t3Env } from './util.js';
-import { activeWork, backlogCue, compareLater, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, topUserItems } from './attention.js';
+import { activeWork, activeTopicSnooze, backlogCue, clearTopicSnooze, compareLater, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, topicSnooze, topUserItems } from './attention.js';
 import { chatTitle } from './threads.js';
 import { isUnread as defaultIsUnread, talkKey, talks as defaultTalks } from './marks.js';
 
@@ -383,6 +383,7 @@ export function projectInbox(model, {
   query = '',
   expanded = {},
   inScope = null,
+  reveal = null,
   graph = null,
   inbox = null,
   talks = null,
@@ -956,6 +957,19 @@ export function projectInbox(model, {
       continue;
     }
 
+    // A snoozed conversation sits in the Snoozed section until its time passes or a new reply arrives.
+    if (!masked && section === 'threads' && topicSnooze(t.topicId)) {
+      const sn = activeTopicSnooze(t.topicId, t);
+      if (sn) {
+        t.snoozedUntil = sn.until;
+        t.snoozeIndefinite = sn.indefinite;
+        t.snoozedConversation = true;
+        section = 'snoozed';
+      } else {
+        clearTopicSnooze(t.topicId);
+      }
+    }
+
     t.disposition = section === 'settled' ? 'settled' : isFollowed ? 'following' : 'unfollowed';
     t.section = section;
     t.statusLabel = computeStatusLabel(t);
@@ -963,7 +977,7 @@ export function projectInbox(model, {
     allByTopic.set(t.topicId, t);
 
     // Keep view-wide scoped topics (also keep any topic with an active issue or launch visible).
-    if (!t.inScopeHint && !hasIssue && t.kind !== 'launch' && !t.localFollowed) continue;
+    if (!t.inScopeHint && t.topicId !== reveal && !hasIssue && t.kind !== 'launch' && !t.localFollowed) continue;
     scopedTopics.push(t);
     const owner = topicOwnerId(t, allById);
     if (owner) {
@@ -1018,8 +1032,9 @@ export function projectInbox(model, {
   // 4. FYI: issues & unread first, then newest first (already sorted by attention).
   sections.fyi.sort((a, b) => Number(b.hasIssue) - Number(a.hasIssue) || Number(b.unread) - Number(a.unread) ||
     Number(b.isSending) - Number(a.isSending));
-  // 5. Snoozed: soonest wake first.
-  sections.snoozed.sort((a, b) => (a.snoozedUntil || Infinity) - (b.snoozedUntil || Infinity));
+  // 5. Snoozed: soonest wake first, indefinite ones last.
+  const wakeAt = t => Number.isFinite(t.snoozedUntil) ? t.snoozedUntil : Infinity;
+  sections.snoozed.sort((a, b) => (wakeAt(a) - wakeAt(b)) || a.topicId.localeCompare(b.topicId));
   // 6. Settled: most recently settled first.
   sections.settled.sort((a, b) => ((b.settledAt || b.eventAt) - (a.settledAt || a.eventAt)) || a.topicId.localeCompare(b.topicId));
 

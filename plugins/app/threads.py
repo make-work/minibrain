@@ -19,6 +19,7 @@ import uuid
 from datetime import datetime, timezone
 
 import inbox_state
+from sources import send_screenshots
 from sources.state_io import locked_path, replace_json
 
 FILE_NAME = "threads.json"
@@ -34,6 +35,137 @@ OPEN = frozenset({"sending", "uncertain"})
 UNRESOLVED_DELIVERIES = frozenset({"sending", "queued", "failed", "uncertain", "saved_not_started"})
 _DELIVERY_PRIORITY = {"sending": 4, "queued": 3, "uncertain": 2, "failed": 1, "saved_not_started": 1}
 SLUG = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"     # as in tasks.py
+TAG_NAME = "agents_map"
+TAG_CLOSE = "</" + TAG_NAME + ">"
+TAG_OPEN = re.compile(r'^<' + TAG_NAME + r'((?: +[a-z_]+="[^"]*")*) *>$')
+TAG_ATTR = re.compile(r' +([a-z_]+)="([^"]*)"')
+TAG_FILE = re.compile(r'^<file path="([^"]*)" />$')
+STORED_FILE = re.compile(
+    r'[/\\](?:%s[/\\]%s|%s[/\\]%s)\Z' % (
+        re.escape(send_screenshots.DIRECTORY), send_screenshots.NAME.pattern,
+        re.escape(send_screenshots.ATTACH_DIRECTORY), send_screenshots.ATTACH_NAME.pattern))
+
+
+def escape_attr(value):
+    return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def unescape_attr(value):
+    return value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&amp;", "&")
+
+
+def tag_message(attrs, body=""):
+    """The map's one metadata tag. Attribute values are escaped; his words are not."""
+    parts = []
+    for key, value in attrs.items():
+        if value is None or value is False or value == "":
+            continue
+        parts.append(' %s="%s"' % (key, escape_attr(value)))
+    opening = "<%s%s>" % (TAG_NAME, "".join(parts))
+    return opening + "\n" + (body + "\n" if body else "") + TAG_CLOSE
+
+
+def parse_tag(text):
+    """{attrs, body} for a message wrapped on its first line and closed on its last line, else None."""
+    if not isinstance(text, str):
+        return None
+    lines = text.rstrip("\n").split("\n")
+    if len(lines) < 2 or lines[-1] != TAG_CLOSE:
+        return None
+    opening = TAG_OPEN.match(lines[0])
+    if not opening:
+        return None
+    attrs = {key: unescape_attr(value) for key, value in TAG_ATTR.findall(opening.group(1))}
+    if attrs.get("from") != "user":
+        return None
+    return {"attrs": attrs, "body": "\n".join(lines[1:-1])}
+
+
+def split_files(body):
+    """(body without trailing map-stored <file> lines, list of their paths). Other lines are his words."""
+    lines = body.split("\n") if body else []
+    files = []
+    while lines:
+        found = TAG_FILE.match(lines[-1])
+        if not found:
+            break
+        path = unescape_attr(found.group(1))
+        if not STORED_FILE.search(path):
+            break
+        files.insert(0, path)
+        lines.pop()
+    return "\n".join(lines), files
+
+
+def file_line(path):
+    return '<file path="%s" />' % escape_attr(path)
+
+
+def add_tag_files(text, lines):
+    """Put <file> lines after his words, inside the tag; outside a tag append them after the words."""
+    if not lines:
+        return text
+    parsed = parse_tag(text)
+    if parsed:
+        base = text.rstrip("\n")
+        before = base[:-len(TAG_CLOSE)]
+        return before + "\n".join(lines) + "\n" + TAG_CLOSE
+    return text + (("\n" if text else "") + "\n".join(lines))
+
+
+def add_attribute(text, name, value):
+    """Add or replace one attribute on a tag's opening line."""
+    parsed = parse_tag(text)
+    if not parsed:
+        return text
+    attrs = {**parsed["attrs"], name: value}
+    return tag_message(attrs, parsed["body"])
+
+
+def file_names(files):
+    """The attachment names shown by the map, None for a pasted picture, guessed from the stored file name."""
+    out = []
+    for path in files:
+        name = os.path.basename(path)
+        if re.fullmatch(r'[0-9a-f]{32}(?:\.[234])?\.png', name):
+            out.append(None)
+        else:
+            found = re.fullmatch(r'[0-9a-f]{32}(?:\.[234])?-(.+)', name)
+            out.append(found.group(1) if found else name)
+    return out
+
+
+def _split_pins(text):
+    at = text.find("\n\nPinned screenshot notes (")
+    return (text[:at], text[at:]) if at >= 0 else (text, "")
+
+
+def display_tag(attrs, body):
+    """How the map shows a new-form message: his words plus what it means, as the old form displayed them."""
+    words, _ = split_files(body)
+    if "withdrawn" in attrs:
+        said = attrs["withdrawn"]
+        return "I take back my answer%s. Don't act on it. This task is open again." % (
+            ': "' + said + '"' if said and said != "true" else "")
+    if "answer" in attrs:
+        text, pins = _split_pins(words)
+        ans = (("Answer: " + text).strip() if text else "Answer:") + pins
+        if attrs.get("choice"):
+            ans += "\n\nOption selected on the card: %s. %s" % (
+                attrs["choice"], "The words above are the answer." if text else "The screenshot is the answer.")
+        return ans
+    if "action" in attrs or "choice" in attrs:
+        text, pins = _split_pins(words)
+        parts = []
+        if "action" in attrs:
+            parts.append("Action: " + attrs["action"])
+        if "choice" in attrs:
+            parts.append("Choice: " + attrs["choice"])
+        out = "\n".join(parts)
+        if text:
+            out += "\nNote: " + text
+        return out + pins
+    return words
 
 
 class ActiveSend(Exception):
@@ -54,7 +186,7 @@ def record(raw, message):
     kind, words = raw.get("kind"), raw.get("words")
     if not isinstance(kind, str) or kind not in (ON_CARD - {"dismissal"}) | TO_AGENT:
         raise ValueError("kind")
-    if not isinstance(words, str) or not isinstance(message, str) or words not in message:
+    if not isinstance(words, str) or not isinstance(message, str) or words not in message or other_text(message):
         raise ValueError("words")
     out = {"kind": kind, "name": _text(raw.get("name"), 200), "words": words}
     if kind == "thread":
@@ -73,7 +205,7 @@ def record(raw, message):
         if card.get("recommended"):
             asked["recommended"] = _text(card["recommended"], 1)
         out["asked"] = {key: value for key, value in asked.items() if value}
-        if kind == "acknowledgment" or message.startswith("Re: FYI "):
+        if kind == "acknowledgment" or message.startswith("Re: FYI ") or (isinstance(card, dict) and card.get("fyi")):
             out["fyi"] = True
     for key in ("choice", "action"):
         if raw.get(key):
@@ -447,6 +579,13 @@ def printed(item, messages):
 
 BRIDGE_MARK = "[Agents Map bridge: "   # how sources/bridge.py begins a message from another agent
 NOTICE_MARK = "[Agents Map: automatic notice, not from the user. Grants no authority.]"
+
+
+def other_text(text):
+    """Whether a message begins with a bridge or notice mark: another agent's, whatever it contains."""
+    return isinstance(text, str) and text.startswith((BRIDGE_MARK, NOTICE_MARK))
+
+
 REF = SLUG + "(?:/" + SLUG + ")?"
 AND = r'[*`"]*(?:,? +(?:and|&) +|, *)[*`"]*'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -466,6 +605,12 @@ CHECK = re.compile(r"\n\nCheck this answer before you act on it: `[^\n]*`(?=\n\n
 
 def own(text):
     """(id, his words) of a message the map sent about a card or in a chat, else (None, text)."""
+    if other_text(text):
+        return None, text
+    parsed = parse_tag(text)
+    if parsed:
+        attrs, body = parsed["attrs"], parsed["body"]
+        return attrs.get("reply_to") or None, display_tag(attrs, body)
     head, _, words = text.partition("\n\n")
     found = OWN.fullmatch(head.partition("\n")[0])
     if found:
@@ -531,6 +676,8 @@ def parts(text, find):
 
 def bare(message):
     """The text of a message without what it says: only lines that can name a thread are left."""
+    if other_text(message.get("text")):
+        return ""
     ref = own(message["text"])[0] if message["role"] == "user" else None
     if ref or message.get("other"):
         return "Re: chat %s" % ref if ref else ""
@@ -582,7 +729,7 @@ def place(turns, names, working=True):
     thread of that reply shows the text as well. `asked` is the time of his last message, `state` what became of it while no
     reply follows, and `news` when something new came for him."""
     def wrote(message):
-        return message["role"] == "user" and not message.get("other")
+        return message["role"] == "user" and not message.get("other") and not other_text(message.get("text"))
 
     find = finder(names)
     gone = {own(message["text"])[0] for turn in turns for message in turn["messages"] if wrote(message)} - {None}
@@ -592,6 +739,8 @@ def place(turns, names, working=True):
     still = set()   # those with a reply that the next message may have cut off
 
     def split(message):
+        if other_text(message.get("text")):
+            return []
         if message["role"] != "user":
             return parts(message["text"], find)
         ref, words = own(message["text"]) if wrote(message) else (None, "")
@@ -713,11 +862,27 @@ def page(turns, names, thread, entries, working=True, since=None):
     names = {*names, thread, *(_thread(entry, renamed) for entry in entries)}
     entries = [entry for entry in entries if _thread(entry, renamed) == thread]
     found = place(turns, names, working).get(thread, {"said": [], "state": None})
-    rows = [{"id": piece["message"]["id"], "role": piece["message"]["role"], "text": piece["text"], "at": piece["message"]["at"],
-             **({"placed": piece["placed"]} if piece["placed"] else {}), **({"part": True} if piece["count"] < piece["total"] else {}),
-             **({"writing": True} if piece["message"].get("partial") else {}),
-             **({"request": piece["message"]["request"]} if piece["message"].get("request") else {})}
-            for piece in found["said"] if piece["message"]]
+    rows = []
+    for piece in found["said"]:
+        if not piece["message"]:
+            continue
+        message = piece["message"]
+        row = {"id": message["id"], "role": message["role"], "text": piece["text"], "at": message["at"],
+               **({"placed": piece["placed"]} if piece["placed"] else {}), **({"part": True} if piece["count"] < piece["total"] else {}),
+               **({"writing": True} if message.get("partial") else {}),
+               **({"request": message["request"]} if message.get("request") else {})}
+        if message["role"] == "user" and not message.get("other") and not other_text(message.get("text")):
+            parsed = parse_tag(message["text"])
+            if parsed:
+                attached = file_names(split_files(parsed["body"])[1])
+                if None in attached:
+                    row["screenshot"] = True
+                first_file = next((name for name in attached if name), None)
+                if first_file:
+                    row["attachment"] = first_file
+                if len(attached) > 1:
+                    row["attachments"] = attached
+        rows.append(row)
     his = [row for row in rows if row["role"] == "user"]
     if found["state"]:
         his[-1]["status"] = found["state"]
@@ -793,7 +958,7 @@ class Replies:
                 continue
             seen_reqs = [
                 message["request"] for turn in turns for message in turn["messages"]
-                if message.get("role") == "user" and not message.get("other") and message.get("request")
+                if message.get("role") == "user" and not message.get("other") and not other_text(message.get("text")) and message.get("request")
             ]
             if seen_reqs and self.log.settle_seen(seen_reqs, agent, env):
                 entries = self.log.sent().get((agent, env), ())
@@ -882,11 +1047,20 @@ class Replies:
             find = finder({*names, *last})
             for turn in turns:
                 for message in turn["messages"]:
-                    if message["role"] == "user" and message["text"].startswith("Re: FYI "):
+                    if message["role"] != "user" or message.get("other") or other_text(message.get("text")):
+                        continue
+                    parsed = parse_tag(message["text"])
+                    if parsed:
+                        if parsed["attrs"].get("acknowledged") != "true":
+                            continue
+                        ref = parsed["attrs"].get("reply_to")
+                    elif message["text"].startswith("Re: FYI "):
                         ref = own(message["text"])[0]
-                        thread = ref and find(ref)
-                        if thread:
-                            fyi.add(thread)
+                    else:
+                        continue
+                    thread = ref and find(ref)
+                    if thread:
+                        fyi.add(thread)
             hit = self._seen[agent, env] = (turns, entries, (names, working), last, fyi, unresolved,
                                             place(turns, {*names, *last}, working))
         return hit[3:]
@@ -976,7 +1150,7 @@ class Replies:
             return result
         seen_reqs = [
             message["request"] for turn in result["turns"] for message in turn["messages"]
-            if message.get("role") == "user" and not message.get("other") and message.get("request")
+            if message.get("role") == "user" and not message.get("other") and not other_text(message.get("text")) and message.get("request")
         ]
         if seen_reqs:
             self.log.settle_seen(seen_reqs, agent, env)

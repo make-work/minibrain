@@ -3,13 +3,14 @@
 
 import { app, currentLayout, findSubgroup, hiddenWindows, membership, topLevelIds, visible } from './state.js';
 import { el, store } from './util.js';
+import { snoozeExpired } from './attention.js';
 import { bridgeActivity, buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
 import { conflicts } from './grid.js';
 import { openMembers, packAll, packMembers, placeMissing, removeFromMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, dismissTaskRequest, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
-import { syncFocusPendingAcks, syncFocusRunState } from './focus.js';
+import { isFocusStageOpen, syncFocusPendingAcks, syncFocusRunState } from './focus.js';
 import { savedChats, restoreSavedChats } from './chat_workspace.js';
 import { savedDecorations, restoreDecorations } from './decorations.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
@@ -182,7 +183,7 @@ function openItemKeys(model) {
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
 export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false,
                                   allowTransition = false, workspace = null} = {}) {
-  const prevKeys = document.body.classList.contains('focus-stage-open') && app.model ? openItemKeys(app.model) : null;
+  const prevKeys = isFocusStageOpen() && app.model ? openItemKeys(app.model) : null;
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   document.getElementById('empty')?.remove();   // left by a start that could not load, or by a View whose subgroup was gone
   if (applyView()) refresh();   // undo, a restore or another tab changed which agents to fetch (busy: fetched again afterwards)
@@ -254,7 +255,7 @@ export function rebuild(focused, {adopted = false, autoPack = false, resetBaseli
 export function expireSnoozes() {
   if (!canEdit() || dragging) return false;
   const now = Date.now();
-  if (!app.model.attention.allNow.some(it => it.snoozedUntil && it.snoozedUntil <= now)) return false;
+  if (!app.model.attention.allNow.some(it => it.snoozedUntil && it.snoozedUntil <= now) && !snoozeExpired(now)) return false;
   rebuild();
   return true;
 }

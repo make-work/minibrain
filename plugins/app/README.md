@@ -15,8 +15,13 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 ## Chat and inbox
 
-- Click a counter in a floating chat's header to open that agent's **Now**, **Backlog**, **FYI** or **Threads**. Threads takes you to the first unread reply if there is one. The header shows the model and effort when known.
-- Click a Minibrain Agent, RepoPrompt CE or T3 Code link in chat to open the session here when available. A map card link opens the card in Focus.
+- A chat opens small beside the map or large with your list of tasks, conversations and FYIs. **□** switches between the two, **–** minimizes to the footer and **✕** closes. A pinned chat stays in the footer when closed. Double-click the large window's header to fill the screen.
+- Every open chat has a place in the footer. Click it to minimize the chat or bring it back.
+- The button at the top left of the large window folds the list into a slim bar with a count for each section. Click a section to open the list there. The open chat stays.
+- Point at a row in the list to snooze it, or to settle, dismiss or acknowledge it. A snoozed conversation returns at the time you chose or when a new reply arrives.
+- Click an app name in the map's footer to show only that app's agents.
+- Click a counter in a small chat's header to open that agent's **Now**, **Backlog**, **FYI** or **Threads**. Threads takes you to the first unread reply if there is one. The header shows the model and effort when known.
+- Click a Minibrain Agent, RepoPrompt CE or T3 Code link in chat to open the session here when available. A map card link opens that card.
 - Attach, drop or paste up to four items per message, up to 8 MiB each. Check the list before sending. Extra items and oversized files are left out. Use **×** to remove one item.
 - Agents can act on clear instructions you send in a card discussion. A question alone leaves the task open. **Dismiss** closes a card without answering or waking the agent. **Restore** retracts the dismissal.
 - **Save** names an arrangement and includes open and minimized chats, their order, pins and agent decorations. **Saves -> Restore** brings chats back as their agents become available. It replaces pins and decorations across the browser profile.
@@ -26,9 +31,9 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 A Minibrain Agent or T3 Code session can use `--follow` to request a notice when a T3 Code agent finishes, fails, is interrupted or needs the user. The notice can also report that the agent disappeared or that 24 hours passed without a stop.
 
-Messages you send from the map to T3 Code normally start with `[Agents Map: sent by the user]` on its own line. The label is omitted for answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill`. The map hides the line in Chat when it verifies a match.
+Messages you send from the map carry one `<agents_map from="user" …>` tag around your words; attached files and pasted pictures are `<file path="…" />` lines inside it. T3 Code plain chat has `from="user"` alone; answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill` stay raw. The map hides the tag in Chat when it verifies a match.
 
-Anyone can copy the line, so agents should run `--sent-by-user <messageId>` before taking a consequential action. Only `yes` confirms the text matches what the user sent, including attachment paths but excluding file contents.
+Anyone can copy the tag, but a copied tag proves nothing by itself, so agents should run `--sent-by-user <messageId>` before taking a consequential action. Only `yes` confirms the text matches what the user sent, including attachment paths but excluding file contents.
 
 See [TASKS.md](TASKS.md#know-when-another-agent-stops) for both commands, including how to check a stop that already happened.
 
@@ -55,7 +60,7 @@ These are the main files under `--state-dir`, by default `~/Library/Application 
 - `update-notices/` holds empty files named with a hash of the brain folder path and the starter version. They contain no paths or messages. Delete the folder to allow agents to receive the same upgrade notices again.
 - `follows.json` records agent names, apps, stop reasons, times and pending delivery details. It includes IDs for workspaces, sessions, environments, runs and requests. A thread title can quote a message. The conversation itself stays out of this file. Cancel an open follow with **Remove** under **Settings -> Bridges -> Open follows**. Delete the file to cancel all pending follows and forget past stops.
 - `updates.json.lock` and `follows.json.lock` are empty files that coordinate writes. You can delete them with the corresponding records while the app and its commands are stopped.
-- `sent-by-user.sqlite` holds T3 Code environment, thread and message IDs, send times and hashes of the labelled text. It contains no message text or file contents. Verification can read back through the entire original T3 Code thread to find the message. Records stay until you delete the database and any matching SQLite journal files. Old sends then return `unknown`.
+- `sent-by-user.sqlite` holds T3 Code environment, thread and message IDs, send times and hashes of the tagged text. It contains no message text or file contents. Verification can read back through the entire original T3 Code thread to find the message. Records stay until you delete the database and any matching SQLite journal files. Old sends then return `unknown`.
 - `inbox.json` shares read times, followed and settled topics, titles, IDs and routing details across browsers. Delete it to reset that shared history.
 - `bridges.json` holds links, mutes, delivery records and the text of peer messages awaiting approval. `folders.json` lists watched folders. `collections.json` is the default collection registry.
 - `threads.json` records the full text of messages you send from cards, FYIs and Chat so agents can check your words. It includes the recipient, time, delivery status, card details, file names and screenshot indicators. A dismissal records the task and choices. The file excludes attachment contents and agents' replies. Above 8 MiB the app prunes older entries, protecting open tasks and sends in progress.

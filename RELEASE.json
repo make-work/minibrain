@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "starter": {
-    "version": "0.10.28",
-    "summary": "What you type or choose in Agents Map counts as said directly to the agent, so agents stop asking you to repeat it."
+    "version": "0.10.29",
+    "summary": "Explains the short tag that now marks what you send from Agents Map, and how agents answer so their reply reaches your card."
   },
   "app": {
-    "version": "0.10.28",
-    "summary": "Every card can be answered by typing on the map, chats link to agents and cards, messages take up to four attachments, and an optional check shows available updates."
+    "version": "0.10.29",
+    "summary": "Puts tasks, conversations and FYIs in one chat window, and sends agents only your own words instead of repeating instructions in every message."
   }
 }

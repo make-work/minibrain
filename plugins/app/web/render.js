@@ -429,7 +429,7 @@ export function hostBadge(it) {
   return badge;
 }
 
-function hostOpenMark(agent) {
+export function hostOpenMark(agent) {
   const badge = hostBadge(agent);
   if (badge) {
     badge.removeAttribute('title');
@@ -444,7 +444,7 @@ function hostOpenMark(agent) {
 }
 
 // Standardized host-open control shown beside composers and in floating chat headers.
-export function syncOpenInHostLink(link, agent, {compact = link.classList.contains('compact')} = {}) {
+export function syncOpenInHostLink(link, agent) {
   if (agent?.id) link.dataset.hostOpenAgent = agent.id;
   const href = !app.ui.obfuscate && !app.graph?.demo && agent && !agent.brain && !agent.closed && !agent.win?.closed
     ? agentLink(agent) : null;
@@ -455,13 +455,11 @@ export function syncOpenInHostLink(link, agent, {compact = link.classList.contai
     return link;
   }
   const host = agent.host || (isMinibrainAgent(agent) ? 'minibrain-agent' : isT3(agent) ? 't3code' : 'repoprompt');
-  if (link.dataset.host !== host || link.dataset.compact !== (compact ? '1' : '0')) {
+  if (link.dataset.host !== host) {
     link.dataset.host = host;
-    link.dataset.compact = compact ? '1' : '0';
     const arrow = el('span', 'host-open-arrow', '↗');
     arrow.setAttribute('aria-hidden', 'true');
-    if (compact) link.replaceChildren(arrow);
-    else link.replaceChildren(hostOpenMark(agent), arrow);
+    link.replaceChildren(hostOpenMark(agent), arrow);
   }
   link.href = href;
   link.setAttribute('aria-label', 'Open in ' + hostName(agent));
@@ -473,7 +471,7 @@ export function openInHostLink(agent, opts = {}) {
   const link = el('a', 'host-open-link' + (opts.compact ? ' compact' : ''));
   link.draggable = false;
   link.dataset.noGuard = 'true';
-  return syncOpenInHostLink(link, agent, opts);
+  return syncOpenInHostLink(link, agent);
 }
 
 export function pinMark() {

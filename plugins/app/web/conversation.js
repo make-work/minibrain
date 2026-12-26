@@ -104,20 +104,28 @@ const covers = (rect, node) => {
 };
 function surface(node) {
   if (!node.isConnected || document.hidden || app.ui.obfuscate || app.graph?.demo || document.documentElement.classList.contains('show-journeys')) return null;
-  const inFocus = focusThread.current?.node === node || focusSession.current?.node === node;
-  const root = inFocus ? $('popover') : node.closest('.chat-slot');
-  if (!root?.contains(node) || root.closest('[hidden], [inert]') || !root.getClientRects().length) return null;
+  const root = node.closest('.chat-slot, .focus-stage');
+  if (!root || root.closest('[hidden], [inert]') || !root.getClientRects().length || root.classList.contains('review-list')) return null;
   for (const overlay of overlays) {
     if (overlay === root || overlay.hidden) continue;
-    if (overlay.open || overlay.id === 'popover' || covers(root.getBoundingClientRect(), overlay)) return null;
+    if (overlay.open || (overlay.id === 'popover' && !overlay.classList.contains('chat-expanded')) || covers(root.getBoundingClientRect(), overlay)) return null;
   }
   return root;
 }
 
-const selected = root => root?.id === 'popover' || root?.classList.contains('active');
+const selected = root => root?.classList.contains('chat-expanded') ? root.hasAttribute('data-review-active')
+  : root?.classList.contains('focus-stage') || root?.classList.contains('active');
+
+// At short heights the body and the editor scroll together. The reply,
+// the read timer and the return from Session must use the same viewport.
+export function cardScroller(area) {
+  return area?.parentElement?.matches('.chat-expanded .fs-detail') && getComputedStyle(area).overflowY === 'visible'
+    ? area.parentElement : area;
+}
+
 function visibleReply(reply, root) {
   if (!reply || !root.contains(reply)) return false;
-  const log = reply.closest('.chat-log, .fs-scroll, .nx-answer > .fs-talk') || root;
+  const log = cardScroller(reply.closest('.chat-log, .fs-scroll, .nx-answer > .fs-talk')) || root;
   const rect = reply.getBoundingClientRect(), clip = log.getBoundingClientRect(), box = root.getBoundingClientRect();
   const top = Math.max(0, rect.top, clip.top, box.top), bottom = Math.min(innerHeight, rect.bottom, clip.bottom, box.bottom);
   const left = Math.max(0, rect.left, clip.left, box.left), right = Math.min(innerWidth, rect.right, clip.right, box.right);
@@ -146,7 +154,7 @@ export function readActivity(node, {load, pause, poll, candidate, seen}) {
       const now = candidate();
       if (here !== root || !document.hasFocus() || !selected(here) || !visible() || now?.node !== reply.node ||
           now.at !== reply.at || !visibleReply(now.node, here)) { cancelDwell(); return; }
-      seen(now, here.id === 'popover');
+      seen(now, here.classList.contains('focus-stage'));
     }, 1000);
   }
   function stop() { clearTimeout(timer); timer = 0; }
@@ -176,7 +184,7 @@ export function readActivity(node, {load, pause, poll, candidate, seen}) {
   }
   const reader = {
     sync, look, visible, schedule, stop, get scheduled() { return !!timer; },
-    get full() { return root === $('popover') && visible(); },
+    get full() { return !!root?.classList.contains('focus-stage') && visible(); },
     dispose() {
       disposed = true;
       readers.delete(reader);

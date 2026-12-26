@@ -6,6 +6,7 @@ import { isUnread, talkKey, talks } from './marks.js';
 
 const KEY = 'agents-map.seen.v1';
 const ITEM = 'item:';
+const TOPIC = 'topic:';
 const SNOOZE = 'agents-map.snooze.v1';
 const ACK_SEEN_KEY = 'agents-map.ack-seen.v1';
 const snoozeKeys = new WeakMap();
@@ -48,30 +49,133 @@ export function ackPayload(items) {
 }
 
 const morningIn = (now, days) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 9).getTime();
+const eveningIn = now => new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18).getTime();
+// Monday 09:00 of the next week: today (Monday) is a week out, otherwise the coming Monday.
+const nextWeekIn = now => {
+  const days = ((8 - now.getDay()) % 7) || 7;
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + days, 9).getTime();
+};
+function snoozeUntil(now, value) {
+  if (value === 'indefinite') return { indefinite: true, until: null };
+  const until = value === 'hour' ? now.getTime() + 3600000
+    : value === 'evening' ? eveningIn(now)
+    : value === 'three' ? now.getTime() + 3 * 3600000
+    : value === 'day' || value === 'tomorrow' ? morningIn(now, 1)
+    : value === 'week' ? morningIn(now, 7)
+    : value === 'next-week' ? nextWeekIn(now)
+    : typeof value === 'number' ? value : NaN;
+  return Number.isFinite(until) && until > now.getTime() ? { indefinite: false, until } : null;
+}
 
-// value: null, false or undefined unsnoozes; 'hour' is an hour from now; 'day' (or 'tomorrow') is tomorrow at 09:00
-// local; 'week' is seven days from today at 09:00 local; a number is an epoch in ms (NaN or 0 never unsnoozes).
+// value: null, false or undefined unsnoozes ('indefinite' snoozes until a material change or a new reply);
+// 'hour' is an hour from now; 'evening' is today at 18:00 local; 'three' is three hours from now; 'day'
+// (or 'tomorrow') is tomorrow at 09:00 local; 'week' is seven days from today at 09:00 local;
+// 'next-week' is next Monday at 09:00 local; a number is an epoch in ms (NaN or 0 never unsnoozes).
 // Returns true when the snooze was saved or cleared, false (storage untouched) when the item is
 // unknown or the time is not strictly in the future.
 export function setSnooze(it, value) {
   const pair = snoozeKeys.get(it);
   if (!pair) return false;
-  let until = null;
-  if (value || typeof value === 'number') {
-    const now = new Date();
-    until = value === 'hour' ? now.getTime() + 3600000
-      : value === 'day' || value === 'tomorrow' ? morningIn(now, 1)
-      : value === 'week' ? morningIn(now, 7)
-      : typeof value === 'number' ? value : NaN;
-    if (!Number.isFinite(until) || until <= Date.now()) return false;
+  const [key, sig] = pair, saved = load(SNOOZE);
+  if (!(value || typeof value === 'number')) {
+    delete saved[key];
+    store('local', SNOOZE, Object.keys(saved).length ? saved : null);
+    return true;
   }
   // Stamp the signature of the version the user saw: non-material edits keep it,
   // while an unseen material edit resurfaces the task on rebuild.
-  const [key, sig] = pair, saved = load(SNOOZE);
-  if (until === null) delete saved[key];
-  else saved[key] = { until, sig };
+  const when = snoozeUntil(new Date(), value);
+  if (!when) return false;
+  saved[key] = when.indefinite ? { until: null, indefinite: true, sig } : { until: when.until, sig };
   store('local', SNOOZE, Object.keys(saved).length ? saved : null);
   return true;
+}
+
+export const topicSnoozeKey = topicId => TOPIC + topicId;
+
+// A conversation returns early on a newer reply/activity or a material card change, exactly as a card does.
+function topicSnoozeState(topic) {
+  const talk = topic?.talk || null, card = topic?.card || null;
+  const talkSig = talk ? [Number(talk.asked) || 0, Number(talk.replied) || 0] : null;
+  const cardSig = card ? [
+    Number.isFinite(card.dueAt) ? '@' + card.dueAt : (card.due || ''),
+    card.title || '', card.state || '', card.stateDetail || '',
+    card.nowReason || (card.nowFlag ? true : ''), card.lead ?? null, sigPrio(card.priority),
+  ] : null;
+  return [talkSig, Number(topic?.eventAt) || 0, cardSig];
+}
+
+export function topicSnoozeSig(topic) {
+  return JSON.stringify(topicSnoozeState(topic));
+}
+
+// Missing or older data (an unreachable app) never wakes a snooze; only newer times or a material card edit does.
+function topicSnoozeWoken(savedSig, topic) {
+  let saved;
+  try { saved = JSON.parse(savedSig); } catch (e) { return false; }
+  if (!Array.isArray(saved) || saved.length !== 3) return false;
+  const [curTalk, curEventAt, curCard] = topicSnoozeState(topic);
+  const [savedTalk, savedEventAt, savedCard] = saved;
+  if ((Number(curTalk?.[0]) || 0) > (Number(savedTalk?.[0]) || 0)) return true;
+  if ((Number(curTalk?.[1]) || 0) > (Number(savedTalk?.[1]) || 0)) return true;
+  if (Number(curEventAt) > (Number(savedEventAt) || 0)) return true;
+  return Array.isArray(savedCard) && Array.isArray(curCard) && JSON.stringify(savedCard) !== JSON.stringify(curCard);
+}
+
+export function setTopicSnooze(topic, value) {
+  const topicId = topic?.topicId;
+  if (!topicId) return false;
+  const key = topicSnoozeKey(topicId), sig = topicSnoozeSig(topic), saved = load(SNOOZE);
+  if (!(value || typeof value === 'number')) {
+    delete saved[key];
+    store('local', SNOOZE, Object.keys(saved).length ? saved : null);
+    return true;
+  }
+  const when = snoozeUntil(new Date(), value);
+  if (!when) return false;
+  saved[key] = when.indefinite ? { until: null, indefinite: true, sig } : { until: when.until, sig };
+  store('local', SNOOZE, Object.keys(saved).length ? saved : null);
+  return true;
+}
+
+// A card item keeps its existing key and material signature; a conversation uses its topic key.
+export function setSnoozeFor(target, value) {
+  if (snoozeKeys.has(target)) return setSnooze(target, value);
+  if (target?.topicId) return setTopicSnooze(target, value);
+  return false;
+}
+
+export function topicSnooze(topicId) {
+  if (!topicId) return null;
+  const saved = load(SNOOZE)[topicSnoozeKey(topicId)];
+  return saved && typeof saved === 'object' ? saved : null;
+}
+
+export function activeTopicSnooze(topicId, topic, now = Date.now()) {
+  const saved = topicSnooze(topicId);
+  if (!saved) return null;
+  const indefinite = saved.indefinite === true;
+  if (!indefinite && !(Number.isFinite(saved.until) && saved.until > now)) return null;
+  if (topicSnoozeWoken(saved.sig, topic)) return null;
+  return { until: indefinite ? Infinity : saved.until, indefinite };
+}
+
+export function clearTopicSnooze(topicId) {
+  if (!topicId) return false;
+  const saved = load(SNOOZE), key = topicSnoozeKey(topicId);
+  if (!Object.prototype.hasOwnProperty.call(saved, key)) return false;
+  delete saved[key];
+  store('local', SNOOZE, Object.keys(saved).length ? saved : null);
+  return true;
+}
+
+// True when a saved snooze has run out and a rebuild is due to bring it back.
+export function snoozeExpired(now = Date.now()) {
+  for (const saved of Object.values(load(SNOOZE))) {
+    if (!saved || typeof saved !== 'object' || saved.indefinite === true) continue;
+    if (Number.isFinite(saved.until) && saved.until <= now) return true;
+  }
+  return false;
 }
 
 function marked(s, mark) {
@@ -101,6 +205,12 @@ function ackKey(source, id, title, stateRaw) {
 }
 
 function keySource(k) {
+  if (k.startsWith(TOPIC)) {
+    const tid = k.slice(TOPIC.length);
+    if (!tid.startsWith('card:')) return null;
+    const rest = tid.slice(5), cut = rest.indexOf('/');
+    return cut > 0 ? rest.slice(0, cut) : '';
+  }
   if (k.indexOf(ITEM) !== 0) return null;
   try {
     const parsed = JSON.parse(k.slice(ITEM.length));
@@ -264,7 +374,8 @@ const minibrainQuestionItem = (agent, obscure) => {
 
 // The first message between two agents, on the card of the one that sent it.
 const bridgeItem = (from, to, raw, obscure) => askItem(from, raw.created_at, obscure, {id: raw.id, source: 'bridge:request',
-  bridge: true, title: 'Allow bridge: ' + from.label + ' ↔ ' + to.label, summary: raw.pending_preview});
+  bridge: true, bridgeTo: to.id, bridgeEnv: JSON.stringify([t3Env(from), t3Env(to)]),
+  title: 'Allow bridge: ' + from.label + ' ↔ ' + to.label, summary: raw.pending_preview});
 
 const tiers = ['now', 'ack', 'later', 'coming', 'team'];
 const comparators = { now: compareNow, ack: newestFirst, later: compareLater };
@@ -459,7 +570,8 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
       } else if (tier === 'now') {
         const key = ITEM + JSON.stringify([col.id, raw.id]), sig = itemSig(raw);
         const saved = snoozes[key];
-        if (Number.isFinite(saved?.until) && saved.until > now) {
+        const savedActive = saved && (saved.indefinite === true || (Number.isFinite(saved.until) && saved.until > now));
+        if (savedActive) {
           const legacy = !now_reason && !raw.now_flag && sigPrio(raw.priority) === '' && (raw.lead == null || raw.lead === 14) && !Number.isFinite(raw.due_at) &&
             saved.sig === JSON.stringify([raw.due || '', title || '', state_raw || '']);
           const legacyNow = raw.now_flag && !now_reason && matchesLegacyNowSnooze(saved.sig, sig);
@@ -468,7 +580,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
             migratedSnooze = true;
           }
           if (legacy || legacyNow || saved.sig === sig) {
-            it.snoozedUntil = saved.until;
+            it.snoozedUntil = saved.indefinite ? Infinity : saved.until;
             activeSnoozes.add(key);
           }
         }
@@ -542,8 +654,9 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
   pruned = false;
   Object.keys(snoozes).forEach(function (k) {
     if (activeSnoozes.has(k)) return;
-    const active = Number.isFinite(snoozes[k]?.until) && snoozes[k].until > now;
+    const active = snoozes[k]?.indefinite === true || (Number.isFinite(snoozes[k]?.until) && snoozes[k].until > now);
     if (active) {
+      if (k.startsWith(TOPIC)) return;   // conversation snoozes clear on reply/time in the projection
       const src = keySource(k);
       if (src !== null && !authoritative.has(src)) return;
     }
@@ -882,5 +995,5 @@ export const itemMeta = it => itemFacts(it).join(' · ');
 // How a reply finds its way back to this card. The short id is enough, unless its agent has two cards with that id.
 export function replyLine(it, items) {
   const twin = items.some(other => other.id === it.id && other.agentId === it.agentId && other.source !== it.source);
-  return `Start every reply about this with the line "Re: ${twin ? it.source + '/' : ''}${it.id}".`;
+  return `${twin ? it.source + '/' : ''}${it.id}`;
 }

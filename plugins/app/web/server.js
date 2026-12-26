@@ -168,10 +168,10 @@ function mediaFields(items) {
   return {attachments: items.map(({kind, name, data, base64}) =>
     kind === 'file' ? {attachment: {name, data}} : {screenshot: base64})};
 }
-export function submitSend(request_id, target, text, task = null, media = null, allowResume = false, record = null, when = null) {
+export function submitSend(request_id, target, text, task = null, media = null, allowResume = false, record = null, when = null, tagged = false) {
   return send('', {request_id, target, text, ...(task ? {task} : {}), ...mediaFields(media),
     ...(allowResume ? {allow_resume: true} : {}), ...(record ? {record} : {}),
-    ...(when ? {when} : {})});
+    ...(when ? {when} : {}), ...(tagged ? {tagged: true} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
 export function launchSession({host = '', project, env = '', title = null, text = '', request_id, attachments}) {

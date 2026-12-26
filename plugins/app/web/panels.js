@@ -1,24 +1,24 @@
 // Everything around the map: the bar (stats, status, history, saves), the tooltip,
 // the filter, the table, the group index and the legend's notes.
 
-import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, staleSnapshot, topLevelIds, visible } from './state.js';
-import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, store, svg, t3Env, uiScale } from './util.js';
+import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, INBOX_IN_CHAT, staleSnapshot, topLevelIds, visible } from './state.js';
+import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeStatus, formatSnoozeUntil, hostOfId, plural, store, svg, t3Env, uiScale } from './util.js';
 import { groupByPrefix, openMembers, restoreToMap } from './layout.js';
 import { cliOrder, duration, groupName, hasOversight, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
 import { addSave, changeBridges, changeFolders, changeUpdates, commitSource, deleteSave, listBridges, listFolders, listSaves, minibrainConnect, minibrainDisconnect, minibrainStatus, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
 import { CRIT, WARN, centerOn, fitWindow, frames, soloView, subframes, syncAgentChips, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
-import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnooze, threadsIcon, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnoozeFor, threadsIcon, topUserItems } from './attention.js';
 import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, savedWorkspace, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { bridgeNotice, bridgeOutcomes, noticeText, sendNotice, taskStaleNotice } from './delivery.js';
 import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, sameSession } from './sent.js';
-import { clearScreenshot, keepScreenshotFor, screenshotScope } from './screenshot.js';
+import { clearScreenshot, screenshotScope } from './screenshot.js';
 import { clearClosedUnderFocus, holdsReload, holdsWritten, isClosedUnderFocus, keepsPlace, placeOf, tellsUpdate } from './reload.js';
 import { keptMap } from './drafts.js';
 import { deliveryChanged } from './conversation.js';
 import { openSession, resetChatActivity } from './chat_workspace.js';
 import {
-  clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage,
+  clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage, keepDraftFiles,
   isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState, unreadTalks,
 } from './focus.js';
 
@@ -380,13 +380,14 @@ async function findTarget(state, agent, resolve, active) {
 }
 
 // The agent can move to another tab while a send is in flight; its image stays behind.
-function dropMovedScreenshot(state, agentId) {
+function dropMovedScreenshot(key, state, agentId) {
   const live = app.model?.allById.get(agentId);
-  if (live && !state.request) keepScreenshotFor(state, screenshotScope(live));
+  if (live && !state.request) keepDraftFiles(key, state, screenshotScope(live));
 }
 
 // Keep the draft while a file is being prepared. Only a successful edit changes the last outcome.
 function stageScreenshot(key, state, scope) {
+  if (INBOX_IN_CHAT) keepDraftFiles(key, state, scope);
   state.screenshotScope = scope;
   pendingSends.set(key, state);
 }
@@ -497,7 +498,7 @@ async function submitDelivery(key, state, text, accept, itemKey, media = null) {
   state.notice = 'Sending...';
   state.render?.();
   let result;
-  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, media, state.request.allowResume, state.request.record, state.request.when || null); }
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, media, state.request.allowResume, state.request.record, state.request.when || null, !!state.request.tagged); }
   catch (error) {
     if (error.status === 409 && error.data?.code === 'task_stale') {
       result = {accepted: false, reason: {code: 'task_stale'}};
@@ -552,13 +553,19 @@ function names(list, pick, hiddenCount) {
   return list.length ? list.length + ': ' + shown + more + hid : (hiddenCount ? 'none drawn' + hid : 'none');
 }
 
-function snoozeBadge(it) {
+const localTimeFormat = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit'});
+const localWeekdayFormat = new Intl.DateTimeFormat(undefined, {weekday: 'short'});
+const cleanClock = text => text.replace(/[\u00a0\u202f]/g, ' ');
+const clockTime = ms => cleanClock(localTimeFormat.format(new Date(ms)));
+const weekdayClock = ms => cleanClock(localWeekdayFormat.format(new Date(ms))) + ' ' + clockTime(ms);
+
+function snoozeBadge(target) {
   const wrap = el('span', 'snooze-group');
-  const label = el('span', 'snooze-label', 'Snoozed until ' + formatSnoozeUntil(it.snoozedUntil));
+  const label = el('span', 'snooze-label', formatSnoozeStatus(target.snoozedUntil));
   const btn = el('button', 'fs-quiet-btn snooze-unsnooze', 'Unsnooze');
   btn.type = 'button';
-  btn.dataset.tierControl = 'snooze:' + ackItemKey(it);
-  btn.addEventListener('click', () => applySnooze(it, null));
+  btn.dataset.tierControl = 'snooze:' + (target.topicId || ackItemKey(target));
+  btn.addEventListener('click', () => applySnooze(target, null));
   wrap.append(label, btn);
   return wrap;
 }
@@ -566,29 +573,47 @@ function snoozeBadge(it) {
 const localDate = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()]
   .map((n, i) => String(n).padStart(i ? 2 : 4, '0')).join('-');
 
-// The 1 day / 1 week / Custom choices, inline in the card's slot. `done` runs once one of them has snoozed the item.
-function openSnoozePicker(trigger, it, slot, done = () => {}) {
+// One floating snooze menu, anchored under its trigger. `done` runs once a choice has snoozed the target.
+function openSnoozePicker(trigger, target, slot, done = () => {}) {
+  if (snoozePicker) closeSnoozePicker(false);
   const picker = el('div', 'snooze-picker');
   picker.id = 'snooze-picker-' + (++snoozePickerSeq);
   picker.setAttribute('role', 'group');
   picker.setAttribute('aria-label', 'Snooze');
+  const now = new Date(), nowMs = now.getTime();
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const tomorrow9 = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 9).getTime();
+  const nextWeekDays = ((8 - now.getDay()) % 7) || 7;
+  const nextWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() + nextWeekDays, 9).getTime();
+  const evening = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 18).getTime();
   const presets = el('div', 'snooze-presets');
-  const preset = (value, label) => {
-    const b = presets.appendChild(el('button', '', label));
+  const preset = (value, label, until, time = '') => {
+    const b = el('button', 'snooze-option');
     b.type = 'button';
     b.dataset.snoozePreset = value;
-    if (value !== 'custom') b.addEventListener('click', () => { if (applySnooze(it, value)) done(); });
+    b.appendChild(el('span', 'snooze-option-label', label));
+    if (time) b.appendChild(el('span', 'snooze-option-time', time));
+    if (value !== 'custom') b.addEventListener('click', () => {
+      if (applySnooze(target, until != null ? until : value)) done();
+    });
+    presets.appendChild(b);
     return b;
   };
-  preset('day', '1 day');
-  preset('week', '1 week');
-  const custom = preset('custom', 'Custom');
+  preset('hour', 'In 1 hour', nowMs + 3600000, clockTime(nowMs + 3600000));
+  if (evening > nowMs) preset('evening', 'This evening', evening, clockTime(evening));
+  preset('three', 'In 3 hours', nowMs + 3 * 3600000, clockTime(nowMs + 3 * 3600000));
+  preset('tomorrow', 'Tomorrow', tomorrow9, clockTime(tomorrow9));
+  preset('week', 'Next week', nextWeek, weekdayClock(nextWeek));
+  preset('indefinite', 'Indefinitely', 'indefinite');
+  picker.appendChild(presets);
+  picker.appendChild(el('div', 'snooze-sep'));
+  const custom = preset('custom', 'Custom…');
   custom.setAttribute('aria-expanded', 'false');
+  picker.appendChild(custom);
 
   const form = el('form', 'snooze-custom');
   form.hidden = true;
   form.noValidate = true;
-  const now = new Date(), tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   const date = el('input', 'snooze-date');
   date.type = 'date';
   date.setAttribute('aria-label', 'Snooze date');
@@ -605,6 +630,7 @@ function openSnoozePicker(trigger, it, slot, done = () => {}) {
   form.append(date, time, apply, notice);
   custom.setAttribute('aria-controls', picker.id + '-custom');
   form.id = picker.id + '-custom';
+  picker.appendChild(form);
 
   // Local wall-clock time from the two fields; NaN unless both name a real moment.
   const customUntil = () => {
@@ -630,7 +656,7 @@ function openSnoozePicker(trigger, it, slot, done = () => {}) {
     e.preventDefault();
     sync();
     if (apply.disabled) return;
-    if (applySnooze(it, customUntil())) done();
+    if (applySnooze(target, customUntil())) done();
     else sync();
   });
   custom.addEventListener('click', () => {
@@ -638,23 +664,56 @@ function openSnoozePicker(trigger, it, slot, done = () => {}) {
     custom.setAttribute('aria-expanded', String(!form.hidden));
     if (!form.hidden) {
       sync();
+      position();
+      form.scrollIntoView({block: 'nearest'});
       date.focus({preventScroll: true});
     }
   });
 
-  picker.append(presets, form);
-  slot.replaceChildren(picker);
+  document.body.appendChild(picker);
+  const rowWrap = trigger.closest?.('.fs-row-wrap') || null;
+  rowWrap?.classList.add('menu-open');
+  const viewport = window.visualViewport, margin = 8;
+  const position = () => {
+    if (!picker.isConnected) return;
+    const x = viewport?.offsetLeft || 0, y = viewport?.offsetTop || 0;
+    const width = viewport?.width || innerWidth, height = viewport?.height || innerHeight;
+    picker.style.maxWidth = Math.max(0, width - 2 * margin) + 'px';
+    picker.style.maxHeight = Math.max(0, height - 2 * margin) + 'px';
+    const r = trigger.getBoundingClientRect(), m = picker.getBoundingClientRect();
+    const right = rowWrap ? rowWrap.getBoundingClientRect().right : r.right;
+    const below = r.bottom + margin, above = r.top - margin - m.height;
+    const lastTop = y + height - margin - m.height;
+    // Prefer the gap below or above the clock. If neither fits, overlap the row.
+    const top = below > lastTop && above >= y + margin ? above : below;
+    picker.style.left = clamp(right - m.width, x + margin, x + width - margin - m.width) + 'px';
+    picker.style.top = clamp(top, y + margin, lastTop) + 'px';
+  };
+  const size = new ResizeObserver(position);
+  size.observe(picker);   // Custom, validation messages and text size can all resize the menu.
+  position();
+  window.addEventListener('resize', position);
+  document.addEventListener('scroll', position, true);
+  viewport?.addEventListener('resize', position);
+  viewport?.addEventListener('scroll', position);
   trigger.setAttribute('aria-expanded', 'true');
   trigger.setAttribute('aria-controls', picker.id);
-  snoozePicker = {trigger, picker};
+  snoozePicker = {trigger, picker, rowWrap, position, size};
+  picker.querySelector('[data-snooze-preset]')?.focus({preventScroll: true});
 }
 
 // True when an open, visible picker was closed (so Escape stops there).
 export function closeSnoozePicker(restoreFocus = true) {
   if (!snoozePicker) return false;
-  const {trigger, picker} = snoozePicker;
+  const {trigger, picker, rowWrap, position, size} = snoozePicker;
   const shown = picker.isConnected && !picker.closest('[hidden]');
   snoozePicker = null;
+  size.disconnect();
+  window.removeEventListener('resize', position);
+  document.removeEventListener('scroll', position, true);
+  window.visualViewport?.removeEventListener('resize', position);
+  window.visualViewport?.removeEventListener('scroll', position);
+  rowWrap?.classList.remove('menu-open');
   picker.remove();
   trigger.setAttribute('aria-expanded', 'false');
   trigger.removeAttribute('aria-controls');
@@ -666,18 +725,17 @@ export function closeSnoozePicker(restoreFocus = true) {
   return shown;
 }
 
-// A click anywhere but a picker or a Snooze button closes the open picker. Click, not pointerdown:
+// A click anywhere but a picker or its trigger closes the open picker. Click, not pointerdown:
 // a scroll gesture leaves it open, and nothing moves under the pointer before the click lands.
 document.addEventListener('click', e => {
-  if (snoozePicker && !(e.target instanceof Element && e.target.closest('.snooze-picker, .snooze-btn'))) {
+  if (snoozePicker && !(e.target instanceof Element && (e.target.closest('.snooze-picker') || snoozePicker.trigger.contains(e.target)))) {
     closeSnoozePicker(false);
   }
 }, true);
 
 // value as for setSnooze; null unsnoozes. False when the time is no longer in the future.
-function applySnooze(it, value) {
-  if (!canEdit() || !setSnooze(it, value)) return false;
-  // Focus goes back to the card's Snooze control, which the redraw keeps under the same key.
+function applySnooze(target, value) {
+  if (!canEdit() || !setSnoozeFor(target, value)) return false;
   closeSnoozePicker(!!snoozePicker?.picker.contains(document.activeElement));
   rebuild();
   return true;
@@ -842,7 +900,10 @@ function tipTabs(agentObj, activeMode, current = null) {
       btn.setAttribute('aria-haspopup', 'dialog');
       btn.setAttribute('aria-label', label + ' (' + count + ')' + (cue ? ', ' + cue : ''));
       btn.append(icons[tier](), el('span', 'tip-tab-n', String(count)));
-      btn.addEventListener('click', () => openFocusStage(tier, {agentId: agentObj.id, section: tier}));
+      btn.addEventListener('click', () => {
+        if (INBOX_IN_CHAT && tier === 'threads' && inboxCounts.unread) openFirstUnread(agentObj.id, btn);
+        else openFocusStage(tier, {agentId: agentObj.id, section: tier, trigger: btn});
+      });
       bar.appendChild(btn);
     }
   }
@@ -1255,6 +1316,10 @@ export function openAgentCoordination(agentId, trigger = null) {
   if (!app.model) return false;
   const agent = tipAgent(agentId) || app.model.allById.get(agentId);
   if (!agent) return false;
+  if (INBOX_IN_CHAT) {
+    openFocusStage('agent', {agentId: agent.id, trigger});
+    return true;
+  }
   const counts = projectInboxCounts(app.model, { obscure: app.ui.obfuscate, issueAgents: pendingIssueAgents() }).agentCounts(agent.id);
   const tab = pickAgentFocusTab(counts);
   openFocusStage(tab, { agentId: agent.id, trigger, section: tab });
@@ -1341,6 +1406,11 @@ export function activeQuery() { return 'running'; }
 // 'attention', 'waiting', 'failed' and 'active' still work when typed, without pressing the button.
 export function isActiveQuery(q) { return q === 'running'; }
 
+// The legend's app names filter the same way: the whole name in the box goes by the app an agent runs in.
+function syncAppFilters() {
+  for (const item of $('lg-clis').children) item.setAttribute('aria-pressed', String(item.dataset.query === filterQuery()));
+}
+
 // The agents the filter and the table cover: while zoomed in, only those shown.
 function shownAgents() {
   const only = zoomWinIds();
@@ -1354,9 +1424,10 @@ export function applyFilter() {
   const terms = q ? q.split(/\s+/) : [];
   const shown = new Set(shownAgents());
   const active = terms.length > 0, only = zoomWinIds();
-  // The bar's running filter goes by run state: a name that contains "running" is not a match.
-  const runOnly = isActiveQuery(q), byText = active && !runOnly;
-  const matches = a => runOnly ? a.run === 'running' : terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
+  // The bar's running filter goes by run state and an app's name by the app: a name that contains either is not a match.
+  const inApp = a => !a.brain && a.cliName.toLowerCase() === q;
+  const runOnly = isActiveQuery(q), appOnly = m.allAgents.some(inApp), byText = active && !runOnly && !appOnly;
+  const matches = a => runOnly ? a.run === 'running' : appOnly ? inApp(a) : terms.every(t => a.hay.includes(t) || a.win.hay.includes(t));
   let hits = 0, winHits = 0;
   m.agents.forEach(function (a) {
     // All terms must match the same session (or its window), never two different children.
@@ -1386,6 +1457,7 @@ export function applyFilter() {
   [...m.links, ...m.bridges].forEach(function (l) { l.path.classList.toggle('nomatch', !(l.src.match && l.dst.match)); });
   $('world').classList.toggle('filtering', terms.length > 0);
   $('btn-active').setAttribute('aria-pressed', String(isActiveQuery(q)));
+  syncAppFilters();
   $('match').textContent = active ? `${hits} of ${shown.size} match${winHits ? ' · ' + plural(winHits, 'window', 'windows') : ''}` : '';
   store('session', queryKey(), q || null);
   if (!tip.hidden && tipTarget?.mode === 'subagents' && q !== tipTarget.query) refreshTip();
@@ -1536,7 +1608,7 @@ new ResizeObserver(() => {
 
 // Only the user opens the list: by typing, or by going back to a box that still holds a query.
 export function openSearchResults({typed = false} = {}) {
-  if (!app.model || document.activeElement !== search || !popover.hidden) return;
+  if (!app.model || document.activeElement !== search || (!popover.hidden && !expandedChatOpen())) return;
   if (!searchResults.hidden && !typed) return;
   resultActiveId = null;
   resultLayoutId = currentLayout().id;
@@ -1919,11 +1991,22 @@ function renderCliLegend(agents) {
   }
   const clis = [...distinct.values()].sort((a, b) => rank(a) - rank(b) ||
     a.cliName.localeCompare(b.cliName) || (a.cliName < b.cliName ? -1 : a.cliName > b.cliName ? 1 : 0));
-  $('lg-clis').replaceChildren(...clis.map(a => {
-    const item = el('span', 'item');
-    item.append(el('span', 'sw ' + a.cliClass), a.cliName + ' (' + a.abbr + ')');
-    return item;
-  }));
+  const host = $('lg-clis'), signature = JSON.stringify(clis.map(a => [a.cliName, a.abbr, a.cliClass]));
+  if (host.dataset.signature !== signature) {   // an unchanged list keeps its buttons, and with them the focus
+    host.dataset.signature = signature;
+    host.replaceChildren(...clis.map(a => {
+      const item = el('button', 'item');
+      item.type = 'button';
+      item.dataset.query = a.cliName.toLowerCase();
+      item.append(el('span', 'sw ' + a.cliClass), a.cliName + ' (' + a.abbr + ')');
+      item.addEventListener('click', () => {
+        search.value = filterQuery() === item.dataset.query ? '' : a.cliName;
+        applyFilter();
+      });
+      return item;
+    }));
+  }
+  syncAppFilters();
   $('lg-clis-sep').hidden = !clis.length;
 }
 
@@ -2078,6 +2161,7 @@ configureFocus({
   freshTarget,
   resolveDelivery,
   dropMovedScreenshot,
+  keepDraftFiles,
   liveAgent,
   targetFits,
 });
@@ -2251,6 +2335,12 @@ function syncSeenAcks(agents) {
   syncUnseenBar();
 }
 
+// Map gestures dismiss menus. The expanded chat stays put until explicitly closed.
+export const expandedChatOpen = () => INBOX_IN_CHAT && isFocusStageOpen();
+export function dismissMapPopover(restoreFocus = false) {
+  if (!expandedChatOpen()) closePopover(restoreFocus);
+}
+
 export function closePopover(restoreFocus = false) {
   if (popover.contains(lightboxTrigger)) closeLightbox(false);
   const wasFocus = isFocusStageOpen();
@@ -2328,6 +2418,7 @@ function fillTierPopover() {
 
 // Leaves nothing else open behind Focus Stage, which reuses the popover.
 function prepareFocusStage() {
+  if (INBOX_IN_CHAT && app.ui.tableOpen) toggleTable(false);
   closeSearchResults();
   closeLightbox(false);
   hideTip();
@@ -2350,7 +2441,10 @@ export function openTierPopover(kind, anchor) {
     if (!anchor?.hidden) openDecideNext(anchor);
     return;
   }
-  if (kind !== 'threads' && isFocusStageViewWide(kind)) closePopover(true);
+  // A repeat press closes only a list already in view. From a folded strip
+  // or a one-pane subject the same counter must reveal that list first.
+  const listVisible = !popover.matches('.review-folded, .single-pane:not(.review-list), .next');
+  if (listVisible && kind !== 'threads' && isFocusStageViewWide(kind) && !popover.inert) closePopover(true);
   else if (!anchor?.hidden) openFocusStage(kind, {trigger: anchor, section: kind});
 }
 

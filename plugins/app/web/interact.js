@@ -11,15 +11,15 @@ import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.j
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
-import { FLOAT_BODY_CLICK, openSession } from './chat_workspace.js';
+import { applyFilter, hasFilterQuery, dismissMapPopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
+import { openSession } from './chat_workspace.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 import { holdsReload } from './reload.js';
 
 const stage = $('stage'), layerFg = $('layer-fg'), layerFrames = $('layer-frames');
 const landingEl = $('landing'), dots = $('dots'), menu = $('menu');
 const CHROME = '#table-panel, #index, #view, #focus-title, #first-run';
-const TABLE_KEEP = '#table-panel, #btn-table, #search, #view, .view-switch, #task-lightbox';
+const TABLE_KEEP = '#table-panel, #btn-table, #search, #view, .view-switch, #task-lightbox, #lg-clis';
 
 function groupById(id) { return app.arr.groups.filter(function (g) { return g.id === id; })[0]; }
 
@@ -118,7 +118,7 @@ function endDrag(d, apply) {
 
 stage.addEventListener('pointerdown', function (e) {
   if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
-  closeMenu(); closePopover();
+  closeMenu(); dismissMapPopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
   if (title && groupById(title.dataset.gid)) {
@@ -326,7 +326,7 @@ stage.addEventListener('click', function (e) {
     else if (isDrawerOpen() && syncDrawerWithAgent(app.model.byId.get(chip.dataset.id))) {
       setPin({ kind: 'agent', id: chip.dataset.id });
       syncTableSelection();
-    } else if (!FLOAT_BODY_CLICK || !openSession(chip.dataset.id, chip)) openAgentCoordination(chip.dataset.id, chip);
+    } else openAgentCoordination(chip.dataset.id, chip);
     return;
   }
   if (chip) togglePin({ kind: 'agent', id: chip.dataset.id });
@@ -492,7 +492,7 @@ function populateMenu(st, target) {
 }
 
 function openMenu(kind, id, x, y, gid) {
-  closePopover(); setHover(null);
+  dismissMapPopover(); setHover(null);
   menuHovered = false;
   menuState = { kind, id, gid, x, y, sig: '', obfuscate: app.ui.obfuscate };
   const target = resolveMenuTarget(menuState);
@@ -873,5 +873,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-threads, #bar-replies, #bar-decide, #btn-layouts, #view, #task-lightbox, #status')) closePopover(e.target?.id === 'focus-backdrop');
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-threads, #bar-replies, #bar-decide, #btn-layouts, #view, #task-lightbox, #status')) dismissMapPopover(e.target?.id === 'focus-backdrop');
 }, true);

@@ -12,7 +12,7 @@ import { queuedRead } from './read_queue.js';
 import { talks } from './marks.js';
 import { acceptedText, isSavedNotStarted, messageTooLong, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
 import { onSentChange, recordSent, screenshotMark, sentTarget, updateSentStatus } from './sent.js';
-import { attachmentMarks, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
+import { attachmentMarks, screenshotControl, screenshotScope } from './screenshot.js';
 import { holdsReload } from './reload.js';
 import { keepsField } from './drafts.js';
 
@@ -667,6 +667,7 @@ function createPane(agent, key) {
   const attachment = screenshotControl(input, state, {
     enabled: () => canSendAgent(cur), locked: () => H.deliveryLocked(state),
     change: () => { if (canSendAgent(cur)) drawControls(); deliveryChanged(key); },
+    scope: () => sameTarget(cur) && screenshotScope(cur),
     onPaste: () => H.stageScreenshot(key, state, screenshotScope(H.liveAgent(cur))),
     onEdit: () => H.forgetOutcome(key, state),
     allowFiles: true, dropTarget: form,
@@ -977,7 +978,7 @@ function createPane(agent, key) {
 
   function sync(next) {
     cur = next;
-    if (!state.request && !state.sent) keepScreenshotFor(state, screenshotScope(cur));
+    if (!state.request && !state.sent) H.keepDraftFiles(key, state, screenshotScope(cur));
     if (!state.request && !state.busy && !H.targetFits(state, cur)) state.target = null;
     drawControls();
     const facts = JSON.stringify([cur.last, cur.replies?.at(-1), cur.state_at]);
@@ -1074,7 +1075,7 @@ function createPane(agent, key) {
     render();
     const ready = await H.freshTarget(state, () => H.liveAgent(to), target => H.resolveDelivery(state, target),
       () => canSendAgent(to) && !state.obfuscated && sameTarget(to), warned);
-    H.dropMovedScreenshot(state, to.id);
+    H.dropMovedScreenshot(key, state, to.id);
     if (!ready || state.obfuscated || !sameTarget(to) || !H.targetFits(state, to) || !canSendAgent(to) || state.attachments !== image) {
       state.busy = false;
       const masked = app.ui.obfuscate || state.obfuscated;
@@ -1089,7 +1090,7 @@ function createPane(agent, key) {
     state.request = {id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: to.name, text: words,
       context: 'Agents Map', allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
     await H.submitDelivery(key, state, words, accept, undefined, image);
-    H.dropMovedScreenshot(state, to.id);
+    H.dropMovedScreenshot(key, state, to.id);
     if (state.sent === sent) {   // not taken, or nobody knows
       returnDraft(sent);
       for (const pane of controllers('session')) if (pane.key === key) pane.watch();
@@ -1098,7 +1099,7 @@ function createPane(agent, key) {
   });
   check.addEventListener('click', () => {
     if (canSendAgent(cur)) H.checkDelivery(key, state, accept, 'Delivery uncertain; check ' + hostName(cur))
-      .then(() => H.dropMovedScreenshot(state, cur.id));
+      .then(() => H.dropMovedScreenshot(key, state, cur.id));
   });
   older.addEventListener('click', () => load(true));
   retry.addEventListener('click', () => load());
@@ -1114,8 +1115,8 @@ function createPane(agent, key) {
     pending: () => !!state.busy || !!state.request || !!state.uncertain ||
       (outgoing.get(key) || []).some(sent => sent.status === 'queued' && !sent.matched),
     holdsReload: () => !atEnd,
-    // The same thread id in another T3 Code environment: a screenshot not sent yet is dropped, the words stay.
-    moved(next) { if (!state.request && !state.sent) keepScreenshotFor(state, screenshotScope(next)); },
+    // A new T3 Code environment can reuse the thread ID. Never attach the old file there.
+    moved(next) { if (!state.request && !state.sent) H.keepDraftFiles(key, state, screenshotScope(next)); },
     // Something was sent: its reply can come before the map says that the agent runs.
     watch() {
       hotUntil = Date.now() + HOT_MS;

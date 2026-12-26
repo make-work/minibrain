@@ -363,17 +363,30 @@ def attachment_marks(names):
     return marks
 
 
-def _chat_message(message, resolver=None):
+def _chat_message(message, resolver=None, *, parsed=False):
     """One message for the page: without host paths, and with a mark in place of a pasted screenshot or attachment note."""
     text, shown_id = message["text"].rstrip(), message["id"]
-    names = []
-    if message["role"] == "user":
-        for _ in range(send_screenshots.MAX_ITEMS):
-            note = SCREENSHOT_END.search(text) or ATTACHMENT_END.search(text)
-            if not note:
-                break
-            names.append(note.groupdict().get("name"))
-            text = text[:note.start()].rstrip()
+    names, tagged = [], None
+    if message["role"] == "user" and not message.get("other") and not threads.other_text(text):
+        if not parsed:
+            tag = threads.parse_tag(text)
+            if tag:
+                tagged = threads.file_names(threads.split_files(tag["body"])[1])
+                text = threads.display_tag(tag["attrs"], tag["body"])
+            else:
+                words, files = threads.split_files(text)
+                if files:
+                    tagged = threads.file_names(files)
+                    text = words
+        if tagged is not None:
+            names = tagged
+        else:
+            for _ in range(send_screenshots.MAX_ITEMS):
+                note = SCREENSHOT_END.search(text) or ATTACHMENT_END.search(text)
+                if not note:
+                    break
+                names.append(note.groupdict().get("name"))
+                text = text[:note.start()].rstrip()
     if shown_id[:1] in ("/", "\\", "~") or _chat_text(shown_id) != shown_id:
         shown_id = "id-%08x" % zlib.crc32(shown_id.encode("utf-8", "replace"))   # the same in every reply, so pages still join
     body = text
@@ -386,7 +399,7 @@ def _chat_message(message, resolver=None):
     else:
         clean_body = _chat_text(body)
     out = {"id": shown_id, "text": clean_body, **{key: message[key] for key in CHAT_FIELDS if key in message}}
-    out.update(attachment_marks(list(reversed(names))))
+    out.update(attachment_marks(names if tagged is not None else list(reversed(names))))
     if files:
         out["files"] = files
     return out
@@ -513,7 +526,7 @@ def _workspace(raw):
     keys = ('chats', 'decorations')
     _fields(raw, keys, 'workspace', keys)
     limits = {'open': 3, 'minimized': 500, 'pinned': 64}
-    chats = _fields(raw['chats'], limits, 'chats', limits)
+    chats = _fields(raw['chats'], {**limits, 'chips': 503}, 'chats', limits)
     clean = {}
     for key, limit in limits.items():
         if not isinstance(chats[key], list) or len(chats[key]) > limit:
@@ -522,6 +535,13 @@ def _workspace(raw):
     placed, pins = clean['open'] + clean['minimized'], clean['pinned']
     if len(set(placed)) != len(placed) or len(set(pins)) != len(pins) or set(pins) - set(placed):
         raise Invalid('chat placement')
+    if 'chips' in chats:
+        refs = chats['chips']
+        if not isinstance(refs, list) or len(refs) > 503:
+            raise Invalid('chats.chips')
+        clean['chips'] = [_chat_ref(ref) for ref in refs]
+        if len(set(clean['chips'])) != len(clean['chips']) or set(clean['chips']) - set(placed):
+            raise Invalid('chat placement')
     marks = raw['decorations']
     if not isinstance(marks, dict) or len(marks) > 5000:
         raise Invalid('decorations')
@@ -2838,11 +2858,11 @@ class MapServer(ThreadingHTTPServer):
             return None, "target_changed"
         return address, None
 
-    def deliver_message(self, op, data, *, from_page=False):
+    def deliver_message(self, op, data, *, from_page=False, tagged=False):
         payload = {**data, "version": 1, "op": op}
         if self.is_t3_send(payload):
             if from_page and op == "submit":
-                payload["text"] = t3code.label_user_message(payload.get("text"))
+                payload["text"] = t3code.label_user_message(payload.get("text"), tagged=tagged)
             try:
                 t3code.check_direct_send(payload)
             except ValueError:
@@ -3157,7 +3177,8 @@ class Handler(BaseHTTPRequestHandler):
         if not thread:
             seen_reqs = [
                 m["request"] for m in result["messages"]
-                if isinstance(m, dict) and m.get("role") == "user" and not m.get("other") and m.get("request")
+                if isinstance(m, dict) and m.get("role") == "user" and not m.get("other")
+                and not threads.other_text(m.get("text", "")) and m.get("request")
             ]
             if seen_reqs:
                 try:
@@ -3172,7 +3193,8 @@ class Handler(BaseHTTPRequestHandler):
         resolver = chat_files.Resolver(self.server.chat_files, self.server.safe_file_roots(),
                                        deny_roots=(self.server.store.dir,))
         return self.reply_json(200, {**result,
-                                     "messages": [_chat_message(message, resolver) for message in result["messages"]],
+                                     "messages": [_chat_message(message, resolver, parsed=bool(thread) or message.get("tag_parsed") is True)
+                                                  for message in result["messages"]],
                                      "progress": _chat_progress(progress)})
 
     def open_chat_file(self):
@@ -4558,6 +4580,9 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body(strict=True, screenshot_submit=(op == "submit"), max_attachments=send_screenshots.MAX_ITEMS)
         if data.keys() & {"version", "op", "bearer_token"}:
             raise Invalid("send fields")
+        tagged = data.pop("tagged", False)
+        if type(tagged) is not bool or (tagged and op != "submit"):
+            raise Invalid("send fields")
         if self.server.is_t3_send({**data, "op": op}):
             if not self.server.t3_source_enabled():
                 return self.reply_json(400, {"error": "direct send unavailable"})
@@ -4589,9 +4614,9 @@ class Handler(BaseHTTPRequestHandler):
                 _id(task[field], pattern, "task " + field)
             require_current_task(self.server.entries(), task)
         if record is not None:
-            return self.reply_json(200, self.deliver_recorded(record, data, batch))
+            return self.reply_json(200, self.deliver_recorded(record, data, batch, tagged=tagged))
         if batch:
-            return self.reply_json(200, self.deliver_attachments(data, batch))
+            return self.reply_json(200, self.deliver_attachments(data, batch, tagged=tagged))
         if op == "receipt":
             self.check_send_payload({**data, "version": 1, "op": op})
             name = self.screenshot_name(data["app_epoch"], data["request_id"])
@@ -4609,7 +4634,7 @@ class Handler(BaseHTTPRequestHandler):
             if refused or result.get("accepted") is True:
                 result = self.settle(data["request_id"], result)
         else:
-            result = self.deliver_message(op, data, attach_bearer=True)
+            result = self.deliver_message(op, data, attach_bearer=True, tagged=tagged)
         return self.reply_json(200, result)
 
     @staticmethod
@@ -4635,10 +4660,15 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(text, str):
             raise Invalid("text")
         if not batch:
-            text = text.strip()
-            wire = t3code.label_user_message(text) if t3 else text
+            if not text.strip():
+                raise Invalid("text")
+            if t3:
+                wire = t3code.label_user_message(text)
+            else:
+                text = text.strip()
+                wire = text
             try:
-                if not 1 <= len(wire.encode("utf-8")) <= 8192:
+                if not 1 <= len(wire.strip().encode("utf-8")) <= 8192:
                     raise Invalid("text")
             except UnicodeError:
                 raise Invalid("text") from None
@@ -4685,7 +4715,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def run_launch(message_text):
             try:
-                labeled = t3code.label_user_message(message_text)
+                labeled = t3code.label_user_message(message_text, tagged=bool(batch))
                 result = self.server.t3.launch_thread(project, title, labeled, request_id, env_id=env)
                 if result.get("ok"):
                     tid = result["thread_id"]   # the launch's first message has the thread's id
@@ -4788,13 +4818,13 @@ class Handler(BaseHTTPRequestHandler):
         record["stakes"] = stakes == "high" and record["kind"] in threads.ANSWERS
         return record
 
-    def deliver_recorded(self, record, data, batch):
+    def deliver_recorded(self, record, data, batch, *, tagged=False):
         """Write the message down, deliver it, and write down what came of it. An answer that can't be written down does not
         go out. Anything else does, a "Stop" above all, and the result says that it is not on record."""
         target, message_id = data.get("target"), data.get("request_id")
         if record.pop("stakes", False):
             data = self.with_check_command(record, data, batch)
-        self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"})
+        self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"}, tagged=tagged)
         record["agent"] = target["session_id"]
         record.update(attachment_marks([name for name, _ in batch]))
         if t3code.is_session_id(target["session_id"]):
@@ -4807,8 +4837,8 @@ class Handler(BaseHTTPRequestHandler):
 
         def send_now():
             if batch:
-                return self.deliver_attachments(data, batch)
-            return self.deliver_message("submit", data, attach_bearer=True)
+                return self.deliver_attachments(data, batch, tagged=tagged)
+            return self.deliver_message("submit", data, attach_bearer=True, tagged=tagged)
 
         try:
             new = self.server.threads.begin(message_id, record)
@@ -4852,12 +4882,18 @@ class Handler(BaseHTTPRequestHandler):
         options = ["--answers", record["source"] + "/" + record["item"]]
         if os.path.realpath(self.server.store.dir) != os.path.realpath(STATE_DIR):
             options += ["--state-dir", self.server.store.dir]
-        text = "%s\n\nCheck this answer before you act on it: `%s %s`" % (
-            data.get("text"), app_command(), " ".join(map(shlex.quote, options)))
-        # Reserve the label and every attachment path before adding optional context.
-        wire = text + self.attachment_notes(batch, send_screenshots.artifacts('0' * 32, batch))
+        original = data.get("text", "")
+        if threads.parse_tag(original):
+            text = threads.add_attribute(original, "stakes", "high")
+        else:
+            text = threads.tag_message({"from": "user", "reply_to": record.get("item", "")}, original)
+            text = threads.add_attribute(text, "stakes", "high")
+        # Reserve every attachment path before deciding whether the attribute fits.
+        wire = text
+        if batch:
+            wire = threads.add_tag_files(text, self.attachment_lines(batch, send_screenshots.artifacts('0' * 32, batch)))
         if self.server.is_t3_send({**data, "op": "submit"}):
-            wire = t3code.label_user_message(wire)
+            wire = t3code.label_user_message(wire, tagged=True)
         return {**data, "text": text} if len(wire.encode("utf-8", "replace")) <= 8192 else data
 
     def save_reply(self, change):
@@ -4916,33 +4952,42 @@ class Handler(BaseHTTPRequestHandler):
         batch = [(None, b'')]
         return self.attachment_message(text, batch, send_screenshots.artifacts('0' * 32, batch))
 
-    def attachment_notes(self, batch, files):
-        notes = []
-        for (name, _), (folder, disk_name, _) in zip(batch, files):
+    def attachment_lines(self, batch, files):
+        lines = []
+        for (_, _), (folder, disk_name, _) in zip(batch, files):
             path = os.path.join(self.server.store.dir, folder, disk_name)
-            note = ATTACHMENT_NOTE % name if name else SCREENSHOT_NOTE
-            notes.append("\n\n" + note + path)
-        return ''.join(notes)
+            lines.append(threads.file_line(path))
+        return lines
 
-    def attachment_message(self, text, batch, files, *, t3=False):
+    def attachment_notes(self, batch, files):
+        return "\n".join(self.attachment_lines(batch, files))
+
+    def attachment_message(self, text, batch, files, *, t3=False, tagged=False):
         if not isinstance(text, str):
             raise Invalid("send text")
-        message = text + self.attachment_notes(batch, files)
-        wire = t3code.label_user_message(message) if t3 else message
+        lines = self.attachment_lines(batch, files)
+        if t3:
+            if tagged or t3code.is_raw_command(text):
+                message = threads.add_tag_files(text, lines)
+            else:
+                body = text + (("\n" if text else "") + "\n".join(lines) if lines else "")
+                message = threads.tag_message({"from": "user"}, body)
+        else:
+            message = threads.add_tag_files(text, lines)
         try:
-            if len(wire.encode("utf-8")) <= 8192:
+            if len(message.encode("utf-8")) <= 8192:
                 return message
         except UnicodeError:
             pass
         raise send_screenshots.InvalidScreenshot("Over 8192 bytes including attachment paths.")
 
-    def with_attachments(self, epoch, request_id, text, batch, send, refused, *, t3=False):
+    def with_attachments(self, epoch, request_id, text, batch, send, refused, *, t3=False, tagged=False):
         """Validate the complete message before writing. Keep files on uncertain delivery."""
         if not batch:
             return send(text)
         key = self.screenshot_name(epoch, request_id)
         files = list(send_screenshots.artifacts(key[:32], batch))
-        text = self.attachment_message(text, batch, files, t3=t3)
+        text = self.attachment_message(text, batch, files, t3=t3, tagged=tagged)
         state = self.server.store.dir
         with self.server.screenshot_lock(key):
             created = send_screenshots.save_batch(state, key[:32], files)
@@ -4955,14 +5000,15 @@ class Handler(BaseHTTPRequestHandler):
                 send_screenshots.remove_batch(state, created)
             return result
 
-    def deliver_attachments(self, data, batch):
+    def deliver_attachments(self, data, batch, *, tagged=False):
         self.check_send_payload({**data, "text": "attachment", "version": 1, "op": "submit"})
 
         def submit(text):
-            return self.deliver_message("submit", {**data, "text": text}, attach_bearer=True)
+            return self.deliver_message("submit", {**data, "text": text}, attach_bearer=True, tagged=True)
 
         return self.with_attachments(data["target"]["app_epoch"], data["request_id"], data.get("text", ""),
-                                     batch, submit, self.definitive_refusal, t3=t3code.is_session_id(data["target"]["session_id"]))
+                                     batch, submit, self.definitive_refusal,
+                                     t3=t3code.is_session_id(data["target"]["session_id"]), tagged=tagged)
 
     @staticmethod
     def send_product(payload):
@@ -4971,11 +5017,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Invalid("send payload") from None
 
-    def check_send_payload(self, payload):
+    def check_send_payload(self, payload, *, tagged=False):
         try:
             if self.server.is_t3_send(payload):
                 if payload["op"] == "submit":
-                    payload = {**payload, "text": t3code.label_user_message(payload.get("text"))}
+                    payload = {**payload, "text": t3code.label_user_message(payload.get("text"), tagged=tagged)}
                 t3code.check_direct_send(payload)
             else:
                 repoprompt.encode_direct_send(repoprompt.strip_send(payload, repoprompt.send_product(payload)))
@@ -5000,8 +5046,8 @@ class Handler(BaseHTTPRequestHandler):
             response = repoprompt.direct_send_error(payload)
         return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
 
-    def deliver_message(self, op, data, *, attach_bearer=False):
-        return self.server.deliver_message(op, data, from_page=attach_bearer)
+    def deliver_message(self, op, data, *, attach_bearer=False, tagged=False):
+        return self.server.deliver_message(op, data, from_page=attach_bearer, tagged=tagged)
 
     def static_file(self, name, *, inject_send_token=False, transform=None, headers=()):
         path = self.server.static.get(name)

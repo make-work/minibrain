@@ -223,6 +223,11 @@ export function formatSnoozeUntil(untilMs, now = new Date()) {
   return d.getDate() + ' ' + SNOOZE_MONTHS[d.getMonth()] + (sameYear ? '' : ' ' + d.getFullYear());
 }
 
+// The full badge/undo wording; an endless snooze is until a material change or a new reply.
+export function formatSnoozeStatus(untilMs) {
+  return Number.isFinite(untilMs) ? 'Snoozed until ' + formatSnoozeUntil(untilMs) : 'Snoozed indefinitely';
+}
+
 // What a task's `due` date means: when to check on a blocked task, else its deadline.
 export const dueWord = state => state === 'blocked' ? 'follow-up' : 'due';
 

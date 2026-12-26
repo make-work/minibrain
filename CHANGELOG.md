@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.29](https://github.com/make-work/minibrain/compare/v0.10.28...v0.10.29) | `AGENTS.md`: Memory rules (Agents Map, and one sentence removed from Tasks). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.28](https://github.com/make-work/minibrain/compare/v0.10.27...v0.10.28) | `AGENTS.md`: Authority and privacy, and Memory rules (Tasks and Closing). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Remove any local rule that asks for `reply: chat-only`. |
 | [0.10.27](https://github.com/make-work/minibrain/compare/v0.10.26...v0.10.27) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.26](https://github.com/make-work/minibrain/compare/v0.10.25...v0.10.26) | `AGENTS.md` (This brain and Memory rules), `tools/minibrain.py` and `tools/collection.py` if installed. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Follow [Rename the FYI collection](SETUP.md#rename-the-fyi-collection) to check receipts before moving records and repoint any registration afterwards. |
@@ -64,6 +65,14 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.29
+
+- Messages from Agents Map now carry only your own words, inside a short `<agents_map from="user" reply_to="<id>">` tag. The instructions that used to be repeated in every message are in `starter/AGENTS.md` and the app's `TASKS.md`. Older messages stay readable, and `--answers` and `--sent-by-user` accept both forms.
+- Agents start a reply with `Re: <id>` so it reaches the right card. Without that line, the reply goes to the card whose message started the agent's turn.
+- When the map passes a message from one agent to another, it escapes any text that looks like the tag, so that text can't pass for your words. A copied tag proves nothing by itself.
+- Tasks, conversations and FYIs share one large chat window that you can minimise, shrink or close. Open chats stay in the footer, and the list folds into a slim bar.
+- You can settle or snooze items, conversations included, from their rows in the list. Click an app's name in the footer to show only its agents. **Decide next** shows the full text of each card.
 
 ## 0.10.28
 

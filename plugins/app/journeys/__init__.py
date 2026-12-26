@@ -8,7 +8,6 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 from routing import T3_SCHEME, Roster
-from tasks import SLUG
 
 from .store import IMAGE_LIMIT, STORY_NODES, WIDTHS, Store, open_regular, signature
 
@@ -194,8 +193,10 @@ class Routes:
         journey = journeys[step['journey']] if step else journeys.get(data.get('journey'))
         if not journey or ('journey' in data and data['journey'] != journey['id']):
             return self.missing(handler)
-        lines = [f'Re: journey step {step["id"]} "{step["title"]}" ({step["address"]}, {journey["title"]})'
-                 if step else f'Re: journey {journey["id"]} "{journey["title"]}"']
+        from threads import tag_message
+        attrs = {'from': 'user'}
+        if step:
+            attrs['step'] = step['id']
         work_ref = step['id'] if step else journey['id']
         scoped_walks = None
         if STORY_FIELDS & data.keys():
@@ -217,8 +218,7 @@ class Routes:
                     scoped_walks is None and 'walk' in data and 'width' in data and step['id'] == node.get('shotRef')):
                 return self.missing(handler)
             work_ref = node['ref']
-            lines.append(f'Story on journey {displayed["id"]} "{displayed["title"]}": '
-                         f'{routes[0]["label"]} / {node["title"]} (step {node["ref"]})')
+            attrs['story'] = f'{displayed["id"]}: {routes[0]["label"]} / {node["title"]} ({node["ref"]})'
         if 'walk' in data or 'width' in data:
             walk, width = walks.get(data.get('walk')), data.get('width')
             if not walk or not step or walk['step'] != step['id']:
@@ -228,8 +228,7 @@ class Routes:
                 return self.missing(handler)
             if width is None:
                 recorded = f', {walk["width"]} wide' if walk['width'] else ''
-                lines.append(f'QA walk {walk["id"]}: {walk["result"]} '
-                             f'({walk["env"]}, walked {walk["date"]}{recorded})')
+                attrs['walk'] = f'{walk["id"]}: {walk["result"]} ({walk["env"]}, walked {walk["date"]}{recorded})'
             else:
                 ref = images.get(walk['images'].get(width)) if width in WIDTHS else None
                 if not ref:
@@ -239,7 +238,7 @@ class Routes:
                         pass
                 except (OSError, ValueError):
                     return self.missing(handler)
-                lines.append(f'Screenshot: {ref.path} ({width} wide, {walk["env"]}, walked {walk["date"]})')
+                attrs['screenshot'] = f'{ref.path} ({width} wide, {walk["env"]}, walked {walk["date"]})'
         note = notes.get(data.get('note'))
         if 'note' in data and note is None:
             return self.missing(handler)
@@ -252,16 +251,15 @@ class Routes:
                     pass
             except (OSError, ValueError):
                 return self.missing(handler)
-            lines.append(f'Note: {note["id"]} "{note["title"]}" by {note["by"]} ({path})')
+            attrs['note'] = f'{note["id"]}: {note["title"]} by {note["by"]} ({path})'
         if data.get('close'):
             if not note:
                 return handler.reply_json(400, {'error': 'note required'})
             if data.get('hash') != note['hash']:
                 return handler.reply_json(409, {'error': 'note changed'})
-            lines.append('The user requested closing this note on the board after delivery.')
-        if SLUG.fullmatch(data['map']) and SLUG.fullmatch(work_ref):
-            lines.append(f'journey: {data["map"]}/{work_ref}')
-        message = '\n'.join(lines) + '\n\n' + text
+            attrs['close'] = 'true'
+        attrs['journey'] = f'{data["map"]}/{work_ref}'
+        message = tag_message(attrs, text)
         if pasted is not None:
             handler.screenshot_message(message)  # preflight before resolving the recipient
         else:
@@ -291,7 +289,8 @@ class Routes:
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
         payload = dict(target=target, request_id=str(uuid.uuid4()), text=message)
-        result = handler.deliver_recorded({'kind': 'chat', 'name': person['name'], 'words': text}, payload, [(None, pasted)] if pasted else [])
+        result = handler.deliver_recorded({'kind': 'chat', 'name': person['name'], 'words': text}, payload,
+                                          [(None, pasted)] if pasted else [], tagged=True)
         # Saved, but its agent did not start on it: then the note is not settled either.
         idle = result.get('persisted') is True and result.get('dispatched') is False and result.get('status') != 'queued'
         if result.get('accepted') is True and not idle and data.get('close'):

@@ -77,8 +77,7 @@ const filled = ({document: doc}) =>
 // Protects unsent drafts/staged files on cards whose source item closed underneath the user while Focus was open.
 function focusDraftPreserved(win) {
   const doc = win.document;
-  if (!doc?.body?.classList.contains('focus-stage-open')) return false;
-  const stage = doc.getElementById('popover');
+  const stage = doc?.querySelector('#popover.focus-stage');
   if (!stage || stage.hidden) return false;
   if (stage.querySelector('.fs-kept, .screenshot-attachment:not([hidden]), [data-staged-file]')) return true;
   if (closedItems.size > 0) {
