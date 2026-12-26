@@ -2414,8 +2414,9 @@ function focusReviewList() {
   row?.scrollIntoView({block: 'nearest'});
 }
 
-export function handleFocusKeydown(e) {
-  if (!focusOwnsKeys(e)) return false;
+// `anywhere`: Escape reaches the open window from the whole map.
+export function handleFocusKeydown(e, anywhere = false) {
+  if (!(anywhere && isFocusStageOpen()) && !focusOwnsKeys(e)) return false;
   const popover = $('popover');
   const list = popover.classList.contains('review-list');
   const singleDetail = popover.classList.contains('single-pane') && !list;
@@ -2423,7 +2424,7 @@ export function handleFocusKeydown(e) {
   if (INBOX_IN_CHAT && (e.isComposing || e.keyCode === 229 || e.defaultPrevented)) return true;
   if (e.key === 'Escape') {
     if (INBOX_IN_CHAT && e.repeat) return true;
-    if (INBOX_IN_CHAT && e.target.matches?.(shrinkButton() ? '.fs-question-in' : '.chat-in, .fs-question-in') &&
+    if (INBOX_IN_CHAT && popover.contains(e.target) && e.target.matches?.(shrinkButton() ? '.fs-question-in' : '.chat-in, .fs-question-in') &&
         (e.target.value || popover.querySelector('.chat-foot .attachment-list:not([hidden])'))) {
       popover.querySelector('.fs-card, .fs-chat .chat-log')?.focus({preventScroll: true});
       return true;

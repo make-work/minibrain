@@ -3,7 +3,7 @@
 import { app } from './state.js';
 import { appendLinkedText, el, proseLink, t3Env } from './util.js';
 import { formatRecordDay, formatTimeHHMM } from './attention.js';
-import { agentLink, canSendAgent, openInHostLink, syncOpenInHostLink } from './render.js';
+import { agentLink, canSendAgent, openInHostLink, placeFollowUp, syncOpenInHostLink } from './render.js';
 import { hostName, stateText } from './model.js';
 import { flash, refresh } from './actions.js';
 import { openChatFile, promoteSend, stopAgent } from './server.js';
@@ -449,9 +449,17 @@ function previewCanvas(preview) {
   return canvas;
 }
 
+// Who wrote a message that reached this agent, when he did not.
+function senderName({other, sender, text}) {
+  if (!other) return '';
+  if (String(text).startsWith('[Agents Map: automatic notice')) return 'Automatic notice';
+  return 'From ' + (app.model?.allById.get(sender)?.name || (sender && !sender.startsWith('t3code:') ? sender : 'another agent'));
+}
+
 // `said` words the status; `answer`: his choice or answer stands out from what he only said.
-export function messageNode({role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', attachments, preview = null, answer = false, files = null, env = ''}) {
-  const mine = role === 'user', node = el('div', 'chat-msg ' + (mine ? 'out' : 'in'));
+// `other`: another agent wrote it to this one. It never looks like his own words.
+export function messageNode({other = false, sender = '', role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', attachments, preview = null, answer = false, files = null, env = ''}) {
+  const mine = role === 'user' && !other, node = el('div', 'chat-msg ' + (mine ? 'out' : other ? 'out from-agent' : 'in'));
   const bubble = node.appendChild(el('div', 'chat-bubble ' + (mine ? 'out' : 'in')));
   const fileMap = buildFileMap(files);
   if (mine) {
@@ -472,7 +480,7 @@ export function messageNode({role, text, at, status = '', said = outcomes[status
   } else bubble.append(el('div', 'chat-md'));
   if (!mine) bubble.lastChild.append(renderMarkdown(text, 0, fileMap, env));
   if (status) node.dataset.status = status;
-  const meta = [formatChatTime(at), said].filter(Boolean).join(' · ');
+  const meta = [formatChatTime(at), senderName({other, sender, text}), said].filter(Boolean).join(' · ');
   if (meta) node.append(el('div', 'chat-meta', meta));
   return node;
 }
@@ -657,7 +665,7 @@ function createPane(agent, key) {
   input.rows = 1;
   const send = row.appendChild(el('button', 'chat-send', 'Send'));
   send.type = 'submit';
-  const hostOpen = openInHostLink(agent);
+  const hostOpen = openInHostLink(agent), followUp = el('a');
   const status = el('div', 'chat-status'), notice = status.appendChild(el('span', 'send-notice'));
   notice.setAttribute('role', 'status');
   const check = status.appendChild(el('button', 'chat-check', 'Check status'));
@@ -837,10 +845,10 @@ function createPane(agent, key) {
       for (const message of loaded) {
         const preview = shots?.get(message.id) || null;
         const signature = JSON.stringify([message.role, stableMessageText(message.text, message.files), message.at,
-          message.screenshot === true, message.attachment || '', message.attachments, stableMessageFiles(message.files), !!preview]);
+          message.screenshot === true, message.attachment || '', message.attachments, stableMessageFiles(message.files), !!preview, senderName(message)]);
         let held = drawn.get(message.id);
         if (held?.signature !== signature) {
-          held = {signature, node: messageNode({role: message.role, text: message.text, env: t3Env(cur),
+          held = {signature, node: messageNode({role: message.role, other: message.other, sender: message.sender, text: message.text, env: t3Env(cur),
             at: message.at == null ? NaN : message.at * 1000, attached: message.screenshot === true,
             attachment: message.attachment || '', attachments: message.attachments, files: message.files || null, preview})};
           held.node.dataset.messageId = message.id;
@@ -898,6 +906,7 @@ function createPane(agent, key) {
         nodes.push(progMsg);
       }
     }
+    placeFollowUp(followUp, cur, nodes.findLast(made => made.matches('.chat-msg.out:not(.from-agent)')));
     // Only what changed moves, so selected text and scrolling survive a poll.
     let next = list.firstChild;
     for (const wanted of nodes) {

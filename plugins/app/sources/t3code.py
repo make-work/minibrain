@@ -1069,7 +1069,7 @@ def _chat_page_from_doc(page, sent=None, display_tags=False):
                  "other": role == "user" and (_raw_id(item.get("senderThreadId")) or text.startswith((BRIDGE_MARK, NOTICE_MARK))),
                  "inherited": item.get("visibility") == "inherited"}
         # itemId identifies the turn item and contains an encoded form of the actual messageId.
-        extra = {}
+        extra = {"sender": AGENT_PREFIX + item["senderThreadId"]} if marks["other"] and _raw_id(item.get("senderThreadId")) else {}
         verified = bool(sent and _map_item(item) and _raw_id(item.get("messageId"))
                         and sent.get(item["messageId"]) == _digest(text))
         if verified and text.startswith(USER_PREFIX):

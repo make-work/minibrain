@@ -10,6 +10,7 @@ import { noticeText, promoteNotice, sendNotice, stopNotice } from './delivery.js
 import { isSteerableT3, messageNode, progressExtraText, sameText, stableMessageFiles, stableMessageText } from './chat.js';
 import { updateSentStatus } from './sent.js';
 import { refresh } from './actions.js';
+import { placeFollowUp } from './render.js';
 import { isUnread, talks as listedTalks } from './marks.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -419,6 +420,8 @@ function createView(agent, thread, key, local, options) {
   }));
   sizes.observe(node);
 
+  const followUp = el('a');
+
   // Behind Earlier: what came before his last message, and what the agent said on the way to its answer. A reply that names
   // this card, and the last one that belongs here, are never behind it.
   function fold(all) {
@@ -472,6 +475,8 @@ function createView(agent, thread, key, local, options) {
       held.message = message;
       nodes.push(held.node);
     }
+    const newestMine = lastMine && drawn.get(lastMine.id);
+    placeFollowUp(followUp, cur, newestMine?.node, newestMine?.answer);
     // Only what changed moves, so selected text survives a new message.
     const restoreEditor = keepEditor(), following = !restoreEditor && atEnd();
     let next = list.firstChild;

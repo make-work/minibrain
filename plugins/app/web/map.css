@@ -1053,6 +1053,7 @@ html[data-obfuscate] :is(#chat-slots, #chat-tray), .show-journeys :is(#chat-slot
 .chat-bubble.in {
   background: var(--bubble-in); color: var(--ink); border-bottom-left-radius: 4px;
 }
+.chat-msg.from-agent .chat-bubble { background: none; box-shadow: inset 0 0 0 1px var(--border); border-radius: 12px 12px 4px; }   /* another agent's words, never his blue */
 .chat-bubble a { color: inherit; text-decoration: underline; }
 .chat-bubble.in a { color: var(--cli-codex); }
 .chat-msg[data-status="sending"] .chat-bubble { opacity: 0.7; }
@@ -1177,6 +1178,8 @@ html[data-obfuscate] :is(#chat-slots, #chat-tray), .show-journeys :is(#chat-slot
 .chat-progress-notice { color: var(--warn-fg); }
 .chat-promote-notice, .talk-promote-notice { color: var(--warn-fg); }
 .chat-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; font-size: calc(10.5px * var(--ui-scale, 1)); color: var(--muted); padding: 0 3px; font-variant-numeric: tabular-nums; }
+.chat-meta .chat-follow-up { color: inherit; text-decoration: none; }
+.chat-meta .chat-follow-up:is(:hover, :focus-visible) { color: var(--ink); text-decoration: underline; }
 :is(#popover.focus-stage, #chat-slots) .chat-foot {
   flex: none; margin: 0; padding: 13px 26px 15px; border-top: 1px solid var(--border-soft);
   display: flex; flex-direction: column; gap: 7px;

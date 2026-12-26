@@ -574,7 +574,7 @@ def printed(item, messages):
 #             came so soon after the agent's last words that it may have had more to say
 #   short     True when the app has kept only the turn's last message
 #   messages  each with "id", "role" ("user" or "assistant"), "text" and "at", and with True under
-#             "unread" (the agent does not have it yet), "other" (another agent wrote it), "quiet" (the app hides it
+#             "unread" (the agent does not have it yet), "other" (another agent wrote it; "sender" is its id or name, when known), "quiet" (the app hides it
 #             as well) or "partial" (it is still being written)
 
 BRIDGE_MARK = "[Agents Map bridge: "   # how sources/bridge.py begins a message from another agent

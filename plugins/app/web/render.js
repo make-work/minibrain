@@ -443,11 +443,13 @@ export function hostOpenMark(agent) {
   return mark;
 }
 
+const hostHref = agent => !app.ui.obfuscate && !app.graph?.demo && agent && !agent.brain && !agent.closed && !agent.win?.closed
+  ? agentLink(agent) : null;
+
 // Standardized host-open control shown beside composers and in floating chat headers.
 export function syncOpenInHostLink(link, agent) {
   if (agent?.id) link.dataset.hostOpenAgent = agent.id;
-  const href = !app.ui.obfuscate && !app.graph?.demo && agent && !agent.brain && !agent.closed && !agent.win?.closed
-    ? agentLink(agent) : null;
+  const href = hostHref(agent);
   if (!href) {
     link.hidden = true;
     link.removeAttribute('href');
@@ -472,6 +474,19 @@ export function openInHostLink(agent, opts = {}) {
   link.draggable = false;
   link.dataset.noGuard = 'true';
   return syncOpenInHostLink(link, agent);
+}
+
+// The quiet way on from the last message he sent. A transcript keeps one, and moves it to each newer message.
+export function placeFollowUp(link, agent, node, before = null) {
+  const href = hostHref(agent), meta = href && node?.querySelector('.chat-meta');
+  if (!meta) { link.remove(); return; }
+  const label = 'Follow up in ' + hostName(agent).replace(/ (Code|Agent|CE)$/, '');
+  if (link.textContent !== label) link.textContent = label;
+  link.className = 'chat-follow-up';
+  link.href = href;
+  link.draggable = false;
+  link.dataset.noGuard = 'true';
+  if (link.parentNode !== meta || (before && link.nextSibling !== before)) meta.insertBefore(link, before);
 }
 
 export function pinMark() {

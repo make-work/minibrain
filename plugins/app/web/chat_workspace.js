@@ -1176,6 +1176,19 @@ function remove(c, close) {
   });
 }
 
+// Every open chat goes to the footer, with its draft and files. Those a narrow window holds back go too.
+function minimizeChats() {
+  changeLayout(() => {
+    const focused = shown.find(c => c.root.contains(document.activeElement));
+    for (const c of [...order, ...shown]) if (!dock.includes(c)) dock.push(c);
+    order = [];
+    active = last = null;
+    render();
+    save();
+    focused?.restore.focus({preventScroll: true});
+  });
+}
+
 function open(ref, trigger = null) {
   changeLayout(() => {
     const proj = projection(), existing = cards.get(ref), target = resolve(ref, proj);
@@ -1427,16 +1440,17 @@ export function handleChatKeydown(e) {
     if (!e.repeat) focusCard(c);
     return true;
   }
+  if (e.key === 'Escape') {
+    if (!shown.length || app.ui.tableOpen) return false;
+    if (!e.repeat) minimizeChats();
+    return true;
+  }
   const c = shown.find(card => card.root.contains(e.target));
   if (!c) return false;
   if (e.target === c.grip && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     if (!e.shiftKey && pointer === null && !composing) swap(c, shown[shown.indexOf(c) + (e.key === 'ArrowLeft' ? -1 : 1)]);
     return true;   // Even at either end, the arrows belong to the grip, never map history.
-  }
-  if (e.key === 'Escape') {
-    if (!e.repeat) remove(c, false);   // Its draft and files stay with it in the footer.
-    return true;
   }
   if (e.key === 'Enter' && e.target.matches('.chat-log, .fs-scroll') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     if (!e.repeat) focusCard(c);

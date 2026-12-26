@@ -327,16 +327,18 @@ document.addEventListener('keydown', function (e) {
     if (closeSearchResults()) { hideTip(); clearFilter(); return; }
     if (closeSnoozePicker()) { e.preventDefault(); return; }
     if (!$('view-panel').hidden) { toggleView(false); return; }
-    const tipOpen = !$('tip').hidden;
+    const tipOpen = !$('tip').hidden, inTip = $('tip').contains(document.activeElement);
     hideTip();
     if (cancelDrag() || closeDecorationSearch() || closeMenu()) return;
-    if (!$('popover').hidden && (!expandedChatOpen() || focusOwnsKeys(e))) {
-      if (!handleFocusKeydown(e)) closePopover(true);
+    // The chat windows step down wherever the focus is: the large one shrinks, then the small ones go to the footer.
+    // What he is using beside them comes first: a preview, the filter, the Roadmap.
+    const chats = !inTip && !$('popover').inert && !(e.target === search && search.value) && !e.target.closest?.('#roadmap-drawer');
+    if (!$('popover').hidden && (chats || !expandedChatOpen() || focusOwnsKeys(e))) {
+      if (!handleFocusKeydown(e, true)) closePopover(true);
       if (INBOX_IN_CHAT) e.preventDefault();
       return;
     }
-    if (e.target.closest?.('#chat-slots') && (tipOpen || e.isComposing || e.keyCode === 229)) return;
-    if (handleChatKeydown(e)) { e.preventDefault(); return; }
+    if (chats && handleChatKeydown(e)) { e.preventDefault(); return; }
     if (closeRoadmapDrawer()) return;
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
     if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;

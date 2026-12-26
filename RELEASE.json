@@ -5,7 +5,7 @@
     "summary": "Explains the short tag that now marks what you send from Agents Map, and how agents answer so their reply reaches your card."
   },
   "app": {
-    "version": "0.10.30",
-    "summary": "Esc now shrinks the large chat window to a small chat, then minimises it, and your draft is kept."
+    "version": "0.10.31",
+    "summary": "Messages from other agents now name their sender and no longer look like yours, and Esc tidies away open chats from anywhere on the map."
   }
 }
