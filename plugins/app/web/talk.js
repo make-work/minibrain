@@ -29,7 +29,7 @@ holdsReload(() => [...talks.values()].some(talk => talk.sent.some(m => ['sending
 
 const keyOf = (agent, thread) => JSON.stringify([t3Env(agent), agent.id, thread, agent.ws || '']);
 function talkOf(key) {
-  const talk = talks.get(key) || {messages: [], cut: false, read: false, progress: null, sent: [], previews: new Map(), opened: new Set(), hot: 0, wrote: false};
+  const talk = talks.get(key) || {messages: [], cut: false, read: false, progress: null, sent: [], previews: new Map(), hot: 0, wrote: false};
   talks.delete(key);
   talks.set(key, talk);   // the latest used last
   for (const old of talks.keys()) {
@@ -114,7 +114,7 @@ function createView(agent, thread, key, local, options) {
   let folded = null;   // ids behind Earlier, set once as the card opens: what he can see never folds away under him
   let stopping = null, wasRunning = null;
   const promoting = new Map();   // request id -> {busy, notice}
-  const drawn = new Map();   // message id -> {signature, node, more, answer, promote, promoteNotice}
+  const drawn = new Map();   // message id -> {signature, node, answer, promote, promoteNotice}
 
   const node = el('section', 'fs-talk');
   node.setAttribute('aria-label', 'Conversation');
@@ -376,8 +376,8 @@ function createView(agent, thread, key, local, options) {
   function build(message, last) {
     // The last one says what became of it, and any other only that it may never have arrived.
     const mine = message.role === 'user', status = mine && (last || ['uncertain', 'not_started'].includes(message.status)) ? message.status || '' : '';
-    const made = messageNode({...message, at: message.at == null ? NaN : message.at * 1000, status, said: statuses[status],
-      attached: message.screenshot === true, attachment: message.attachment || '', files: message.files || null,
+    const made = messageNode({...message, env, at: message.at == null ? NaN : message.at * 1000, status, said: statuses[status],
+      attached: message.screenshot === true, attachment: message.attachment || '', attachments: message.attachments, files: message.files || null,
       preview: talk.previews.get(message.id) || message.preview || null, answer: true});
     const held = {node: made};
     made.dataset.messageId = message.id;
@@ -405,31 +405,13 @@ function createView(agent, thread, key, local, options) {
       bubble.classList.add('loose');
       bubble.prepend(el('div', 'fs-loose', cur.name + ' did not say where this belongs'));
     }
-    held.more = tool('Show all', 'talk-more', () => {
-      talk.opened.add(message.id);
-      clip(held, message.id);
-      look();
-    });
-    held.text = text;
     if (message.part) held.whole = tool('Whole reply', 'talk-whole', () => options.whole?.(message.id));
     sizes.observe(text);
     return held;
   }
 
-  // A long reply shows its first lines. Its height is known only on the page.
-  function clip(held, id) {
-    if (!held.text?.isConnected) return;
-    const line = parseFloat(getComputedStyle(held.text).lineHeight) || 20;
-    const long = !talk.opened.has(id) && held.text.scrollHeight > line * 8;
-    held.text.classList.toggle('fs-clip', long);
-    held.more.hidden = !long;
-  }
-  // A frame later: cutting it changes the very height that is being reported.
-  const sizes = new ResizeObserver(entries => requestAnimationFrame(() => {
-    for (const {target} of entries) {
-      const id = target.closest('.chat-msg')?.dataset.messageId;
-      if (id && drawn.has(id)) clip(drawn.get(id), id);
-    }
+  // A reply's height may change after it is drawn; a frame later keeps the end in view and looks again.
+  const sizes = new ResizeObserver(() => requestAnimationFrame(() => {
     if (own() && !reads) toEnd();   // the field below it may have grown as well
     look();
   }));
@@ -467,7 +449,7 @@ function createView(agent, thread, key, local, options) {
       if (folded?.has(message.id)) continue;
       const last = message === lastMine;
       const signature = JSON.stringify([stableMessageText(message.text, message.files), message.at, message.placed,
-        message.part, message.screenshot, message.attachment || '', stableMessageFiles(message.files), last, message.status, message.request || '']);
+        message.part, message.screenshot, message.attachment || '', message.attachments, stableMessageFiles(message.files), last, message.status, message.request || '']);
       let held = drawn.get(message.id);
       if (held?.signature !== signature) {
         held = {...build(message, last), signature};
@@ -610,7 +592,6 @@ function createView(agent, thread, key, local, options) {
     hold() { kept = own() && reads ? node.scrollTop : null; },
     shown() {
       bindScrollHost();
-      for (const [id, held] of drawn) clip(held, id);
       activity.sync();
       if (!own()) return;
       if (kept === null) toEnd();

@@ -34,6 +34,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import stat
 import subprocess
 import threading
@@ -44,10 +45,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections import Counter, OrderedDict, namedtuple
+from contextlib import closing
 from functools import lru_cache
 
 import tasks
-from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, bare, outline, own
+from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, outline, own
 
 from .repoprompt import SEND_TARGET_KEYS, minibrain_roots, repo_folder
 from .state_io import replace_json
@@ -56,6 +58,8 @@ HOST = "t3code"
 FILE_NAME = "t3code.json"
 OLD_ACCESS_NAME = "t3code-old-access.json"
 TALKS_NAME = "t3code-links.json"
+USER_PREFIX = "[Agents Map: sent by the user]\n"
+_SKILL = re.compile(r"[a-zA-Z0-9:_-]*[a-zA-Z]")
 AGENT_PREFIX = "t3code:"
 WINDOW_PREFIX = "t3code:p:"
 LINK_PREFIX = "t3code://threads/"
@@ -414,6 +418,38 @@ def _background(item):
     return count if type(count) is int and count > 0 else 0
 
 
+def stop_state(item):
+    """The shell's answer for followers and peer lookups. A stopped thread can have no new stop to report.
+    Use the raw helper count here, before the map subtracts helpers that have cards of their own."""
+    status, active, latest = item.get("status"), item.get("activeRunId"), item.get("latestRunId")
+    run = latest if _raw_id(latest) else None
+    completed = _unix(item.get("latestRunCompletedAt"))
+    request = item.get("pendingRuntimeRequest")
+    tasks = item.get("pendingBackgroundTasks")
+    pending = [t for t in tasks if isinstance(t, dict)] if isinstance(tasks, list) else []
+    recovery = item.get("limitRecovery")
+    activity = item.get("activityRunStatus")
+    if isinstance(request, dict) and request.get("blocking") is not False:
+        approval = request.get("kind") != "user_input"
+        reason = "waiting for the user's approval" if approval else "waiting for the user's answer"
+        if _request_id(request.get("id")):
+            return dict(state="waiting", since=None, key=[run, request["id"]], reason=reason)
+    elif any(t.get("needsUserAction") is True for t in pending):
+        return dict(state="waiting", since=None, key=[run, None], reason="waiting for the user's answer")
+    elif (active or (isinstance(activity, str) and activity in WORKING) or status == "queued" or _background(item)
+          or (status == "failed" and isinstance(recovery, dict) and recovery.get("autoResume") is True)
+          or any(t.get("kind") not in ("command", "monitor") or t.get("awaited") is True for t in pending)):
+        since = _unix(item.get("activityRunStartedAt")) or _unix(item.get("latestRunStartedAt"))
+        return dict(state="working", since=since, key=[active if _raw_id(active) else run, None], reason=None)
+    elif status in ("rolled_back", "idle") or item.get("latestRunQuiet") is True or (
+            status == "cancelled" and not item.get("latestRunStartedAt")):
+        return dict(state="stopped", since=completed, key=[run, None], reason=None)
+    elif run and status in ("completed", "failed", "interrupted", "cancelled"):
+        reason = {"completed": "finished", "cancelled": "interrupted"}.get(status, status)
+        return dict(state="stopped", since=completed, key=[run, None], reason=reason)
+    return dict(state="unknown", since=None, key=None, reason=None)
+
+
 def _halted(item):
     """Whether this entry says that its thread was stopped, and names no run of its own."""
     status, activity = item.get("status"), item.get("activityRunStatus")
@@ -435,6 +471,7 @@ def _facts(item, ask, lineage):
         "status": item["status"] if isinstance(item.get("status"), str) else None,
         "activity": item["activityRunStatus"] if isinstance(item.get("activityRunStatus"), str) else None,
         "ask": ask, "questions": [], "updated": _unix(item.get("updatedAt")),
+        "observation": stop_state(item), "archived": bool(item.get("archivedAt")),
         "opened": int(opened / 1000) if type(opened) in (int, float) and math.isfinite(opened) and opened > 0 else None,
         "subagents": _background(item),
         "plan": item.get("hasActionableProposedPlan") is True, "held": item.get("handoffBlocked") is True,
@@ -498,6 +535,7 @@ def _thread_facts(raw):
     """{thread id: facts} for the threads that get a card. A request waiting in a thread without one
     (side chat, workflow step, subagent of no shown thread) is shown on its root thread."""
     shown, subagents, asks, halted, own, asked, questions = OrderedDict(), OrderedDict(), {}, {}, [], [], []
+    stopped_by_user = set()
     listed = Counter(item["id"] for item in raw if isinstance(item, dict) and isinstance(item.get("id"), str))
 
     def fold(root, ask, question):
@@ -512,6 +550,8 @@ def _thread_facts(raw):
         ask = _ask(item.get("pendingRuntimeRequest"))
         if isinstance(item.get("id"), str):   # an id can be listed twice: no entry clears what another one asks, or its stop
             asks[item["id"]] = _stronger(asks.get(item["id"]), ask)
+            if item.get("status") == "interrupted" or item.get("latestRunStopRequested") is True:
+                stopped_by_user.add(item["id"])
             if _halted(item):
                 halted[item["id"]] = min(_background(item), halted.get(item["id"], math.inf))
         hidden = lineage.get("sideChat") is True or lineage.get("workflowStep") is True
@@ -521,6 +561,8 @@ def _thread_facts(raw):
                 fold(lineage.get("rootThreadId"), ask, _question(item))
             continue
         facts = _facts(item, ask, lineage)
+        if subagent and not _raw_id(item.get("latestRunId")):
+            facts["observation"]["followable"] = False
         if not subagent:
             shown[item["id"]] = facts
             questions.append((item["id"], _question(item)))
@@ -535,6 +577,7 @@ def _thread_facts(raw):
             fold(root, ask, question)
     for tid, card in shown.items():
         card["ask"] = asks[tid]
+        card["notice_held"] = tid in stopped_by_user   # cancelled alone can be a T3 Code restart
         if tid in halted:
             card.update(status="interrupted", activity=None, subagents=halted[tid])
     for root, ask in asked:
@@ -616,6 +659,17 @@ def thread_state(facts):
     return state, {"stopped": True} if state == "stopped" else {}
 
 
+def label_user_message(text):
+    clean = text.strip() if isinstance(text, str) else ""
+    if not clean or clean.startswith("/") or (unicodedata.category(clean[0]) == "Sc" and _SKILL.match(clean, 1)):
+        return text
+    return USER_PREFIX + clean
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _may_join(facts, text):
     """Whether T3 Code may put this message into a running turn ("auto") rather than after it ("queue").
 
@@ -624,7 +678,7 @@ def _may_join(facts, text):
     /goal. A new chat is another topic, and messages from other agents always wait: only the user may cut in."""
     instance = facts["instance"]
     return (isinstance(instance, str) and instance.partition("_")[0] in STEERABLE
-            and not text.startswith(("/", NEW_CHAT, NEW_THREAD, BRIDGE_MARK)))
+            and not text.removeprefix(USER_PREFIX).startswith(("/", NEW_CHAT, NEW_THREAD, BRIDGE_MARK, NOTICE_MARK)))
 
 
 def _card(facts, env_id, stale):
@@ -973,7 +1027,13 @@ def _t3_progress(activity_page, fallback_run_id=None, fallback_since=None, fallb
     return progress
 
 
-def _chat_page_from_doc(page):
+def _map_item(item):
+    return (item.get("type") == "user_message" and item.get("createdBy") in (None, "agent")
+            and not item.get("senderThreadId") and item.get("visibility") not in ("inherited", "internal", "hidden")
+            and not item.get("textTruncated") and isinstance(item.get("text"), str))
+
+
+def _chat_page_from_doc(page, sent=None):
     """(messages, earlier cursor, {run: when it ended, None while it has not}) from a decoded t3_thread_read document."""
     roles = {"user_message": "user", "assistant_message": "assistant"}
     authors = {"user": "user", "agent": "assistant"}
@@ -988,8 +1048,12 @@ def _chat_page_from_doc(page):
             continue
         marks = {"unread": role == "user" and item.get("status") in ("pending", "cancelled"),   # a Stop came before the agent had it
                  "partial": role == "assistant" and item.get("status") == "running",
-                 "other": role == "user" and (_raw_id(item.get("senderThreadId")) or text.startswith(BRIDGE_MARK)),
+                 "other": role == "user" and (_raw_id(item.get("senderThreadId")) or text.startswith((BRIDGE_MARK, NOTICE_MARK))),
                  "inherited": item.get("visibility") == "inherited"}
+        # itemId identifies the turn item and contains an encoded form of the actual messageId.
+        if (sent and text.startswith(USER_PREFIX) and _map_item(item) and _raw_id(item.get("messageId"))
+                and sent.get(item["messageId"]) == _digest(text)):
+            text = text[len(USER_PREFIX):]
         found.append((item["position"], {
             "id": item_id if isinstance(item_id, str) and item_id else str(item["position"]), "role": role,
             "text": text + ("\u2026" if item.get("textTruncated") is True else ""), "at": _unix(item.get("updatedAt")),
@@ -1213,6 +1277,8 @@ class T3Source:
         self.runtime_file = os.path.join(self.data_dir, "userdata", "server-runtime.json")
         self.cli = os.path.join(self.data_dir, "bin", "t3")
         self.file = os.path.join(os.path.realpath(os.path.expanduser(state_dir)), FILE_NAME)
+        self.sent_file = os.path.join(os.path.dirname(self.file), "sent-by-user.sqlite")
+        self.on_shell = None   # only while someone is following a thread
         self.old_access_file = os.path.join(os.path.dirname(self.file), OLD_ACCESS_NAME)   # only while something was left
         self.in_flight_sends = 0
         self._lock = threading.RLock()          # guards the fields below and the credentials file; never held over I/O to T3
@@ -1227,6 +1293,7 @@ class T3Source:
         self._rpc_id = 0                        # monotonic JSON-RPC request id counter
         self._probe = None                      # (file identity, Server or None, monotonic time)
         self._last = None                       # (projects, threads, environment id) of the last good read
+        self._last_shell_at = 0
         self._pause_until = 0.0
         self._rejected = None                   # the sign-in id whose token was refused
         self._epochs = set()                    # every sign-in id seen by this process
@@ -1563,10 +1630,43 @@ class T3Source:
         if doc is None or not isinstance(doc.get("projects"), list) or not isinstance(doc.get("threads"), list):
             return reply.status, None
         view = _project_facts(doc["projects"]), _thread_facts(doc["threads"]), server.env_id
+        observe = None
         with self._lock:
             if generation is not None and self._auth_generation == generation:
-                self._last = view
+                previous = self._last[1] if self._last and self._last[2] == server.env_id else {}
+                now = int(time.time())
+                for tid, facts in view[1].items():
+                    seen, old = facts["observation"], previous.get(tid, {}).get("observation")
+                    same = old and (old["state"], old["key"]) == (seen["state"], seen["key"])
+                    if seen["state"] == "stopped" and old and old["state"] in ("working", "waiting"):
+                        # The turn may have ended before its helpers, or before a blocking question was answered.
+                        seen["since"] = max(seen["since"] or now, self._last_shell_at)
+                    elif same:
+                        seen["since"] = old["since"]
+                    elif seen["state"] != "unknown" and not seen["since"]:
+                        seen["since"] = now
+                self._last, self._last_shell_at, observe = view, now, self.on_shell
+        if observe:
+            observe(view[1], server.env_id)
         return reply.status, view
+
+    def observation(self, agent_id, env_id):
+        with self._lock:
+            if self._last and self._last[2] == env_id:
+                facts = self._last[1].get(strip_agent_prefix(agent_id))
+                if facts and not facts["archived"]:
+                    return facts["observation"]
+        return None
+
+    def follow_view(self):
+        """A single fresh shell read, without the card, conversation or link readers."""
+        try:
+            creds, generation = self._ready_credentials()
+            _, threads, env_id = self._fresh_view(creds, generation)
+            self._check_signin(creds, generation)
+            return threads, env_id
+        except _NotSent:
+            return {}, None
 
     def _fresh_view(self, creds, generation=None):
         """The view for one send. _NotSent when it cannot be read: nothing was sent."""
@@ -1936,6 +2036,99 @@ class T3Source:
             return self._call_tool(self._chat_server(env_id).origin, creds, generation, "t3_thread_read", arguments,
                                    lambda: self._check_signin(creds, generation))
 
+    def remember_user(self, env_id, tid, message_id, text):
+        """Only a successful send from the page calls this. A replay cannot replace the original hash."""
+        if not _raw_id(message_id) or not text.startswith(USER_PREFIX) or os.path.islink(self.sent_file):
+            return
+        try:
+            if not os.path.exists(self.sent_file):
+                os.close(os.open(self.sent_file, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+            with closing(sqlite3.connect(self.sent_file)) as db, db:
+                db.execute("CREATE TABLE IF NOT EXISTS sent (env, thread, message, at, digest, PRIMARY KEY(env, message))")
+                db.execute("INSERT OR IGNORE INTO sent VALUES (?, ?, ?, ?, ?)",
+                           (env_id, tid, message_id, int(time.time()), _digest(text)))
+        except (sqlite3.Error, OSError):
+            pass   # already delivered, but we can't vouch for it
+
+    def _chat_page(self, page, env_id, tid):
+        ids = [i["messageId"] for i in page["items"] if isinstance(i, dict) and _map_item(i)
+               and i["text"].startswith(USER_PREFIX) and _raw_id(i.get("messageId"))]
+        sent = {}
+        if ids and os.path.isfile(self.sent_file) and not os.path.islink(self.sent_file):
+            try:
+                with closing(sqlite3.connect(self.sent_file)) as db:
+                    sent = dict(db.execute("SELECT message, digest FROM sent WHERE env=? AND thread=? AND message IN (%s)"
+                                           % ",".join("?" for _ in ids), (env_id, tid, *ids)))
+            except sqlite3.Error:
+                pass   # leave the label visible
+        return _chat_page_from_doc(page, sent)
+
+    def _message_pages(self, env_id, tid):
+        """Read the original items, without display changes or a conversation cache."""
+        creds, generation = self._ready_credentials()
+        args = {"threadId": tid, "view": "messages", "limit": 100, "maxCharsPerItem": MAX_CHAT_TEXT}
+        while True:
+            page = _conversation(self._read_thread(creds, generation, env_id, args))
+            self._check_signin(creds, generation)
+            self._chat_server(env_id)
+            thread = page.get("thread")
+            if isinstance(thread, dict) and thread.get("id", tid) != tid:
+                raise _NotSent("closed_or_missing")
+            yield [item for item in page["items"] if isinstance(item, dict)]
+            before = _earlier(page)
+            if before is None or before >= args.get("beforePosition", math.inf):
+                return
+            args["beforePosition"] = before
+
+    def sent_by_user(self, message_id):
+        """Only a matching item in its original environment and thread can confirm a send."""
+        server = self._usable_server()
+        if server and _raw_id(message_id) and os.path.isfile(self.sent_file) and not os.path.islink(self.sent_file):
+            try:
+                with closing(sqlite3.connect(self.sent_file)) as db:
+                    row = db.execute("SELECT thread, at, digest FROM sent WHERE env=? AND message=?",
+                                     (server.env_id, message_id)).fetchone()
+                if row:
+                    tid, at, digest = row
+                    for items in self._message_pages(server.env_id, tid):
+                        for item in items:
+                            if item.get("messageId") == message_id and _map_item(item):
+                                if _digest(item["text"]) != digest:
+                                    return {"status": "changed"}
+                                return {"status": "yes", "at": at, "agent": AGENT_PREFIX + tid}
+            except (sqlite3.Error, _NotSent, UnicodeError):
+                pass
+        return {"status": "unknown"}
+
+    def notice_received(self, target, text, request_id, since):
+        """Check the queue first: a message can move from there into the thread while we look.
+        None means a failed read, or a cut-short match that needs another look after it leaves the queue."""
+        env, tid = target["env_id"], strip_agent_prefix(target["id"])
+        try:
+            creds, generation = self._ready_credentials()
+            reply = self._call_tool(self._chat_server(env).origin, creds, generation, "t3_queue", {
+                "action": "list", "threadId": tid, "limit": 50,
+            }, lambda: self._check_signin(creds, generation))
+            kind, value = _tool_result(reply)
+            queue = value.get("items") if kind == "ok" and isinstance(value, dict) else None
+            # A full page cannot prove that an older entry isn't still waiting beyond it.
+            unclear = not isinstance(queue, list) or len(queue) >= 50
+            for entry in queue if isinstance(queue, list) else ():
+                queued = entry.get("text") if isinstance(entry, dict) else None
+                if queued == text and not entry.get("truncated"):
+                    return True
+                if not isinstance(queued, str) or (entry.get("truncated") and text.startswith(queued)):
+                    unclear = True
+            suffix = ":thread-send:" + request_id
+            for items in self._message_pages(env, tid):
+                if any(isinstance(i.get("messageId"), str) and i["messageId"].endswith(suffix) for i in items):
+                    return True
+                if any((_unix(i.get("updatedAt")) or since) < since for i in items):
+                    break
+            return None if unclear else False
+        except _NotSent:
+            return None
+
     def _read_back(self, creds, generation, env_id, tid, known, since, pages):
         """(what a thread said since then: its "messages", the "ends" of its runs, that "since", and "back", how far it goes when that
         is not the beginning; the number of reads). Reads from its end back to what is `known` from an earlier call, or to the
@@ -1953,7 +2146,7 @@ class T3Source:
             page_doc = _conversation(message)
             if before is None:
                 active = _active_run_meta(page_doc)
-            messages, before, ended = _chat_page_from_doc(page_doc)
+            messages, before, ended = self._chat_page(page_doc, env_id, tid)
             found, ends = {**{message["id"]: message for message in messages}, **found}, {**ended, **ends}
             joins = next((kept[message["id"]] for message in messages if message["id"] in kept), None)
             if joins is not None:
@@ -2507,7 +2700,7 @@ class T3Source:
                 if before is not None:
                     arguments["beforePosition"] = int(before)
                 page_doc = _conversation(self._read_thread(creds, generation, env_id, arguments))
-                messages, earlier, _ = _chat_page_from_doc(page_doc)
+                messages, earlier, _ = self._chat_page(page_doc, env_id, tid)
                 active = _active_run_meta(page_doc) if before is None else (None, None, False)
                 progress = self._read_progress(creds, generation, env_id, tid, *active) if active[0] else None
                 found = {"messages": messages, "earlier": earlier, **({"progress": progress} if progress is not None else {})}
@@ -2596,7 +2789,7 @@ class T3Source:
             nonlocal reached_mcp
             reached_mcp = True
 
-        outcome, detail, refusal_code, queued_run_id = None, None, None, None
+        outcome, detail, refusal_code, queued_run_id, message_id = None, None, None, None, None
         tid = target["session_id"][len(AGENT_PREFIX):]
         env_id = None
         try:
@@ -2605,7 +2798,10 @@ class T3Source:
                 if creds["signin_id"] != signin_id:
                     raise _NotSent("epoch_mismatch")
                 facts, env_id = self._live_thread(creds, target, generation)
-                if thread_state(facts)[0] == "stopped" and not payload.get("allow_resume"):
+                if text.startswith(NOTICE_MARK):
+                    if facts["notice_held"] or facts["archived"] or facts["observation"]["state"] != "stopped":
+                        raise _NotSent("not_sendable")   # Stop or another turn raced the lookup
+                elif thread_state(facts)[0] == "stopped" and not payload.get("allow_resume"):
                     raise _NotSent("thread_stopped")   # it stopped after the lookup, so nobody was warned
                 server = self._usable_server()
                 if server is None:
@@ -2617,9 +2813,10 @@ class T3Source:
                     "mode": "auto" if _may_join(facts, text) else "queue",
                 }, mark_dispatched)
                 outcome, detail = _tool_outcome(reply)
-                if outcome == "accepted" and detail == "queued":
+                if outcome == "accepted":
                     _, content = _tool_result(reply)
-                    if isinstance(content, dict) and _raw_id(content.get("runId")):
+                    message_id = content.get("messageId")   # a steer joins an existing run but has its own message id
+                    if detail == "queued" and _raw_id(content.get("runId")):
                         queued_run_id = content["runId"]
             except _NotSent as refusal:
                 refusal_code = refusal.code
@@ -2645,7 +2842,7 @@ class T3Source:
         if outcome == "refused":
             return self._refused(payload, detail, earlier)
         return {"version": 1, "status": "queued" if detail == "queued" else "sent", "request_id": payload["request_id"],
-                "accepted": True, "persisted": True, "dispatched": detail != "queued", "target": target,
+                "accepted": True, "persisted": True, "dispatched": detail != "queued", "target": target, "message_id": message_id,
                 **({"read": False} if detail == "unread" else {})}
 
     def _record_accepted(self, request_id, digest, signin_id):
@@ -2851,10 +3048,10 @@ class T3Source:
         for entry in value["items"]:
             if not isinstance(entry, dict) or not _raw_id(entry.get("queuedRunId")) or not isinstance(entry.get("text"), str):
                 continue
-            item_text = entry["text"].strip()
+            item_text = entry["text"].removeprefix(USER_PREFIX).strip()
             truncated = entry.get("truncated") is True
             direct = item_text == wanted or (truncated and item_text and wanted.startswith(item_text))
-            ref, body = own(entry["text"])
+            ref, body = own(item_text)
             body = body.strip()
             framed = (ref is not None and (not thread_ref or ref == thread_ref or ref.rpartition("/")[2] == thread_ref.rpartition("/")[2])
                       and (body == wanted or (truncated and body and wanted.startswith(body))))

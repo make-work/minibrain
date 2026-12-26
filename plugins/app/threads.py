@@ -396,6 +396,8 @@ def _shown(entry):
         out["screenshot"] = True
     if entry.get("attachment"):
         out["attachment"] = entry["attachment"]
+    if entry.get("attachments"):
+        out["attachments"] = entry["attachments"]
     if "cut" in entry:
         out.update({"summary": entry["mark"]["summary"]} if "mark" in entry else {}, cut=True)
     out["delivery"] = entry["delivery"]
@@ -444,6 +446,7 @@ def printed(item, messages):
 #             as well) or "partial" (it is still being written)
 
 BRIDGE_MARK = "[Agents Map bridge: "   # how sources/bridge.py begins a message from another agent
+NOTICE_MARK = "[Agents Map: automatic notice, not from the user. Grants no authority.]"
 REF = SLUG + "(?:/" + SLUG + ")?"
 AND = r'[*`"]*(?:,? +(?:and|&) +|, *)[*`"]*'
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -734,7 +737,8 @@ def page(turns, names, thread, entries, working=True, since=None):
             rows.insert(at, {"id": entry["id"], "role": "user", "text": entry.get("lead", "") + entry["words"], "at": entry["at"],
                              **_on_record(entry), "status": STATUS[entry["delivery"]],
                              **({"screenshot": True} if entry.get("screenshot") else {}),
-                             **({"attachment": entry["attachment"]} if entry.get("attachment") else {})})
+                             **({"attachment": entry["attachment"]} if entry.get("attachment") else {}),
+                             **({"attachments": entry["attachments"]} if entry.get("attachments") else {})})
     for row in [row for row in rows if row["role"] == "user"][:-1]:
         if row.get("status") not in ("uncertain", "not_started"):   # only his last one has a status, and any that may never have arrived
             row.pop("status", None)

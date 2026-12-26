@@ -8,6 +8,11 @@ from functools import lru_cache
 _VERSION = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", re.ASCII)
 
 
+def valid_version(value):
+    """Whether a value is a version that fits in a local marker file."""
+    return isinstance(value, str) and len(value) <= 64 and _VERSION.fullmatch(value) is not None
+
+
 def parse_version(s):
     """Return a semantic ordering key for a validated version."""
     major, minor, patch, pre = _VERSION.fullmatch(s).groups()
@@ -40,7 +45,7 @@ def _read_version(path, mtime, size):
     lines = raw.decode("ascii").splitlines()
     if len(lines) == 1:
         value = lines[0].strip()
-        if _VERSION.fullmatch(value):
+        if valid_version(value):
             return value
     return None
 

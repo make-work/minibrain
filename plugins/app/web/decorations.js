@@ -316,11 +316,20 @@ export function matchDecorationQuery(entry, query) {
   return tokens.every(token => haystack.includes(token));
 }
 
-function read() {
-  const data = store('local', KEY);
+function read(data = store('local', KEY)) {
   return new Map(Object.entries(data || {}).filter(([, key]) => key !== 'none' && presets.has(key)));
 }
 let saved = read(), active = null;  // at most one picker, including its temporary preview
+
+export function savedDecorations() { return Object.fromEntries(saved); }
+
+// The map rebuilds immediately after a restore. Refresh surviving chat headers too.
+export function restoreDecorations(marks) {
+  closeDecorationPicker();
+  saved = read(marks);
+  store('local', KEY, saved.size ? savedDecorations() : null);
+  notifyDecorationChange(null);
+}
 
 function pinSvg(layers) {
   const icon = svg('svg', {viewBox: '0 0 24 24', 'stroke-width': 1.4, 'stroke-linejoin': 'round'});

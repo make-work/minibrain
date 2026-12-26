@@ -303,7 +303,7 @@ export function stepOf(ref) {
 /* ---------- a newer version, or the end, of the card he is reading ---------- */
 // What a card shows here. A revision that changes none of it is no news to him. Of its own page only the hash tells.
 const face = it => JSON.stringify([it.preview && it.content_hash, it.agentId, it.title, it.nowReason, it.summary, it.next, it.continuing, it.impact, it.stakes, it.gate, it.due,
-  it.dueAt, it.waitingOn, it.chatOnly, it.choices, it.actions, it.image?.url, it.prevImage?.url, it.metrics, it.checks, it.table]);
+  it.dueAt, it.waitingOn, it.choices, it.actions, it.image?.url, it.prevImage?.url, it.metrics, it.checks, it.table]);
 
 function look() {
   const n = deciding(), {item} = n;
@@ -421,7 +421,7 @@ function place(card, it) {
   const field = one('.fs-question-in'), discuss = control('message-send'), send = control('send'), answer = control('answer');
   const attach = one('.fs-foot-actions .attach-btn, .fs-followup-row .attach-btn');
   const hasFullOpen = Boolean(one('.fs-foot-right .fs-link-btn'));
-  const hostOpen = one('.fs-foot-actions .host-open-link, .fs-followup-row .host-open-link') || (!it.chatOnly && !hasFullOpen && agent ? (() => {
+  const hostOpen = one('.fs-foot-actions .host-open-link, .fs-followup-row .host-open-link') || (!hasFullOpen && agent ? (() => {
     const link = openInHostLink(agent);
     link.dataset.tierControl = 'host-open:' + F.itemKey(it);
     return link;

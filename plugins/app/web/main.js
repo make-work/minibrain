@@ -1,14 +1,14 @@
 // Start-up and the controls in the bar and on the keyboard.
 
 import { app, staleSnapshot } from './state.js';
-import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize, uiScale } from './util.js';
+import { $, TEXT_SIZE_KEY, applyTextSize, el, linkDestination, store, t3Env, textSize, uiScale } from './util.js';
 import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { endWhenStuck, idle } from './server.js';
 import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
-import { clearAllFocusEphemeral, handleFocusKeydown, restoreFocusStage } from './focus.js';
+import { clearAllFocusEphemeral, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
-import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
+import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeDecorationSearch } from './decorations.js';
@@ -395,9 +395,36 @@ window.addEventListener('agents-view-change', function () {
   syncAgentsVisibility();
 });
 
+// Keep the native address for copying, modified clicks and agents outside the map.
+let navigation = 0;
+function followLink(target, trigger = null) {
+  if (!target?.card && !target?.agentId) return false;
+  const request = ++navigation;
+  if (!app.model || (app.ui.obfuscate && (trigger || target.card))) return true;
+  if (target.card) {
+    openLinkedCard(target.card, trigger, () => request === navigation);
+    return true;
+  }
+  const id = target.agentId, agent = app.model.allById.get(id);
+  if (target.env && t3Env(agent) !== target.env) return false;
+  if (trigger && app.model.winById.has(agent?.ws) && openSession(id, trigger)) return true;
+  if (!target.map) return false;
+  if (trigger && agent) linkNotice('Chat unavailable');
+  else if (app.model.byId.has(id)) {
+    setPin({kind: 'agent', id});
+    syncTableSelection();
+  } else linkNotice('Agent not found');
+  return true;
+}
+
+document.addEventListener('click', event => {
+  if (event.defaultPrevented || event.button || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const link = event.target.closest('a.inline-link');
+  if (link && followLink(linkDestination(link.href), link)) event.preventDefault();
+});
+
 /* ---------- go ---------- */
 const entryURL = new URL(location.href);
-const wanted = entryURL.searchParams.get('agent');
 initLegend();
 // Back to where the page was before it loaded itself again. What has gone meanwhile is left out.
 async function restorePlace() {
@@ -405,19 +432,18 @@ async function restorePlace() {
     try { await restore(); } catch (error) { console.error(error); }   // the rest can still come back
   }
 }
-let initialBoot = boot().then(function () {
+let initialBoot = boot().then(async function () {
   syncLive(LIVE_MS);   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
-  if (wanted && app.model?.byId.has(wanted)) {
-    if (location.href === entryURL.href) {
-      entryURL.searchParams.delete('agent');
-      window.history.replaceState(null, '', entryURL);
-      window.dispatchEvent(new Event('agents-url-change'));
-    }
-    setPin({ kind: 'agent', id: wanted });
-    syncTableSelection();
+  await restorePlace();
+  // Existing bookmarks can pin any map agent, including watched folders.
+  const agentId = entryURL.searchParams.get('agent');
+  const target = agentId && app.model?.byId.has(agentId) ? {agentId, map: true} : linkDestination(entryURL.href);
+  if (location.href === entryURL.href && followLink(target)) {
+    entryURL.searchParams.delete(target.card ? 'card' : 'agent');
+    window.history.replaceState(null, '', entryURL);
+    window.dispatchEvent(new Event('agents-url-change'));
   }
-  return restorePlace();
 }, function (error) {
   const note = el('div', '', app.ui.obfuscate ? 'The map could not load' : 'The map could not load: ' + error.message);
   note.id = 'empty';

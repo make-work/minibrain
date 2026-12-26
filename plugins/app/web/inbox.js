@@ -3,7 +3,7 @@
 
 import { app, groupOf } from './state.js';
 import { hostOfId, hostTitle, t3Env } from './util.js';
-import { activeWork, compareLater, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, topUserItems } from './attention.js';
+import { activeWork, backlogCue, compareLater, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, topUserItems } from './attention.js';
 import { chatTitle } from './threads.js';
 import { isUnread as defaultIsUnread, talkKey, talks as defaultTalks } from './marks.js';
 
@@ -150,6 +150,43 @@ const lastWord = t => Math.max(Number(t?.asked) || 0, Number(t?.replied) || 0);
 
 function emptyAgentCounts() {
   return { now: 0, threads: 0, backlog: 0, fyi: 0, unread: 0, issues: 0 };
+}
+
+function countAgentTopic(counts, {section, unread, hasIssue}) {
+  if (section === 'settled' || section === 'backlogContext') return;
+  if (section === 'now' || section === 'threads' || section === 'backlog' || section === 'fyi') counts[section]++;
+  if (unread) counts.unread++;
+  if (hasIssue) counts.issues++;
+}
+
+// An older environment's thread is still readable in the general inbox.
+function topicOwnerId(t, allById) {
+  const id = t.agentId || t.closedAgentId;
+  const live = allById.get(id);
+  return live && t3Env(live) !== (t.agentEnv || '') ? null : id;
+}
+
+// Chats can outlive the View that opened them. Index the current projection once,
+// before View filters and after local changes (including a pending Settle or Undo).
+export function topicsForChats(projection, allById) {
+  const byAgent = new Map();
+  for (const t of projection.allByTopic.values()) {
+    const id = topicOwnerId(t, allById);
+    if (!id) continue;
+    let summary = byAgent.get(id);
+    if (!summary) byAgent.set(id, summary = {...emptyAgentCounts(), high: false, late: 0});
+    countAgentTopic(summary, t);
+    if (t.section === 'backlog' && t.card) {
+      if (t.card.priority === 'high') summary.high = true;
+      if (isActiveWork(t.card) && isLateWork(t.card)) summary.late++;
+      summary.backlogCue = backlogCue(summary.high, summary.late);
+    }
+    if (!t.agentId) continue;
+    if (t.hasIssue) summary.issueTopic ??= t;
+    if (t.isQuestion && t.section === 'now') summary.question ??= t;
+    if (t.unread) summary.unreadTopic = true;
+  }
+  return byAgent;
 }
 
 function emptyProjection() {
@@ -505,7 +542,7 @@ export function projectInbox(model, {
     const thread = talk.thread.split('/').pop(), key = talkKey({...talk, thread});
     if (listedKeys.has(key) || candidates.get(key) !== topicIdFor(talk)) continue;
     const card = allTopics.get(candidates.get(key));
-    if (!card?.card || card.card.chatOnly) continue;
+    if (!card?.card) continue;
     promotedChats.set(key, card);
     renamedReceipts.add('chat:' + thread);
   }
@@ -816,14 +853,6 @@ export function projectInbox(model, {
   const scopedTopics = [];
   const allByTopic = new Map();
   const agentBucketCounts = new Map();
-  const bumpAgent = (aid, section, unread, hasIssue) => {
-    if (!aid) return;
-    let c = agentBucketCounts.get(aid);
-    if (!c) { c = emptyAgentCounts(); agentBucketCounts.set(aid, c); }
-    if (section === 'now' || section === 'threads' || section === 'backlog' || section === 'fyi') c[section]++;
-    if (unread) c.unread++;
-    if (hasIssue) c.issues++;
-  };
 
   for (const t of allTopics.values()) {
     const pending = pendingByTopic?.get?.(t.topicId) || null;
@@ -936,14 +965,16 @@ export function projectInbox(model, {
     // Keep view-wide scoped topics (also keep any topic with an active issue or launch visible).
     if (!t.inScopeHint && !hasIssue && t.kind !== 'launch' && !t.localFollowed) continue;
     scopedTopics.push(t);
-    if (section !== 'backlogContext' && section !== 'settled') {
-      bumpAgent(t.agentId || t.closedAgentId, section, t.unread, hasIssue);
+    const owner = topicOwnerId(t, allById);
+    if (owner) {
+      if (!agentBucketCounts.has(owner)) agentBucketCounts.set(owner, emptyAgentCounts());
+      countAgentTopic(agentBucketCounts.get(owner), t);
     }
   }
 
   // Agent filter
   const agentFiltered = agentId
-    ? scopedTopics.filter(t => t.agentId === agentId || (!t.agentId && t.closedAgentId === agentId))
+    ? scopedTopics.filter(t => topicOwnerId(t, allById) === agentId)
     : scopedTopics;
 
   // Available projects (collected before applying project filter so chips stay stable)

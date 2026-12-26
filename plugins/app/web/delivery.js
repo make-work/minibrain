@@ -1,6 +1,15 @@
 // What a send came to, in words, for Agents Map and Journeys. An accepted FYI reply in Journeys has words of its own.
 import { hostTitle } from './util.js';
 
+// Mirror t3code.label_user_message. Only the server adds the label to the actual message.
+export function messageTooLong(text, host) {
+  if (host === 't3code') {
+    text = text.trim();
+    if (text && !/^(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u.test(text)) text = '[Agents Map: sent by the user]\n' + text;
+  }
+  return new TextEncoder().encode(text).length > 8192;
+}
+
 export const bridgeOutcomes = {delivered: 'Delivered', queued: 'Queued', saved_not_started: 'Saved, did not start', refused: 'Refused', uncertain: 'Uncertain'};
 export const taskStaleNotice = 'Task changed; review before sending';
 const notices = new Map([

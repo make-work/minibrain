@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.28](https://github.com/make-work/minibrain/compare/v0.10.27...v0.10.28) | `AGENTS.md`: Authority and privacy, and Memory rules (Tasks and Closing). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Remove any local rule that asks for `reply: chat-only`. |
 | [0.10.27](https://github.com/make-work/minibrain/compare/v0.10.26...v0.10.27) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.26](https://github.com/make-work/minibrain/compare/v0.10.25...v0.10.26) | `AGENTS.md` (This brain and Memory rules), `tools/minibrain.py` and `tools/collection.py` if installed. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Follow [Rename the FYI collection](SETUP.md#rename-the-fyi-collection) to check receipts before moving records and repoint any registration afterwards. |
 | [0.10.25](https://github.com/make-work/minibrain/compare/v0.10.24...v0.10.25) | `AGENTS.md`: This brain, Memory rules, Resume and Checkpoint. Also move the truncation check to line 1 by hand, because `upgrade_diff.py` shows it as `have`, and name your own last heading there if it differs. `tools/minibrain.py`: take the helper whole. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance, because map card fields, registration rules and map checks are no longer in `AGENTS.md`. |
@@ -63,6 +64,17 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.28
+
+- What you type or choose in Agents Map now counts as said directly to the agent. Agents act on a clear answer or approval there and don't ask you to repeat it. Questions and unclear wording still approve nothing.
+- `reply: chat-only` is retired. Cards that still have it need no edit and can be answered on the map like any other. **Privacy change:** replies to those cards are now saved in `threads.json` in the app's state folder, like all other replies. Earlier ones are not added.
+- Agents' replies on cards are shown in full. Counters in a chat's header open that agent's Now, Backlog, FYI and Threads, and links to agents and cards open in place.
+- A message can have up to four attachments of up to 8 MiB each. Named saves include open and minimised chats, pins and decorations. Chat positions and read marks survive a browser restart.
+- An optional check in **Settings** shows when the app or a brain is out of date. It is off by default. When on, it asks GitHub for `RELEASE.json` at most once a day.
+- `--follow` wakes an agent once when a T3 Code agent stops or needs you. `--sent-by-user` lets an agent in T3 Code check that a map message really came from you.
+- `SETUP.md` says to leave a brain off the map when its own rules keep it private, and to check that replaced helpers aren't empty.
+- Only covered by automated tests so far: several attachments in one message, restoring a save that contains chats, the daily update check and its notice to agents.
 
 ## 0.10.27
 

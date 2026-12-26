@@ -11,8 +11,7 @@ import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.j
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentUnread, syncTableSelection, toggleTable, toggleTip } from './panels.js';
-import { openFocusStage } from './focus.js';
+import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { FLOAT_BODY_CLICK, openSession } from './chat_workspace.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 import { holdsReload } from './reload.js';
@@ -297,18 +296,10 @@ stage.addEventListener('click', function (e) {
     syncTableSelection();
     return;
   }
-  const threadsPill = e.target.closest('.threads-chip');
-  if (threadsPill && chip) {
-    e.preventDefault(); e.stopPropagation();
-    if (Number(threadsPill.dataset.unread) > 0) openAgentUnread(chip.dataset.id, threadsPill);
-    else openAgentCoordination(chip.dataset.id, { trigger: threadsPill, tab: 'threads' });
-    return;
-  }
-  const pill = e.target.closest('.now-chip, .backlog-chip, .ack-pill');
+  const pill = e.target.closest('.open-chip, .ack-pill');
   if (pill && chip) {
     e.preventDefault(); e.stopPropagation();
-    const tab = pill.matches('.now-chip') ? 'now' : pill.matches('.backlog-chip') ? 'backlog' : 'fyi';
-    openFocusStage(tab, {agentId: chip.dataset.id, trigger: pill, section: tab});
+    openAgentPill(chip.dataset.id, pill);
     return;
   }
   const urgency = e.target.closest('.urgency-badge');

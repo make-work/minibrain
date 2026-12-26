@@ -8,14 +8,14 @@ import { hostName, stateText } from './model.js';
 import { canEdit, changeAcks, dismissTaskMark, flash, isAckPending, refresh, refreshAfterChange, replyRecorded, takeBackReply } from './actions.js';
 import { closeChat, followTopic, launchSession, listChats, markTopicSeen, queryInboxTopics, restoreTopic, settleTopic, changeBridges } from './server.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { acceptedText, bridgeOutcomes, inboxNotice, isSavedNotStarted, launchNotice, noticeText, sentStatus, taskStaleNotice } from './delivery.js';
+import { acceptedText, bridgeOutcomes, inboxNotice, isSavedNotStarted, launchNotice, messageTooLong, noticeText, sentStatus, taskStaleNotice } from './delivery.js';
 import { recordSent, sameSession, sentTarget } from './sent.js';
-import { clearScreenshot, keepScreenshotFor, renderStagedAttachment, screenshotControl, screenshotScope } from './screenshot.js';
+import { attachmentMarks, clearScreenshot, keepScreenshotFor, renderStagedAttachment, screenshotControl, screenshotScope } from './screenshot.js';
 import { arrived, cameBack, configureDecide, decided, decideKeydown, dismissed as decidedDismissed, leaveDeciding, pausedQueueCount, questionMoved, renderNext, resumeDeciding, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
 import { cameUp, showWait } from './guard.js';
-import { deliveryChanged, ownsDelivery, sameTarget } from './conversation.js';
+import { deliveryChanged, sameTarget } from './conversation.js';
 import { configureChatWorkspace, parkChats, popOutButton, syncChatWorkspace } from './chat_workspace.js';
-import { clearChats, configureChat, mountChat, unmountChat } from './chat.js';
+import { clearChats, composerPlaceholder, configureChat, mountChat, unmountChat } from './chat.js';
 import { activeTalkStatuses, clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
 import { keepsField, keptMap } from './drafts.js';
 import { clearQuestions, onQuestionChange, openQuestion, questionLive, questionState, renderQuestion } from './questions.js';
@@ -50,7 +50,7 @@ export function configureFocus(host) {
   host.sawTalk = sawTalk;
   configureTalk(host);
   configureChatWorkspace({
-    ...host, openFocusStage, openChat, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
+    ...host, openFocusStage, openChat, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
     followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask,
   });
   // Migrate any legacy fyi: drafts into unified messageDrafts keyed by item+session when opened.
@@ -182,8 +182,18 @@ function handleInboxBroadcast(msg) {
 }
 
 // The agent the stage is scoped to, or null when it is view-wide or that agent left the View.
+// A floating chat can stay open after the map switches to a different saved view.
+function focusAgent(id) {
+  // A Session in the View follows a live tab/environment change. Its controller
+  // remounts at the new address. Only the exception outside the View is pinned.
+  const live = H.agentInView(id);
+  if (live) return live;
+  const from = fs.trigger?.chatAgent;
+  return from && from.id === id && sameTarget(from) ? app.model.allById.get(id) : null;
+}
+
 function scopedAgent() {
-  return fs.agentId ? H.agentInView(fs.agentId) : null;
+  return fs.agentId ? focusAgent(fs.agentId) : null;
 }
 
 /* ---------- the agent All clear leads to ---------- */
@@ -221,7 +231,7 @@ function forgetSentTo() {
 
 // That exact agent while this View shows it: not one in another project, nor a namesake in another T3 Code environment.
 function liveAgentOf(ref) {
-  const agent = ref && H.agentInView(ref.id);
+  const agent = ref && (ref.id === fs.agentId ? scopedAgent() : H.agentInView(ref.id));
   return agent && sameSession(agent.ws, ref.ws) && t3Env(agent) === ref.env ? agent : null;
 }
 
@@ -249,14 +259,14 @@ function cardKey(kind, it) {
 }
 
 // A message that leaves its item as it is (Discuss, or a follow-up in Activity) belongs to the exact agent as well,
-// so a draft never follows an item to another one. A chat-only task's messages are kept apart: they are not stored.
+// so a draft never follows an item to another one.
 function messageKey(it) {
   if (it.fresh) return 'followup:new-chat';   // its words are nobody's until they go out
   const agent = app.model?.allById.get(it.agentId);
-  return cardKey(it.chatOnly ? 'private' : 'followup', it) + '\n' + encodeURIComponent(JSON.stringify([agent?.ws, agent?.id]));
+  return cardKey('followup', it) + '\n' + encodeURIComponent(JSON.stringify([agent?.ws, agent?.id]));
 }
 
-// `key`: the item's message key, so pins stay with its agent, and never cross between a chat-only task and any other.
+// `key`: the item's message key, so pins stay with its agent.
 function pinKey(key, imgData) {
   // Include full URL (slot path + ?v=<hash>) so switching slots always isolates pins.
   return key + '@' + (imgData?.url || 'none');
@@ -276,7 +286,7 @@ function hasUnsentDraftOrMedia(it) {
   for (const key of [messageKey(it), cardKey('fyi', it)]) {
     const state = H.pendingSends.get(key);
     const words = (state?.draft ?? messageDrafts.get(key) ?? H.composerDrafts.get(key) ?? '').trim();
-    if (words || state?.screenshot || state?.screenshotPending || state?.failed || state?.uncertain) return true;
+    if (words || state?.attachments || state?.screenshotPending || state?.failed || state?.uncertain) return true;
   }
   return hasPins(messageKey(it));
 }
@@ -328,8 +338,9 @@ function resumeLabel(label) {
 function cardScreenshot(input, deliveryKey, state, agent, scope, change, held = () => false, dropTarget = null, onStage = null) {
   return screenshotControl(input, state, {
     enabled: () => H.sendEnabled(agent), locked: () => inFlight(state) || held(), change,
-    onPaste: () => {
-      H.stageScreenshot(deliveryKey, state, scope);
+    onPaste: () => H.stageScreenshot(deliveryKey, state, scope),
+    onEdit: () => {
+      H.forgetOutcome(deliveryKey, state);
       onStage?.();
     },
     allowFiles: true, dropTarget,
@@ -339,7 +350,7 @@ function cardScreenshot(input, deliveryKey, state, agent, scope, change, held = 
 // Escape leaves a field that holds something and keeps it all; from the card, the next one closes the window.
 function leaveOnEscape(field, state = null) {
   field.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || e.isComposing || field.readOnly || !(field.value || state?.screenshot || state?.screenshotPending)) return;
+    if (e.key !== 'Escape' || e.isComposing || field.readOnly || !(field.value || state?.attachments || state?.screenshotPending)) return;
     e.stopPropagation();
     e.preventDefault();
     field.closest('.fs-card')?.focus({preventScroll: true});
@@ -379,12 +390,6 @@ export function dropRevisedScreenshots() {
     if (!state.screenshotScope) dropped = true;
   }
   return dropped;
-}
-
-function dropStagedScreenshots() {
-  for (const [deliveryKey, state] of H.pendingSends) {
-    if (/^(task|fyi|followup|thread):/.test(deliveryKey) && !ownsDelivery(deliveryKey) && !inFlight(state)) clearScreenshot(state);
-  }
 }
 
 // The notes pinned to one image: their words for a message, and what take() returns: a call that drops exactly the
@@ -1121,10 +1126,10 @@ function keptWords({message, fyi, sameSessionLive = false, origAgentId = null, o
   for (const key of [message, fyi].filter(Boolean)) {
     const state = H.pendingSends.get(key);
     const words = state?.draft || messageDrafts.get(key) || H.composerDrafts.get(key) || '';
-    if (state?.screenshot) {
-      const attNode = renderStagedAttachment(state.screenshot);
+    if (state?.attachments) {
+      const attNode = renderStagedAttachment(state.attachments);
       if (attNode) kept.push(attNode);
-      if (!keptMedia) keptMedia = state.screenshot;
+      if (!keptMedia) keptMedia = state.attachments;
       if (!sourceKey) sourceKey = key;
     }
     if (!words) continue;
@@ -1160,7 +1165,7 @@ function keptWords({message, fyi, sameSessionLive = false, origAgentId = null, o
           if (combinedText) messageDrafts.set(targetKey, combinedText);
           if (keptMedia) {
             const targetState = H.pendingSends.get(targetKey) || {keepFailed: true, draft: combinedText};
-            targetState.screenshot = keptMedia;
+            targetState.attachments = keptMedia;
             targetState.screenshotScope = cardScope(card);
             H.pendingSends.set(targetKey, targetState);
           }
@@ -1205,7 +1210,7 @@ function collectPendingAndDrafts() {
   };
   const heldChats = new Map();
   const topicFromDeliveryKey = key => {
-    const m = /^(?:task|fyi|followup|private):([^\n]+)/.exec(key);
+    const m = /^(?:task|fyi|followup):([^\n]+)/.exec(key);
     if (!m) return '';
     const raw = m[1];
     if (raw === 'new-chat/new') return '';
@@ -1243,8 +1248,8 @@ function collectPendingAndDrafts() {
       notePending(tid, {status, hasIssue, isSending, queued, notice: state.notice || ''});
     }
     const words = (state.draft || '').trim();
-    if (words || state.screenshot || state.screenshotPending) {
-      noteDraft(tid, {hasDraft: !!words, hasAttachment: !!state.screenshot, preparing: !!state.screenshotPending});
+    if (words || state.attachments || state.screenshotPending) {
+      noteDraft(tid, {hasDraft: !!words, hasAttachment: !!state.attachments, preparing: !!state.screenshotPending});
     }
   }
   for (const [key, words] of messageDrafts) {
@@ -1314,7 +1319,7 @@ function projectCurrentInbox(overrides = {}) {
     project: overrides.project !== undefined ? overrides.project : fs.project,
     query: overrides.query !== undefined ? overrides.query : fs.query,
     expanded: overrides.expanded !== undefined ? overrides.expanded : fs.expanded,
-    inScope: scopes.inScope || null,
+    inScope: agent ? () => true : scopes.inScope || null,
     graph: app.graph,
     inbox: mergeInboxWithRemoteSettled(),
     freshTalks: heldChats.size ? new Map([...heldChats, ...freshTalks]) : freshTalks,
@@ -1463,6 +1468,43 @@ export function openAgentStage(agentId, opts = {}) {
   openFocusStage(best, {...opts, agentId: live.id});
 }
 
+export function linkNotice(notice) {
+  if (isFocusStageOpen()) showFocusToast(notice);
+  else flash(notice);
+}
+
+// Check before changing the stage: without a match it would pick the first available card.
+export async function openLinkedCard(key, trigger, current) {
+  const tid = topicIdFor(key);
+  const cancelled = () => !current() || app.ui.obfuscate || (trigger && !trigger.isConnected);
+  function lookup() {
+    const proj = projectCurrentInbox({agentId: null, project: 'All', query: ''});
+    return proj.allByTopic.get(tid) || selectedNestedTopic(proj, key)?.root;
+  }
+  let target = lookup();
+  if (!target && !app.graph?.demo) {
+    // Only recent settled topics come with the graph. Search by the canonical ID,
+    // leaving the user's Settled search and pagination alone.
+    let cursor = '';
+    try {
+      do {
+        const res = await queryInboxTopics({disposition: 'settled', q: tid, cursor});
+        if (cancelled()) return;
+        const match = res.items?.find(row => row.topic_id === tid);
+        if (match) {
+          fs.settledRemote.push(match);
+          break;
+        }
+        cursor = res.next_cursor;
+      } while (cursor);
+    } catch { /* the card may still have arrived on a live refresh */ }
+    if (cancelled()) return;
+    target = lookup();
+  }
+  if (!target) return linkNotice('Card not found');
+  openFocusStage(target.section, {itemKey: key, trigger});
+}
+
 export function openFocusStage(tab, {
   itemKey: wantedKey = null,
   agentId = null,
@@ -1479,9 +1521,12 @@ export function openFocusStage(tab, {
   fs.next = fs.pausedNext = fs.shown = null;
   clearUndoBanner();
   H.prepareFocusStage();
+  const slot = trigger?.closest?.('.chat-slot');
+  const chatAgent = slot && slot.dataset.agentId === agentId ? app.model.allById.get(agentId) : null;
+  fs.trigger = {node: trigger, agentId, slot, chatAgent};
   parkChats(true);
   fs.sessionAgentId = null;
-  fs.agentId = agentId && H.agentInView(agentId) ? agentId : null;
+  fs.agentId = agentId && focusAgent(agentId) ? agentId : null;
   fs.cardAgentId = fs.compose = fs.sessionOrigin = null;
   fs.sessionMessageId = null;
   fs.query = '';
@@ -1508,6 +1553,7 @@ export function openFocusStage(tab, {
   fs.tab = targetSection;
 
   const proj = projectCurrentInbox();
+  const nestedRoot = wantedKey && !proj.allByTopic.has(resolvedTopicId) && selectedNestedTopic(proj, wantedKey)?.root;
   if (wantsUnread) {
     const firstUnread = [...proj.sections.now, ...proj.sections.threads, ...proj.sections.backlog, ...proj.sections.fyi, ...proj.sections.snoozed]
       .find(t => t.unread);
@@ -1516,7 +1562,7 @@ export function openFocusStage(tab, {
       targetSection = firstUnread.section;
     }
   } else if (resolvedTopicId) {
-    const hit = proj.byTopic.get(resolvedTopicId) || proj.allByTopic.get(resolvedTopicId);
+    const hit = proj.byTopic.get(resolvedTopicId) || proj.allByTopic.get(resolvedTopicId) || nestedRoot;
     if (hit) {
       targetSection = hit.section === 'backlogContext' ? 'backlog' : hit.section;
       if (targetSection === 'snoozed') fs.snoozedOpen = true;
@@ -1533,13 +1579,15 @@ export function openFocusStage(tab, {
   }
 
   // Ensure the jumped-to section is expanded enough to show its target row.
-  ensureTopicMaterialized(proj, targetSection, resolvedTopicId);
+  ensureTopicMaterialized(proj, targetSection, nestedRoot?.topicId || resolvedTopicId);
 
   fs.section = targetSection;
   fs.tab = targetSection;
   fs.selectedTopicId = resolvedTopicId;
   fs.selectedKey = resolvedTopicId ? (cardKeyOfTopic(resolvedTopicId) || resolvedTopicId) : null;
-  fs.trigger = {node: trigger, agentId, pill: MAP_PILLS[POPOVER_KIND[targetSection] || 'now']};
+  // A live redraw can replace the Threads chip. Its section shares the chat popover kind.
+  fs.trigger.pill = trigger?.matches?.('.threads-chip') ? '.threads-chip'
+    : MAP_PILLS[POPOVER_KIND[targetSection] || 'now'];
 
   unmountTalk();   // the conversation on show opens anew, at what came in
   hideDisplay(true);
@@ -1591,7 +1639,7 @@ function expandFyiGroup(key) {
 /* ---------- a reload after an update ---------- */
 const hasWords = draft => [draft?.title, draft?.text ?? draft].some(words => typeof words === 'string' && words.trim());
 function cardGone(deliveryKey) {
-  const key = /^(?:task|fyi|followup|private):([^\n]+)/.exec(deliveryKey)?.[1];
+  const key = /^(?:task|fyi|followup):([^\n]+)/.exec(deliveryKey)?.[1];
   const list = key && app.graph.collections?.find(collection => collection.id === key.slice(0, key.lastIndexOf('/')));
   return Array.isArray(list?.items) && !list.incomplete && !currentItem(key);
 }
@@ -1599,8 +1647,9 @@ const keptWord = (key, words) => messageDrafts.keeps(key, words) || H.composerDr
 holdsWritten(() => !!app.model && [...H.composerDrafts, ...messageDrafts, ...[...H.pendingSends].map(([key, state]) => [key, state.draft])]
   .some(([key, draft]) => hasWords(draft) && !keptWord(key, draft) && !cardGone(key)));
 holdsWritten(() => !!app.model && ([...pinState].some(([key, {pins}]) => pins.length && !cardGone(key)) ||
-  [...H.pendingSends].some(([key, state]) => (state.screenshot || state.screenshotPending) && !cardGone(key))));
+  [...H.pendingSends].some(([key, state]) => (state.attachments || state.screenshotPending) && !cardGone(key))));
 holdsReload(() => !!fs.next || !!fs.pausedNext);
+holdsWritten(() => !!app.model && fs.open && closedUnsent());
 holdsReload(() => !!app.model && ([...H.pendingSends].some(([key, state]) => state.busy || state.marking ||
   ((state.request || state.uncertain || (state.failed && state.failed !== 'not_started')) && !cardGone(key))) ||
   fyiAckPending.size > 0 || fyiAckErrors.size > 0 || !$('focus-toast').hidden));
@@ -1654,11 +1703,14 @@ function restoreScroll(view) {
   }
 }
 
+// Closing Focus ends a Decide next round, also a paused one, and drops a closed card, the only way back to what is written there.
+const closedUnsent = () => !!fs.card?.item && !currentItem(itemKey(fs.card.item)) && hasUnsentDraftOrMedia(fs.card.item);
+const keepsFocus = () => isFocusStageOpen() && (!!(fs.next || fs.pausedNext) || closedUnsent());
+
 export function closeFocusStage() {
   if (!fs.open) return;
   const popover = $('popover');
   const backdrop = $('focus-backdrop');
-  if (!app.ui.obfuscate) dropStagedScreenshots();
   unmountChat();
   unmountTalk();
   clearUndoBanner();
@@ -1668,6 +1720,7 @@ export function closeFocusStage() {
   fs.sessionView = false;
   fs.sessionAgentId = fs.sessionMessageId = null;
   fs.query = '';
+  const trigger = fs.trigger;
   fs.trigger = null;
   freshAcks.clear();
   fs.next = null;
@@ -1680,6 +1733,7 @@ export function closeFocusStage() {
   parkChats(false);
   hideDisplay(false);
   syncBarExpanded(null);
+  return trigger;
 }
 
 export function isFocusStageViewWide(tab = fs.section) {
@@ -1688,11 +1742,12 @@ export function isFocusStageViewWide(tab = fs.section) {
 
 const MAP_PILLS = {now: '.now-chip', backlog: '.backlog-chip', fyi: '.ack-pill', chat: '.agent-chat'};
 
-export function focusReturnTarget() {
-  const {node, agentId, pill} = fs.trigger || {};
+export function focusReturnTarget(trigger = fs.trigger) {
+  const {node, agentId, pill, slot} = trigger || {};
   const agent = agentId ? H.agentInView(agentId) : null;
-  return [node, pill && agent?.el?.querySelector(pill), agent?.el, agent?.subagentParent?.el]
-    .find(n => n?.isConnected && !n.closest('[hidden]') && n.getClientRects().length > 0 &&
+  return [node, pill && slot?.querySelector(pill), slot?.querySelector('.chat-expand'), slot,
+    pill && agent?.el?.querySelector(pill), agent?.el, agent?.subagentParent?.el]
+    .find(n => n?.isConnected && !n.disabled && !n.closest('[hidden], [inert]') && n.getClientRects().length > 0 &&
       getComputedStyle(n).visibility === 'visible') || H.tierFocusTarget(POPOVER_KIND[fs.section] || 'now');
 }
 
@@ -1769,8 +1824,9 @@ const chatTarget = () => fs.agentId || fs.cardAgentId || (fs.allClear && liveAge
 
 // Explicit full-transcript Session deep dive with crisp ← Back return to the selected topic.
 function openChat(agentId, messageId = null) {
-  const agent = H.agentInView(agentId);
+  const agent = focusAgent(agentId);
   if (!canChatAgent(agent)) return;
+  if (fs.next) leaveDeciding();
   H.closeSnoozePicker(false);
   if (!fs.sessionView) {
     const pop = $('popover');
@@ -1832,7 +1888,7 @@ function clearAgentScope() {
   fs.agentId = null;
   fs.card = null;
   setActiveTabMeta(fs.section);
-  renderFocusStage();
+  renderFocusStage(false, true);
   focusActiveJump();
 }
 
@@ -2336,7 +2392,7 @@ function renderAgentLine(cls, {name, abbr, cliClass, project = '', agent = null,
 // Explicit Session button + external host link (↗).
 function agentTools(agent, it = null) {
   const tools = [], open = agent && !agent.closed && !app.ui.obfuscate;
-  if (open && canChatAgent(agent) && H.agentInView(agent.id) && !app.graph?.demo) {
+  if (open && canChatAgent(agent) && focusAgent(agent.id) && !app.graph?.demo) {
     const sessionBtn = el('button', 'fs-chat-btn');
     sessionBtn.type = 'button';
     sessionBtn.dataset.fsCtrl = 'session';
@@ -2396,15 +2452,10 @@ function renderProjectScope(proj) {
     chip.addEventListener('click', () => {
       if (fs.project === p) return;
       fs.project = p;
-      const scoped = projectCurrentInbox();
-      // Only explicit opens can cross scopes. Leave drafts and files keyed to their original owner.
-      if (fs.selectedTopicId && !scoped.byTopic.has(fs.selectedTopicId) && !selectedNestedTopic(scoped)) {
-        fs.selectedTopicId = fs.selectedKey = fs.card = fs.cardAgentId = null;
-      }
       fs.sessionView = false;
       fs.sessionOrigin = fs.sessionAgentId = fs.sessionMessageId = null;
       fs.compose = null;
-      renderFocusStage();
+      renderFocusStage(false, true);
       $('popover').querySelector('.fs-proj-chip.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
     });
     bar.appendChild(chip);
@@ -3060,13 +3111,12 @@ function carryCardDraft(card, from = null) {
   }
 }
 
-// Keep host decisions and acknowledgments separate from ordinary task discussion.
-function discussionPrefix(it, agent, tab) {
+// What he writes counts as said to the agent, though the card stays open. A bridge request is settled with its own buttons.
+function discussionPrefix(it, tab) {
   const kind = tab === 'fyi' ? 'FYI' : it.bridge ? 'request' : 'task';
-  const message = tab === 'fyi' ? 'Discussion only: not an acknowledgment. The FYI stays open.'
-    : it.bridge || it.chatOnly ? `Discussion only: not an answer, choice, approval or acknowledgment. The ${kind} stays open` +
-      (it.chatOnly ? `, and its decision is made directly in ${hostName(agent)}` : '') + '.'
-    : 'Discussion message: sending this does not auto-close the card or submit a formal choice. Leave the task open for questions alone; update or close it if the user resolves it or asks to stop.';
+  const message = tab === 'fyi' ? 'Act on any instruction in this message. It acknowledges the FYI only if it says so.'
+    : it.bridge ? 'Discussion only: not an answer, choice, approval or acknowledgment. The request stays open.'
+    : 'Act on any answer, approval or decision in this message. A question alone leaves the task open. Update or close it when the user settles it or asks to stop.';
   return `Re: ${kind} ${itemKey(it)} - ${it.title}\n${message}\n` + (it.bridge ? '' : replyTo(it) + '\n') + '\n';
 }
 
@@ -3086,14 +3136,14 @@ function wroteWith(it) {
 // The message on an item's card that is not sent yet: its words, and the state that holds its image.
 function unsentMessage(key) {
   const state = H.pendingSends.get(key);
-  return {state, words: (state?.draft ?? messageDrafts.get(key) ?? '').trim(), image: state?.screenshot || null, preparing: !!state?.screenshotPending};
+  return {state, words: (state?.draft ?? messageDrafts.get(key) ?? '').trim(), image: state?.attachments || null, preparing: !!state?.screenshotPending};
 }
 
 // An accepted message or answer stands in the conversation on its card, also when that card is in Activity by then.
 function noteTalk(it, req, result, kind, hash) {
   const {to} = req;
   noteSent(to, req.chat || threadOf(it), {request: req.id, text: req.text, kind, hash, status: sentStatus(result),
-    screenshot: !!req.attached, attachment: req.attachment || '', preview: req.preview || null});
+    screenshot: !!req.attached, attachments: req.attachments, preview: req.preview || null});
 }
 
 const wrote = key => { const {words, image, preparing} = unsentMessage(key); return !!words || !!image || preparing; };
@@ -3104,54 +3154,51 @@ const wrote = key => { const {words, image, preparing} = unsentMessage(key); ret
 // A task card answers with the same words. Its buttons are the `row` below the field, where it places `send`. `onEnter`: Enter
 // answers there. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
 // arrived with one, so only an edit, told to `edit`, makes them new.
-function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null, hideHostOpen = false}) {
+function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null}) {
   const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity' && !closedCard;
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
   state.keepFailed = true;
   // A new chat gets its id from his words as it goes out. Until then the field counts one of the same length.
-  const prefix = it.fresh ? '' : it.talk ? chatLines(threadOf(it), it.title) : open ? discussionPrefix(it, agent, tab) : cardPrefix(it, cardKind);
+  const prefix = it.fresh ? '' : it.talk ? chatLines(threadOf(it), it.title) : open ? discussionPrefix(it, tab) : cardPrefix(it, cardKind);
   const linesFor = (words, chat) => it.fresh ? openingLines(chat || chatId(words)) : prefix;
-  // On a decision card a question leaves its Asked mark. It is saved, so a chat-only task never gets one.
-  const marksAsked = open && tab !== 'fyi' && !it.chatOnly && !isReadOnlyItem(it) && !!it.content_hash &&
+  // On a decision card a question leaves its Asked mark.
+  const marksAsked = open && tab !== 'fyi' && !isReadOnlyItem(it) && !!it.content_hash &&
     !!(it.choices?.length || it.actions?.length);
-  // A chat-only task's messages are kept nowhere. One about a bridge has no card that an agent could look up.
+  // A message about a bridge has no card that an agent could look up.
   function recordOf(words, chat) {
-    if (it.chatOnly) return null;
     if (chat) return {kind: 'thread', name: agent.name, words, thread: chat};
     if (it.bridge) return {kind: 'chat', name: agent.name, words};
-    const asked = replySummary(words.trim() ? 'Asked: ' + words.trim() : (state.screenshot?.kind === 'file' ? 'Asked (file)' : 'Asked (screenshot)'));
+    const asked = replySummary(words.trim() ? 'Asked: ' + words.trim() : (state.attachments?.length > 1 ? 'Asked (attachments)' : state.attachments?.[0].name ? 'Asked (file)' : 'Asked (screenshot)'));
     return cardRecord(it, agent, open ? 'discussion' : 'follow-up', words, marksAsked ? {mark: {kind: 'ask', choice: '', summary: asked}} : {});
   }
   const box = el('div', 'fs-message');
 
   const chatting = !!(it.talk || it.fresh);
-  if (open && !chatting && (it.chatOnly || !row)) box.appendChild(el('div', 'fs-message-label', it.chatOnly ? 'Discussion only' : 'Discussion'));
+  if (open && !chatting && !row) box.appendChild(el('div', 'fs-message-label', 'Discussion'));
 
   const form = el('form', 'fs-note-row fs-followup-row');
   const input = el('textarea', 'card-note-in fs-followup-in'), label = open && !chatting ? (onEnter ? 'Discuss' : 'Discuss ↵') : 'Send ↵';
   input.rows = 1;
   input.value = state.draft || '';
-  input.placeholder = onEnter ? 'Answer...' : open ? `Message ${agent.name}...` : `Send follow-up to ${agent.name}...`;
+  composerPlaceholder(input, onEnter ? 'Answer...' : open ? `Message ${agent.name}...` : `Send follow-up to ${agent.name}...`);
   input.setAttribute('aria-label', onEnter ? 'Answer' : open ? `Message ${agent.name}` : `Follow-up to ${agent.name}`);
   input.dataset.tierControl = 'message:' + key;
-  keepsField(input, deliveryKey);
+  keepsField(input);
   // On an open item the primary button is the answer, the acknowledgment or the link to the app.
   const send = el('button', open && !chatting ? 'fs-sec-btn' : 'fs-pri-btn', label);
   send.type = onEnter ? 'button' : 'submit';
   send.dataset.tierControl = 'message-send:' + key;
   form.classList.toggle('with-row', !!row);
 
-  // A pasted image or attached file is written to disk to be sent, so a chat-only task takes words alone.
   let attachment = null;
-  if (!it.chatOnly) {
-    const imageScope = cardScope(it);
-    if (!inFlight(state)) keepScreenshotFor(state, imageScope);
-    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync(), held, form, () => {
-      if (it.content_hash) wordsFor.set(deliveryKey, it.content_hash);
-    });
-  }
+  const imageScope = cardScope(it);
+  if (!inFlight(state)) keepScreenshotFor(state, imageScope);
+  attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync(), held, form, () => {
+    if (it.content_hash) wordsFor.set(deliveryKey, it.content_hash);
+    edit();
+  });
   if (attachment?.button) attachment.button.dataset.tierControl = 'attach:' + key;
-  const hostOpen = hideHostOpen ? null : openInHostLink(agent);
+  const hostOpen = openInHostLink(agent);
   if (hostOpen) hostOpen.dataset.tierControl = 'host-open:' + key;
   if (row) {
     const left = row.querySelector('.fs-foot-left');
@@ -3181,12 +3228,12 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   if (attachment) box.appendChild(attachment.box);
   box.append(status, form);
 
-  const tooLong = () => new TextEncoder().encode(linesFor(input.value) + input.value + (pins?.text() || '')).length > 8192;
+  const tooLong = () => messageTooLong(linesFor(input.value) + input.value + (pins?.text() || ''), agent?.host);
 
   function syncLock() {
     input.readOnly = H.deliveryLocked(state) || held();
     send.disabled = !!state.busy || !!state.request || held() || spent() || tooLong() || !!state.screenshotPending ||
-      (!input.value.trim() && !state.screenshot);
+      (!input.value.trim() && !state.attachments);
   }
 
   function sync({resetDraft = false} = {}) {
@@ -3228,11 +3275,11 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     const req = H.clearAcceptedSend(deliveryKey, state);
     noteSentTo(req?.to, req?.target);
     messageDrafts.delete(deliveryKey);
-    if (req && !it.chatOnly && H.sentAvailable()) {
+    if (req && H.sentAvailable()) {
       void recordSent({
         id: req.id, name: req.name, target: sentTarget(req.target, agent), text: req.text,
         status: sentStatus(result), context: req.context, subject: req.subject, attached: req.attached,
-        attachment: req.attachment,
+        attachments: req.attachments,
       });
     }
     req?.dropPins?.();
@@ -3299,7 +3346,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   });
   if (onEnter) send.addEventListener('click', sendMessage);
   async function sendMessage() {
-    const words = input.value, text = words + (pins?.text() || ''), dropPins = pins?.take(), image = state.screenshot;
+    const words = input.value, text = words + (pins?.text() || ''), dropPins = pins?.take(), image = state.attachments;
     if (state.busy || state.request || held() || spent() || state.screenshotPending || (!words.trim() && !image) || tooLong()) return;
     if (!sameTarget(agent) || itemChanged()) { reviewAgain(); return; }
     if (!H.sendEnabled(agent)) return;
@@ -3312,7 +3359,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     syncFocusPendingAcks();
     await H.resolveForSend(state, agent, warned);
     const changed = !sameTarget(agent) || itemChanged() || (state.target && !H.targetFits(state, agent));
-    if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.screenshot !== image) {
+    if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.attachments !== image) {
       state.busy = false;
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (changed) { reviewAgain(); return; }
@@ -3324,9 +3371,9 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target, chat,
       name: agent.name, text, dropPins, subject: it.fresh ? chatTitle(words, chat) : it.title || it.id || '',
-      record: recordOf(text, chat), preview: image?.preview || null,
+      record: recordOf(text, chat),
       context: chatting ? 'Agents Map · Chat' : tab === 'fyi' ? 'Agents Map · FYI discussion' : open ? 'Agents Map · Task discussion' : cardKind === 'FYI' ? 'Agents Map · FYI follow-up' : 'Agents Map · Task reply',
-      attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
+      ...attachmentMarks(image), allowResume: warned, to,
       when: it.fresh && agent.host === 'minibrain-agent' && app.graph?.minibrain_agent?.connected === true ? 'after_turn' : null,
       // The server refuses a revision that is no longer current. It keeps none of this, and does not look up FYIs.
       task: open && tab !== 'fyi' && it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null,
@@ -4125,7 +4172,10 @@ const TILES = 6;
 const agentRef = agent => ({id: agent.id, env: t3Env(agent)});
 const launchRef = win => ({launch: true, host: win.host || 't3code', project: win.project_id, winId: win.id, env: win.env || ''});
 // The agents that can be written to now.
-const chatAgents = () => [...app.model.allById.values()].filter(a => H.sendEnabled(a) && H.agentInView(a.id));
+function chatAgents() {
+  const scoped = scopedAgent();
+  return [...app.model.allById.values()].filter(a => H.sendEnabled(a) && (a === scoped || H.agentInView(a.id)));
+}
 // Connected T3 Code projects and Minibrain Agent workspaces that can start a fresh session in this View.
 function launchAvailable(win) {
   const live = app.model?.allWinById.get(win?.id);
@@ -4190,10 +4240,10 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
   const input = el('textarea', 'card-note-in fs-followup-in');
   input.rows = 1;
   input.value = state.draft || '';
-  input.placeholder = `New session in ${launchWin.name}...`;
+  composerPlaceholder(input, `New session in ${launchWin.name}...`);
   input.setAttribute('aria-label', `New session in ${launchWin.name}`);
   input.dataset.tierControl = 'message:' + key;
-  keepsField(input, deliveryKey);
+  keepsField(input);
   const send = el('button', 'fs-pri-btn', 'Start session ↵');
   send.type = 'submit';
   send.dataset.tierControl = 'launch-send:' + launchWin.project_id;
@@ -4202,23 +4252,25 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
   const imageScope = cardScope(it);
   if (!inFlight(state)) keepScreenshotFor(state, imageScope);
   const attachment = screenshotControl(input, state, {
-    enabled: () => launchAvailable(launchWin), locked: () => inFlight(state), change: () => sync(),
+    allowFiles: true, dropTarget: form, enabled: () => launchAvailable(launchWin), locked: () => inFlight(state), change: () => sync(),
     onPaste: () => H.stageScreenshot(deliveryKey, state, imageScope),
+    onEdit: forgetLaunch,
   });
+  (row.querySelector('.fs-foot-left') || row).prepend(attachment.button);
   const status = el('div', 'card-send-status');
   const notice = el('span');
   notice.setAttribute('role', 'status');
   status.append(notice);
   box.append(attachment.box, status, form);
 
-  const tooLong = () => new TextEncoder().encode(input.value).length > 8192;
+  const tooLong = () => messageTooLong(input.value, launchWin.host || 't3code');
 
   function sync({resetDraft = false} = {}) {
     if (resetDraft) input.value = '';
     const over = tooLong(), busy = !!state.busy;
     input.readOnly = H.deliveryLocked(state);
     send.disabled = busy || !launchAvailable(launchWin) || over || !!state.screenshotPending ||
-      (!input.value.trim() && !state.screenshot);
+      (!input.value.trim() && !state.attachments);
     attachment.draw();
     notice.textContent = over ? 'Over 8192 bytes' : busy ? 'Starting session...' : noticeText(state.notice, app.ui.obfuscate);
     status.hidden = !notice.textContent;
@@ -4236,13 +4288,16 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
     }
   };
 
+  function forgetLaunch() {
+    H.forgetOutcome(deliveryKey, state);
+    delete state.launchPending;
+  }
   input.addEventListener('input', () => {
     state.draft = input.value;
     if (input.value) messageDrafts.set(deliveryKey, input.value);
     else messageDrafts.delete(deliveryKey);
     if (!H.deliveryLocked(state)) {
-      H.forgetOutcome(deliveryKey, state);
-      delete state.launchPending;
+      forgetLaunch();
       sync();
     }
   });
@@ -4254,12 +4309,12 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
   });
   form.addEventListener('submit', async e => {
     e.preventDefault();
-    const words = input.value, image = state.screenshot;
+    const words = input.value, image = state.attachments;
     if (state.busy || state.screenshotPending || (!words.trim() && !image) || tooLong() || !launchAvailable(launchWin)) return;
     const prev = state.launchPending;
     const winHost = launchWin.host || 't3code';
     const sameRetry = prev && (prev.host || 't3code') === winHost && prev.project === launchWin.project_id && prev.env === (launchWin.env || '') &&
-      prev.text === words && prev.screenshot === (image?.base64 || null);
+      prev.text === words && prev.attachments === image;
     const requestId = sameRetry ? prev.requestId : H.requestId();
     const launchTid = 'launch:' + requestId;
     const label = launchWin.name;
@@ -4287,10 +4342,10 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
     try {
       res = await launchSession({
         host: winHost, project: launchWin.project_id, env: launchWin.env || '', text: words, request_id: requestId,
-        screenshot: image?.base64 || null,
+        attachments: image,
       });
     } catch (err) {
-      errNotice = err.status === 0 ? 'Map server is not running' : err.message || 'Could not start session';
+      errNotice = err.status === 0 ? 'Map server is not running' : err.data?.error || err.message || 'Could not start session';
       uncertain = !err.status || err.status >= 500;
     }
     if (res?.ok && res.agent_id) {
@@ -4322,9 +4377,10 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
     state.busy = false;
     state.failed = true;
     const noticeMsg = errNotice || launchNotice(res?.reason, winHost) || 'Could not start session';
-    if (res?.status === 'uncertain' || uncertain) {
+    // A refused retry cannot rule out the first launch having reached the app.
+    if (sameRetry || res?.status === 'uncertain' || uncertain) {
       state.uncertain = true;
-      state.launchPending = {requestId, host: winHost, project: launchWin.project_id, env: launchWin.env || '', text: words, screenshot: image?.base64 || null};
+      state.launchPending = {requestId, host: winHost, project: launchWin.project_id, env: launchWin.env || '', text: words, attachments: image};
       pendingLaunches.set(launchTid, {
         ...(pendingLaunches.get(launchTid) || {}),
         state: 'uncertain', notice: noticeMsg,
@@ -4333,6 +4389,9 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
       state.uncertain = false;
       delete state.launchPending;
       pendingLaunches.delete(launchTid);
+      if (isFocusStageOpen() && !app.ui.obfuscate && fs.selectedTopicId === launchTid && !fs.compose) {
+        writeToLaunch(launchWin);
+      }
     }
     state.notice = noticeMsg;
     if (isFocusStageOpen()) renderFocusStage();
@@ -4517,7 +4576,6 @@ function taskFacts(it) {
   if (all && it.delivery && !it.pastDelivery) add('delivery ' + formatDelivery(it), 'reason-chip');
   if (shown && it.gate && it.stakes !== 'high') add(it.gate);
   if (all && it.effort) add(it.effort);
-  if (shown && it.chatOnly) add('Chat only');
   if (it.tier === 'later' && it.stale) add(formatRecordDay(it.recordDate) + ' · stale', 'reason-chip stale');
   return facts;
 }
@@ -4616,9 +4674,8 @@ function renderTaskDetail(it, ancestors = []) {
 
   // Whose picture is in view. It stays, with the notes pinned to it, when writing takes the pick away.
   const shown = selectedChoice() || (changed() ? null : recommended);
-  const choosable = editable && !it.chatOnly;   // a chat-only task shows its choices to read
   // Where no option can be picked none looks picked, except in an answer that was sent, or perhaps sent.
-  const choiceActive = choosable || locked || state.uncertain;
+  const choiceActive = editable || locked || state.uncertain;
 
   // Rich declarative blocks (masked when obfuscated)
   if (!app.ui.obfuscate) {
@@ -4627,7 +4684,7 @@ function renderTaskDetail(it, ancestors = []) {
     let hero = null;
     if (isVisualGrid(it)) {
       const grid = renderVisualChoiceGrid(it, key, {
-        editable: choosable,
+        editable,
         selectedKey: choiceActive ? selectedChoice()?.key : null,
         locked,
         onSelect: pick,
@@ -4661,7 +4718,7 @@ function renderTaskDetail(it, ancestors = []) {
 
     if (choices.length && !isVisualGrid(it)) {
       const rows = renderChoiceRows(it, key, {
-        editable: choosable,
+        editable,
         selectedKey: choiceActive ? selectedChoice()?.key : null,
         locked,
         onSelect: pick,
@@ -4696,7 +4753,7 @@ function renderTaskDetail(it, ancestors = []) {
   const snoozeSlot = el('div', 'fs-snooze-slot');
 
   const prefix = cardPrefix(it);
-  const tooLong = text => new TextEncoder().encode(prefix + text).length > 8192;
+  const tooLong = text => messageTooLong(prefix + text, agent?.host);
 
   const sel = selectedChoice();
   // The message field can hold the first words or no more: then another option is picked, or none. A redraw replaces the
@@ -4722,19 +4779,19 @@ function renderTaskDetail(it, ancestors = []) {
   // One field, and below it one row: what files the card away on the left, what is sent on the right.
   const actionsRow = el('div', 'fs-foot-actions'), footLeft = el('div', 'fs-foot-left'), footRight = el('div', 'fs-foot-right');
   actionsRow.append(footLeft, footRight);
-  const answers = editable && !it.chatOnly && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
+  const answers = editable && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
   const message = H.sendEnabled(agent) && !it.gone ? renderMessageBox(it, {
     agent, href, tab: origTab, pins: pinnedNotes(pinsKey, activeHeroImage(it, key, shown)),
     change: messageChanged, held: () => (!!state.taken && inFlight(state)) || needsCardReview(), spent: () => !!state.taken && !!state.uncertain,
     // An uncertain answer without words of his stays: these are not part of it.
     edit: () => { if (!state.uncertain || state.taken) clearFailed(); },
-    row: actionsRow, hideHostOpen: Boolean(it.chatOnly && href),
+    row: actionsRow,
     onEnter: answers && isPlain ? () => { if (!primaryBtn.disabled) runSend(buildAnswer()); } : null,
   }) : null;
   if (message) footRight.appendChild(message.send);
   message?.box.addEventListener('compositionstart', () => { composing = true; });
   message?.box.addEventListener('compositionend', () => { composing = false; messageChanged(); });
-  if (!readOnly && !(it.chatOnly && message)) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
+  if (!readOnly) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
 
   let dismissBtn = null;
   if (!app.ui.obfuscate) {
@@ -4817,7 +4874,7 @@ function renderTaskDetail(it, ancestors = []) {
       void recordSent({
         id: req.id, name: to.name, target: sentTarget(req.target, to), text: req.text,
         status: sentStatus(result), context: 'Agents Map · Task reply', subject: req.subject, attached: req.attached,
-        attachment: req.attachment,
+        attachments: req.attachments,
       });
     }
     const msg = acceptedText(result, to.name, to.host);
@@ -4925,7 +4982,7 @@ function renderTaskDetail(it, ancestors = []) {
 
     await reopening.get(key);
     await H.resolveForSend(state, agent, warned);
-    if (!state.target || !H.sendEnabled(agent) || (image && box.state.screenshot !== image)) {
+    if (!state.target || !H.sendEnabled(agent) || (image && box.state.attachments !== image)) {
       state.busy = false;
       if (!(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (detail.isConnected) syncFooterState();
@@ -4938,8 +4995,7 @@ function renderTaskDetail(it, ancestors = []) {
     const task = {source: it.source, id: it.id, hash: it.content_hash};
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target, task, dropPins,
-      name: agent.name, subject: it.title, text, attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
-      preview: image?.preview || null,
+      name: agent.name, subject: it.title, text, ...attachmentMarks(image), allowResume: warned, to,
       record: cardRecord(it, agent, said.kind, words, {...said, stakes: it.stakes,
         mark: {kind, choice: choiceKey, summary: replySummary(summary) || 'Replied'}}),
     };
@@ -4958,11 +5014,11 @@ function renderTaskDetail(it, ancestors = []) {
   function buildAnswer() {
     const box = messageAlong(), said = box?.words || '', pins = formatPinnedNotes(pinsKey, activeHeroImage(it, key, shown));
     const picked = ownPick() ? selectedChoice() : null;
-    const isFile = box?.image?.kind === 'file';
-    const beside = picked ? `\n\nOption selected on the card: ${picked.key} - ${picked.label}. ${said ? 'The words above are' : isFile ? 'The attached file is' : 'The screenshot is'} the answer.` : '';
+    const multiple = box?.image?.length > 1, filename = box?.image?.[0].name;
+    const beside = picked ? `\n\nOption selected on the card: ${picked.key} - ${picked.label}. ${said ? 'The words above are' : multiple ? 'The attachments are' : filename ? 'The attached file is' : 'The screenshot is'} the answer.` : '';
     return {
       kind: 'reply', choiceKey: '', text: said || box?.image ? ((isPlain ? '' : 'Answer: ') + said).trim() + pins + beside : '',
-      summary: said || (isFile ? box.image.name : 'Screenshot'), words: (said + pins).trim(), said: {kind: 'answer', choice: picked?.key || ''},
+      summary: said || (multiple ? 'Attachments' : filename || 'Screenshot'), words: (said + pins).trim(), said: {kind: 'answer', choice: picked?.key || ''},
     };
   }
 
@@ -5013,9 +5069,7 @@ function renderTaskDetail(it, ancestors = []) {
   let primaryBtn = null, answerBtn = null;
   const secondaryActionBtns = [];
 
-  if (it.chatOnly) {
-    if (href) footRight.appendChild(H.taskLink(href, 'Open in ' + hostName(agent) + ' ↗', 'fs-pri-btn fs-link-btn'));
-  } else if (answers) {
+  if (answers) {
     for (const label of actions.slice(1)) {
       const b = el('button', 'fs-sec-btn', label);
       b.type = 'button';
@@ -5049,7 +5103,7 @@ function renderTaskDetail(it, ancestors = []) {
     checkBtn.disabled = !!(state.busy || state.marking);
     if (failOpen) syncFailOpen(failOpen, state.failed || (state.uncertain && !state.marking), state, agent, href);
     const resumes = H.syncStopped(stopped, state, primaryBtn && !state.marking ? agent : null);
-    const said = [...new Set([state.notice, choosable && changed() && !isLocked ? taskStaleNotice : ''])].filter(Boolean).join(' · ');
+    const said = [...new Set([state.notice, editable && changed() && !isLocked ? taskStaleNotice : ''])].filter(Boolean).join(' · ');
     notice.textContent = over ? 'Over 8192 bytes' : noticeText(said, app.ui.obfuscate);
     status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
     // The card shows another answer than this would send, or it has changed and no option is picked since.
@@ -5393,9 +5447,9 @@ function renderFyiDetail(topic, proj) {
     if (!editable || !canEdit() || fyiUnsettled(it) || isAckPending(key)) return;
     // Reply & ack and Discuss share one editor, including its delivery lock and status.
     const state = message.state;
-    const words = (state.draft ?? messageDrafts.get(deliveryKey) ?? '').trim(), image = state.screenshot;
+    const words = (state.draft ?? messageDrafts.get(deliveryKey) ?? '').trim(), image = state.attachments;
     if (state.busy || state.request || state.screenshotPending || (!words && !image)) return;
-    if (new TextEncoder().encode(replyPrefix + (state.draft || '')).length > 8192) return;
+    if (messageTooLong(replyPrefix + (state.draft || ''), agent?.host)) return;
     if (fyiItemChanged()) {
       showFocusToast('Item changed; review before sending');
       refreshAfterReply();
@@ -5418,7 +5472,7 @@ function renderFyiDetail(topic, proj) {
 
     await H.resolveForSend(state, agent, warned);
     const changed = fyiItemChanged();
-    if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.screenshot !== image) {
+    if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.attachments !== image) {
       state.busy = false;
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (changed) {
@@ -5439,7 +5493,7 @@ function renderFyiDetail(topic, proj) {
         void recordSent({
           id: req.id, name: req.to.name, target: sentTarget(req.target, req.to), text: req.text,
           status: sentStatus(result), context: 'Agents Map · FYI reply', subject: req.subject, attached: req.attached,
-          attachment: req.attachment,
+          attachments: req.attachments,
         });
       }
       state.busy = false;
@@ -5508,9 +5562,9 @@ function renderFyiDetail(topic, proj) {
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target,
       name: agent.name, text: rawWords, subject: it.title || it.id || '',
-      context: 'Agents Map · FYI reply', attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
+      context: 'Agents Map · FYI reply', ...attachmentMarks(image), allowResume: warned, to,
       ackItem: capturedAck, onAccepted,
-      record: cardRecord(it, agent, 'acknowledgment', rawWords), preview: image?.preview || null,
+      record: cardRecord(it, agent, 'acknowledgment', rawWords),
     };
 
     if (await H.submitDelivery(deliveryKey, state, replyPrefix + rawWords, onAccepted, key, image)) {
@@ -5524,7 +5578,7 @@ function renderFyiDetail(topic, proj) {
     const hasDraft = Boolean(unsent.words || unsent.image || unsent.preparing);
     const state = H.pendingSends.get(deliveryKey);
     const unsettled = fyiUnsettled(it);
-    const over = new TextEncoder().encode(replyPrefix + (state?.draft || messageDrafts.get(deliveryKey) || '')).length > 8192;
+    const over = messageTooLong(replyPrefix + (state?.draft || messageDrafts.get(deliveryKey) || ''), agent?.host);
     // Empty field -> Ack; typing reveals Discuss ↵ and Reply & ack in the same row!
     if (message?.send) message.send.hidden = !hasDraft || !!state?.uncertain;
     if (replyAckBtn) {
@@ -5768,17 +5822,17 @@ function renderSessionStage(popover, proj, sessionAgent, saved) {
   return pane;
 }
 
-function selectedNestedTopic(proj) {
-  if (!fs.selectedKey) return null;
+function selectedNestedTopic(proj, key = fs.selectedKey) {
+  if (!key) return null;
   for (const root of [...proj.sections.now, ...proj.sections.backlog, ...proj.sections.snoozed]) {
-    const hit = root.card && findInTree([root.card], fs.selectedKey);
+    const hit = root.card && findInTree([root.card], key);
     if (hit) return {root, hit};
   }
   return null;
 }
 
 // Returns the open Session pane when Session deep dive is active; null otherwise.
-export function renderFocusStage(refresh = false) {
+export function renderFocusStage(refresh = false, scopeChanged = false) {
   const popover = $('popover');
   if (!isFocusStageOpen()) return null;
   syncBarHeight();
@@ -5786,6 +5840,7 @@ export function renderFocusStage(refresh = false) {
 
   // If scoped agent closed or left the view, keep stage alive cleanly.
   if (fs.agentId && !scopedAgent()) {
+    scopeChanged = true;
     fs.agentId = null;
     if (fs.sessionView) {
       fs.sessionView = false;
@@ -5804,10 +5859,15 @@ export function renderFocusStage(refresh = false) {
   }
 
   let proj = projectCurrentInbox();
+  // Explicit links can cross a View. Changing scope must leave the old editor
+  // behind, with its words and files still keyed to the original recipient.
+  if (scopeChanged && fs.selectedTopicId && !proj.byTopic.has(fs.selectedTopicId) && !selectedNestedTopic(proj)) {
+    fs.selectedTopicId = fs.selectedKey = fs.card = fs.cardAgentId = null;
+  }
   askTitles();
 
   // Explicit full-transcript Session deep dive
-  const sessionAgent = fs.sessionView ? H.agentInView(fs.sessionAgentId || fs.agentId || fs.cardAgentId) : null;
+  const sessionAgent = fs.sessionView ? focusAgent(fs.sessionAgentId || fs.agentId || fs.cardAgentId) : null;
   if (fs.sessionView && !fs.compose && canChatAgent(sessionAgent)) {
     fs.shown = null;
     unmountTalk();
@@ -5830,7 +5890,8 @@ export function renderFocusStage(refresh = false) {
   let curTopic = proj.byTopic.get(activeTopicId) || null;
   if (!curTopic && activeTopicId) {
     const direct = proj.allByTopic.get(activeTopicId);
-    if (direct && (fs.project === 'All' || direct.projectName === fs.project)) curTopic = direct;
+    if (direct && (!proj.agent || ((direct.agentId || direct.closedAgentId) === proj.agent.id &&
+        (direct.agentEnv || '') === t3Env(proj.agent))) && (fs.project === 'All' || direct.projectName === fs.project)) curTopic = direct;
   }
   // A standalone chat can acquire a collection prefix when its agent makes it a task.
   const previous = rowTalks.get(popover.querySelector('.fs-row.active'))?.topic;
@@ -5844,7 +5905,7 @@ export function renderFocusStage(refresh = false) {
       H.pendingSends.delete(to);   // An empty editor left after removing a file would hide the draft.
       if (draft) messageDrafts.set(to, draft);
       if (image) {
-        H.pendingSends.set(to, {keepFailed: true, draft, screenshot: image, screenshotScope: cardScope(promoted.card)});
+        H.pendingSends.set(to, {keepFailed: true, draft, attachments: image, screenshotScope: cardScope(promoted.card)});
       }
       messageDrafts.delete(from);
       if (state) H.pendingSends.delete(from);

@@ -87,22 +87,91 @@ function validLoopbackUrl(label, raw) {
   }
 }
 
+// Parse the complete address before the browser can normalize a path or discard duplicate keys.
+// Only checked IDs go into app links, even when the agent isn't on the map.
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,79}$/;
+const CARD_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const validThreadId = id => id.length > 0 && id.length <= 256 && !/^\.{1,2}$|[\p{C}?#&\\]/u.test(id);
+
+// T3 tools write literal IDs, including slashes in thread names. Copy Thread and the
+// desktop app encode each component. A v1 link only makes sense inside a T3 conversation.
+const encodeId = id => encodeURIComponent(id).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+function threadDestination(address, env, agents) {
+  const tools = /^t3-thread:\/\/(?:v2\/([^/?#\s]+)\/|v1\/)([^?#\s]+)$/.exec(address);
+  const copied = /^(?:t3code:\/\/threads|https:\/\/app\.t3\.codes\/threads)\/([^/?#\s]+)\/([^/?#\s]+)$/.exec(address);
+  if (!tools && !copied) return null;
+  let [, environment, id] = tools || copied;
+  try {
+    if (copied) environment = decodeURIComponent(environment);
+    else environment ??= env;
+    if (!environment || !validThreadId(environment)) return null;
+    if (copied || t3Env(agents?.get('t3code:' + id)) !== environment) id = decodeURIComponent(id);
+  } catch {
+    if (copied) return null;   // a literal percent is legal in a tool's thread ID
+  }
+  if (!validThreadId(id)) return null;
+  return {agentId: 't3code:' + id, env: environment, href: 't3code://threads/' + encodeId(environment) + '/' + encodeId(id)};
+}
+
+export function linkDestination(address, {raw = address, env, agents} = {}) {
+  if (!address || address.length > 2048) return null;
+  const session = /^(minibrain-agent|repoprompt-ce):\/\/(agent\/session|workspace\/open)\?([a-zA-Z0-9_=&-]+)$/.exec(address);
+  if (session) {
+    const [, scheme, path, query] = session, params = new URLSearchParams(query);
+    const ws = params.get('workspace_id'), tab = params.get('tab_id'), id = params.get('session_id');
+    const keys = ['workspace_id', 'tab_id', 'session_id'];
+    if (!id || query !== params.toString() || [...params].some(([key, value]) =>
+      !keys.includes(key) || params.getAll(key).length !== 1 || !SESSION_ID.test(value))) return null;
+    const prefix = scheme === 'minibrain-agent' ? MINIBRAIN_AGENT : '';
+    const agentId = prefix + id.toUpperCase();
+    if (path === 'workspace/open') {
+      if (!ws || !tab) return null;
+      return {agentId, href: workspaceHref(prefix + ws, tab, id)};
+    }
+    const safe = new URLSearchParams();
+    if (ws) safe.set('workspace_id', ws);
+    if (tab) safe.set('tab_id', tab);
+    safe.set('session_id', id);
+    return {agentId, href: scheme + '://agent/session?' + safe};
+  }
+  if (/^(?:t3code:|t3-thread:|https:\/\/app\.t3\.codes\/threads(?:\/|$))/.test(address)) {
+    return threadDestination(address, env, agents);
+  }
+  const href = validHttpsUrl(address) || validLoopbackUrl(address, raw);
+  if (!href) return null;
+  const url = new URL(href);
+  if (url.protocol !== 'http:' || url.port !== location.port || url.pathname !== '/') return {href};
+  const target = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/?\?(card|agent)=([^&#]+)$/.exec(address);
+  if (!target) return null;   // The map itself opens nothing.
+  const key = url.searchParams.get(target[1]);
+  if (target[1] === 'card') return CARD_KEY.test(key) ? {href, card: key} : null;
+  const valid = key.startsWith('t3code:') ? validThreadId(key.slice(7)) : SESSION_ID.test(rawId(key));
+  return valid ? {href, agentId: key, map: true} : null;
+}
+
+export function proseLink(address, label, {linkClass = 'inline-link', ...context} = {}) {
+  const target = linkDestination(address, context);
+  if (!target) return null;
+  const link = el('a', linkClass, label);
+  link.href = target.href;
+  if (target.href.startsWith('http')) {
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  return link;
+}
+
 // Append untrusted prose as text and validated links, never markup.
 export function appendLinkedText(parent, text, linkClass = 'inline-link') {
   text = String(text ?? '');
   let offset = 0;
-  // Probe HTTP only at the start of a token, leaving rejected text intact.
-  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+|(?=http:\/\/)(?<=(?:^|[\s<>"'`])[([{]*)(?=(http:\/\/[^\s<>"'`]+))/g)) {
+  // Probe local and app addresses only at the start of a token.
+  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+|(?=(?:http|minibrain-agent|repoprompt-ce|t3code):\/\/)(?<=(?:^|[\s<>"'`])[([{]*)(?=([^\s<>"'`]+))/g)) {
     if (match.index < offset) continue;
-    const raw = match[1] ?? match[0];
-    const label = trimUrlEnd(raw);
-    const href = match[1] ? validLoopbackUrl(label, raw) : validHttpsUrl(label);
-    if (!href) continue;
+    const raw = match[1] ?? match[0], label = trimUrlEnd(raw);
+    const link = proseLink(label, label, {linkClass, raw});
+    if (!link) continue;
     parent.append(document.createTextNode(text.slice(offset, match.index)));
-    const link = el('a', linkClass, label);
-    link.href = href;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
     parent.append(link);
     offset = match.index + label.length;
   }

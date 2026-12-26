@@ -43,6 +43,7 @@ MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_COLLECTIONS = 500
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
+# "reply" is retired: older cards still carry it, and it does nothing.
 SEMANTIC_FIELDS = frozenset({
     "state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority",
     "choice-a", "choice-b", "choice-c", "choice-d",
@@ -777,7 +778,6 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "headers": generic,
         "choices": choices,
         "impact": _decision_text(fields.get("impact", ""), 300),
-        "reply": "chat-only" if fields.get("reply", "").strip().lower() in ("chat-only", "chat_only", "chat") else "",
         "layout": _LAYOUT_VALUES.get(fields.get("layout", "").strip().lower(), ""),
         "effort": _decision_text(fields.get("effort", ""), 32),
         "gate": _decision_text(fields.get("gate", ""), 48),
@@ -1786,8 +1786,6 @@ def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, exte
                 out[-1]["choices"] = [dict(c) for c in it["choices"]]
             if it["impact"]:
                 out[-1]["impact"] = it["impact"]
-            if it["reply"] == "chat-only":
-                out[-1]["chat_only"] = True
             for field in ("layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing"):
                 if it[field]:
                     out[-1][field] = it[field]

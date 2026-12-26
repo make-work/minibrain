@@ -152,13 +152,14 @@ export async function updateSentStatus(id, status) {
   } catch { /* Storage must not affect promotion. */ }
 }
 
-async function writeSent({id, name, target, text, status, context, subject, at, attached, attachment} = {}) {
+async function writeSent({id, name, target, text, status, context, subject, at, attached, attachment, attachments} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;
     const recipient = linkTarget(target);
     if (!recipient) return;
     const stamp = typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : Date.now();
     const entry = {id: id.toLowerCase(), name, target: recipient, text, attached: attached === true,
+      ...(attachments ? {attachments: attachments.map(name => name?.slice(0, 80) || null)} : {}),
       ...(typeof attachment === 'string' && attachment ? {attachment: attachment.slice(0, 80)} : {}),
       status: ['queued', 'not_started'].includes(status) ? status : 'sent',
       context: typeof context === 'string' ? context.slice(0, 120) : '', at: stamp};
@@ -260,7 +261,12 @@ export function attachSent(button, isAvailable, placeOf = () => '') {
       const meta = node('div', [when, {queued: 'Queued', not_started: 'Saved, did not start'}[entry.status], entry.context].filter(Boolean).join(' · '));
       meta.className = 'sent-log-meta';
       row.append(recipient);
-      if (entry.attachment) row.append(' ', screenshotMark('File attached'), ' ', node('span', entry.attachment));
+      if (entry.attachments) {
+        for (const name of entry.attachments) {
+          if (name) row.append(' ', screenshotMark('File attached'), ' ', node('span', name));
+          else row.append(' ', screenshotMark());
+        }
+      } else if (entry.attachment) row.append(' ', screenshotMark('File attached'), ' ', node('span', entry.attachment));
       else if (entry.attached === true) row.append(' ', screenshotMark());
       row.append(meta);
       const subject = typeof entry.subject === 'string' ? entry.subject.trim() : '';

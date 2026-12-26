@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "starter": {
-    "version": "0.10.26",
-    "summary": "Renames the default FYI folder to collection.fyi with safe upgrade migration and adds a visual decision-card guide to AGENTS.md."
+    "version": "0.10.28",
+    "summary": "What you type or choose in Agents Map counts as said directly to the agent, so agents stop asking you to repeat it."
   },
   "app": {
-    "version": "0.10.27",
-    "summary": "Adds one searchable inbox, dismissing decisions without answering, up to three open chats, Minibrain Agent and T3 Code connections in one place, and more collection hints."
+    "version": "0.10.28",
+    "summary": "Every card can be answered by typing on the map, chats link to agents and cards, messages take up to four attachments, and an optional check shows available updates."
   }
 }

@@ -1134,10 +1134,10 @@ function workActions(entry, canonical, id, it, owner, title) {
       const request = state.request = {id: workRequestId(), target, words, context, ack,
         name: ownerOf(exactItem()).name, subject: it.title || it.id || '', attached: !!screenshot};
       pendingWork.set(itemKey, request);
-      // On record as on the map: nothing about a chat-only task, and a reply to an FYI with the FYI it acknowledges.
+      // On record as on the map: a reply to an FYI with the FYI it acknowledges.
       const card = {source: it.source, id: it.id, hash: it.content_hash || '', title: it.title || '',
         summary: [it.summary, it.next].filter(Boolean).join('\n'), options: []};
-      const record = it.chatOnly ? null : it.tier === 'ack' ? {kind: 'acknowledgment', name: request.name, words, card}
+      const record = it.tier === 'ack' ? {kind: 'acknowledgment', name: request.name, words, card}
         : {kind: 'chat', name: request.name, words};
       let result;
       try { result = await submitSend(request.id, target, prefix + words, null, screenshot, false, record); }

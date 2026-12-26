@@ -1,7 +1,7 @@
 // A live Session pane can move between a map slot and Focus without losing its log or editor.
 
 import { app } from './state.js';
-import { appendLinkedText, el, t3Env } from './util.js';
+import { appendLinkedText, el, proseLink, t3Env } from './util.js';
 import { formatRecordDay, formatTimeHHMM } from './attention.js';
 import { agentLink, canSendAgent, openInHostLink, syncOpenInHostLink } from './render.js';
 import { hostName, stateText } from './model.js';
@@ -10,9 +10,9 @@ import { openChatFile, promoteSend, stopAgent } from './server.js';
 import { controllers, deliveryChanged, destination, focusSession, readActivity, sameTarget, sessionReply } from './conversation.js';
 import { queuedRead } from './read_queue.js';
 import { talks } from './marks.js';
-import { acceptedText, isSavedNotStarted, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
+import { acceptedText, isSavedNotStarted, messageTooLong, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
 import { onSentChange, recordSent, screenshotMark, sentTarget, updateSentStatus } from './sent.js';
-import { keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
+import { attachmentMarks, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
 import { holdsReload } from './reload.js';
 import { keepsField } from './drafts.js';
 
@@ -102,12 +102,16 @@ const startsBlock = (lines, at) => [FENCE, HEADING, ITEM, QUOTE, RULE].some(bloc
 
 const INLINE = new RegExp([
   /(?<tick>`+)(?<code>[\s\S]+?)(?<!`)\k<tick>(?!`)/,
+  // Skip over address text as a unit so emphasis cannot split an ID or path.
+  /(?<address>:\/\/[^\s<>"'`]+)/,
   // Before bold, for ***both***. Bold and code inside count whole, with their stars. Each character can be read in only
   // one way, which keeps long texts quick.
   /(?<![\w*])\*(?=[^\s*]|\*\*[^\s*])(?<star>(?:[^*`]|`[^`]*`|`(?![^`]*`)|\*\*[^*]+\*\*)+)(?<=\S)\*(?![\w*])/,
-  /(?<strong>\*\*|__)(?=\S)(?<bold>[\s\S]+?)(?<=\S)\k<strong>/,
-  /(?<!\w)_(?=[^\s_])(?<under>[^_]+)(?<=\S)_(?!\w)/,
-  /\[(?<label>[^\]\n]+)\]\((?<url>[^\s()]+)\)/,
+  // Underscores inside a file name (a__b, __init__.py) never close, only those at the end of a word.
+  /(?<strong>\*\*|(?<!\w)__(?!\w+__[.\/]\w))(?=\S)(?<bold>[\s\S]+?)(?<=\S)\k<strong>(?:(?<=\*)|(?!\w|[.\/?&=%#-]\w))/,
+  /(?<!\w)_(?=[^\s_])(?<under>(?:[^_]|(?<=[^\W_])_+(?=[^\W_]))+)(?<=\S)_(?!\w|[.\/?&=%#-]\w)/,
+  /\[(?<label>[^\[\]\n]+)\]\((?:<(?<bracket>t3-thread:\/\/[^<>\s]+)>|(?<url>[^\s()]+))\)/,
+  /<(?<thread>t3-thread:\/\/[^<>\s]+)>/,
 ].map(part => part.source).join('|'), 'g');
 
 function buildFileMap(files) {
@@ -172,14 +176,27 @@ function replaceTokensWithNames(text, fileMap) {
   return text.replace(FILE_TOKEN, token => fileMap.get(token)?.name ?? token);
 }
 
-function appendInline(parent, text, depth = 0, fileMap = null) {
+// Inside an address, * and _ belong to it, except at its end. They stand aside while emphasis is matched.
+const shield = text => text.replace(/(?<=\]\(<?[a-z0-9-]+):\/\/[^\s<>()"'`]+|:\/\/[^\s<>"'`]+/g, address => {
+  let end = address.length;
+  while (end && '*_.,;:!?)]}'.includes(address[end - 1])) end--;
+  return address.slice(0, end).replaceAll('_', '\ue002').replaceAll('*', '\ue003') + address.slice(end);
+});
+const unshield = text => text.replaceAll('\ue002', '_').replaceAll('\ue003', '*');
+
+function appendInline(parent, text, depth, context) {
+  const {fileMap, env} = context;
+  text = shield(text);
+  const words = (node, part, link = true) => appendTextWithFiles(node, unshield(part), fileMap, link);
   let offset = 0;
   for (const match of depth < 4 ? text.matchAll(INLINE) : []) {
-    const {code, bold, star, under, label, url} = match.groups;
-    appendTextWithFiles(parent, text.slice(offset, match.index), fileMap, true);
+    if (match.groups.address) continue;   // leave the whole token for appendLinkedText
+    const {code, bold, star, under, thread, bracket, label = thread} = match.groups;
+    const url = unshield(match.groups.url || bracket || thread || '');
+    words(parent, text.slice(offset, match.index));
     offset = match.index + match[0].length;
     if (code !== undefined) {
-      const inner = code.replace(/^ (.+) $/s, '$1');
+      const inner = unshield(code).replace(/^ (.+) $/s, '$1');
       if (fileMap?.has(inner)) parent.append(fileButton(fileMap.get(inner)));
       else {
         const codeNode = el('code');
@@ -190,19 +207,17 @@ function appendInline(parent, text, depth = 0, fileMap = null) {
       const fileUrlMatch = fileMap?.size ? FILE_LINK_URL.exec(url) : null;
       const linkedFile = fileUrlMatch ? fileMap.get(fileUrlMatch[1]) : null;
       if (linkedFile) {
-        const cleanLabel = replaceTokensWithNames(label, fileMap);
+        const cleanLabel = replaceTokensWithNames(unshield(label), fileMap);
         parent.append(fileButton(linkedFile, cleanLabel === '[path]' ? linkedFile.name : cleanLabel));
       } else {
         // Only an address the page would link by itself becomes a link; anything else stays words.
-        const link = appendLinkedText(el('span'), url).querySelector('a');
-        if (link?.textContent === url) {
-          link.textContent = replaceTokensWithNames(label, fileMap);
-          parent.append(link);
-        } else appendTextWithFiles(parent, label, fileMap, true);
+        const link = proseLink(url, replaceTokensWithNames(unshield(label), fileMap), {env, agents: app.model?.allById});
+        if (link) parent.append(link);
+        else words(parent, label, false);
       }
-    } else parent.append(appendInline(el(bold !== undefined ? 'strong' : 'em'), bold ?? star ?? under, depth + 1, fileMap));
+    } else parent.append(appendInline(el(bold !== undefined ? 'strong' : 'em'), bold ?? star ?? under, depth + 1, context));
   }
-  appendTextWithFiles(parent, text.slice(offset), fileMap, true);
+  words(parent, text.slice(offset));
   return parent;
 }
 
@@ -220,13 +235,13 @@ function appendCode(parent, lines, at, fileMap = null) {
   return at;
 }
 
-function appendTable(parent, lines, at, depth, fileMap, spec) {
+function appendTable(parent, lines, at, depth, context, spec) {
   const wrap = el('div', 'chat-table-wrap');
   const table = el('table', 'chat-table');
   const thead = el('thead'), hr = el('tr');
   spec.headers.forEach((cell, i) => {
     const th = el('th', spec.aligns[i] ? 'align-' + spec.aligns[i] : '');
-    appendInline(th, cell, depth + 1, fileMap);
+    appendInline(th, cell, depth + 1, context);
     hr.append(th);
   });
   thead.append(hr);
@@ -238,7 +253,7 @@ function appendTable(parent, lines, at, depth, fileMap, spec) {
     const tr = el('tr');
     for (let i = 0; i < spec.aligns.length; i++) {
       const td = el('td', spec.aligns[i] ? 'align-' + spec.aligns[i] : '');
-      appendInline(td, cells[i] ?? '', depth + 1, fileMap);
+      appendInline(td, cells[i] ?? '', depth + 1, context);
       tr.append(td);
     }
     tbody.append(tr);
@@ -249,11 +264,11 @@ function appendTable(parent, lines, at, depth, fileMap, spec) {
   return at;
 }
 
-function appendList(parent, lines, at, fileMap = null) {
+function appendList(parent, lines, at, context) {
   const open = [];   // {indent, list}, outermost first
   let words = [];
   const flush = () => {
-    if (words.length) appendInline(open.at(-1).list.lastElementChild, words.join('\n'), 0, fileMap);
+    if (words.length) appendInline(open.at(-1).list.lastElementChild, words.join('\n'), 0, context);
     words = [];
   };
   while (at < lines.length) {
@@ -279,7 +294,7 @@ function appendList(parent, lines, at, fileMap = null) {
       at++;
     } else if (/^\s{2,}/.test(lines[at]) && FENCE.test(lines[at])) {
       flush();
-      at = appendCode(open.at(-1).list.lastElementChild, lines, at, fileMap);
+      at = appendCode(open.at(-1).list.lastElementChild, lines, at, context.fileMap);
     } else if (/^\s{2,}/.test(lines[at]) || !startsBlock(lines, at)) words.push(lines[at++].trim());
     else break;
   }
@@ -287,8 +302,8 @@ function appendList(parent, lines, at, fileMap = null) {
   return at;
 }
 
-export function renderMarkdown(text, depth = 0, files = null) {
-  const fileMap = buildFileMap(files);
+export function renderMarkdown(text, depth = 0, files = null, env = '') {
+  const fileMap = buildFileMap(files), context = {fileMap, env};
   const out = document.createDocumentFragment(), lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
   const take = (block, at) => {
     const from = at;
@@ -300,22 +315,22 @@ export function renderMarkdown(text, depth = 0, files = null) {
     if (!line.trim()) at++;
     else if (FENCE.test(line)) at = appendCode(out, lines, at, fileMap);
     else if (heading) {
-      out.append(appendInline(el('h' + Math.min(6, heading[1].length + 2)), heading[2], 0, fileMap));
+      out.append(appendInline(el('h' + Math.min(6, heading[1].length + 2)), heading[2], 0, context));
       at++;
     } else if (RULE.test(line)) { out.append(el('hr')); at++; }
-    else if (ITEM.test(line)) at = appendList(out, lines, at, fileMap);
+    else if (ITEM.test(line)) at = appendList(out, lines, at, context);
     else if (QUOTE.test(line) && depth < 4) {
       const quoted = take(QUOTE, at);
       out.append(el('blockquote'));
-      out.lastChild.append(renderMarkdown(quoted.map(row => row.replace(QUOTE, '')).join('\n'), depth + 1, fileMap));
+      out.lastChild.append(renderMarkdown(quoted.map(row => row.replace(QUOTE, '')).join('\n'), depth + 1, fileMap, env));
       at += quoted.length;
     } else {
       const table = startsTable(lines, at);
-      if (table) at = appendTable(out, lines, at, depth, fileMap, table);
+      if (table) at = appendTable(out, lines, at, depth, context, table);
       else {
         const words = [line];
         for (at++; at < lines.length && lines[at].trim() && !startsBlock(lines, at); at++) words.push(lines[at]);
-        out.append(appendInline(el('p'), words.join('\n'), 0, fileMap));
+        out.append(appendInline(el('p'), words.join('\n'), 0, context));
       }
     }
   }
@@ -428,30 +443,34 @@ function previewCanvas(preview) {
   const canvas = preview.cloneNode();
   canvas.getContext('2d').drawImage(preview, 0, 0);
   canvas.className = 'chat-shot';
+  canvas.style.width = Math.max(1, canvas.width / 2) + 'px';
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Sent screenshot');
   return canvas;
 }
 
 // `said` words the status; `answer`: his choice or answer stands out from what he only said.
-export function messageNode({role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', preview = null, answer = false, files = null}) {
+export function messageNode({role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', attachments, preview = null, answer = false, files = null, env = ''}) {
   const mine = role === 'user', node = el('div', 'chat-msg ' + (mine ? 'out' : 'in'));
   const bubble = node.appendChild(el('div', 'chat-bubble ' + (mine ? 'out' : 'in')));
   const fileMap = buildFileMap(files);
-  if (preview) bubble.append(previewCanvas(preview));
   if (mine) {
-    if (attachment) {
-      const chip = el('span', 'chat-attached-file');
-      chip.append(screenshotMark('File attached'), document.createTextNode(' ' + attachment));
-      bubble.append(chip);
-    }
+    const marks = attachments || (attachment || attached || preview ? [attachment] : []);
+    marks.forEach((name, index) => {
+      const picture = preview?.[index];
+      if (picture) bubble.append(previewCanvas(picture));
+      if (name || !picture) {
+        const chip = el('span', 'chat-attached-file');
+        chip.append(screenshotMark(name ? 'File attached' : 'Screenshot attached'), ' ' + (name || 'Screenshot'));
+        bubble.append(chip);
+      }
+    });
     const words = el('span', 'chat-text'), decided = answer && /^(?:Choice|Action|Answer): [^\n]*/.exec(text)?.[0];
     if (decided) words.append(el('strong', '', decided));
     appendTextWithFiles(words, decided ? text.slice(decided.length) : text, fileMap, true);
-    if (attached && !preview && !attachment) words.prepend(screenshotMark(), text ? ' ' : ' Screenshot');
     if (words.hasChildNodes() && words.textContent) bubble.append(words);
   } else bubble.append(el('div', 'chat-md'));
-  if (!mine) bubble.lastChild.append(renderMarkdown(text, 0, fileMap));
+  if (!mine) bubble.lastChild.append(renderMarkdown(text, 0, fileMap, env));
   if (status) node.dataset.status = status;
   const meta = [formatChatTime(at), said].filter(Boolean).join(' · ');
   if (meta) node.append(el('div', 'chat-meta', meta));
@@ -473,6 +492,38 @@ export function progressExtraText(progress) {
   }
   if (progress.pending_plan && progress.pending_plan !== progress.step) parts.push(progress.pending_plan);
   return parts.join(' · ');
+}
+
+// Chrome clips a textarea placeholder without drawing its CSS ellipsis. Keep the full accessible label.
+export function composerPlaceholder(input, initial = '') {
+  let full = initial, width = 0, font = '';
+  function fit() {
+    let text = full;
+    if (width) {
+      const ctx = document.createElement('canvas').getContext('2d');
+      ctx.font = font;
+      if (ctx.measureText(text).width > width - 2) {
+        const chars = Array.from(text);
+        let low = 0, high = chars.length;
+        while (low < high) {
+          const mid = Math.ceil((low + high) / 2);
+          if (ctx.measureText(chars.slice(0, mid).join('') + '…').width <= width - 2) low = mid;
+          else high = mid - 1;
+        }
+        text = chars.slice(0, low).join('').trimEnd() + '…';
+      }
+    }
+    if (input.placeholder !== text) input.placeholder = text;
+  }
+  new ResizeObserver(([entry]) => {
+    const next = getComputedStyle(input).font;
+    if (width === entry.contentRect.width && font === next) return;
+    width = entry.contentRect.width;
+    font = next;
+    fit();
+  }).observe(input);
+  fit();
+  return text => { if (full !== text) { full = text; fit(); } };
 }
 
 /* ---------- the pane ---------- */
@@ -601,7 +652,8 @@ function createPane(agent, key) {
 
   const form = node.appendChild(el('form', 'chat-foot'));
   const row = el('div', 'chat-input-row'), input = row.appendChild(el('textarea', 'chat-in'));
-  keepsField(input, key);
+  keepsField(input);
+  const setPlaceholder = composerPlaceholder(input);
   input.rows = 1;
   const send = row.appendChild(el('button', 'chat-send', 'Send'));
   send.type = 'submit';
@@ -616,6 +668,7 @@ function createPane(agent, key) {
     enabled: () => canSendAgent(cur), locked: () => H.deliveryLocked(state),
     change: () => { if (canSendAgent(cur)) drawControls(); deliveryChanged(key); },
     onPaste: () => H.stageScreenshot(key, state, screenshotScope(H.liveAgent(cur))),
+    onEdit: () => H.forgetOutcome(key, state),
     allowFiles: true, dropTarget: form,
   });
   if (attachment.button) row.insertBefore(attachment.button, send);
@@ -783,12 +836,12 @@ function createPane(agent, key) {
       for (const message of loaded) {
         const preview = shots?.get(message.id) || null;
         const signature = JSON.stringify([message.role, stableMessageText(message.text, message.files), message.at,
-          message.screenshot === true, message.attachment || '', stableMessageFiles(message.files), !!preview]);
+          message.screenshot === true, message.attachment || '', message.attachments, stableMessageFiles(message.files), !!preview]);
         let held = drawn.get(message.id);
         if (held?.signature !== signature) {
-          held = {signature, node: messageNode({role: message.role, text: message.text,
+          held = {signature, node: messageNode({role: message.role, text: message.text, env: t3Env(cur),
             at: message.at == null ? NaN : message.at * 1000, attached: message.screenshot === true,
-            attachment: message.attachment || '', files: message.files || null, preview})};
+            attachment: message.attachment || '', attachments: message.attachments, files: message.files || null, preview})};
           held.node.dataset.messageId = message.id;
           drawn.set(message.id, held);
         }
@@ -899,7 +952,7 @@ function createPane(agent, key) {
     // While its bubble says it is on its way, the words are there and not in the field.
     const words = sending || app.ui.obfuscate ? '' : state.draft || '';
     if (input.value !== words) input.value = words;
-    input.placeholder = 'Message ' + cur.name + '...';
+    setPlaceholder('Message ' + cur.name + '...');
     input.setAttribute('aria-label', 'Message ' + cur.name);
     input.readOnly = H.deliveryLocked(state);
     send.textContent = H.syncStopped(stopped, state, canSend ? cur : null) ? 'Send & resume' : 'Send';
@@ -918,9 +971,9 @@ function createPane(agent, key) {
     autosize();
   }
 
-  const tooLong = () => new TextEncoder().encode(input.value).length > 8192;
+  const tooLong = () => messageTooLong(input.value, cur.host);
   const sendable = () => canSendAgent(cur) && !state.busy && !state.request && !state.screenshotPending && !tooLong() &&
-    !!(input.value.trim() || state.screenshot);
+    !!(input.value.trim() || state.attachments);
 
   function sync(next) {
     cur = next;
@@ -971,8 +1024,8 @@ function createPane(agent, key) {
       addOutgoing(key, request.sent);
       void recordSent({
         id: request.id, name: request.name, target: sentTarget(request.target, cur), text: request.text,
-        status: sentStatus(result), context: request.context, at: request.sent.at, attached: request.attached,
-        attachment: request.attachment,
+        status: sentStatus(result), context: request.context, at: request.sent.at, attached: request.sent.attached,
+        attachments: request.sent.attachments,
       });
       if (isSavedNotStarted(result) || result.recorded === false) {
         const href = agentLink(cur);
@@ -1010,9 +1063,8 @@ function createPane(agent, key) {
       return;
     }
     if (stopping && !stopping.busy) stopping = null;
-    const to = cur, words = input.value, image = state.screenshot, warned = H.stoppedShown(stopped);
-    const attachedName = image?.kind === 'file' ? image.name : '';
-    const sent = {text: words, at: Date.now(), status: 'sending', attached: !!image, attachment: attachedName, preview: image?.preview || null,
+    const to = cur, words = input.value, image = state.attachments, warned = H.stoppedShown(stopped);
+    const sent = {text: words, at: Date.now(), status: 'sending', ...attachmentMarks(image),
       known: new Set(loaded.map(message => message.id))};
     Object.assign(state, {busy: true, obfuscated: false, draft: words, sent});
     H.pendingSends.set(key, state);
@@ -1023,7 +1075,7 @@ function createPane(agent, key) {
     const ready = await H.freshTarget(state, () => H.liveAgent(to), target => H.resolveDelivery(state, target),
       () => canSendAgent(to) && !state.obfuscated && sameTarget(to), warned);
     H.dropMovedScreenshot(state, to.id);
-    if (!ready || state.obfuscated || !sameTarget(to) || !H.targetFits(state, to) || !canSendAgent(to) || state.screenshot !== image) {
+    if (!ready || state.obfuscated || !sameTarget(to) || !H.targetFits(state, to) || !canSendAgent(to) || state.attachments !== image) {
       state.busy = false;
       const masked = app.ui.obfuscate || state.obfuscated;
       if (masked) H.releasePending(key, state);
@@ -1035,7 +1087,7 @@ function createPane(agent, key) {
       return;
     }
     state.request = {id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: to.name, text: words,
-      context: 'Agents Map', attached: !!image, attachment: attachedName, allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
+      context: 'Agents Map', allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
     await H.submitDelivery(key, state, words, accept, undefined, image);
     H.dropMovedScreenshot(state, to.id);
     if (state.sent === sent) {   // not taken, or nobody knows

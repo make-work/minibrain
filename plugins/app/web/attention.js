@@ -31,7 +31,7 @@ const hasHighPriorityBacklog = items => (items || []).some(it =>
 // Team work whose own state says it is under way or stuck. An unmet need alone does not make a task active.
 export const isActiveWork = it => it.tier === 'team' && (it.state === 'in-progress' || it.state === 'blocked');
 export const isLateWork = it => Boolean(it.pastDelivery || it.overdue);
-const backlogCue = (high, late) => [high && 'high priority', late && late + ' late'].filter(Boolean).join(', ');
+export const backlogCue = (high, late) => [high && 'high priority', late && late + ' late'].filter(Boolean).join(', ');
 // Fallback for consumers without the unified projector.
 export function backlogSummary(topNow, topLater, teamItems) {
   const work = teamItems.filter(it => isActiveWork(it) && !it.followedInThreads), late = work.filter(isLateWork).length;
@@ -383,7 +383,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
       const {
         title, state_detail, state_raw, lane, kind, now_reason, summary, next,
         record_source, source_url, waiting_on, source_title, journey,
-        choices, impact, chat_only, image, prev_image, preview, preview_name, reply,
+        choices, impact, image, prev_image, preview, preview_name, reply,
         layout, effort, gate, stakes, actions, metrics, checks, table, continuing,
         delivery, delivery_date, delivery_at, past_delivery, closed_agent,
         ...item
@@ -410,7 +410,6 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
           ...(c.image?.url ? {image: c.image} : {}),
         })),
         impact: obscure ? '' : (impact || ''),
-        chatOnly: Boolean(chat_only),
         image: obscure || !image?.url ? null : image,
         prevImage: obscure || !prev_image?.url ? null : prev_image,
         preview: obscure ? '' : (preview || ''),

@@ -5,7 +5,7 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, hasOversight, hostName, isIdle, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, subgroupName } from './model.js';
 import { app, currentLayout, findSubgroup, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeNowCount, backlogIcon, bellIcon, infoIcon, isDismissedReply, projectInboxCounts, topUserItems } from './attention.js';
+import { backlogIcon, bellIcon, infoIcon, isDismissedReply, projectInboxCounts, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, t3ThreadLink, uiScale, workspaceHref } from './util.js';
 import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
@@ -55,7 +55,7 @@ const BEAT = 150;   // ms; whole beats in each cycle below, and a step well unde
 const MOVING = '#world:not(.links-never) .edge.active:is(:not(.off), .on), #world :is(.live-border, .urgency-badge)';
 const still = window.matchMedia('(prefers-reduced-motion: reduce)');
 const motion = new CSSStyleSheet({media: '(prefers-reduced-motion: no-preference)'});
-motion.replaceSync(`.edge.active {} .edge.active.up {} .live-border.running .lb-stroke {}
+motion.replaceSync(`.edge.active {} .edge.active.up {} .live-border.running .lb-stroke, .rim-running {}
   .live-border.waiting .lb-stroke {} .live-border.failed .lb-stroke {} .urgency-badge::before {}`);
 document.adoptedStyleSheets.push(motion);
 const [lineDown, lineUp, running, waiting, failed, halo] = Array.from(motion.cssRules, rule => rule.style);
@@ -232,44 +232,8 @@ function buildChip(a, bandY = 0, projection = null) {
   }
   if (actions.childElementCount) node.appendChild(actions);
 
-  // Top-left the inbox's own order: Now, Backlog, FYI, unread ● U, then !; Roadmap alone top-right.
-  // On a closed workspace's faded box the pills keep their counts without the alert, priority and unseen cues.
-  const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
   const inboxCounts = (projection || projectInboxCounts(app.model, { obscure: app.ui.obfuscate })).agentCounts(a.id);
-  const tiers = el('div', 'tier-slot'), calm = el('div', 'calm-slot'), counts = [];
-  if (topNow.some(it => !isDismissedReply(it)) || inboxCounts.now > 0) {
-    const count = projection ? inboxCounts.now : activeNowCount(topNow);
-    const text = count + ' now';
-    counts.push(text);
-    const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : ''));
-    chip.type = 'button';
-    chip.setAttribute('aria-label', text);
-    chip.append(bellIcon(), el('span', 'pill-n', String(count)));
-    tiers.appendChild(chip);
-  }
-  const {backlog, backlogCue: cue} = inboxCounts;
-  if (topLater.some(it => !isDismissedReply(it)) || backlog) {
-    const text = backlog + ' backlog' + (cue ? ', ' + cue : '');
-    counts.push(text);
-    const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : ''));
-    chip.type = 'button';
-    chip.setAttribute('aria-label', text);
-    chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
-    tiers.appendChild(chip);
-  }
-  const fyiCount = projection ? inboxCounts.fyi : (a.ackItems?.length || 0);
-  if (fyiCount) {
-    const ack = el('button', 'ack-pill' + (a.unseenAcks && !a.closed ? ' unseen' : ''));
-    ack.type = 'button';
-    ack.setAttribute('aria-label', fyiCount + ' FYI');
-    ack.append(infoIcon(), el('span', 'ack-n', String(fyiCount)));
-    tiers.appendChild(ack);
-  }
-  const threadTotal = Math.max(inboxCounts.threads || 0, inboxCounts.unread || 0);
-  if (!app.ui.obfuscate && threadTotal > 0) {
-    counts.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (inboxCounts.unread > 0 ? ', ' + inboxCounts.unread + ' unread' : ''));
-    tiers.appendChild(makeThreadsChip(threadTotal, inboxCounts.unread || 0));
-  }
+  const counts = [], tiers = agentPills(a, inboxCounts, counts), calm = el('div', 'calm-slot');
   const hasIssue = inboxCounts.issues > 0;
   node.classList.toggle('has-delivery-issue', hasIssue);
   if (a.run === 'waiting' || a.run === 'failed' || hasIssue) {
@@ -305,6 +269,47 @@ function buildChip(a, bandY = 0, projection = null) {
   return node;
 }
 
+// Same counters on a map box and its chats. Each surface owns its own issue and host controls.
+export function agentPills(a, inboxCounts = {}, mapLabels = null) {
+  // Only map boxes retain a zero for work that's currently snoozed or followed.
+  const raw = mapLabels && topUserItems(a.nowItems || [], a.laterItems || []);
+  const tiers = el('div', 'tier-slot');
+  if (inboxCounts.now > 0 || raw?.topNow.some(it => !isDismissedReply(it))) {
+    const count = inboxCounts.now;
+    const text = count + ' now';
+    mapLabels?.push(text);
+    const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(bellIcon(), el('span', 'pill-n', String(count)));
+    tiers.appendChild(chip);
+  }
+  const {backlog, backlogCue: cue} = inboxCounts;
+  if (backlog > 0 || raw?.topLater.some(it => !isDismissedReply(it))) {
+    const text = backlog + ' backlog' + (cue ? ', ' + cue : '');
+    mapLabels?.push(text);
+    const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : ''));
+    chip.type = 'button';
+    chip.setAttribute('aria-label', text);
+    chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
+    tiers.appendChild(chip);
+  }
+  const fyiCount = inboxCounts.fyi;
+  if (fyiCount) {
+    const ack = el('button', 'ack-pill' + (a.unseenAcks && !a.closed ? ' unseen' : ''));
+    ack.type = 'button';
+    ack.setAttribute('aria-label', fyiCount + ' FYI');
+    ack.append(infoIcon(), el('span', 'ack-n', String(fyiCount)));
+    tiers.appendChild(ack);
+  }
+  const threadTotal = Math.max(inboxCounts.threads || 0, inboxCounts.unread || 0);
+  if (!app.ui.obfuscate && threadTotal > 0) {
+    mapLabels?.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (inboxCounts.unread > 0 ? ', ' + inboxCounts.unread + ' unread' : ''));
+    tiers.appendChild(makeThreadsChip(threadTotal, inboxCounts.unread || 0));
+  }
+  return tiers;
+}
+
 export function chatIcon() {
   const s = svg('svg', { viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' });
   s.appendChild(svg('path', {
@@ -323,10 +328,34 @@ function openIcon() {
   return s;
 }
 
+// Whole 28px dash cycles around each shape keep the seam even.
+const chipBorder = {w: CHIP_W, h: CHIP_H, radius: 9, pathLength: 560};
+const stripBorder = {w: SUB_W, h: SUB_H, radius: 6, pathLength: 476};
+
+// Cut the dashes out of the finish itself. All decorated boxes share these masks, even
+// during a picker preview. Only the two running masks move, on the plain border's beat.
+let rims = false;
+function addRims() {
+  if (rims) return;
+  rims = true;
+  const defs = document.querySelector('#edges defs');
+  for (const strip of [false, true]) {
+    const {w, h, radius, pathLength} = strip ? stripBorder : chipBorder;
+    const inset = strip ? 1.25 : 2;
+    for (const run of ['running', 'waiting']) {
+      const mask = svg('mask', {id: `rim-${run}${strip ? '-strip' : ''}`, 'mask-type': 'alpha'});
+      mask.append(svg('rect', {class: 'rim-' + run, x: inset, y: inset, width: w - 2 * inset, height: h - 2 * inset,
+        rx: radius - inset, pathLength}));
+      defs.append(mask);
+    }
+  }
+}
+
 function liveBorder(run, strip) {
-  const w = strip ? SUB_W : CHIP_W, h = strip ? SUB_H : CHIP_H, radius = strip ? 5.5 : 8.5;
+  addRims();
+  const {w, h, radius, pathLength} = strip ? stripBorder : chipBorder;
   const s = svg('svg', { 'class': 'live-border ' + run, viewBox: `0 0 ${w + 8} ${h + 8}`, 'aria-hidden': 'true' });
-  const attrs = { x: 4.5, y: 4.5, width: w - 1, height: h - 1, rx: radius, ry: radius, pathLength: strip ? 476 : 560 };
+  const attrs = { x: 4.5, y: 4.5, width: w - 1, height: h - 1, rx: radius - 0.5, ry: radius - 0.5, pathLength };
   if (run === 'running' || run === 'waiting') {
     s.appendChild(svg('rect', { 'class': 'lb-track', ...attrs }));
   }

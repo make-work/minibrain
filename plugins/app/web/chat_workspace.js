@@ -2,12 +2,12 @@
 // Table only project a smaller visible subset until the user changes that layout.
 import { app, staleSnapshot } from './state.js';
 import { $, clamp, el, store, t3Env, uiScale } from './util.js';
-import { agentLink, canChatAgent, hostBadge, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
+import { agentLink, agentPills, canChatAgent, hostBadge, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
 import { decorateChipLike, decorationKey } from './decorations.js';
 import { mountChat } from './chat.js';
 import { mountTalk } from './talk.js';
 import { cameUp, guard, showWait } from './guard.js';
-import { canSettleTopic } from './inbox.js';
+import { canSettleTopic, topicsForChats } from './inbox.js';
 import { onInboxBroadcast } from './marks.js';
 import { keepsPlace, placeOf } from './reload.js';
 import { clearScreenshot, paperclipIcon, renderStagedAttachment } from './screenshot.js';
@@ -16,9 +16,14 @@ import { destination, ownConversation, ownsDelivery, sameTarget, syncReaders, wa
 export const FLOAT_BODY_CLICK = false;
 const STORAGE = 'agents-map.chats.v1';
 const PIN_STORAGE = 'agents-map.chat-pins.v1';
-const MAX_PINS = 64;
+const MAX_PINS = 64, MAX_MARKS = 1024;
+const waiting = new Map();    // destinations whose host or topic has not loaded yet
 const slots = $('chat-slots'), tray = $('chat-tray');
 const cards = new Map();
+// A destination can disappear while names are hidden. Keep its delivery key in memory
+// so the unavailable chat can still hold a draft or attachment when names return.
+const hiddenUnsent = new Map();
+let hiddenLayout = null;
 let H, order = [], dock = [], shown = [], folded = [], active = null, last = null;
 let parked = false, generation = 0, tick = 0, composing = false, pointer = null, deferred = null;
 let drag = null, requestLayout, pendingSync = false;
@@ -63,21 +68,99 @@ function syncOverlay(size, visibleCount, minimizedCount) {
 const layout = () => {
   const doc = {version: 1, open: order.map(c => c.ref), minimized: dock.map(c => c.ref), active: last?.ref || null};
   const auto = [...cards.values()].filter(c => c.auto).map(c => c.ref);
+  // A starting timestamp keeps this chat quiet. Only a real cursor can clear a badge elsewhere.
+  const seen = {}, baseline = {};
+  // Put missing destinations back in their requested positions for reload, Save and Undo.
+  for (const [ref, {list, index, options}] of waiting) {
+    if (list === 'open' && doc.open.length >= 3) doc.minimized.push(ref);
+    else doc[list].splice(index, 0, ref);
+    if (options.auto) auto.push(ref);
+    if (options.seen !== null) seen[ref] = options.seen;
+    else if (options.baseline) baseline[ref] = options.baseline;
+  }
   if (auto.length) doc.auto = auto;
-  const seen = {};
-  for (const c of cards.values()) {
-    if (!c.topic && c.owner.seen > 0) seen[c.ref] = c.owner.seen;
+  for (const c of [...order, ...dock]) {
+    if (c.topic) continue;
+    if (c.owner.hasCursor) seen[c.ref] = c.owner.seen;
+    else if (c.owner.seen) baseline[c.ref] = c.owner.seen;
   }
   if (Object.keys(seen).length) doc.seen = seen;
+  if (Object.keys(baseline).length) doc.baseline = baseline;
   if (autoDismissed.size) doc.dismissed = [...autoDismissed];
   return doc;
 };
-const hasSaved = () => !!(cards.size || autoDismissed.size);
-const save = () => store('session', STORAGE, hasSaved() && !app.ui.obfuscate ? layout() : null);
+const hasSaved = () => !!(cards.size || waiting.size || autoDismissed.size);
+const remembered = () => hiddenLayout || store('session', STORAGE) || store('local', STORAGE);
+
+// Read progress belongs to the destination even while another layout is showing.
+// Keep recently used destinations last so they survive pruning.
+function keepMarks(prior, updates, combine) {
+  const marks = new Map();
+  for (const source of [prior, updates]) {
+    for (const [ref, at] of Object.entries(source || {})) {
+      if (!ref.startsWith('["session",') || !Number.isFinite(at) || at < 0 || !validPinRef(ref)) continue;
+      const value = combine(at, marks.get(ref) ?? at);
+      marks.delete(ref);
+      marks.set(ref, value);
+    }
+  }
+  return Object.fromEntries([...marks].slice(-MAX_MARKS));
+}
+
+function publishLayout(positions) {
+  const shared = store('local', STORAGE);
+  positions.seen = keepMarks(shared?.seen, positions.seen, Math.max);
+  // Auto-docking in another window must not advance a starting timestamp.
+  positions.baseline = keepMarks(shared?.baseline, positions.baseline, Math.min);
+  store('local', STORAGE, positions);
+}
+
+// A new tab starts from the last layout in this browser. Once open it owns its copy,
+// even if that copy is empty. Keep the newest read mark when switching windows.
+function save(publish = true) {
+  if (!restored || app.ui.obfuscate) return;
+  const doc = layout();
+  store('session', STORAGE, doc);
+  if (publish) {
+    const {active, ...positions} = doc;
+    publishLayout(positions);
+  }
+}
+
+// Reading a reply can be the last thing done before closing the window. Update the
+// mark immediately without replacing a layout chosen in another window.
+function saveRead(ref, at) {
+  save(false);
+  const shared = store('local', STORAGE) || {version: 1, open: [], minimized: []};
+  if (at <= (shared.seen?.[ref] ?? -1)) return;
+  shared.seen = keepMarks(shared.seen, {[ref]: at}, Math.max);
+  store('local', STORAGE, shared);
+}
+
+// Another window can advance a read mark, but only this window changes its positions.
+function receiveMarks(marks) {
+  let changed = false;
+  for (const [ref, at] of Object.entries(marks || {})) {
+    if (!ref.startsWith('["session",') || !Number.isFinite(at) || at < 0) continue;
+    const card = cards.get(ref), target = card?.owner || waiting.get(ref)?.options;
+    if (!target) continue;
+    const prior = card && !target.hasCursor && !target.seen ? null : target.seen;
+    if (at <= (prior ?? -1)) continue;
+    target.seen = at;
+    if (card) {
+      target.hasCursor = true;
+      target.needsBaseline = false;
+      updateStatus(card);
+    }
+    changed = true;
+  }
+  if (changed) save(false);
+}
+
 keepsPlace('chats', () => restored && hasSaved() && !app.ui.obfuscate ? layout() : null);
 
 function validPinRef(ref) {
-  if (typeof ref !== 'string' || !ref || ref.length > 1024) return false;
+  if (typeof ref !== 'string' || !ref || ref.length > 4096) return false;
   let parts;
   try { parts = JSON.parse(ref); } catch { return false; }
   if (!Array.isArray(parts) || !parts.every(p => typeof p === 'string')) return false;
@@ -87,7 +170,6 @@ function validPinRef(ref) {
 }
 
 function readPins() {
-  if (!pinsAllowed()) return new Set();
   const raw = store('local', PIN_STORAGE);
   if (!Array.isArray(raw)) return new Set();
   const next = new Set();
@@ -98,9 +180,8 @@ function readPins() {
   return next;
 }
 
-function savePins() {
-  if (!pinsAllowed()) return;
-  const list = [...pinnedRefs].slice(-MAX_PINS);
+function savePins(refs = pinnedRefs) {
+  const list = [...refs].slice(-MAX_PINS);
   store('local', PIN_STORAGE, list.length ? list : null);
 }
 
@@ -134,18 +215,141 @@ function ensurePinsLoaded() {
   pinsLoaded = true;
 }
 
-function restorePinned(proj) {
+// Named saves have no marks and Undo can hold a cursor older than another tab's.
+function marksFor(ref, shared, doc) {
+  const reads = [shared?.seen?.[ref], doc?.seen?.[ref]].filter(Number.isFinite);
+  const starts = [shared?.baseline?.[ref], doc?.baseline?.[ref]].filter(Number.isFinite);
+  return {seen: reads.length ? Math.max(...reads) : null, baseline: starts.length ? Math.min(...starts) : null};
+}
+
+function placeChats(doc, proj) {
+  const shared = store('local', STORAGE);
+  waiting.clear();
+  const auto = new Set(Array.isArray(doc.auto) ? doc.auto : []), placed = new Set();
+  function place(list) {
+    const next = [];
+    if (!Array.isArray(doc[list])) return next;
+    for (const [index, ref] of doc[list].entries()) {
+      if (placed.has(ref) || !validPinRef(ref)) continue;
+      placed.add(ref);
+      let c = cards.get(ref);
+      const {seen, baseline} = marksFor(ref, shared, doc);
+      if (!c) {
+        const match = hiddenUnsent.get(ref) || resolve(ref, proj);
+        const options = {auto: auto.has(ref), seen, baseline, dockBaseline: true};
+        if (!match || ownsDelivery(match.key)) {
+          waiting.set(ref, {list, index, options});
+          continue;
+        }
+        c = createCard(match, options);
+      } else if (!c.topic && seen !== null && (!c.owner.hasCursor || seen > c.owner.seen)) {
+        c.owner.seen = seen;
+        c.owner.hasCursor = true;
+        c.owner.needsBaseline = false;
+      }
+      c.auto = auto.has(ref);
+      next.push(c);
+    }
+    return next;
+  }
+  order = place('open');
+  dock = place('minimized');
+}
+
+function restoreDestinations(proj) {
   ensurePinsLoaded();
-  if (!pinsAllowed() || !pinnedRefs.size) return false;
+  if (!pinsAllowed()) return false;
   let changed = false;
+  for (const ref of waiting.keys()) {
+    const match = resolve(ref, proj);
+    if (!match || ownsDelivery(match.key)) continue;
+    placeChats(layout(), proj);
+    changed = true;
+    break;
+  }
+  let shared;
   for (const ref of pinnedRefs) {
     if (cards.has(ref)) continue;
     const match = resolve(ref, proj);
     if (!match || ownsDelivery(match.key)) continue;
-    dock.push(createCard(match, {dockBaseline: true}));
+    shared ??= store('local', STORAGE) || {};
+    dock.push(createCard(match, {dockBaseline: true, ...marksFor(ref, shared)}));
     changed = true;
   }
   return changed;
+}
+
+// Keep only destinations. In particular, leave read cursors and delivery state in this tab.
+export function savedChats(forUndo = false) {
+  if (app.graph?.demo) return {open: [], minimized: [], pinned: []};
+  const session = restored ? layout() : remembered();
+  const pending = validLayout(session?.pending);
+  const doc = pending ? session.pending : session;
+  const refs = list => Array.isArray(list) ? list.filter(validPinRef) : [];
+  const open = refs(doc?.open), minimized = refs(doc?.minimized);
+  const placed = new Set([...open, ...minimized]);
+  const pinned = [...readPins()];
+  for (const ref of pinned) if (!placed.has(ref)) minimized.push(ref);
+  const snapshot = {open, minimized, pinned};
+  if (forUndo && (!pending || doc?.seen)) {
+    snapshot.auto = refs(doc?.auto);
+    snapshot.dismissed = refs(doc?.dismissed);
+    snapshot.seen = doc?.seen || {};
+    if (doc?.baseline) snapshot.baseline = doc.baseline;
+  }
+  return snapshot;
+}
+
+function hasUnsent(c) {
+  return c.owner.words || c.owner.locked || c.owner.state?.failed || c.topic?.queued || c.topic?.isSending;
+}
+
+// Pending restores and undo snapshots can come from session storage after a reload.
+function validLayout(snapshot) {
+  return ['open', 'minimized', 'pinned'].every(k => Array.isArray(snapshot?.[k]) && snapshot[k].every(validPinRef)) &&
+    ['auto', 'dismissed'].every(k => snapshot[k] === undefined || Array.isArray(snapshot[k])) &&
+    new Set([...snapshot.open, ...snapshot.minimized]).size === snapshot.open.length + snapshot.minimized.length;
+}
+
+export function restoreSavedChats(snapshot) {
+  if (app.graph?.demo || !validLayout(snapshot)) return;
+  if (!restored || app.ui.obfuscate) {
+    // Pins are shared immediately. Only this tab's placement waits for names to return.
+    savePins(snapshot.pinned);
+    hiddenLayout = {...remembered(), pending: {...snapshot, pinned: []}};
+    store('session', STORAGE, hiddenLayout);
+    const {open, minimized} = snapshot;
+    publishLayout({version: 1, open, minimized});
+    return;
+  }
+  changeLayout(() => {
+    const proj = projection();
+    const wanted = new Set([...snapshot.open, ...snapshot.minimized]);
+    const keep = [];
+    for (const c of [...order, ...dock]) {
+      if (wanted.has(c.ref)) continue;
+      if (hasUnsent(c)) keep.push(c);
+      else dispose(c);
+    }
+    active = last = null;
+    placeChats(snapshot, proj);
+    dock.push(...keep);
+    pinnedRefs = new Set(snapshot.pinned);
+    pinsLoaded = true;
+    savePins();
+    dock = orderDock(dock);
+    // As with an explicit close, keep Auto-dock from immediately reopening omitted chats.
+    autoDismissed = new Set(snapshot.dismissed);
+    if (app.ui.autoDock && !snapshot.dismissed) {
+      for (const agent of app.model.allById.values()) {
+        if (agent.run !== 'running' || !autoDockEligible(agent)) continue;
+        const ref = destination(agent);
+        if (!cards.has(ref)) autoDismissed.add(ref);
+      }
+    }
+    syncChatWorkspace(proj);
+    save();
+  });
 }
 
 export function bootChatSettled() {
@@ -160,42 +364,47 @@ export function restoreChats() {
   pinnedRefs = readPins();
   pinsLoaded = true;
   const proj = projection();
-  const saved = placeOf('chats') || store('session', STORAGE);
-  const autoSet = new Set(Array.isArray(saved?.auto) ? saved.auto : []);
-  const savedSeen = saved?.seen && typeof saved.seen === 'object' ? saved.seen : null;
+  const session = remembered(), saved = placeOf('chats') || session;
+  hiddenLayout = null;
   if (Array.isArray(saved?.dismissed)) {
     for (const ref of saved.dismissed) if (validPinRef(ref) && ref.startsWith('["session",')) autoDismissed.add(ref);
   }
   if (saved?.version === 1) {
-    for (const [refs, target] of [[saved.open, order], [saved.minimized, dock]]) {
-      if (!Array.isArray(refs)) continue;
-      for (const ref of refs) {
-        if (cards.has(ref)) continue;
-        const match = resolve(ref, proj);
-        if (!match || ownsDelivery(match.key)) continue;
-        const seen = Number.isFinite(savedSeen?.[ref]) ? savedSeen[ref] : 0;
-        target.push(createCard(match, {auto: autoSet.has(ref), seen}));
-      }
-    }
+    placeChats(saved, proj);
     last = order.find(card => card.ref === saved.active) || null;
   }
-  restorePinned(proj);
+  hiddenUnsent.clear();
+  if (validLayout(session?.pending)) {
+    // Seed pending chats before restoring pins, which would otherwise start at the latest reply.
+    return restoreSavedChats({...session.pending, pinned: [...pinnedRefs]});
+  }
+  restoreDestinations(proj);
   dock = orderDock(dock);
   // Restoring a position is not an activation. No field gets focus or a read mark.
   syncChatWorkspace(proj);
-  save();
+  save(!store('local', STORAGE));   // migrate an existing tab once
 }
 
 function wipe() {
-  if (restored) store('session', STORAGE, hasSaved() ? layout() : null);
+  if (restored) {
+    hiddenLayout = layout();
+    store('session', STORAGE, hiddenLayout);
+  }
   generation++;
   deferred = pointer = null;
   composing = pendingSync = pinsLoaded = restored = false;
   pinnedRefs = new Set();
   autoDismissed.clear();
   clearDrag();
-  for (const c of cards.values()) dispose(c);
+  for (const c of cards.values()) {
+    if (hasUnsent(c)) {
+      const {ref, agent, topic, item, key} = c;
+      hiddenUnsent.set(ref, {ref, agent, topic, item, key});
+    }
+    dispose(c);
+  }
   cards.clear();
+  waiting.clear();
   active = last = null;
   order = []; dock = []; shown = []; folded = [];
   slots.replaceChildren(); tray.replaceChildren();
@@ -235,7 +444,7 @@ function syncDecoration(c) {
   decorateChipLike(c.header, c.agent.id, {pinSlot: c.titleEl, pinBefore: c.title.topic});
 }
 
-function createCard(match, {auto = false, dockBaseline = false, seen = 0} = {}) {
+function createCard(match, {auto = false, dockBaseline = false, seen = null, baseline = null} = {}) {
   const {ref, agent, topic, key} = match;
   const root = el('article', 'chat-slot'), header = root.appendChild(el('div', 'chat-slot-head'));
   root.tabIndex = -1;
@@ -246,6 +455,10 @@ function createCard(match, {auto = false, dockBaseline = false, seen = 0} = {}) 
   grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
   const titleEl = header.appendChild(el('div', 'chat-slot-title'));
   const title = label(titleEl, agent);
+  const identity = el('span', 'chat-identity');
+  title.model = el('span', 'chat-model');
+  title.name.replaceWith(identity);
+  identity.append(title.name, title.model);
   const chip = el('div', 'chat-chip'), restore = chip.appendChild(button('chat-restore', '', '', () => open(ref)));
   chip.dataset.agentId = agent.id;
   if (topic) chip.dataset.topicId = topic.topicId;
@@ -262,8 +475,18 @@ function createCard(match, {auto = false, dockBaseline = false, seen = 0} = {}) 
   const minimize = header.appendChild(button('chat-minimize', '–', 'Minimize', () => remove(c, false)));
   const expand = header.appendChild(button('chat-expand', '□', 'Expand in Focus', () => expandCard(c)));
   const close = header.appendChild(button('chat-close', '×', 'Close', () => remove(c, true)));
-  const owner = ownConversation(ref, key, topic ? H.messageDrafts : H.composerDrafts, H.pendingSends, () => updateStatus(c));
-  if (!topic) owner.seen = seen > 0 ? seen : (dockBaseline ? (agent.replies?.at(-1) || 0) : 0);
+  const owner = ownConversation(ref, key, topic ? H.messageDrafts : H.composerDrafts, H.pendingSends, read => {
+    updateStatus(c);
+    if (read) saveRead(ref, owner.seen);
+  });
+  if (!topic) {
+    owner.seen = seen ?? (dockBaseline ? (baseline ?? agent.replies?.at(-1) ?? 0) : 0);
+    // A known empty session starts at zero. A stale or transcript-only host may still
+    // have history we have not received. Unresolved destinations stay in waiting.
+    const empty = !owner.seen && !agent.stale && agent.host !== 't3code';
+    owner.hasCursor = seen !== null || !dockBaseline || empty || (auto && !owner.seen);
+    owner.needsBaseline = !owner.hasCursor && !owner.seen;
+  }
   const c = {...match, owner, root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipPin,
     issue, hostOpen, pinBtn, minimize, expand, close, auto, decoKey: undefined, unread: false, unreadTopic: false,
     touched: 0, available: true, previous: null, undoTimer: 0, undoAction: null};
@@ -279,6 +502,11 @@ function createCard(match, {auto = false, dockBaseline = false, seen = 0} = {}) 
     if (action) c.undoTimer = setTimeout(() => c.undo(null), 15000);
     syncChatWorkspace();
   };
+  header.addEventListener('click', event => {
+    const pill = event.target.closest('.tier-slot button');
+    if (!pill || parked || !shown.includes(c) || !c.available || !c.fits()) return;
+    H.openAgentPill(c.agent.id, pill);
+  });
   for (const type of ['pointerdown', 'focusin', 'keydown']) root.addEventListener(type, () => activate(c));
   syncDecoration(c);
   cards.set(ref, c);
@@ -326,6 +554,10 @@ function updateActivity(c, running) {
 function updateStatus(c) {
   const {owner, agent, topic} = c;
   const running = c.available && agent.run === 'running';
+  if (owner.needsBaseline && agent.replies?.length) {
+    owner.seen = agent.replies.at(-1);
+    owner.needsBaseline = false;
+  }
   const unread = topic ? topic.unread : Math.max(owner.latest, agent.replies?.at(-1) || 0) > owner.seen;
   const issue = owner.state?.uncertain || owner.state?.failed || topic?.hasIssue || c.issueTopic;
   const attention = !!(issue || c.question);
@@ -340,6 +572,10 @@ function updateStatus(c) {
     part.topic.hidden = !topic;
     part.dot.hidden = !running;
   }
+  const model = c.available && !app.ui.obfuscate && !agent.stale && !agent.closed && agent.model !== 'default'
+    ? H.modelLabel(agent.model, agent.effort) : '';
+  c.title.model.textContent = model;
+  c.title.model.hidden = !model;
   c.root.setAttribute('aria-label', targetLabel);
   for (const node of [c.root, c.chip]) {
     node.classList.toggle('unread', !!unread);
@@ -444,7 +680,9 @@ function remember(c, root = c.root) {
 function showCard(c) {
   const {root, agent, owner} = c;
   if (!c.available) {
-    if (c.unavailable) return;
+    if (c.unavailable && c.unavailableFiles === owner.state?.attachments) return;
+    c.unavailable?.remove();
+    c.unavailableFiles = owner.state?.attachments;
     remember(c);
     clearEditor(c);
     owner.mount.release();
@@ -452,11 +690,20 @@ function showCard(c) {
     c.detail = c.settle = null;
     root.querySelector('.fs-chat')?.remove();
     c.unavailable = root.appendChild(el('div', 'chat-unavailable', 'Conversation unavailable'));
-    const file = renderStagedAttachment(owner.state?.screenshot);
-    if (file) {
+    if (owner.words) {
+      const draft = c.unavailable.appendChild(el('textarea'));
+      draft.readOnly = true;
+      draft.setAttribute('aria-label', 'Draft');
+      draft.value = owner.words;
+    }
+    for (const item of owner.state?.attachments || []) {
+      const file = renderStagedAttachment(item);
       file.appendChild(button('', '×', 'Remove attachment', () => {
         if (owner.pending) return;
-        clearScreenshot(owner.state);
+        const rest = owner.state.attachments.filter(other => other !== item);
+        H.forgetOutcome(owner.key, owner.state);
+        if (rest.length) owner.state.attachments = rest;
+        else clearScreenshot(owner.state);
         file.remove();
         updateStatus(c);
       }));
@@ -466,6 +713,7 @@ function showCard(c) {
   }
   c.unavailable?.remove();
   c.unavailable = null;
+  c.unavailableFiles = null;
   if (c.topic) showThread(c);
   else {
     const pane = mountChat(agent, owner.mount);
@@ -534,20 +782,19 @@ function autoDockEligible(a) {
 
 function keepAutoCard(c) {
   if (isPinned(c) || order.includes(c)) return true;
-  const {owner, agent, topic} = c;
-  if (owner.words || owner.media || owner.pending || owner.locked) return true;
-  if (topic?.queued || topic?.isSending) return true;
-  if (c.available && agent.run === 'waiting') return true;
+  if (hasUnsent(c)) return true;
+  if (c.available && c.agent.run === 'waiting') return true;
   if (c.unread || c.unreadTopic) return true;
-  if (owner.state?.uncertain || owner.state?.failed || topic?.hasIssue || c.issueTopic || c.question) return true;
+  if (c.topic?.hasIssue || c.issueTopic || c.question) return true;
   return false;
 }
 
 function syncCardTopics(c, topics) {
-  const same = t => t.agentId === c.agent.id && (t.agentEnv || '') === t3Env(c.agent);
-  c.issueTopic = topics.find(t => same(t) && t.hasIssue);
-  c.question = topics.find(t => same(t) && t.isQuestion && t.section === 'now');
-  c.unreadTopic = topics.some(t => same(t) && t.unread);
+  const summary = c.available && topics.get(c.agent.id);
+  c.pillCounts = summary || {};
+  c.issueTopic = summary?.issueTopic;
+  c.question = summary?.question;
+  c.unreadTopic = !!summary?.unreadTopic;
 }
 
 function pruneAutoDock() {
@@ -582,13 +829,15 @@ function reconcileAutoDock(proj, topics) {
     }
   }
   if (app.ui.autoDock && pinsAllowed() && !parked && !showingJourneys()) {
+    let shared;
     for (const a of app.model.allById.values()) {
       if (a.run !== 'running' || !autoDockEligible(a)) continue;
       const ref = destination(a);
       if (cards.has(ref) || autoDismissed.has(ref)) continue;
       const match = resolve(ref, proj);
       if (!match || ownsDelivery(match.key)) continue;
-      const c = createCard(match, {auto: true, dockBaseline: true});
+      shared ??= store('local', STORAGE) || {};
+      const c = createCard(match, {auto: true, dockBaseline: true, ...marksFor(ref, shared)});
       syncCardTopics(c, topics);
       updateStatus(c);
       dock.push(c);
@@ -608,6 +857,24 @@ export function onAutoDockChange() {
   syncChatWorkspace();
 }
 
+// Never replace an unchanged button under a pointer or a keyboard user. The tray has no pills.
+function syncPills(c) {
+  const old = c.header.querySelector('.tier-slot');
+  const next = c.available && agentPills(c.agent, c.pillCounts);
+  if (!next?.childElementCount && !old) return;
+  if (old && next && old.isEqualNode(next)) return;
+  const focused = old?.contains(document.activeElement) && document.activeElement;
+  if (next?.childElementCount) {
+    if (old) old.replaceWith(next);
+    else c.header.appendChild(next);
+  } else old.remove();
+  if (focused) {
+    const key = ['now-chip', 'backlog-chip', 'ack-pill', 'threads-chip'].find(cls => focused.classList.contains(cls));
+    const fallback = c.expand.disabled ? c.root : c.expand;
+    (c.header.querySelector('.' + key) || fallback).focus({preventScroll: true});
+  }
+}
+
 function arrangeSlots() {
   arrange(slots, shown.map(c => c.root));
   shown.forEach((c, index) => {
@@ -619,7 +886,11 @@ function arrangeSlots() {
 function render(size = geometry(), sync = false) {
   if (parked || app.ui.obfuscate || !app.model || document.documentElement.classList.contains('show-journeys')) return;
   const {capacity} = size;
-  const {visible, minimized} = projectedLayout(app.ui.tableOpen ? 0 : capacity);
+  // A missing agent has no Focus view. Allow its local draft to open on narrow screens too.
+  const local = !capacity && !app.ui.tableOpen && active && !active.available && order.includes(active);
+  if (local) size.card = Math.min(440, $('workspace').clientWidth - size.right - size.gap * 2);
+  const {visible, minimized} = local ? {visible: [active], minimized: orderDock([...dock, ...order.filter(c => c !== active)])}
+    : projectedLayout(app.ui.tableOpen ? 0 : capacity);
   const before = shown;
   for (const c of before) if (!visible.includes(c)) remember(c);
   syncOverlay(size, visible.length, minimized.length);
@@ -632,6 +903,7 @@ function render(size = geometry(), sync = false) {
   arrange(tray, folded.map(c => c.chip));
   for (const c of shown) {
     if (!sync && before.includes(c)) continue;
+    syncPills(c);
     showCard(c);
     updateStatus(c);
   }
@@ -650,11 +922,11 @@ export function syncChatWorkspace(proj = null) {
   if (activeMode && !busy) ensurePinsLoaded();
   const canAuto = activeMode && app.ui.autoDock;
   const wantsPins = activeMode && (!pinsLoaded || pinnedRefs.size > 0);
-  if (!cards.size && !autoDismissed.size && !canAuto && !wantsPins) return;
+  if (!hasSaved() && !canAuto && !wantsPins && !shown.length && !folded.length) return;
   proj ||= projection();
-  const topics = [...proj.allByTopic.values()];
+  const topics = topicsForChats(proj, app.model.allById);
   let layoutChanged = false;
-  if (activeMode && !busy && restorePinned(proj)) {
+  if (activeMode && !busy && restoreDestinations(proj)) {
     dock = orderDock(dock);
     layoutChanged = true;
   }
@@ -777,21 +1049,21 @@ function remove(c, close) {
 
 function open(ref, trigger = null) {
   changeLayout(() => {
-    const proj = projection(), target = resolve(ref, proj);
-    if (!target) return;
+    const proj = projection(), existing = cards.get(ref), target = resolve(ref, proj);
+    if (!target && !existing) return;
     autoDismissed.delete(ref);
     if (app.ui.tableOpen) H.toggleTable(false);
     H.hideTip();
     H.closeSearchResults();
-    const {capacity} = geometry();
-    const {agent, topic} = target;
+    const {agent, topic} = target || existing;
+    const capacity = geometry().capacity || (target ? 0 : 1);
     if (!capacity) {
       H.openFocusStage(topic ? topic.section : 'session', {agentId: agent.id, topicId: topic?.topicId, sessionView: !topic, trigger});
       return;
     }
     // Register first, so Focus exit can distinguish this attachment from its own.
-    if (!cards.has(ref) && ownsDelivery(target.key)) return;
-    const c = cards.get(ref) || createCard(target);
+    if (!existing && ownsDelivery(target.key)) return;
+    const c = existing || createCard(target);
     const {visible, minimized} = projectedLayout(capacity);
     if (!visible.includes(c)) {
       order = visible;
@@ -811,7 +1083,7 @@ function open(ref, trigger = null) {
     active = last = c;
     // Keep the focused controller alive across release. Unpark only the final slots,
     // so a displaced transcript never starts a read on the way to the dock.
-    if (parked) {
+    if (parked && target) {
       Object.assign(c, target);
       if (topic) claimThread(c);
       else mountChat(agent, c.owner.mount);
@@ -827,7 +1099,8 @@ function open(ref, trigger = null) {
 export function openSession(id, trigger = null) {
   const agent = app.model?.allById.get(id);
   if (!verified(agent) || !H.sendEnabled(agent)) return false;
-  open(destination(agent), trigger);
+  if (H.keepsFocus()) H.openChat(id);
+  else open(destination(agent), trigger);
   return true;
 }
 
@@ -994,6 +1267,7 @@ export function initChatWorkspace(schedule) {
     }
   });
   window.addEventListener('storage', e => {
+    if (e.key === STORAGE && restored && pinsAllowed()) receiveMarks(store('local', STORAGE)?.seen);
     if (e.key !== PIN_STORAGE && e.key !== null) return;
     pinsLoaded = false;
     if (!restored || !pinsAllowed()) { pinnedRefs = new Set(); return; }
@@ -1002,10 +1276,10 @@ export function initChatWorkspace(schedule) {
     pinnedRefs = readPins();
     pinsLoaded = true;
     const proj = projection();
-    restorePinned(proj);
+    restoreDestinations(proj);
     dock = orderDock(dock);
     syncChatWorkspace(proj);
-    save();
+    save(false);
   });
   window.addEventListener('agents-view-change', () => {
     if (showingJourneys()) cancelChatDrag();

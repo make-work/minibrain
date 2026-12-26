@@ -62,7 +62,7 @@ export function ownConversation(ref, key, drafts, pending, changed) {
     ref, key, changed, mount: createMount(), seen: 0, latest: 0,
     get state() { return pending.get(key); },
     get words() { return this.state?.draft ?? drafts.get(key) ?? ''; },
-    get media() { return !!(this.state?.screenshot || this.state?.screenshotPending); },
+    get media() { return !!(this.state?.attachments || this.state?.screenshotPending); },
     get unkept() { return !!this.words && !drafts.keeps(key, this.words); },
     get pending() {
       const s = this.state;
@@ -83,9 +83,16 @@ export function sessionReply(key, at, read = false) {
   const owner = owners.get(key);
   if (!owner || !at) return;
   const field = read ? 'seen' : 'latest';
-  if (at <= owner[field]) return;
+  if (at < owner[field] || (at === owner[field] && (!read || owner.hasCursor))) return;
   owner[field] = at;
-  owner.changed();
+  if (read) owner.hasCursor = true;
+  // A host may report the starting timestamp only with the first transcript.
+  // Share it as a read mark only once the user has seen the reply.
+  if (owner.needsBaseline) {
+    owner.needsBaseline = false;
+    owner.seen = at;
+  }
+  owner.changed(read);
 }
 
 const readers = new Set();
@@ -109,7 +116,7 @@ function surface(node) {
 
 const selected = root => root?.id === 'popover' || root?.classList.contains('active');
 function visibleReply(reply, root) {
-  if (!reply || !root.contains(reply) || reply.querySelector('.chat-md.fs-clip')) return false;
+  if (!reply || !root.contains(reply)) return false;
   const log = reply.closest('.chat-log, .fs-scroll, .nx-answer > .fs-talk') || root;
   const rect = reply.getBoundingClientRect(), clip = log.getBoundingClientRect(), box = root.getBoundingClientRect();
   const top = Math.max(0, rect.top, clip.top, box.top), bottom = Math.min(innerHeight, rect.bottom, clip.bottom, box.bottom);

@@ -10,9 +10,12 @@ from contextlib import contextmanager
 
 DIRECTORY = 'send-screenshots'
 ATTACH_DIRECTORY = 'send-attachments'
-NAME = re.compile(r'[0-9a-f]{32}\.png')
+MAX_ITEMS = 4
+# Keep the original name for slot one and the same lock key for all slots.
+SLOT = r'[0-9a-f]{32}(?:\.[234])?'
+NAME = re.compile(SLOT + r'\.png')
 SAFE_FILENAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
-ATTACH_NAME = re.compile(r'[0-9a-f]{32}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+ATTACH_NAME = re.compile(SLOT + '-' + SAFE_FILENAME.pattern)
 LIMIT = 8 << 20
 BASE64_LIMIT = 4 * ((LIMIT + 2) // 3)
 MAX_AGE = 7 * 24 * 60 * 60
@@ -55,13 +58,13 @@ def decode_attachment(value):
     if not isinstance(encoded, str):
         raise InvalidScreenshot('Attachment data must be base64.')
     if len(encoded) > BASE64_LIMIT:
-        raise InvalidScreenshot('Attached file must be at most 8 MiB.')
+        raise InvalidScreenshot('Attachments may be up to 8 MiB each.')
     try:
         raw = base64.b64decode(encoded, validate=True) if encoded else b''
     except ValueError:
         raise InvalidScreenshot('Attachment data must be valid base64.') from None
     if len(raw) > LIMIT:
-        raise InvalidScreenshot('Attached file must be at most 8 MiB.')
+        raise InvalidScreenshot('Attachments may be up to 8 MiB each.')
     return safe_name, raw
 
 
@@ -69,19 +72,41 @@ def decode(value):
     if not isinstance(value, str) or not value:
         raise InvalidScreenshot('Screenshot must be a base64 PNG.')
     if len(value) > BASE64_LIMIT:
-        raise InvalidScreenshot('Screenshot must be at most 8 MiB.')
+        raise InvalidScreenshot('Screenshots may be up to 8 MiB each.')
     try:
         raw = base64.b64decode(value, validate=True)
     except ValueError:
         raise InvalidScreenshot('Screenshot must be a base64 PNG.') from None
     if len(raw) > LIMIT:
-        raise InvalidScreenshot('Screenshot must be at most 8 MiB.')
+        raise InvalidScreenshot('Screenshots may be up to 8 MiB each.')
     try:
         return _png(raw)
     except InvalidScreenshot:
         raise
     except (ValueError, zlib.error):
         raise InvalidScreenshot('Screenshot must be a valid browser PNG.') from None
+
+
+def read_batch(data):
+    """Take ordered (filename or None for a screenshot, bytes) pairs out of a request."""
+    keys = data.keys() & {'attachments', 'attachment', 'screenshot'}
+    if not keys:
+        return []
+    if len(keys) != 1:
+        raise InvalidScreenshot('Use one attachment format.')
+    key = keys.pop()
+    items = data.pop(key) if key == 'attachments' else [{key: data.pop(key)}]
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+        raise InvalidScreenshot('Up to 4 attachments.')
+    batch = []
+    for item in items:
+        if isinstance(item, dict) and set(item) == {'screenshot'}:
+            batch.append((None, decode(item['screenshot'])))
+        elif isinstance(item, dict) and set(item) == {'attachment'}:
+            batch.append(decode_attachment(item['attachment']))
+        else:
+            raise InvalidScreenshot('Invalid attachment.')
+    return batch
 
 
 def _png(raw):
@@ -166,10 +191,6 @@ def directory(state, *, create=False, folder=DIRECTORY):
         os.close(root)
 
 
-def attach_directory(state, *, create=False):
-    return directory(state, create=create, folder=ATTACH_DIRECTORY)
-
-
 def save(fd, name, raw, *, kind='screenshot'):
     """Return whether this attempt created the file (not an idempotent replay)."""
     try:
@@ -190,13 +211,43 @@ def save(fd, name, raw, *, kind='screenshot'):
     return True
 
 
-def save_attachment(fd, prefix, name, raw):
-    """Save an attachment, rejecting a replay with the same request id and a different filename."""
-    with os.scandir(fd) as entries:
-        for entry in entries:
-            if entry.name.startswith(prefix) and entry.name != name and ATTACH_NAME.fullmatch(entry.name):
-                raise InvalidScreenshot('This send request already has a different attachment.')
-    return save(fd, name, raw, kind='attachment')
+def artifacts(prefix, batch):
+    for index, (name, raw) in enumerate(batch, 1):
+        slot = prefix if index == 1 else '%s.%d' % (prefix, index)
+        if name is None:
+            yield DIRECTORY, slot + '.png', raw
+        else:
+            yield ATTACH_DIRECTORY, slot + '-' + name, raw
+
+
+def request_files(state, prefix):
+    files = set()
+    for folder, pattern in ((DIRECTORY, NAME), (ATTACH_DIRECTORY, ATTACH_NAME)):
+        try:
+            with directory(state, folder=folder) as fd, os.scandir(fd) as entries:
+                files.update((folder, e.name) for e in entries if e.name.startswith(prefix) and pattern.fullmatch(e.name))
+        except FileNotFoundError:
+            pass
+    return files
+
+
+def save_batch(state, prefix, files):
+    """Under the request lock, reject changed replays and roll back partial writes."""
+    created = []
+    try:
+        existing = request_files(state, prefix)
+        if existing and existing != {(folder, name) for folder, name, _ in files}:
+            raise InvalidScreenshot('This send request already has different attachments.')
+        for folder, name, raw in files:
+            with directory(state, create=True, folder=folder) as fd:
+                if save(fd, name, raw, kind='attachment'):
+                    created.append((folder, name))
+    except (OSError, InvalidScreenshot) as error:
+        remove_batch(state, created)
+        if isinstance(error, InvalidScreenshot):
+            raise
+        raise InvalidScreenshot('Could not save attachments.') from None
+    return created
 
 
 def _artifact(info):
@@ -212,15 +263,13 @@ def remove(fd, name):
         pass
 
 
-def remove_prefix(fd, prefix):
-    """Remove any attachment artifact matching `<32-hex>-...` for a refused send receipt."""
-    try:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                if entry.name.startswith(prefix) and ATTACH_NAME.fullmatch(entry.name):
-                    remove(fd, entry.name)
-    except OSError:
-        pass
+def remove_batch(state, files):
+    for folder, name in files:
+        try:
+            with directory(state, folder=folder) as fd:
+                remove(fd, name)
+        except OSError:
+            pass  # Periodic expiry remains a fallback.
 
 
 def lock_key(name):

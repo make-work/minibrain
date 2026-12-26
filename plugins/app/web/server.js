@@ -3,6 +3,7 @@
 
 import { app, compose, currentLayout, decompose, emptyArrangement, reconcileViewMembership } from './state.js';
 import { holdsReload } from './reload.js';
+import { store } from './util.js';
 
 let sendToken = document.querySelector('meta[name="agents-map-token"]')?.content || '';
 
@@ -112,6 +113,8 @@ export function queryInboxTopics({disposition = '', q = '', cursor = '', limit =
   return guarded('/api/inbox/topics' + (qs ? '?' + qs : ''), null, 'GET');
 }
 
+export function changeUpdates(body) { return guarded('/api/updates', body); }
+
 // Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
@@ -159,16 +162,21 @@ export function repairRoute(route, target, recent) {
 export function resolveSend(target) { return send('/resolve', {target}); }
 // `allowResume`: the user was told that the T3 Code thread is stopped, and that this starts it again.
 // `record`: what the server writes down before it sends this, for agents to check (threads.py).
-export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false, record = null, attachment = null, when = null) {
-  return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {}),
-    ...(attachment ? {attachment} : {}),
+function mediaFields(items) {
+  if (!items) return {};
+  if (typeof items === 'string') return {screenshot: items};  // Journeys
+  return {attachments: items.map(({kind, name, data, base64}) =>
+    kind === 'file' ? {attachment: {name, data}} : {screenshot: base64})};
+}
+export function submitSend(request_id, target, text, task = null, media = null, allowResume = false, record = null, when = null) {
+  return send('', {request_id, target, text, ...(task ? {task} : {}), ...mediaFields(media),
     ...(allowResume ? {allow_resume: true} : {}), ...(record ? {record} : {}),
     ...(when ? {when} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
-export function launchSession({host = '', project, env = '', title = null, text = '', request_id, screenshot = null}) {
+export function launchSession({host = '', project, env = '', title = null, text = '', request_id, attachments}) {
   return guarded('/api/launch', {...(host ? {host} : {}), project, ...(env ? {env} : {}), ...(title ? {title} : {}), text, request_id,
-    ...(screenshot ? {screenshot} : {})});
+    ...mediaFields(attachments)});
 }
 export function promoteSend(agent, {env = '', requestId, turnId = null} = {}) {
   return send('/promote', {agent, ...(env ? {env} : {}), request_id: requestId, ...(turnId ? {turn_id: turnId} : {})});
@@ -263,10 +271,31 @@ function handleWriteError(e, label, firstSave = null) {
   return 'failed';
 }
 
+// Only a named restore changes the workspace. The server identifies the exact step,
+// including across edits in other tabs. Only pins and decorations follow it between tabs.
+const HISTORY = 'agents-map.restore-history.v2';
+function exchangeWorkspace({restore_id: id, restore_ids: live}, kind, capture) {
+  if (!id || !capture) return;
+  const shared = store('local', HISTORY) || {}, tab = store('session', HISTORY) || {};
+  if (live) for (const records of [shared, tab]) {
+    for (const key of Object.keys(records)) if (!live.includes(key)) delete records[key];
+  }
+  const previous = shared[id];
+  if (!live && !previous) return;
+  const {chats: {pinned, ...placement}, decorations} = capture();
+  const chats = tab[id]?.kind === kind ? tab[id].placement : placement;
+  shared[id] = {pinned, decorations};
+  if (live || tab[id]?.kind === kind) tab[id] = {kind: kind === 'undo' ? 'redo' : 'undo', placement};
+  store('local', HISTORY, shared);
+  store('session', HISTORY, tab);
+  if (previous) return {chats: {...chats, pinned: previous.pinned}, decorations: previous.decorations};
+}
+
 async function write(body) {
   if (body.op === 'save' || body.op === 'forget' || body.op === 'layout' && ['groups', 'windows', 'include'].some(k => k in body.patch)) body.base_rev = app.rev;
   const reply = await api('PUT', '/api/arrangement', body);
   if (body.op === 'save' || body.op === 'forget') acknowledge(reply);
+  return reply;
 }
 
 function mutation(body, label) {
@@ -397,17 +426,21 @@ export function discover(seeds) {
   });
 }
 
-export function step(kind) {
+export function step(kind, capture) {
   return enqueue(async () => {
     if (app.unsaved) {
-      if (kind !== 'undo') return 'dropped';
-      return await reloadNow() ? 'discarded' : 'failed';
+      if (kind !== 'undo') return {result: 'dropped'};
+      return {result: await reloadNow() ? 'discarded' : 'failed'};
     }
-    try { adopt(await api('POST', '/api/' + kind, {base_rev: app.rev})); return 'ok'; }
+    let state;
+    try { state = await api('POST', '/api/' + kind, {base_rev: app.rev}); }
     catch (e) {
-      if (e.status === 409 && e.data?.version === 2) { adopt(e.data); return 'conflict'; }
-      return 'failed';
+      if (e.status === 409 && e.data?.version === 2) { adopt(e.data); return {result: 'conflict'}; }
+      return {result: 'failed'};
     }
+    const workspace = exchangeWorkspace(state, kind, capture);
+    adopt(state);
+    return {result: 'ok', workspace};
   });
 }
 
@@ -429,20 +462,22 @@ export function catalogue(body) {
   });
 }
 
-export function restoreSave(save, label) {
+export function restoreSave(save, label, capture) {
   const layout_id = currentLayout().id, snapshot = structuredClone(save);
   return enqueue(async () => {
     if (app.unsaved) return 'dropped';
-    try { await write({op: 'save', layout_id, save: snapshot, label: label.slice(0, 120), amend: false, mode: 'restore'}); }
+    let reply;
+    try { reply = await write({op: 'save', layout_id, save: snapshot, label: label.slice(0, 120), amend: false, mode: 'restore'}); }
     catch (e) { return handleWriteError(e, label); }
+    exchangeWorkspace(reply, 'restore', capture);
     return await reloadNow() ? 'ok' : 'failed';
   });
 }
 
 export function idle() { return queue.then(() => true); }
 export function listSaves() { return api('GET', '/api/saves'); }
-export function addSave(name) {
-  return api('POST', '/api/saves', {name, save: decompose(app.arr, app.shared, currentLayout())});
+export function addSave(name, workspace) {
+  return api('POST', '/api/saves', {name, workspace, save: decompose(app.arr, app.shared, currentLayout())});
 }
 export function getSave(id) { return api('GET', '/api/saves/' + encodeURIComponent(id)); }
 export function deleteSave(id) { return api('DELETE', '/api/saves/' + encodeURIComponent(id)); }

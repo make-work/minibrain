@@ -128,8 +128,7 @@
   --rim: repeating-linear-gradient(95deg, #a4173f 0 4px, #ffd158 4px 7px, #b61738 7px 10px, #ffd158 10px 12px, #ed3447 12px, #a4173f 46px);
 }
 
-/* Keep the rim inside the live border. As the map zooms out, strengthen the ends and
-   add a soft halo so even a small chip stands out. Leave the heat colour behind the name. */
+/* Strengthen the ends as the map zooms out. Leave the heat colour behind the name. */
 .agent > .decoration {
   --weight: clamp(2px, 1.6px * var(--inv-k), 3.5px);
   --halo: clamp(0px, 2px * var(--inv-k) - 2px, 3px);
@@ -159,6 +158,49 @@
 .agent.subagent > .decoration::before { padding-left: 2.5px; }
 .agent.subagent:has(> .decoration svg) { --wash-right: 21px; padding-right: 23px; }
 .agent.subagent > .decoration svg { right: 11px; width: 16px; }
+
+/* A live box has one rim. Keep the pin and wash in place, taking the finish out to
+   the edge of the box (1.5px inset plus its 1px border). Preview and clear work in place. */
+.agent > .decoration ~ .live-border { display: none; }
+.agent:is(.running, .waiting, .failed) > .decoration {
+  /* Keep the gaps visible at overview zoom. */
+  box-shadow: 0 0 calc(3 * var(--halo)) var(--halo) color-mix(in srgb, var(--accent) 26%, transparent);
+}
+.agent:is(.running, .waiting, .failed) > .decoration::before {
+  inset: -2.5px; border-radius: 9px;
+}
+.agent.subagent:is(.running, .waiting, .failed) > .decoration::before { border-radius: 6px; }
+
+/* The masks in render.js give every finish the same rhythm, including plain colours.
+   Long dashes travel, short dots wait, and a failed run keeps the rim solid. */
+.rim-running, .rim-waiting { fill: none; stroke: white; stroke-linecap: round; }
+.rim-running { stroke-width: clamp(3.5px, 2px * var(--inv-k), 4px); stroke-dasharray: 15 13; }
+.rim-waiting { stroke-width: 4px; stroke-dasharray: 2 12; }
+#rim-running-strip rect, #rim-waiting-strip rect { stroke-width: 2.5px; }
+.agent.running > .decoration::before { mask: url(#rim-running); }
+.agent.waiting > .decoration::before { mask: url(#rim-waiting); }
+.agent.subagent.running > .decoration::before { mask: url(#rim-running-strip); }
+.agent.subagent.waiting > .decoration::before { mask: url(#rim-waiting-strip); }
+
+/* The legend's dot also identifies a still or striped running rim. Leave room for the badges above. */
+.agent.running > .decoration ~ .disc .run {
+  display: block; top: auto; bottom: -3px; right: -6px;
+  width: clamp(12px, 9px * var(--inv-k), 16px); height: auto; aspect-ratio: 1;
+  border-radius: 50%; border-color: var(--chip); background: var(--good);
+}
+.agent.subagent.running > .decoration ~ .disc .run {
+  width: clamp(8px, 6px * var(--inv-k), 10px); bottom: -2px; right: -3px; border-width: 1px;
+}
+
+.agent.waiting > .decoration { --alert-end: var(--wait-hi); }
+.agent.failed > .decoration { --alert-end: var(--err-hi); }
+.agent:is(.waiting, .failed) > .decoration::before {
+  background: linear-gradient(to right, var(--alert-end) 12px, transparent 52px,
+              transparent calc(100% - 52px), var(--alert-end) calc(100% - 12px)), var(--rim, var(--accent));
+}
+.agent.failed > .decoration::before { padding: clamp(3px, 2px * var(--inv-k), 4px); }
+.agent.subagent.failed > .decoration::before { padding: 2.5px; }
+.agent.failed > .decoration ~ .tier-slot .urgency-badge { border-radius: 25%; }
 
 /* Carry agent decorations onto footer dock chips and floating chat headers. */
 .chat-chip > .decoration {

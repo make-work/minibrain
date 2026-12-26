@@ -5,10 +5,10 @@ import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, staleSnapshot
 import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, store, svg, t3Env, uiScale } from './util.js';
 import { groupByPrefix, openMembers, restoreToMap } from './layout.js';
 import { cliOrder, duration, groupName, hasOversight, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
-import { addSave, changeBridges, changeFolders, commitSource, deleteSave, listBridges, listFolders, listSaves, minibrainConnect, minibrainDisconnect, minibrainStatus, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
+import { addSave, changeBridges, changeFolders, changeUpdates, commitSource, deleteSave, listBridges, listFolders, listSaves, minibrainConnect, minibrainDisconnect, minibrainStatus, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
 import { CRIT, WARN, centerOn, fitWindow, frames, soloView, subframes, syncAgentChips, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
 import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnooze, threadsIcon, topUserItems } from './attention.js';
-import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
+import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, savedWorkspace, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { bridgeNotice, bridgeOutcomes, noticeText, sendNotice, taskStaleNotice } from './delivery.js';
 import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, sameSession } from './sent.js';
@@ -142,7 +142,7 @@ function clearObfuscatedAcks() {
   // Drafts, their images and the picks stay for when names are shown again.
   for (const [k, s] of pendingSends) {
     if (s.marking) s.notice = '';
-    if (s.request || s.busy) s.obfuscated = true;
+    if (s.request || s.launchPending || s.busy) s.obfuscated = true;
     else if (!s.marking) { forgetOutcome(k, s); releasePending(k, s); }
   }
   // Forget a notice naming an agent, so it does not return when obfuscation is turned off.
@@ -211,7 +211,7 @@ function updateCopyControls(key) {
 
 const pendingSends = new Map();
 
-const itemKeyFromDelivery = key => /^(?:task|fyi|followup|private):([^\n]+)/.exec(key || '')?.[1] || '';
+const itemKeyFromDelivery = key => /^(?:task|fyi|followup):([^\n]+)/.exec(key || '')?.[1] || '';
 const hasDraftWords = draft => [draft?.title, draft?.text ?? draft].some(w => typeof w === 'string' && w.trim());
 
 function isSourceClosed(deliveryKey) {
@@ -231,7 +231,7 @@ holdsWritten(() => {
   }
   for (const [key, state] of pendingSends) {
     if (!isSourceClosed(key)) continue;
-    if (hasDraftWords(state.draft) || state.screenshot || state.screenshotPending || state.attachment) return true;
+    if (hasDraftWords(state.draft) || state.attachments || state.screenshotPending || state.attachment) return true;
   }
   return false;
 });
@@ -340,7 +340,7 @@ function clearAcceptedSend(key, state) {
 
 // Text drafts live in composerDrafts, but a staged screenshot lives only in its state: keep that state.
 function releasePending(key, state) {
-  if (!state.screenshot && !state.screenshotPending) pendingSends.delete(key);
+  if (!state.attachments && !state.screenshotPending) pendingSends.delete(key);
 }
 
 // An open conversation can hold an older snapshot of its agent than the graph does.
@@ -385,9 +385,8 @@ function dropMovedScreenshot(state, agentId) {
   if (live && !state.request) keepScreenshotFor(state, screenshotScope(live));
 }
 
-// Staging an image is an edit: it clears an error notice and keeps the draft's state.
+// Keep the draft while a file is being prepared. Only a successful edit changes the last outcome.
 function stageScreenshot(key, state, scope) {
-  forgetOutcome(key, state);
   state.screenshotScope = scope;
   pendingSends.set(key, state);
 }
@@ -493,14 +492,12 @@ function stoppedMeanwhile(key, state, result) {
 
 // True when the thread turned out to be stopped.
 async function submitDelivery(key, state, text, accept, itemKey, media = null) {
-  const screenshot = typeof media === 'string' ? media : (media?.kind === 'file' ? null : media?.base64 || null);
-  const attachment = media?.kind === 'file' ? {name: media.name, data: media.data} : null;
   pendingSends.set(key, state);
   state.untold = false;
   state.notice = 'Sending...';
   state.render?.();
   let result;
-  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume, state.request.record, attachment, state.request.when || null); }
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, media, state.request.allowResume, state.request.record, state.request.when || null); }
   catch (error) {
     if (error.status === 409 && error.data?.code === 'task_stale') {
       result = {accepted: false, reason: {code: 'task_stale'}};
@@ -510,7 +507,7 @@ async function submitDelivery(key, state, text, accept, itemKey, media = null) {
         active.closest('.fs-card')?.focus({preventScroll: true});
       }
       refresh();
-    } else result = refusedSubmit(error, !!(screenshot || attachment));
+    } else result = refusedSubmit(error, !!media);
   }
   if (result?.recorded === false) state.request.unrecorded = true;
   if (result?.accepted === true) { await accept(result); return false; }
@@ -753,7 +750,7 @@ function syncCardRevision(it, key, delivery, written = false) {
   if (delivery?.busy || delivery?.request || delivery?.marking) return;
   const item = ackItemKey(it), last = it.agentId && cardKeys.get(item) || key;
   if ((last !== key || (cardHashes.has(key) && cardHashes.get(key) !== it.content_hash)) &&
-      ((written && !it.chatOnly) || cardChoices.has(key) || cardChoices.has(last))) cardChoices.set(key, '');   // what he writes on a chat-only task is no answer
+      (written || cardChoices.has(key) || cardChoices.has(last))) cardChoices.set(key, '');
   if (it.agentId) cardKeys.set(item, key);
   cardHashes.set(key, it.content_hash);
 }
@@ -1283,8 +1280,12 @@ export function openFirstUnread(agentId = null, trigger = null) {
   return true;
 }
 
-export function openAgentUnread(agentId, trigger = null) {
-  return openFirstUnread(agentId, trigger);
+export function openAgentPill(agentId, trigger) {
+  if (!app.model?.allById.has(agentId)) return;
+  if (trigger.matches('.threads-chip') && Number(trigger.dataset.unread) > 0) return openFirstUnread(agentId, trigger);
+  const section = trigger.matches('.threads-chip') ? 'threads' : trigger.matches('.now-chip') ? 'now'
+    : trigger.matches('.backlog-chip') ? 'backlog' : 'fyi';
+  openFocusStage(section, {agentId, trigger, section});
 }
 
 export function openDecideNext(trigger = null) {
@@ -2021,7 +2022,7 @@ const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' ||
 let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [], inScope = () => true;
 
 configureFocus({
-  hideTip, closeSearchResults, toggleTable,
+  hideTip, closeSearchResults, toggleTable, openAgentPill,
   openLightbox,
   refreshTaskImage,
   copyText,
@@ -2253,9 +2254,10 @@ function syncSeenAcks(agents) {
 export function closePopover(restoreFocus = false) {
   if (popover.contains(lightboxTrigger)) closeLightbox(false);
   const wasFocus = isFocusStageOpen();
-  const returnTo = restoreFocus && wasFocus ? focusReturnTarget() : null;
   if (wasFocus) clearClosedUnderFocus();
-  closeFocusStage();
+  const trigger = closeFocusStage();
+  // Only after unpark are the original chat and its updated pills visible again.
+  const returnTo = restoreFocus && wasFocus ? focusReturnTarget(trigger) : null;
   popPointerId = null;
   popRefreshDeferred = t3DrawDeferred = false;
   const kind = popover.dataset.kind;
@@ -2556,7 +2558,7 @@ export function openSaveForm() {
     e.preventDefault();
     const name = cleanName(input.value);
     if (!name) { input.focus(); return; }
-    addSave(name).then(function () { closePopover(); flash(app.ui.obfuscate ? 'Saved' : 'Saved "' + name + '"', null, null, {sensitive: !app.ui.obfuscate}); },
+    addSave(name, savedWorkspace()).then(function () { closePopover(); flash(app.ui.obfuscate ? 'Saved' : 'Saved "' + name + '"', null, null, {sensitive: !app.ui.obfuscate}); },
       function (err) { flash('Not saved: ' + err.message); });
   });
   popover.appendChild(form);
@@ -2574,6 +2576,7 @@ const settingSections = {
   hidden: {label: 'Hidden', shown: () => !app.ui.obfuscate && !app.graph?.demo && hiddenWindows().length > 0, mount: mountHidden,
     sync: () => syncHidden?.()},
   sent: {label: 'Sent history', shown: sentAvailable, mount: mountSent},
+  updates: {label: 'Updates', shown: () => !!app.graph?.updates, mount: mountUpdates, sync: () => syncUpdates?.()},
 };
 const settingBox = id => popover.querySelector('[data-setting="' + id + '"]');
 const settingTab = id => popover.querySelector('[data-setting-tab="' + id + '"]');
@@ -2769,6 +2772,84 @@ function settingTitle(id, text) {
   return title;
 }
 
+let syncUpdates = null, changingUpdates = false, updateTimer;
+function mountUpdates(box) {
+  const controls = el('div', 'update-controls'), label = el('label', 'p-check'), toggle = el('input');
+  toggle.type = 'checkbox';
+  toggle.setAttribute('role', 'switch');
+  label.append(toggle, 'Check daily');
+  const check = el('button', '', 'Check now'), status = el('div', 'p-status'), list = el('div', 'update-list');
+  check.type = 'button';
+  status.setAttribute('role', 'status');
+  controls.append(label, check);
+  box.append(settingTitle('updates', 'Updates'), controls, status, list);
+  toggle.addEventListener('change', () => change({enabled: toggle.checked}));
+  check.addEventListener('click', () => change({}));
+  let problem = '', signature = '';
+
+  async function change(body) {
+    changingUpdates = true;
+    toggle.disabled = check.disabled = true;
+    problem = '';
+    status.textContent = '';
+    if (body.enabled !== false) check.textContent = 'Checking…';
+    try {
+      const {enabled, busy, attempted} = await changeUpdates(body);
+      // Keep release versions, check time and comparisons together until the graph loads.
+      Object.assign(app.graph.updates, {enabled, busy, attempted});
+      await refreshAfterChange();
+    } catch { problem = 'Not changed'; }
+    changingUpdates = false;
+    syncUpdates?.();
+    if (box.isConnected) placeSettings();
+  }
+
+  function row(name, version, state) {
+    const line = el('div', 'update-row');
+    line.dataset.state = state;
+    line.append(el('span', '', name), el('span', '', version || ''),
+      el('span', '', {outdated: 'Behind', current: 'Current', unknown: 'Unknown', known: 'Unknown'}[state]));
+    return line;
+  }
+
+  syncUpdates = () => {
+    const {updates: u, appVersion, starterVersion} = app.graph;
+    if (!u || !box.isConnected) return;
+    toggle.disabled = changingUpdates;
+    const delay = (u.attempted + 60) * 1000 - Date.now();
+    check.disabled = changingUpdates || delay > 0 || u.busy;
+    clearTimeout(updateTimer);
+    if (!changingUpdates) {
+      toggle.checked = u.enabled;
+      check.textContent = u.busy ? 'Checking…' : 'Check now';
+      const failed = u.offline && !u.busy;
+      const checked = u.checked ? (failed ? 'Last checked ' : 'Checked ') + stamp(u.checked) : '';
+      status.textContent = problem || [failed ? 'Could not check' : '', checked].filter(Boolean).join(' · ');
+      if (u.busy) updateTimer = setTimeout(() => { if (box.isConnected) refresh(); }, 1000);
+      else if (delay > 0) updateTimer = setTimeout(syncUpdates, Math.min(delay, 60000));
+    }
+    const key = JSON.stringify([app.ui.obfuscate, appVersion, starterVersion, u]);
+    if (signature === key) return;
+    signature = key;
+    const rank = {outdated: 0, unknown: 1, known: 1, current: 2};
+    const brains = u.brains.map((b, i) => ({...b, name: app.ui.obfuscate ? 'Brain ' + (i + 1) : b.name}))
+      .sort((a, b) => rank[a.status] - rank[b.status] || a.name.localeCompare(b.name, undefined, {numeric: true}));
+    const behind = brains.filter(b => b.status === 'outdated').length;
+    const heading = (name, target) => {
+      const head = el('div', 'update-heading');
+      head.append(el('strong', '', name), el('span', '', target));
+      return head;
+    };
+    list.replaceChildren(heading('App', u.app ? 'Latest ' + u.app : ''), row('Installed', appVersion, u.appStatus));
+    if (brains.length) {
+      list.append(heading(behind ? behind + (behind === 1 ? ' brain behind' : ' brains behind') : 'Brains',
+        u.starter && u.starter === starterVersion ? 'Latest ' + u.starter : starterVersion ? starterVersion + ' available' : ''));
+      for (const b of brains) list.append(row(b.name, b.version, b.status));
+    }
+  };
+  syncUpdates();
+}
+
 // Unified Sources: one card per host, combining enable/disable toggles with host auth controls.
 const sourceOrder = ['minibrain-agent', 't3code', 'repoprompt'];
 const sourceNames = {'minibrain-agent': 'Minibrain Agent', t3code: 'T3 Code', repoprompt: 'RepoPrompt CE'};
@@ -2952,7 +3033,7 @@ function mountHidden(box) {
 function bridgesAvailable() {
   const g = app.graph;
   return !app.ui.obfuscate && !!g && !g.demo && 'bridge_mode' in g && (g.bridge_mode !== 'off' || !!g.bridges.length ||
-    !!g.bridge_mutes.length || g.agents.filter(a => a.tab && !a.brain && !a.closed).length > 1);
+    !!g.bridge_mutes.length || !!g.follow_ids?.length || g.agents.filter(a => a.tab && !a.brain && !a.closed).length > 1);
 }
 const bridgeModes = {off: 'Off', ask: 'Ask on new pair', open: 'Open'};
 const bridgeStates = {active: 'Active', paused: 'Paused', limited: 'Rate-limited', changed: 'Environment changed', off: 'Off'};
@@ -2992,7 +3073,8 @@ function mountBridges(box) {
   create.dataset.part = 'create';
   status.setAttribute('role', 'status');
   form.append(first, second, create);
-  box.append(settingTitle('bridges', 'Bridges'), modes, confirmBox, list, form, status);
+  const follows = el('div');
+  box.append(settingTitle('bridges', 'Bridges'), modes, confirmBox, list, form, follows, status);
   let doc = null, seen = '', turn = 0, busy = false, drawn = '', ages = [], confirmOpen = false, confirmSig = '';
   const pendingCount = () => (doc?.links || []).filter(link => link.pending_from).length;
 
@@ -3107,6 +3189,15 @@ function mountBridges(box) {
       ...doc.mutes.filter(mute => !linked.some(link => between(mute, link))).map(muteRow)];
   }
 
+  function followRow({id, follower, peer, since}) {
+    const time = new Date(since * 1000), label = nameOf(follower) + ' waits for ' + nameOf(peer);
+    const stamp = el('time', 'p-sub', 'Since ' + time.toLocaleString(undefined, {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'}));
+    stamp.dateTime = time.toISOString();
+    const remove = button('unfollow', 'Remove', () => run('unfollow', {id}));
+    remove.setAttribute('aria-label', 'Remove follow, ' + label);
+    return rowOf('follow', id, label, stamp, remove);
+  }
+
   function options(select, agents) {
     const chosen = select.value, blank = el('option', '', 'Agent');
     const apps = new Set(agents.map(a => a.host)).size > 1;   // the same names can be in two apps
@@ -3132,11 +3223,11 @@ function mountBridges(box) {
     const held = document.activeElement;
     if (!box.contains(held) || !held.dataset.part) return null;
     const row = held.closest('.p-row')?.dataset;
-    return {part: held.dataset.part, id: row?.bridge || row?.mute};
+    return {part: held.dataset.part, id: row?.bridge || row?.mute || row?.follow};
   }
   function hold(held) {
     if (!held || document.activeElement !== document.body) return;   // not dropped, or the user has moved on
-    const row = held.id ? list.querySelector('[data-bridge="' + held.id + '"], [data-mute="' + held.id + '"]') : box;
+    const row = held.id ? box.querySelector('[data-bridge="' + held.id + '"], [data-mute="' + held.id + '"], [data-follow="' + held.id + '"]') : box;
     const control = row?.querySelector('[data-part="' + held.part + '"]:not(:disabled)');
     (control || modes.querySelector('[aria-pressed="true"]')).focus({preventScroll: true});
   }
@@ -3158,13 +3249,17 @@ function mountBridges(box) {
     }
     if (!doc) return;
     drawConfirm();
-    const now = JSON.stringify([doc, busy, confirmOpen, [...doc.links.flatMap(l => [l.a, l.b]), ...doc.mutes.flatMap(m => [m.by, m.blocked])].map(end => nameOf(end))]);
+    const openFollows = doc.follows || [];
+    const names = [...doc.links.flatMap(l => [l.a, l.b]), ...doc.mutes.flatMap(m => [m.by, m.blocked]),
+      ...openFollows.flatMap(f => [f.follower, f.peer])].map(end => nameOf(end));
+    const now = JSON.stringify([doc, busy, confirmOpen, names]);
     if (now === drawn) { times(); return; }
     drawn = now;
     const held = heldControl();
     ages = [];
     list.replaceChildren(...rows());
-    if (busy) for (const button of list.querySelectorAll('button')) button.disabled = true;
+    follows.replaceChildren(...(openFollows.length ? [el('h3', 'follow-heading', 'Open follows'), ...openFollows.map(followRow)] : []));
+    if (busy) for (const group of [list, follows]) for (const button of group.querySelectorAll('button')) button.disabled = true;
     if (held?.id && !busy) hold(held);
     placeSettings();
   }
@@ -3209,7 +3304,7 @@ function mountBridges(box) {
 
   function sync() {
     if (!box.isConnected) return;
-    const now = JSON.stringify([app.graph.bridge_mode, app.graph.bridges, app.graph.bridge_mutes]);
+    const now = JSON.stringify([app.graph.bridge_mode, app.graph.bridges, app.graph.bridge_mutes, app.graph.follow_ids]);
     if (!busy && now !== seen) { seen = now; void load(); }
     draw();
   }
@@ -4042,8 +4137,11 @@ export function openSaves() {
       restore.type = 'button'; del.type = 'button';
       const label = app.ui.obfuscate ? 'Save ' + (i + 1) : s.name;
       row.appendChild(el('span', 'p-name', label));
-      const date = stamp(s.t), count = plural(s.windows, 'window', 'windows');
-      row.appendChild(el('span', 'p-sub', label === date ? count : date + ' · ' + count));
+      const date = stamp(s.t), summary = [plural(s.windows, 'window', 'windows')];
+      if (label !== date) summary.unshift(date);
+      if (!app.ui.obfuscate && s.chats) summary.push(plural(s.chats, 'chat', 'chats'));
+      if (!app.ui.obfuscate && s.decorations) summary.push(plural(s.decorations, 'decoration', 'decorations'));
+      row.appendChild(el('span', 'p-sub', summary.join(' · ')));
       row.appendChild(restore); row.appendChild(del);
       restore.addEventListener('click', function () {
         if (!canEdit() || app.unsaved) return;

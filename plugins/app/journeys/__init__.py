@@ -291,7 +291,7 @@ class Routes:
         if not target or any(str(target.get(k, '')).lower() != str(v).lower() for k, v in lookup.items()):
             return handler.reply_json(400, UNAVAILABLE)
         payload = dict(target=target, request_id=str(uuid.uuid4()), text=message)
-        result = handler.deliver_recorded({'kind': 'chat', 'name': person['name'], 'words': text}, payload, pasted)
+        result = handler.deliver_recorded({'kind': 'chat', 'name': person['name'], 'words': text}, payload, [(None, pasted)] if pasted else [])
         # Saved, but its agent did not start on it: then the note is not settled either.
         idle = result.get('persisted') is True and result.get('dispatched') is False and result.get('status') != 'queued'
         if result.get('accepted') is True and not idle and data.get('close'):

@@ -1353,7 +1353,7 @@ def turns(session):
         ext_req = ext_meta.get("requestId") if isinstance(ext_meta, dict) else None
         if text:
             msg = _marked(_chat_message(request, "user", text, "turn-%d" % number), unread=not taken,
-                          other=request.get("crossSessionAttribution") or text.startswith(threads.BRIDGE_MARK))
+                          other=request.get("crossSessionAttribution") or text.startswith((threads.BRIDGE_MARK, threads.NOTICE_MARK)))
             if _send_uuid(ext_req) and not msg.get("other"):
                 msg["request"] = ext_req.lower()
             messages.append(msg)

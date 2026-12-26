@@ -10,6 +10,8 @@ import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSetting
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { syncFocusPendingAcks, syncFocusRunState } from './focus.js';
+import { savedChats, restoreSavedChats } from './chat_workspace.js';
+import { savedDecorations, restoreDecorations } from './decorations.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
 import { holdsReload, keepsPlace, noteClosedUnderFocus, placeOf, pruneClosedUnderFocus } from './reload.js';
 
@@ -178,13 +180,16 @@ function openItemKeys(model) {
 
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
-export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false, allowTransition = false} = {}) {
+export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false,
+                                  allowTransition = false, workspace = null} = {}) {
   const prevKeys = document.body.classList.contains('focus-stage-open') && app.model ? openItemKeys(app.model) : null;
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   document.getElementById('empty')?.remove();   // left by a start that could not load, or by a View whose subgroup was gone
   if (applyView()) refresh();   // undo, a restore or another tab changed which agents to fetch (busy: fetched again afterwards)
   const layout = currentLayout();
   app.model = buildModel(app.graph, app.arr, layout, app.shared);
+  // Resolve chats and Auto-dock against the restored windows, before drawing their decorations.
+  if (workspace) restoreWorkspace(workspace);
   if (prevKeys) {
     const liveKeys = openItemKeys(app.model);
     pruneClosedUnderFocus(liveKeys);
@@ -711,6 +716,17 @@ export async function removeWindow(w) {
   }
 }
 
+export function savedWorkspace({forUndo = false} = {}) {
+  return {chats: savedChats(forUndo), decorations: savedDecorations()};
+}
+
+const captureWorkspace = () => savedWorkspace({forUndo: true});
+
+function restoreWorkspace({chats, decorations}) {
+  restoreDecorations(decorations);
+  restoreSavedChats(chats);
+}
+
 export async function restoreNamedSave(id, name) {
   if (!canEdit() || app.unsaved) return;
   transition = true;
@@ -719,7 +735,7 @@ export async function restoreNamedSave(id, name) {
   try {
     await idle();
     if (app.unsaved) return;
-    const {save} = await getSave(id);
+    const {save, workspace} = await getSave(id);
     const members = membership(save.groups), previous = membership(app.shared.groups);
     for (const w of app.model.allWins) {
       const old = app.shared.windows[w.id];
@@ -733,14 +749,17 @@ export async function restoreNamedSave(id, name) {
     const hidden = hiddenWindows(), off = hidden.filter(id => !save.windows[id] && !members.has(id));
     if (off.length) save.hidden_windows = [...new Set([...(save.hidden_windows || []), ...off])];
     if (save.hidden_windows?.length > HIDDEN_LIMIT) { tooManyHidden(); return; }
-    const result = await showResult(restoreSave(save, 'Restored "' + name + '"'));
+    const result = await showResult(restoreSave(save, 'Restored "' + name + '"', workspace ? captureWorkspace : null));
+    // The write can succeed even if loading the new boxes has to wait for recovery.
     if (result === 'ok') {
       app.arr.returning = new Set(hidden);   // those the save shows; rebuild leaves out the rest
       app.ui.zoom = null;
-      rebuild(undefined, { resetBaseline: true, resetPin: true });
+      rebuild(undefined, { resetBaseline: true, resetPin: true, workspace });
       restoreView();
+    } else if (result === 'failed' && !app.unsaved) {
+      recovering = true;
+      if (workspace) restoreWorkspace(workspace);
     }
-    else if (result === 'failed' && !app.unsaved) recovering = true;
   } catch (e) { flash('Not restored: ' + e.message); }
   finally { transition = false; renderPanels(); if (app.ui.recent !== lastRecent || appliedAckTurn !== ackTurn) refresh(); }
 }
@@ -913,11 +932,11 @@ export async function history(kind) {
   historyPending++;
   cancelDrag();
   try {
-    const result = await step(kind);
+    const {result, workspace} = await step(kind, captureWorkspace);
     if (result === 'failed') { flash('Could not load the server state'); return; }
     if (result === 'dropped') return;
     pinnedMove = null;
-    rebuild(undefined, { resetBaseline: true });
+    rebuild(undefined, { resetBaseline: true, workspace });
     restoreView();
     if (result === 'discarded') flash('The change that was not saved was taken back');
     if (result === 'conflict') flash('Layout changed in another tab; reloaded');

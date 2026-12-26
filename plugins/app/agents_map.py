@@ -23,7 +23,7 @@ Usage:
   python3 agents_map.py --demo       show sample data without RepoPrompt CE
   python3 agents_map.py --json       print one snapshot and exit (--closed adds agents closed lately)
   python3 agents_map.py --register DIR --brain DIR --lane NAME
-  python3 agents_map.py --check-collections --brain DIR
+  python3 agents_map.py --check-collections --brain DIR [--offer-update]
   python3 agents_map.py --add-folder PATH    watch a folder for brains (also --remove-folder, --list-folders)
   python3 agents_map.py --migrate-to-minibrain-agent   move saved layouts and links from RepoPrompt CE to Minibrain Agent
   python3 agents_map.py --answers ID --brain DIR   print what the user answered on a card, as JSON
@@ -75,7 +75,8 @@ import inbox_state
 import routing
 import tasks
 import threads
-from sources import bridge, chat_files, demo, folders, minibrain_auth, parse_version, read_version_file, repoprompt, send_screenshots, t3code
+import updates
+from sources import bridge, chat_files, demo, folders, follows, minibrain_auth, parse_version, read_version_file, repoprompt, send_screenshots, t3code
 from sources.state_io import json_text, locked_path, replace_json
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
@@ -90,7 +91,7 @@ HISTORY_LIMIT = 50
 MAX_BODY = 1 << 20
 MAX_CHAT_PAGE = 100   # messages in one /api/chat reply
 CHAT_NUMBER = re.compile(r"[0-9]{1,15}", re.ASCII)
-CHAT_FIELDS = ("role", "at", "other", "placed", "part", "writing", "request", "kind", "hash", "status", "screenshot", "attachment")   # beside its id and text
+CHAT_FIELDS = ("role", "at", "other", "placed", "part", "writing", "request", "kind", "hash", "status", "screenshot", "attachment", "attachments")   # beside its id and text
 CHAT_THREAD = re.compile(threads.REF)
 SCREENSHOT_NOTE = "Pasted screenshot (local PNG, expires in 7 days):\n"   # what a send adds for a pasted image, before its path
 SCREENSHOT_END = re.compile(
@@ -120,6 +121,7 @@ ID_RE = re.compile(r"^(?:(?:minibrain-agent:)?[0-9A-Z][0-9A-Z-]{0,79}|t3code:[^\
 GROUP_ID_RE = re.compile(r"^g[0-9a-z]{4,12}$")
 SUBGROUP_ID_RE = re.compile(r"s[0-9a-f]{12}")
 SAVE_ID_RE = re.compile(r"^s[0-9a-f]{8,20}$")
+DECORATION_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 SLOT_RE = re.compile(r"^[a-z][a-z0-9]{0,7}$")
 FILL_RE = re.compile(r"^[a-z]{3,8}-[1-9]$")  # background colour: hue-intensity, e.g. "blue-3"
 HUE_IDS = (
@@ -348,15 +350,33 @@ def _chat_text(text, resolver=None, files=None, nonce=""):
         at = end
 
 
+def attachment_marks(names):
+    """Preserve single marks for older pages. In an ordered batch None denotes a screenshot."""
+    marks = {}
+    if None in names:
+        marks["screenshot"] = True
+    first_file = next((name for name in names if name), None)
+    if first_file:
+        marks["attachment"] = first_file
+    if len(names) > 1:
+        marks["attachments"] = names
+    return marks
+
+
 def _chat_message(message, resolver=None):
     """One message for the page: without host paths, and with a mark in place of a pasted screenshot or attachment note."""
     text, shown_id = message["text"].rstrip(), message["id"]
-    shot_note = SCREENSHOT_END.search(text) if message["role"] == "user" else None
-    attach_note = None if shot_note else (ATTACHMENT_END.search(text) if message["role"] == "user" else None)
-    note = shot_note or attach_note
+    names = []
+    if message["role"] == "user":
+        for _ in range(send_screenshots.MAX_ITEMS):
+            note = SCREENSHOT_END.search(text) or ATTACHMENT_END.search(text)
+            if not note:
+                break
+            names.append(note.groupdict().get("name"))
+            text = text[:note.start()].rstrip()
     if shown_id[:1] in ("/", "\\", "~") or _chat_text(shown_id) != shown_id:
         shown_id = "id-%08x" % zlib.crc32(shown_id.encode("utf-8", "replace"))   # the same in every reply, so pages still join
-    body = text[:note.start()].rstrip() if note else text
+    body = text
     files = []
     if resolver is not None:
         nonce = secrets.token_hex(6)
@@ -366,10 +386,7 @@ def _chat_message(message, resolver=None):
     else:
         clean_body = _chat_text(body)
     out = {"id": shown_id, "text": clean_body, **{key: message[key] for key in CHAT_FIELDS if key in message}}
-    if shot_note:
-        out["screenshot"] = True
-    if attach_note:
-        out["attachment"] = attach_note.group("name")
+    out.update(attachment_marks(list(reversed(names))))
     if files:
         out["files"] = files
     return out
@@ -457,6 +474,60 @@ def _attach_subgroups(raw, parent, ids):
         cleaned.append(item)
     if cleaned:
         parent["subgroups"] = cleaned
+
+
+def _chat_ref(ref):
+    """Only a destination from conversation.js, including its workspace and environment."""
+    if not isinstance(ref, str) or len(ref) > 4096:
+        raise Invalid("chat reference")
+    try:
+        parts = json.loads(ref)
+    except (ValueError, RecursionError):
+        raise Invalid("chat reference") from None
+    if not isinstance(parts, list) or len(parts) not in (5, 7) or not all(isinstance(p, str) for p in parts):
+        raise Invalid("chat reference")
+    kind, host, window, agent, env = parts[:5]
+    _id(window, ID_RE, "chat workspace")
+    _id(agent, ID_RE, "chat agent")
+    for value in (agent, window):
+        expected = value.split(':', 1)[0] if ':' in value else repoprompt.REPOPROMPT_CE.host
+        if host != expected:
+            raise Invalid("chat host")
+    if (host == t3code.HOST and not t3code.is_session_id(agent)) or (env and host != t3code.HOST):
+        raise Invalid("chat agent")
+    if len(env) > 256 or not env.isprintable():
+        raise Invalid("chat environment")
+    if kind == 'thread' and len(parts) == 7:
+        topic, talk = parts[5:]
+        thread = topic[5:]
+        if not CHAT_THREAD.fullmatch(thread) or topic != ('card:' if '/' in thread else 'chat:') + thread:
+            raise Invalid("chat topic")
+        if talk != json.dumps([env, agent, thread], ensure_ascii=False, separators=(',', ':')):
+            raise Invalid("chat address")
+    elif kind != 'session' or len(parts) != 5:
+        raise Invalid("chat kind")
+    return json.dumps(parts, ensure_ascii=False, separators=(',', ':'))
+
+
+def _workspace(raw):
+    keys = ('chats', 'decorations')
+    _fields(raw, keys, 'workspace', keys)
+    limits = {'open': 3, 'minimized': 500, 'pinned': 64}
+    chats = _fields(raw['chats'], limits, 'chats', limits)
+    clean = {}
+    for key, limit in limits.items():
+        if not isinstance(chats[key], list) or len(chats[key]) > limit:
+            raise Invalid('chats.' + key)
+        clean[key] = [_chat_ref(ref) for ref in chats[key]]
+    placed, pins = clean['open'] + clean['minimized'], clean['pinned']
+    if len(set(placed)) != len(placed) or len(set(pins)) != len(pins) or set(pins) - set(placed):
+        raise Invalid('chat placement')
+    marks = raw['decorations']
+    if not isinstance(marks, dict) or len(marks) > 5000:
+        raise Invalid('decorations')
+    # Only the browser knows the available presets. It ignores unknown keys.
+    decorations = {_id(a, ID_RE, 'agent'): _id(key, DECORATION_RE, 'decoration') for a, key in marks.items()}
+    return {'chats': clean, 'decorations': decorations}
 
 
 def clean_save(raw):
@@ -718,8 +789,10 @@ def _load_v2(raw):
     _fields(raw, ("version", "rev", "cursor", "entries", "layouts", "settings"), "state")
     history = []
     for entry in entries:
-        _fields(entry, ("t", "label", "save", "layout", "includes"), "entry", ("t", "label", "save"))
+        _fields(entry, ("t", "label", "save", "layout", "includes", "restore_id"), "entry", ("t", "label", "save"))
         item = dict(_entry_meta(entry), save=clean_save(entry.get("save")))
+        if "restore_id" in entry:
+            item["restore_id"] = _id(entry["restore_id"], re.compile(r"[0-9a-f]{24}"), "restore_id")
         if "layout" in entry:
             item["layout"] = _entry_layout(entry["layout"])
         if "includes" in entry:
@@ -1140,6 +1213,8 @@ class Store:
                         entries[cursor]["includes"] = include_delta
                 else:
                     new_entry = {"t": int(time.time()), "label": label, "save": save}
+                    if op == "save" and mode == "restore":
+                        new_entry["restore_id"] = os.urandom(12).hex()
                     if layout_delta is not None:
                         new_entry["layout"] = layout_delta
                     if include_delta is not None:
@@ -1201,6 +1276,9 @@ class Store:
                 doc["layouts"] = [by_id[i] for i in order]
 
             self._publish(doc)
+            if op == "save" and mode == "restore":
+                return dict(self._state(full=False), restore_id=new_entry["restore_id"],
+                            restore_ids=[e["restore_id"] for e in entries if "restore_id" in e])
             return self._state(full=False) if op in ("save", "forget") else ack
 
     def step(self, base_rev, offset):
@@ -1229,6 +1307,8 @@ class Store:
                                 if key in target_layout[kind]:
                                     target_layout[kind][key] = deepcopy(pos)
                 self._publish(doc)
+                if "restore_id" in entry:
+                    return dict(self._state(), restore_id=entry["restore_id"])
             return self._state()
 
     def _save_path(self, save_id):
@@ -1246,8 +1326,11 @@ class Store:
             save, _, _ = _legacy_parts(raw["arrangement"])
         else:
             raise Invalid("save version")
-        return {"version": 2, "id": save_id, "name": _text(raw["name"], 80, "name"),
-                "t": int(raw["t"]), "save": save}
+        result = {"version": 2, "id": save_id, "name": _text(raw["name"], 80, "name"),
+                  "t": int(raw["t"]), "save": save}
+        if version == 2 and 'workspace' in raw:
+            result['workspace'] = _workspace(raw['workspace'])
+        return result
 
     def saves(self):
         found = []
@@ -1255,19 +1338,24 @@ class Store:
             for path in glob.glob(os.path.join(self.saves_dir, "s*.json")):
                 try:
                     save = self._read_save(path, os.path.basename(path)[:-5])
-                    found.append({"id": save["id"], "name": save["name"], "t": save["t"],
-                                  "windows": len(save["save"]["windows"].keys() - set(save["save"].get("hidden_windows", ())))})
+                    summary = {"id": save["id"], "name": save["name"], "t": save["t"],
+                               "windows": len(save["save"]["windows"].keys() - set(save["save"].get("hidden_windows", ())))}
+                    if 'workspace' in save:
+                        chats = save['workspace']['chats']
+                        summary.update(chats=len(chats['open']) + len(chats['minimized']),
+                                       decorations=len(save['workspace']['decorations']))
+                    found.append(summary)
                 except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                     print("unreadable save skipped: " + os.path.basename(path), file=sys.stderr)
         return sorted(found, key=lambda s: -s["t"])
 
-    def add_save(self, name, save):
-        name = _text(name, 80, "name")
-        save = clean_save(save)
+    def add_save(self, name, save, workspace=None):
+        record = {"version": 2, "name": _text(name, 80, "name"), "save": clean_save(save)}
+        if workspace is not None:
+            record['workspace'] = _workspace(workspace)
         with self.lock:
             save_id = "s%x%s" % (int(time.time()), os.urandom(3).hex())
-            write_json(self._save_path(save_id), {"version": 2, "id": save_id, "name": name,
-                                                  "t": int(time.time()), "save": save})
+            write_json(self._save_path(save_id), dict(record, id=save_id, t=int(time.time())))
             return {"id": save_id}
 
     def get_save(self, save_id):
@@ -1775,7 +1863,7 @@ def _prune_route_items(data):
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
                    include_journey=False, warning_scope=None, stale_routes=False, closed_ids=(),
-                   watched_keys=(), watched_status_out=None):
+                   watched_keys=(), watched_status_out=None, update_status=None):
     """The source's graph document plus registered and discovered collections and warnings.
     With stale_routes (the page), also lane-links that name no saved tab (`stale_routes`)
     and the closed sessions that unassigned items name (`closed_agent`). `closed_ids` as in tasks.load_collections.
@@ -1785,19 +1873,16 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
     if app_version:
         data["appVersion"] = app_version
-    starter = app_version if data.get("demo") else read_version_file(os.path.join(HERE, "STARTER_VERSION")) or app_version
-    if starter:
-        data["starterVersion"] = starter
-    target = parse_version(starter) if starter else None
+    bundled = app_version if data.get("demo") else read_version_file(os.path.join(HERE, "STARTER_VERSION")) or app_version
+    fetched = (update_status or {}).get("starter")
+    target = max(filter(None, (fetched, bundled)), key=parse_version, default=None)
+    if target:
+        data["starterVersion"] = target
     for window in data["windows"]:
         for brain in window.get("minibrain", []):
-            version = brain["version"]
-            if version is None:
-                brain["status"] = "unknown"
-            elif target is None:
-                brain["status"] = "known"
-            else:
-                brain["status"] = "outdated" if parse_version(version) < target else "current"
+            brain["status"] = updates.comparison(brain["version"], target)
+    if update_status is not None:
+        data["updates"] = updates.overview(update_status, app_version, target, data["windows"], saved.get("brains", {}), brains)
     col_notes, entries, registry_failed = [], [], False
     if registry is not None or collections_file:
         try:
@@ -1992,7 +2077,10 @@ RESPONSE_HEADERS = (
 
 # What agents ask for from the command line: {op: (required fields, optional fields)}.
 BRIDGE_OPS = {
+    "offer-update": (("state", "brain", "installed"), ()),
     "peers": ((), ("as", "peer")),
+    "follow": (("as", "peer"), ()),
+    "sent-by-user": (("message",), ()),
     "send": (("from", "to", "body", "idempotency_key"), ("reply_to",)),
     "status": (("message",), ()),
     "mute": (("as", "peer"), ("minutes",)),
@@ -2394,6 +2482,7 @@ class MapServer(ThreadingHTTPServer):
         self.screenshot_locks_guard = threading.Lock()
         self.screenshot_sweep_at = 0
         self.chat_files = chat_files.ChatFileCache()
+        self.updates = updates.Checker(store.dir, self.demo_mode)
         self.acks = AckStore(store.dir, self.demo_mode)
         self.threads = threads.ThreadLog(store.dir, self.demo_mode, lambda sources: open_items(self.entries(), sources))
         self.replies = threads.Replies(self.threads)
@@ -2403,6 +2492,7 @@ class MapServer(ThreadingHTTPServer):
         self._last_open_obligations = set()
         self.reading = {app: Collecting() for app in ("t3", "minibrain", "repoprompt")}   # one conversation at a time from each
         self.bridges = None if self.demo_mode else bridge.BridgeStore(store.dir)
+        self.follows = None
         self.minibrain_auth = None if self.demo_mode else minibrain_auth.MinibrainAuthStore(store.dir)
         self.question_secret = secrets.token_bytes(32)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
@@ -2432,6 +2522,10 @@ class MapServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)  # loopback only
         if not self.demo_mode:   # only now: the port is ours, so no other server is sending
             try:
+                self.follows = follows.Follows(self)
+            except OSError:
+                print("could not read follows", file=sys.stderr)
+            try:
                 self.threads.start(lambda: old_replies(store.dir))
             except OSError as error:
                 print("record of answers not ready: %r" % error, file=sys.stderr)
@@ -2442,6 +2536,7 @@ class MapServer(ThreadingHTTPServer):
 
     def service_actions(self):
         # serve_forever calls this even when idle.
+        self.updates.tick()
         now = time.monotonic()
         if now >= self.screenshot_sweep_at:
             self.screenshot_sweep_at = now + 60
@@ -2451,6 +2546,27 @@ class MapServer(ThreadingHTTPServer):
                 pass  # never log screenshot filesystem paths
         if self.t3 is not None:
             self.t3.maintain(self.server_address[1])
+            if self.follows and self.follows.pending:
+                self.follows.service(now)
+
+    def server_close(self):
+        if self.follows:
+            self.follows.closed = True
+            if self.t3 is not None:
+                self.t3.on_shell = None
+        super().server_close()
+
+    def minibrain_follow_state(self, agent_id):
+        """An explicit Stop appears as cancelled in Minibrain Agent's live state."""
+        base = self.sources.minibrain_agent_support
+        live = repoprompt._load_live_state(base, repoprompt.MINIBRAIN_AGENT, [self.sources.app_support])
+        if live:
+            entry = live["sessions"].get(repoprompt.strip_product_prefix(agent_id, repoprompt.MINIBRAIN_AGENT).upper())
+            if not entry:
+                return "missing"
+            state, pending, _ = repoprompt._live_run_state(entry)
+            return "waitingForQuestion" if pending else state
+        return None
 
     def source_enabled(self, product):
         return self.store.sources_enabled()[product.host]
@@ -2705,6 +2821,61 @@ class MapServer(ThreadingHTTPServer):
         target = payload.get("target")
         return isinstance(target, dict) and t3code.is_session_id(target.get("session_id"))
 
+    def bridge_address(self, target, *, notice=False):
+        """Re-resolve the exact recipient just before a bridge message or automatic notice."""
+        found = self.deliver_message("resolve", {"target": {"session_id": target["id"], "workspace_id": target["ws"]}})
+        address = found.get("target")
+        if not address:
+            return None, bridge.host_code(found)
+        if target["host"] == t3code.HOST:
+            if address["session_id"] != target["id"]:
+                return None, "target_changed"
+            if address["persistent_binding_generation"] != target["env_id"]:
+                return None, "env_mismatch"
+            if not notice and found.get("stopped") is not False:
+                return None, "thread_stopped"   # notices check for an explicit Stop again at submit
+        elif (address["session_id"].lower(), address["workspace_id"].lower()) != (target["id"].lower(), target["ws"].lower()):
+            return None, "target_changed"
+        return address, None
+
+    def deliver_message(self, op, data, *, from_page=False):
+        payload = {**data, "version": 1, "op": op}
+        if self.is_t3_send(payload):
+            if from_page and op == "submit":
+                payload["text"] = t3code.label_user_message(payload.get("text"))
+            try:
+                t3code.check_direct_send(payload)
+            except ValueError:
+                raise Invalid("send payload") from None
+            try:
+                response = self.t3.direct_send(payload)
+            except Exception as error:   # its text could hold a reply
+                print("T3 Code direct send failed: %s" % type(error).__name__, file=sys.stderr)
+                response = t3code.direct_send_error(payload)
+            result = t3code.sanitize_direct_send(payload, response)
+            if from_page and op == "submit" and result.get("accepted"):
+                target = payload["target"]
+                self.t3.remember_user(target["persistent_binding_generation"], t3code.strip_agent_prefix(target["session_id"]),
+                                      response.get("message_id"), payload["text"])
+            return result
+        try:
+            product = repoprompt.send_product(payload)
+            payload = repoprompt.strip_send(payload, product)
+            repoprompt.encode_direct_send(payload)
+            if from_page and product == repoprompt.MINIBRAIN_AGENT:
+                tok = self.minibrain_agent_token()
+                if tok:
+                    payload = {**payload, "bearer_token": tok}
+                    repoprompt.encode_direct_send(payload)
+        except ValueError:
+            raise Invalid("send payload") from None
+        try:
+            response = self.direct_send(payload, **({"product": product} if product.id_prefix else {}))
+        except Exception:
+            print("%s direct send failed" % product.name, file=sys.stderr)
+            response = repoprompt.direct_send_error(payload)
+        return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
+
     def entries(self):
         """Registered and discovered collection entries, for work that needs no agents."""
         try:
@@ -2758,17 +2929,17 @@ class Handler(BaseHTTPRequestHandler):
                 return 415
         return 0
 
-    def body(self, *, strict=False, screenshot_submit=False):
+    def body(self, *, strict=False, screenshot_submit=False, max_attachments=1):
         try:
             length = int(self.headers.get("Content-Length") or "")
         except ValueError:
             raise Invalid("length")
         if length < 0:
             raise Invalid("length")
-        if length > MAX_BODY + (send_screenshots.BASE64_LIMIT if screenshot_submit else 0):
+        if length > MAX_BODY + (max_attachments * send_screenshots.BASE64_LIMIT if screenshot_submit else 0):
             self.close_connection = True  # unread bytes must not become a new request
             if screenshot_submit:
-                raise send_screenshots.InvalidScreenshot('Send request is too large (attachments: at most 8 MiB).')
+                raise send_screenshots.InvalidScreenshot('Send request too large (attachments up to 8 MiB each).')
             raise OverflowError()
         def unique_fields(pairs):
             result = dict(pairs)
@@ -2797,7 +2968,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and path in (
                 "/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send",
                 "/api/open-file", "/api/minibrain-agent/connect", "/api/minibrain-agent/disconnect",
-                "/api/questions/answer",
+                "/api/questions/answer", "/api/updates",
             ):
                 self.close_connection = True  # the guarded body was not read
             return self.reply_json(status, {"error": "refused"})
@@ -2807,6 +2978,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.journeys.route(self, method, url)
             if bridge_op:
                 return self.bridge_message(bridge_op)
+            if method == "POST" and path == "/api/updates":
+                if not self.page_token():
+                    self.close_connection = True
+                    return self.reply_json(403, {"error": "refused"})
+                data = self.body(strict=True)
+                _fields(data, ("enabled",), "updates")
+                if "enabled" in data:
+                    self.server.updates.enable(_bool(data["enabled"], "enabled"))
+                    if data["enabled"]:
+                        self.server.updates.check()
+                else:
+                    self.server.updates.check(manual=True)
+                return self.reply_json(200, self.server.updates.status())
             if path == "/api/bridges" and method in ("GET", "POST"):
                 return self.bridges(method)
             if path.startswith("/api/minibrain-agent/"):
@@ -2893,7 +3077,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/saves":
                 return self.reply_json(200, store.saves())
             if method == "POST" and path == "/api/saves":
-                return self.reply_json(200, store.add_save(data.get("name"), data.get("save")))
+                _fields(data, ('name', 'save', 'workspace'), 'named save')
+                return self.reply_json(200, store.add_save(data.get("name"), data.get("save"), data.get("workspace")))
             if path.startswith("/api/saves/"):
                 save_id = path[len("/api/saves/"):]
                 if method == "GET":
@@ -3991,12 +4176,17 @@ class Handler(BaseHTTPRequestHandler):
                 elif op == "create":
                     _fields(data, ("op", "a", "b"), "bridge request", ("op", "a", "b"))
                     self.create_bridge(_id(data["a"], ID_RE, "a"), _id(data["b"], ID_RE, "b"))
+                elif op == "unfollow" and self.server.follows:
+                    _fields(data, ("op", "id"), "bridge request", ("op", "id"))
+                    self.server.follows.remove(_id(data["id"], follows.FOLLOW_ID, "id"))
                 elif op in by_id:
                     _fields(data, ("op", "id"), "bridge request", ("op", "id"))
                     result = by_id[op](_id(data["id"], bridge.MUTE_ID if op == "unmute" else bridge.LINK_ID, "id"))
                 else:
                     raise Invalid("op")
             payload = {**store.summary(self.server.t3_env()), **({"receipt": result} if result else {})}
+            if self.server.follows and self.server.follows.ids:
+                payload["follows"] = self.server.follows.summary()
             if pending_held is not None:
                 payload["pending_held"] = pending_held
             return self.reply_json(200, payload)
@@ -4006,7 +4196,7 @@ class Handler(BaseHTTPRequestHandler):
             print("bridges failed: %r" % error, file=sys.stderr)
             return self.reply_json(500, {"error": "could not read or save the bridges"})
 
-    def bridge_agents(self):
+    def bridge_agents(self, include_stale=False):
         """(the agents that can message each other, which is every open session but the cards of brains; their Roster)."""
         def look():
             saved = {}
@@ -4029,8 +4219,10 @@ class Handler(BaseHTTPRequestHandler):
                      "turn": _turn(agent, host) if running.get(host, True) else "app_unavailable"}
             if host == t3code.HOST:
                 found["env_id"] = t3code.link_env(agent.get("open_url"))
-                if found["env_id"] is None or agent.get("stale"):
+                if found["env_id"] is None or (agent.get("stale") and not include_stale):
                     continue
+            if include_stale:
+                found["observation"] = follows.state({**agent, **found}, self.server.t3)
             agents.append(found)
         return agents, roster
 
@@ -4080,10 +4272,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if store is None:
                 raise bridge.Refused("demo_mode")
+            if op == "offer-update":
+                return self.reply_json(200, {"starter": updates.claim(self.server.store.dir, **data)})
             if op == "status":
                 result = store.status(data["message"])
+            elif op == "sent-by-user":
+                result = bridge.receipt(**self.server.t3.sent_by_user(data["message"])) if (
+                    self.server.t3 and self.server.t3_source_enabled()) else bridge.receipt("unknown")
             else:
-                agents, roster = self.bridge_agents()
+                agents, roster = self.bridge_agents(include_stale=op in ("peers", "follow"))
 
                 def successor(wanted):   # as it can be messaged now
                     end = store.end(wanted) or {"id": wanted, "ws": None, "name": ""}
@@ -4096,16 +4293,26 @@ class Handler(BaseHTTPRequestHandler):
                         return roster.meant(name, asker["id"]).agent == agent["id"]
                     return bridge.find(among, data[field], role, successor, sure if asker else None)
 
-                if op == "peers":
+                if op in ("follow", "send") and self.client_gone():   # don't consume a stop or send after a slow collection
+                    self.close_connection = True
+                    return None
+                if op == "follow":
+                    me = find("as", "sender")
+                    peer = find("peer", "target", me)
+                    own = me["observation"]
+                    if not self.server.follows or (me["host"] == t3code.HOST and (
+                            own["state"] == "unknown" or own.get("followable") is False)):
+                        result = bridge.receipt("unknown")
+                    else:
+                        result = self.server.follows.follow(me, peer, peer["observation"])
+                elif op == "peers":
                     me = find("as", "sender") if "as" in data else None
                     if "peer" in data:
                         agents = bridge.matching(agents, data["peer"])
                     takes = self.bridge_takes(agents, me, ask="peer" in data)
                     result = bridge.receipt("ok", **store.summary(self.server.t3_env(), text=False), peers=[
-                        {**{key: agent[key] for key in ("id", "name", "host", "window")}, **takes[agent["id"]]} for agent in agents])
-                elif op == "send" and self.client_gone():   # it gave up waiting and may send again itself
-                    self.close_connection = True
-                    return None
+                        {**{key: agent[key] for key in ("id", "name", "host", "window")}, **takes[agent["id"]],
+                         "state": agent["observation"]["state"], "since": agent["observation"]["since"]} for agent in agents])
                 elif op == "send":
                     me = find("from", "sender")
                     result = self.bridge_send(me, find("to", "target", me), data)
@@ -4162,23 +4369,6 @@ class Handler(BaseHTTPRequestHandler):
             print("bridge outcome not saved: %s" % type(error).__name__, file=sys.stderr)
             return bridge.receipt(status, code, message_id=message_id)
 
-    def bridge_address(self, target):
-        """(its address, None) or (None, why it takes no message), as its app says now. Sends nothing."""
-        found = self.deliver_message("resolve", {"target": {"session_id": target["id"], "workspace_id": target["ws"]}})
-        address = found.get("target")
-        if not address:
-            return None, bridge.host_code(found)
-        if target["host"] == t3code.HOST:
-            if address["session_id"] != target["id"]:
-                return None, "target_changed"
-            if address["persistent_binding_generation"] != target["env_id"]:
-                return None, "env_mismatch"
-            if found.get("stopped") is not False:
-                return None, "thread_stopped"
-        elif (address["session_id"].lower(), address["workspace_id"].lower()) != (target["id"].lower(), target["ws"].lower()):
-            return None, "target_changed"
-        return address, None
-
     def bridge_takes(self, agents, sender, ask=False):
         """{agent id: {takes, reason, retry_after}}: what a message to each would come to, by the checks of a send in
         their order. Without a `sender`, what lies between two agents is left out: mutes, pauses, limits and approval.
@@ -4197,7 +4387,7 @@ class Handler(BaseHTTPRequestHandler):
             reason = agent["turn"]
             if ask:
                 try:
-                    code = self.bridge_address(agent)[1]
+                    code = self.server.bridge_address(agent)[1]
                 except Invalid:
                     code = "invalid_request"
                 # A desktop app that takes it runs and has no question open, whatever the map saw.
@@ -4208,7 +4398,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def bridge_dispatch(self, link_id, sender, target, message_id, text):
         """(status, code) of one submit. A stopped T3 Code thread is never started again from here."""
-        address, code = self.bridge_address(target)
+        address, code = self.server.bridge_address(target)
         if code:
             return "refused", code
         # The lookup can take a while: something may have been switched off or muted meanwhile.
@@ -4365,7 +4555,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.demo_mode or not (any(ready.values()) or self.server.t3):
             self.close_connection = True
             return self.reply_json(400, {"error": "direct send unavailable"})
-        data = self.body(strict=True, screenshot_submit=(op == "submit"))
+        data = self.body(strict=True, screenshot_submit=(op == "submit"), max_attachments=send_screenshots.MAX_ITEMS)
         if data.keys() & {"version", "op", "bearer_token"}:
             raise Invalid("send fields")
         if self.server.is_t3_send({**data, "op": op}):
@@ -4387,11 +4577,8 @@ class Handler(BaseHTTPRequestHandler):
                     or not self.server.minibrain_agent_connected()):
                 del data["when"]
         # Decode and check everything before any file is saved or the CLI is called.
-        if op == "submit" and "screenshot" in data and "attachment" in data:
-            raise Invalid("send fields")
-        png = self.read_screenshot(data) if op == "submit" else None
-        attachment = self.read_attachment(data) if op == "submit" else None
-        record = self.sent_record(data, png or attachment) if op == "submit" and "record" in data else None
+        batch = send_screenshots.read_batch(data) if op == "submit" else []
+        record = self.sent_record(data) if op == "submit" and "record" in data else None
         if "task" in data:
             if op != "submit":
                 raise Invalid("send fields")
@@ -4402,23 +4589,23 @@ class Handler(BaseHTTPRequestHandler):
                 _id(task[field], pattern, "task " + field)
             require_current_task(self.server.entries(), task)
         if record is not None:
-            return self.reply_json(200, self.deliver_recorded(record, data, png, attachment))
-        if png is not None:
-            return self.reply_json(200, self.deliver_screenshot(data, png))
-        if attachment is not None:
-            return self.reply_json(200, self.deliver_attachment(data, attachment))
+            return self.reply_json(200, self.deliver_recorded(record, data, batch))
+        if batch:
+            return self.reply_json(200, self.deliver_attachments(data, batch))
         if op == "receipt":
             self.check_send_payload({**data, "version": 1, "op": op})
             name = self.screenshot_name(data["app_epoch"], data["request_id"])
-            attach_prefix = self.attachment_prefix(data["app_epoch"], data["request_id"])
             with self.server.screenshot_lock(name):
                 result = self.deliver_message(op, data, attach_bearer=True)
                 # A failed lookup is not a refusal of the original submit.
                 refused = (self.definitive_refusal(result) and result.get("reason", {}).get("code") not in
                            {"app_unavailable", "receipt_unavailable", "epoch_mismatch", "in_progress"})
                 if refused:
-                    self.remove_screenshot(name)
-                    self.remove_attachment_prefix(attach_prefix)
+                    state = self.server.store.dir
+                    try:
+                        send_screenshots.remove_batch(state, send_screenshots.request_files(state, name[:32]))
+                    except OSError:
+                        pass  # Best effort after handoff.
             if refused or result.get("accepted") is True:
                 result = self.settle(data["request_id"], result)
         else:
@@ -4426,7 +4613,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply_json(200, result)
 
     @staticmethod
-    def launch_title(raw_title, text, has_screenshot=False):
+    def launch_title(raw_title, text, batch):
         """A short safe title for a new session: the caller's title, else the first line of `text` up to 60 chars."""
         if raw_title is not None:
             if not isinstance(raw_title, str):
@@ -4438,9 +4625,24 @@ class Handler(BaseHTTPRequestHandler):
         clean = tasks._clean_text(tasks._redact_host_paths(first), 60)
         if clean:
             return clean
-        if has_screenshot:
-            return "Screenshot"
+        if batch:
+            return batch[0][0] or "Screenshot"
         raise Invalid("title")
+
+    def launch_content(self, data, *, t3=False):
+        batch = send_screenshots.read_batch(data)
+        text = data.get("text", "")
+        if not isinstance(text, str):
+            raise Invalid("text")
+        if not batch:
+            text = text.strip()
+            wire = t3code.label_user_message(text) if t3 else text
+            try:
+                if not 1 <= len(wire.encode("utf-8")) <= 8192:
+                    raise Invalid("text")
+            except UnicodeError:
+                raise Invalid("text") from None
+        return batch, text, self.launch_title(data.get("title"), text, batch)
 
     def launch_session(self):
         """Start a fresh session in a connected T3 Code project or Minibrain Agent workspace."""
@@ -4450,8 +4652,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.demo_mode:
             self.close_connection = True
             return self.reply_json(400, {"error": "launch unavailable"})
-        data = self.body(strict=True, screenshot_submit=True)
-        _fields(data, ("host", "project", "workspace_id", "env", "title", "text", "request_id", "screenshot"),
+        data = self.body(strict=True, screenshot_submit=True, max_attachments=send_screenshots.MAX_ITEMS)
+        _fields(data, ("host", "project", "workspace_id", "env", "title", "text", "request_id", "screenshot", "attachment", "attachments"),
                 "launch request", required=("request_id",))
         host = data.get("host")
         if host is not None and host not in (t3code.HOST, repoprompt.MINIBRAIN_AGENT.host):
@@ -4479,41 +4681,22 @@ class Handler(BaseHTTPRequestHandler):
             env = None
         elif not isinstance(env, str) or not t3code._raw_id(env):
             raise Invalid("env")
-        png = self.read_screenshot(data)
-        text = data.get("text", "")
-        if not isinstance(text, str):
-            raise Invalid("text")
-        if png is None:
-            clean_text = text.strip()
-            try:
-                encoded_len = len(clean_text.encode("utf-8"))
-            except UnicodeError:
-                raise Invalid("text") from None
-            if not 1 <= encoded_len <= t3code.MAX_TEXT:
-                raise Invalid("text")
-        title = self.launch_title(data.get("title"), text, has_screenshot=png is not None)
+        batch, text, title = self.launch_content(data, t3=True)
 
         def run_launch(message_text):
             try:
-                return self.server.t3.launch_thread(project, title, message_text, request_id, env_id=env)
+                labeled = t3code.label_user_message(message_text)
+                result = self.server.t3.launch_thread(project, title, labeled, request_id, env_id=env)
+                if result.get("ok"):
+                    tid = result["thread_id"]   # the launch's first message has the thread's id
+                    self.server.t3.remember_user(result["env_id"], tid, tid, labeled)
+                return result
             except Exception as error:   # its text could hold a reply or path
                 print("T3 Code launch failed: %s" % type(error).__name__, file=sys.stderr)
                 return t3code._launch_result(False, "uncertain", reason="outcome_unknown")
 
-        if png is not None:
-            name = self.screenshot_name("launch:" + (env or "t3"), request_id)
-            message_text = self.screenshot_message(text, name)
-            with self.server.screenshot_lock(name):
-                try:
-                    with send_screenshots.directory(self.server.store.dir, create=True) as fd:
-                        created = send_screenshots.save(fd, name, png)
-                except OSError:
-                    raise send_screenshots.InvalidScreenshot("Could not save the pasted screenshot.") from None
-                result = run_launch(message_text)
-                if created and result.get("status") == "refused":
-                    self.remove_screenshot(name)
-        else:
-            result = run_launch(clean_text)
+        result = self.with_attachments("launch:" + (env or "t3"), request_id, text, batch, run_launch,
+                                       lambda reply: reply.get("status") == "refused", t3=True)
 
         if result.get("ok") is True:
             return self.reply_json(200, {
@@ -4544,19 +4727,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("request_id")
         if data.get("env") not in (None, ""):
             raise Invalid("env")
-        png = self.read_screenshot(data)
-        text = data.get("text", "")
-        if not isinstance(text, str):
-            raise Invalid("text")
-        if png is None:
-            clean_text = text.strip()
-            try:
-                encoded_len = len(clean_text.encode("utf-8"))
-            except UnicodeError:
-                raise Invalid("text") from None
-            if not 1 <= encoded_len <= 8192:
-                raise Invalid("text")
-        title = self.launch_title(data.get("title"), text, has_screenshot=png is not None)
+        batch, text, title = self.launch_content(data)
         token = self.server.minibrain_agent_token()
         if not token:
             return self.reply_json(200, {"ok": False, "status": "refused", "reason": "not_connected"})
@@ -4569,24 +4740,12 @@ class Handler(BaseHTTPRequestHandler):
                 "text": message_text, "bearer_token": token,
             })
 
-        if png is not None:
-            name = self.screenshot_name("launch:minibrain-agent", request_id)
-            message_text = self.screenshot_message(text, name)
-            with self.server.screenshot_lock(name):
-                try:
-                    with send_screenshots.directory(self.server.store.dir, create=True) as fd:
-                        created = send_screenshots.save(fd, name, png)
-                except OSError:
-                    raise send_screenshots.InvalidScreenshot("Could not save the pasted screenshot.") from None
-                res = run_create(message_text)
-                code = (res.get("reason") or {}).get("code")
-                if created and (self.definitive_refusal(res)
-                                or code in ("invalid_request", "invalid_bearer_token",
-                                            "unsupported_method", "unsupported_version")):
-                    self.remove_screenshot(name)
-        else:
-            res = run_create(clean_text)
+        def refused(reply):
+            code = (reply.get("reason") or {}).get("code")
+            return self.definitive_refusal(reply) or code in (
+                "invalid_request", "invalid_bearer_token", "unsupported_method", "unsupported_version")
 
+        res = self.with_attachments("launch:minibrain-agent", request_id, text, batch, run_create, refused)
         target = res.get("target")
         if res.get("accepted") is True and isinstance(target, dict) and isinstance(target.get("session_id"), str):
             raw_sid = repoprompt.upper(repoprompt.strip_product_prefix(target["session_id"], repoprompt.MINIBRAIN_AGENT))
@@ -4606,7 +4765,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply_json(200, {"ok": False, "status": "uncertain", "reason": code or "outcome_unknown"})
 
     @staticmethod
-    def sent_record(data, png):
+    def sent_record(data):
         """Takes from a submit what the page says about it, checked, as it is written down."""
         raw, task = data.pop("record"), data.get("task")
         mark = raw.pop("mark", None) if isinstance(raw, dict) else None
@@ -4629,18 +4788,15 @@ class Handler(BaseHTTPRequestHandler):
         record["stakes"] = stakes == "high" and record["kind"] in threads.ANSWERS
         return record
 
-    def deliver_recorded(self, record, data, png, attachment=None):
+    def deliver_recorded(self, record, data, batch):
         """Write the message down, deliver it, and write down what came of it. An answer that can't be written down does not
         go out. Anything else does, a "Stop" above all, and the result says that it is not on record."""
         target, message_id = data.get("target"), data.get("request_id")
         if record.pop("stakes", False):
-            data = self.with_check_command(record, data)
+            data = self.with_check_command(record, data, batch)
         self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"})
         record["agent"] = target["session_id"]
-        if png is not None:
-            record["screenshot"] = True
-        if attachment is not None:
-            record["attachment"] = attachment[0]
+        record.update(attachment_marks([name for name, _ in batch]))
         if t3code.is_session_id(target["session_id"]):
             record["env"] = target["persistent_binding_generation"]
         else:
@@ -4650,10 +4806,8 @@ class Handler(BaseHTTPRequestHandler):
             record["agent"] = repoprompt.prefix_product_id(session.upper(), product)
 
         def send_now():
-            if attachment is not None:
-                return self.deliver_attachment(data, attachment)
-            if png is not None:
-                return self.deliver_screenshot(data, png)
+            if batch:
+                return self.deliver_attachments(data, batch)
             return self.deliver_message("submit", data, attach_bearer=True)
 
         try:
@@ -4668,7 +4822,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             result = send_now()
         except (Invalid, send_screenshots.InvalidScreenshot):   # nothing reached an app
-            self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}})
+            if new:
+                self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}})
             raise
         # A refused repeat need not describe the original delivery.
         settled_result = self.settle(message_id, result) if new or result.get("accepted") is True else result
@@ -4692,14 +4847,18 @@ class Handler(BaseHTTPRequestHandler):
             return {**result, "settled": False}
         return result
 
-    def with_check_command(self, record, data):
+    def with_check_command(self, record, data, batch=()):
         """An answer with high stakes comes with the command that checks it, when there is room for it."""
         options = ["--answers", record["source"] + "/" + record["item"]]
         if os.path.realpath(self.server.store.dir) != os.path.realpath(STATE_DIR):
             options += ["--state-dir", self.server.store.dir]
         text = "%s\n\nCheck this answer before you act on it: `%s %s`" % (
             data.get("text"), app_command(), " ".join(map(shlex.quote, options)))
-        return {**data, "text": text} if len(text.encode("utf-8", "replace")) <= 8192 else data
+        # Reserve the label and every attachment path before adding optional context.
+        wire = text + self.attachment_notes(batch, send_screenshots.artifacts('0' * 32, batch))
+        if self.server.is_t3_send({**data, "op": "submit"}):
+            wire = t3code.label_user_message(wire)
+        return {**data, "text": text} if len(wire.encode("utf-8", "replace")) <= 8192 else data
 
     def save_reply(self, change):
         """Reopen, or a dismissed question. A page from before threads.json also saves its answers here."""
@@ -4742,10 +4901,6 @@ class Handler(BaseHTTPRequestHandler):
         return send_screenshots.decode(data.pop("screenshot")) if "screenshot" in data else None
 
     @staticmethod
-    def read_attachment(data):
-        return send_screenshots.decode_attachment(data.pop("attachment")) if "attachment" in data else None
-
-    @staticmethod
     def definitive_refusal(result):
         return (result.get("accepted") is False and not result.get("persisted") and not result.get("dispatched")
                 and result.get("reason", {}).get("acceptance_unknown") is False)
@@ -4756,105 +4911,58 @@ class Handler(BaseHTTPRequestHandler):
         identity = (epoch.lower() + ":" + request_id.lower()).encode("utf-8")
         return hmac.digest(key, identity, "sha256").hex()[:32] + ".png"
 
-    def attachment_prefix(self, epoch, request_id):
-        key = self.server.screenshot_key
-        identity = (epoch.lower() + ":" + request_id.lower()).encode("utf-8")
-        return hmac.digest(key, identity, "sha256").hex()[:32] + "-"
+    def screenshot_message(self, text):
+        # Journeys uses a placeholder of the same byte length before resolving the recipient.
+        batch = [(None, b'')]
+        return self.attachment_message(text, batch, send_screenshots.artifacts('0' * 32, batch))
 
-    def attachment_name(self, epoch, request_id, safe_name):
-        return self.attachment_prefix(epoch, request_id) + safe_name
+    def attachment_notes(self, batch, files):
+        notes = []
+        for (name, _), (folder, disk_name, _) in zip(batch, files):
+            path = os.path.join(self.server.store.dir, folder, disk_name)
+            note = ATTACHMENT_NOTE % name if name else SCREENSHOT_NOTE
+            notes.append("\n\n" + note + path)
+        return ''.join(notes)
 
-    def remove_screenshot(self, name):
-        try:
-            with send_screenshots.directory(self.server.store.dir) as fd:
-                send_screenshots.remove(fd, name)
-        except OSError:
-            pass  # periodic expiry remains a fallback
-
-    def remove_attachment(self, name):
-        try:
-            with send_screenshots.attach_directory(self.server.store.dir) as fd:
-                send_screenshots.remove(fd, name)
-        except OSError:
-            pass  # periodic expiry remains a fallback
-
-    def remove_attachment_prefix(self, prefix):
-        try:
-            with send_screenshots.attach_directory(self.server.store.dir) as fd:
-                send_screenshots.remove_prefix(fd, prefix)
-        except OSError:
-            pass
-
-    def screenshot_message(self, text, name="0" * 32 + ".png"):
-        # The placeholder has the same byte length as a real name for preflight.
+    def attachment_message(self, text, batch, files, *, t3=False):
         if not isinstance(text, str):
             raise Invalid("send text")
-        path = os.path.join(self.server.store.dir, send_screenshots.DIRECTORY, name)
-        message = text + "\n\n" + SCREENSHOT_NOTE + path
+        message = text + self.attachment_notes(batch, files)
+        wire = t3code.label_user_message(message) if t3 else message
         try:
-            if len(message.encode("utf-8")) <= 8192:
+            if len(wire.encode("utf-8")) <= 8192:
                 return message
         except UnicodeError:
             pass
-        raise send_screenshots.InvalidScreenshot('Invalid or too long message (8192 bytes including context and screenshot reference).')
+        raise send_screenshots.InvalidScreenshot("Over 8192 bytes including attachment paths.")
 
-    def attachment_message(self, text, safe_name, disk_name):
-        if not isinstance(text, str):
-            raise Invalid("send text")
-        path = os.path.join(self.server.store.dir, send_screenshots.ATTACH_DIRECTORY, disk_name)
-        message = text + "\n\n" + (ATTACHMENT_NOTE % safe_name) + path
-        try:
-            if len(message.encode("utf-8")) <= 8192:
-                return message
-        except UnicodeError:
-            pass
-        raise send_screenshots.InvalidScreenshot('Invalid or too long message (8192 bytes including context and attachment reference).')
-
-    def deliver_screenshot(self, data, png):
-        target, request_id = data.get("target"), data.get("request_id")
-        epoch = target.get("app_epoch") if isinstance(target, dict) else None
-        text = data.get("text", "")
-        # Validate the shape before deriving a name. The real text is validated again below.
-        self.check_send_payload({**data, "text": "screenshot", "version": 1, "op": "submit"})
-        name = self.screenshot_name(epoch, request_id)
+    def with_attachments(self, epoch, request_id, text, batch, send, refused, *, t3=False):
+        """Validate the complete message before writing. Keep files on uncertain delivery."""
+        if not batch:
+            return send(text)
+        key = self.screenshot_name(epoch, request_id)
+        files = list(send_screenshots.artifacts(key[:32], batch))
+        text = self.attachment_message(text, batch, files, t3=t3)
         state = self.server.store.dir
-        data = {**data, "text": self.screenshot_message(text, name)}
-        self.check_send_payload({**data, "version": 1, "op": "submit"})
-        with self.server.screenshot_lock(name):
+        with self.server.screenshot_lock(key):
+            created = send_screenshots.save_batch(state, key[:32], files)
             try:
-                with send_screenshots.directory(state, create=True) as fd:
-                    created = send_screenshots.save(fd, name, png)
-            except OSError:
-                raise send_screenshots.InvalidScreenshot('Could not save the pasted screenshot.') from None
-            result = self.deliver_message("submit", data, attach_bearer=True)
-            # A refused replay need not describe the original delivery. Cleanup
-            # is best effort, and must not change the result after handoff.
-            if created and self.definitive_refusal(result):
-                self.remove_screenshot(name)
+                result = send(text)
+            except Invalid:
+                send_screenshots.remove_batch(state, created)
+                raise
+            if refused(result):
+                send_screenshots.remove_batch(state, created)
             return result
 
-    def deliver_attachment(self, data, attachment):
-        safe_name, raw = attachment
-        target, request_id = data.get("target"), data.get("request_id")
-        epoch = target.get("app_epoch") if isinstance(target, dict) else None
-        text = data.get("text", "")
+    def deliver_attachments(self, data, batch):
         self.check_send_payload({**data, "text": "attachment", "version": 1, "op": "submit"})
-        prefix = self.attachment_prefix(epoch, request_id)
-        disk_name = prefix + safe_name
-        state = self.server.store.dir
-        data = {**data, "text": self.attachment_message(text, safe_name, disk_name)}
-        self.check_send_payload({**data, "version": 1, "op": "submit"})
-        lock_name = self.screenshot_name(epoch, request_id)
-        with self.server.screenshot_lock(lock_name):
-            try:
-                with send_screenshots.attach_directory(state, create=True) as fd:
-                    created = send_screenshots.save_attachment(fd, prefix, disk_name, raw)
-            except OSError:
-                raise send_screenshots.InvalidScreenshot('Could not save the attached file.') from None
-            result = self.deliver_message("submit", data, attach_bearer=True)
-            if created and self.definitive_refusal(result):
-                self.remove_attachment(disk_name)
-            return result
+
+        def submit(text):
+            return self.deliver_message("submit", {**data, "text": text}, attach_bearer=True)
+
+        return self.with_attachments(data["target"]["app_epoch"], data["request_id"], data.get("text", ""),
+                                     batch, submit, self.definitive_refusal, t3=t3code.is_session_id(data["target"]["session_id"]))
 
     @staticmethod
     def send_product(payload):
@@ -4866,6 +4974,8 @@ class Handler(BaseHTTPRequestHandler):
     def check_send_payload(self, payload):
         try:
             if self.server.is_t3_send(payload):
+                if payload["op"] == "submit":
+                    payload = {**payload, "text": t3code.label_user_message(payload.get("text"))}
                 t3code.check_direct_send(payload)
             else:
                 repoprompt.encode_direct_send(repoprompt.strip_send(payload, repoprompt.send_product(payload)))
@@ -4891,31 +5001,7 @@ class Handler(BaseHTTPRequestHandler):
         return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
 
     def deliver_message(self, op, data, *, attach_bearer=False):
-        payload = {**data, "version": 1, "op": op}
-        self.check_send_payload(payload)
-        if self.server.is_t3_send(payload):
-            try:
-                response = self.server.t3.direct_send(payload)
-            except Exception as error:   # its text could hold a reply
-                print("T3 Code direct send failed: %s" % type(error).__name__, file=sys.stderr)
-                response = t3code.direct_send_error(payload)
-            return t3code.sanitize_direct_send(payload, response)
-        product = self.send_product(payload)   # its own CLI gets its own ids, and never the other product's
-        payload = repoprompt.strip_send(payload, product)
-        if attach_bearer and product == repoprompt.MINIBRAIN_AGENT:
-            tok = self.server.minibrain_agent_token()
-            if tok:
-                payload = {**payload, "bearer_token": tok}
-                try:
-                    repoprompt.encode_direct_send(payload)
-                except ValueError:
-                    raise Invalid("send payload") from None
-        try:
-            response = self.server.direct_send(payload, **({"product": product} if product.id_prefix else {}))
-        except Exception:
-            print("%s direct send failed" % product.name, file=sys.stderr)
-            response = repoprompt.direct_send_error(payload)
-        return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
+        return self.server.deliver_message(op, data, from_page=attach_bearer)
 
     def static_file(self, name, *, inject_send_token=False, transform=None, headers=()):
         path = self.server.static.get(name)
@@ -5039,7 +5125,7 @@ class Handler(BaseHTTPRequestHandler):
                                   stale_routes=not self.server.demo_mode,
                                   closed_ids=self.server.replies.chat_ids(),
                                   watched_keys=watched_keys,
-                                  watched_status_out=watched_status)
+                                  watched_status_out=watched_status, update_status=self.server.updates.status())
         except ValueError as error:
             print("collection failed: %r" % error, file=sys.stderr)
             return 503, {"error": "app data is being written; try again"}, None, None
@@ -5112,6 +5198,8 @@ class Handler(BaseHTTPRequestHandler):
         if live and self.server.bridges:
             try:
                 data["bridge_mode"], data["bridges"], data["bridge_mutes"] = self.server.bridges.graph(self.server.t3_env())
+                if self.server.follows and self.server.follows.ids:
+                    data["follow_ids"] = self.server.follows.ids
             except OSError as error:
                 print("bridges read failed: %r" % error, file=sys.stderr)
                 data["warnings"] = _cap_graph_warnings(["Bridges are unreadable."] + data["warnings"])
@@ -6168,6 +6256,8 @@ def migrate_to_minibrain_agent(args):
 # The commands for agents: {option: (options it needs, options it takes)}. All take --port.
 BRIDGE_COMMANDS = {
     "bridge_peers": ((), ("as", "peer")),
+    "follow": (("as", "peer"), ()),
+    "sent_by_user": ((), ()),
     "bridge_send": (("from", "to"), ("idempotency_key", "reply_to")),
     "bridge_status": (("message",), ()),
     "bridge_mute": (("as", "peer"), ("duration",)),
@@ -6190,6 +6280,7 @@ def main(argv=None):
     parser.add_argument("--closed", action="store_true",
                         help="with --json: also the RepoPrompt CE and Minibrain Agent sessions closed in the last 7 days, marked closed")
     parser.add_argument("--check-collections", action="store_true", help="print where each registered or discovered collection routes and exit")
+    parser.add_argument("--offer-update", action="store_true", help="with --check-collections --brain, report a cached update once")
     parser.add_argument("--check-text-hints", action="store_true", help="with --check-collections, flag wording that may describe a wait for the user")
     parser.add_argument("--answers", metavar="ID", help="print what the user answered on a card, as JSON, and exit: "
                                                          "<id> with --brain, or <collection>/<id>")
@@ -6216,6 +6307,10 @@ def main(argv=None):
     parser.add_argument("--bridge-peers", action="store_true",
                         help="print the open agents and whether each takes a message now, the bridges and the mutes as JSON and exit; "
                              "with --peer only the agents of that name or id, and their app is asked too")
+    parser.add_argument("--follow", action="store_true",
+                        help="wake --as once when --peer next stops: finished, interrupted, failed or waiting for the user; prints its state now")
+    parser.add_argument("--sent-by-user", metavar="MESSAGE",
+                        help="whether the user sent the T3 Code message with this ID from the map, when and to whom")
     parser.add_argument("--bridge-send", action="store_true",
                         help="send the message on standard input from one agent to another, print its receipt as JSON and exit: "
                              "0 when an app took it, 1 when refused, 2 when it waits for the user, 3 when uncertain (do not send it again)")
@@ -6225,13 +6320,15 @@ def main(argv=None):
     parser.add_argument("--bridge-mutes", action="store_true", help="print the agents you muted as JSON and exit")
     parser.add_argument("--from", metavar="AGENT", help="you, by id or unique name (--bridge-send only)")
     parser.add_argument("--to", metavar="AGENT", help="the agent to message, by id or unique name (--bridge-send only)")
-    parser.add_argument("--as", metavar="AGENT", help="you, by id or unique name (bridge mutes and --bridge-peers only)")
-    parser.add_argument("--peer", metavar="AGENT", help="the agent to mute, unmute or look up, by id or unique name")
+    parser.add_argument("--as", metavar="AGENT", help="you, by id or unique name (bridge mutes, --bridge-peers and --follow)")
+    parser.add_argument("--peer", metavar="AGENT", help="the agent to mute, unmute, follow or look up, by id or unique name")
     parser.add_argument("--duration", metavar="MINUTES", type=int, help="end the mute after this long (--bridge-mute only)")
     parser.add_argument("--idempotency-key", metavar="ID", help="names this message: the same ID never sends it twice (--bridge-send only)")
     parser.add_argument("--reply-to", metavar="MESSAGE", help="message this one answers (--bridge-send only)")
     parser.add_argument("--message", metavar="MESSAGE", help="message to look up (--bridge-status only)")
     args = parser.parse_args(argv)
+    if args.offer_update and (not args.check_collections or args.brain is None):
+        parser.error("--offer-update requires --check-collections --brain")
     given = {name for name, value in vars(args).items() if value is not None and value is not False and value != []}
     commands = given & BRIDGE_COMMANDS.keys()
     if commands:
@@ -6243,7 +6340,9 @@ def main(argv=None):
                 "--" + name.replace("_", "-") for name in (*required, *optional, "port"))))
         if set(required) - given:
             parser.error("--%s needs %s" % (command.replace("_", "-"), flags))
-        raise SystemExit(bridge_client(command[len("bridge_"):], vars(args)))
+        if command == "sent_by_user":
+            args.message = args.sent_by_user
+        raise SystemExit(bridge_client(command.removeprefix("bridge_").replace("_", "-"), vars(args)))
     stray = given & {name for options in BRIDGE_COMMANDS.values() for names in options for name in names}
     if stray:
         parser.error("%s: for bridges only" % ", ".join("--" + name.replace("_", "-") for name in sorted(stray)))
@@ -6374,6 +6473,8 @@ def main(argv=None):
             return
         if args.check_collections:
             brain = _brain_directory(args.brain) if args.brain is not None else None
+            if args.offer_update and not args.demo:
+                updates.offer(args.state_dir, brain, args.port)
             active_recent, from_state = (SWITCH_DEFAULTS["recent"], False) if args.demo else _saved_recent_setting(args.state_dir)
             known = () if args.demo else Store.saved_windows(args.state_dir)   # the page shows closed ones as well
             registry = tasks.read_registry_result(args.collections, missing_ok=brain is not None or not explicit_registry)
@@ -6448,7 +6549,8 @@ def bridge_client(op, options):
             connection.close()
     except (OSError, http.client.HTTPException, ValueError):
         return finish(lost)
-    if isinstance(result, dict) and result.get("status") in bridge.REPLIES:
+    replies = {"follow": {"following", "already_stopped", "mutual", "unknown"}, "sent-by-user": {"yes", "changed", "unknown"}}
+    if isinstance(result, dict) and result.get("status") in bridge.REPLIES | replies.get(op, set()):
         return finish(result)
     if response.status in (400, 403, 404, 413, 415):   # refused before the bridge: also by an app without bridges
         return finish(bridge.receipt("refused", "invalid_request" if response.status == 400 else "bridge_unavailable"))
