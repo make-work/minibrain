@@ -281,7 +281,7 @@ class Routes:
                 and data.get('session') != session_token(server, agent)):
             return handler.reply_json(400, {'error': 'Session changed'})
         lookup = dict(session_id=agent['id'], workspace_id=agent['ws'], tab_id=agent['tab'])
-        result = handler.deliver_message('resolve', {'target': lookup})
+        result = handler.deliver_message('resolve', {'target': lookup}, attach_bearer=True)
         target = result.get('target')
         reason = result.get('reason')
         code = isinstance(reason, dict) and reason.get('code') or result.get('status')

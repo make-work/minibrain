@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.27](https://github.com/make-work/minibrain/compare/v0.10.26...v0.10.27) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.26](https://github.com/make-work/minibrain/compare/v0.10.25...v0.10.26) | `AGENTS.md` (This brain and Memory rules), `tools/minibrain.py` and `tools/collection.py` if installed. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. Follow [Rename the FYI collection](SETUP.md#rename-the-fyi-collection) to check receipts before moving records and repoint any registration afterwards. |
 | [0.10.25](https://github.com/make-work/minibrain/compare/v0.10.24...v0.10.25) | `AGENTS.md`: This brain, Memory rules, Resume and Checkpoint. Also move the truncation check to line 1 by hand, because `upgrade_diff.py` shows it as `have`, and name your own last heading there if it differs. `tools/minibrain.py`: take the helper whole. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) before adopting the new starter guidance, because map card fields, registration rules and map checks are no longer in `AGENTS.md`. |
 | [0.10.24](https://github.com/make-work/minibrain/compare/v0.10.23...v0.10.24) | `AGENTS.md`: This brain, Memory rules (default collections) and Checkpoint (default `--add-folder` map setup). `SETUP.md`, `plugins/app/SETUP.md` and `plugins/app/TASKS.md` now make collections and adding the brain folder to Agents Map default during setup, and offer priority migration from other memory formats or older brains. |
@@ -62,6 +63,20 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.27
+
+This release changes only the Agents Map app. Brains on 0.10.26 don't need an upgrade.
+
+- One searchable inbox shows decisions, conversations, active work and FYIs together. You can open it for one agent, or go straight to a section from a counter.
+- You can dismiss a decision without answering it, approving anything or waking the agent, and restore it later. You can also settle finished conversations, which return when there is a new reply or a delivery problem. Read status is shared between browsers.
+- Up to three conversations can stay open over the map. You can pin frequent chats, minimise others and optionally keep running agents docked. Drafts and attachments are kept when a card closes.
+- Backlog now lists decisions before active work. Undated decisions known to be at least 21 days old come last.
+- **Settings -> Sources** manages the Minibrain Agent and T3 Code connections. Connecting Minibrain Agent needs Build 80 or later. Starting a session, answering an agent's question and stopping its turn from the map are new for Minibrain Agent and have only been covered by automated tests so far.
+- Agents can have coloured borders and searchable illustrated pins, which also appear in chat.
+- `--check-collections` also hints at missing priorities, high-priority decisions without a date or `now`, short notice before a deadline and work in progress for over 14 days. Add `--check-text-hints` to look for possible user waits in other open tasks. Hints never change the exit code.
+- The map compares each brain with the latest starter version, so an app-only release no longer marks current brains as outdated.
+- `plugins/app/README.md` explains what the new inbox, dismissals and Minibrain Agent connection save on your computer, and how to erase it.
 
 ## 0.10.26
 

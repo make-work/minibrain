@@ -1,6 +1,6 @@
 # Tasks
 
-Write only to your collections. Open the app or others' collections only on user request. Agents Map never edits task files. Owners close records per `AGENTS.md`.
+Write only to your collections. Open the app or others' collections only on user request. Agents Map never edits task files. Owners close records per `AGENTS.md`. A question alone leaves the task open. The owner closes it when the user settles it or asks to stop, or updates it if work remains. FYI and `reply: chat-only` discussions leave records open.
 
 `New chat: <id>` needs no record until work is agreed. Save `<id>.md` in tasks to move the chat to its card.
 
@@ -51,11 +51,18 @@ Keep `due` and `lead` with `now: true` (or `yes`). Legacy `now` prose flags the 
 
 - **Coming once others deliver** holds `awaiting-user` tasks with unmet or unresolved needs.
 - **Now** takes unblocked `awaiting-user` tasks overdue, within `lead` of `due` or flagged `now`. Priority ranks flags among deadlines and breaks ties.
-- **FYI** lists open notifications newest first.
+- **FYI** sorts by issues, unread, sending, then newest first.
 - **Backlog** counts both groups once. `--check-collections` counts Active work under Team (`team` in `--json`), only Later decisions under Backlog.
-  - **Active work** first (`blocked`, `in-progress`, total/late counts). Show all, or three plus expansion if decisions follow. Order by past delivery, overdue, today, then the rest. Priority precedes date within groups.
-  - **Later decisions** take remaining `awaiting-user` tasks with needs met. Undated peers sort by priority, stale last (known age ≥21 days without `due`).
-- **Team open** holds other open states on the owner's card.
+  - **Later decisions** come first (other unblocked `awaiting-user` tasks). Use the first matching band.
+    1. High priority (entering Now within 7 days or undated and non-stale).
+    2. Others due within 10 days.
+    3. Other dated high-priority decisions.
+    4. Other non-stale decisions.
+    5. Stale decisions (no `due`, known age ≥21 days), even high priority.
+
+    Within each band sort by priority, then dated by entry into Now, then undated newest first.
+  - **Active work** follows (`blocked`, `in-progress`). Look for followed work in Threads. Order by past delivery, overdue, today, then the rest. Priority precedes date within groups.
+- Find other open team tasks in the owner's Backlog context.
 
 Incoming or outgoing `needs`/`serves` put non-FYI collections in Roadmap. `(roadmap, ...)` indicates graph membership only.
 
@@ -70,6 +77,7 @@ Before irreversible action run `--answers <id> --brain <brain-dir>` or `--answer
 - When `action` is present, follow `action` and the user's exact `words`. For `kind: answer` follow `words` alone. In both, `choice` only records the option selected then. For `kind: choice` follow `choice`, `label` and `words`.
 - `none-of-these` rejects options. `acknowledgment` records FYI receipt. `discussion`, `follow-up` and `withdrawal` approve nothing. Later `chat`/`thread` messages to card recipients or `lane-link` sessions may be unrelated.
 - `withdrawn` cancels that answer and every earlier one.
+- **Dismiss** closes the card without answering or waking the agent. `kind: "dismissal"` in `--answers` never grants approval. Ignore `retracted` entries. Review for closure only on a current `notice: app dismissal`.
 - `delivery: sending` or `uncertain` lacks confirmation. Ask unless you received it. For legacy `cut` (≤160 characters, no `asked`), check the original.
 
 Empty results and errors grant nothing. Fix errors or ask. Direct answers count. Map omits host chat, `reply: chat-only` replies and wordless Acks.
@@ -102,10 +110,12 @@ After closure, review `--relink "<old link or ID>" --lane-link "<new link>" --br
 
 Run `--check-collections --brain <brain-dir>` at adoption, Resume and Checkpoint. Only defaults and registrations at root or one level down count.
 
-- Non-demo notices show current Acks and answers on open records, even in watched-only inboxes. Read `--answers <collection-id/item-id>`. Recheck after possible edits or undo. Notices never close records. Silence is inconclusive.
+- Non-demo notices show current Acks, answers and dismissals on open records, even in watched-only inboxes. Check answers and dismissals with `--answers <collection-id/item-id>`. Recheck after possible edits or undo. Notices never close records. Silence is inconclusive.
 - Exit 1 for existing defaults absent from Map, unrouted items or empty registrations lacking destinations. Exit 0 cannot prove coverage. Match waits and FYIs to IDs, paths and exact owner cards/sessions. Verify both destinations even empty. Respect approved omissions. Report gaps without dummy records.
 - `--json` gives `agent_why`/`owner_why` as `ambiguous` (multiple matches), `elsewhere` (only windows lacking this brain or the other desktop app's copy), `hidden` (open off Map), `not_open`, `unnamed` (no lane or usable link).
-- Quality hints (long text, lane) never affect exit codes. `hint: long text` means over 90 visible words (choices, notes, checks, metrics included) without a picture, table or `preview`. Add one or shorten.
+- Quality hints never affect exit codes. Review missing priorities, unblocked high-priority decisions without `now` or `due`, short leads due within 7 days and `in-progress` records over 14 days old.
+- Add `--check-text-hints` to flag possible user waits in `blocked` or `in-progress` records. Verify before changing state.
+- `hint: long text` means over 90 visible words (choices, notes, checks, metrics included) without a picture, table or `preview`. Add one or shorten.
 - `hint: lane` means a mismatched name won't follow a session move. With user approval, hand-edit `collections.json` and matching records together. Even answered or acknowledged cards reappear.
 - `--json --closed` adds the last 7 days' closed RepoPrompt CE and Minibrain Agent sessions (`closed: true`, `id` ends in `session_id`). Both lists omit closed T3 threads and unlinked open sessions.
 - To check mixed routes, inspect `items` (`id`, `agent`, `tier`) in read-only `--json` (recent hidden).

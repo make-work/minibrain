@@ -1,9 +1,9 @@
-// Questions a T3 Code agent waits on. The map lists them by an opaque ref; the text is read only when the user
-// opens one, and text and drafts stay in this page's memory until the question is gone. Masking keeps only one he is answering.
+// Questions a T3 Code or Minibrain Agent session waits on. The map lists them by an opaque ref; the text is read only when
+// the user opens one, and text and drafts stay in this page's memory until the question is gone. Masking keeps only one he is answering.
 
 import { app } from './state.js';
-import { el } from './util.js';
-import { readQuestion, respondQuestion } from './server.js';
+import { el, hostTitle } from './util.js';
+import { readMinibrainQuestion, readQuestion, respondMinibrainQuestion, respondQuestion } from './server.js';
 import { refresh } from './actions.js';
 import { holdsReload, holdsWritten } from './reload.js';
 
@@ -13,6 +13,10 @@ const HEX = /^[0-9a-f]{1,256}$/;
 const RECORDED = 'Answer recorded';
 const READ_NOTICES = {
   gone: 'No longer waiting for an answer',
+  interaction_gone: 'No longer waiting for an answer',
+  manual_approval_required: 'Approval required in T3 Code',
+  invalid_bearer_token: 'T3 Code needs to be reconnected',
+  not_connected: 'T3 Code is not connected',
   unsupported: 'This question can only be answered in T3 Code',
   busy: 'T3 Code is busy',
   uncertain: 'Answer may have been recorded; check in T3 Code',
@@ -21,57 +25,98 @@ const READ_NOTICES = {
 const ANSWER_NOTICES = {
   ...READ_NOTICES,
   changed: 'Question changed; answer not recorded',
+  interaction_changed: 'Question changed; answer not recorded',
   invalid: 'Answer not accepted',
   busy: 'T3 Code is busy; answer not recorded',
   unavailable: 'T3 Code is unavailable; answer not recorded',
 };
 
-// ref -> {ref, agentId, env, phase, revision, questions, drafts, notice, reload}. No entry: listed, never opened.
+const hostNotice = (table, code, host) => table[code]?.replace('T3 Code', hostTitle(host || 't3code')) || '';
+
+function questionRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+  return hex.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5');
+}
+
+// key -> {key, ref, source, host, interactionId, wireInteractionId, agentId, env, phase, revision, questions, drafts, notice, reload, askingThreadId, askingEnv}.
 // phase: 'loading', 'ready', 'sending', 'recorded', or 'closed' (no answer can be given; `reload`: it can be read again).
 const entries = new Map();
 
-let changed = () => {};
+// Use pending_interaction_id when present so consecutive same-kind questions never stick on recorded (A18).
+export const questionKey = it => {
+  if (!it) return '';
+  if (it.pending_interaction_id) return `${it.agentId || ''}:${it.pending_interaction_id}`;
+  return String(it.ref || it.id || '');
+};
+
+var changed;
 // `fn(entry, outcome)` after a question was read ('') or its answer settled ('recorded' or 'failed').
 export function onQuestionChange(fn) { changed = fn; }
 
 // Whether the agent still asks this. A card the server could not confirm says nothing either way.
-export function questionLive({ref, agentId, env}) {
+export function questionLive({ref, interactionId = '', agentId, env, host}) {
   const agent = app.model?.allById.get(agentId);
-  return !!agent && agent.env === env && (agent.stale ||
-    (Array.isArray(agent.t3_questions) && agent.t3_questions.some(q => q?.ref === ref)));
+  if (!agent) return false;
+  if (host === 'minibrain-agent' || agent.host === 'minibrain-agent') {
+    if (agent.host !== 'minibrain-agent' || agent.closed || app.graph?.minibrain_agent?.connected !== true) return false;
+    if (agent.stale) return true;
+    const kind = agent.pending_kind === 'approval' || agent.pending_kind === 'question' ? agent.pending_kind
+      : agent.state === 'waitingForApproval' ? 'approval'
+      : agent.state === 'waitingForQuestion' ? 'question' : '';
+    if (!kind) return false;
+    if (interactionId) return agent.pending_interaction_id === interactionId;
+    if (agent.pending_interaction_id) return ref === agent.id + ':' + agent.pending_interaction_id;
+    return ref === agent.id + ':' + kind;
+  }
+  if (agent.env !== env) return false;
+  if (agent.stale) return true;
+  if (interactionId && agent.pending_interaction_id === interactionId) return true;
+  return Array.isArray(agent.t3_questions) && agent.t3_questions.some(q =>
+    q?.ref === ref && (!interactionId || !q.pending_interaction_id || q.pending_interaction_id === interactionId)
+  );
 }
 
 function entryOf(it) {
-  const entry = entries.get(it.id);
+  const key = questionKey(it), entry = entries.get(key);
   if (!entry) return null;
-  if (entry.agentId === it.agentId && entry.env === app.model.allById.get(it.agentId)?.env) return entry;
-  entries.delete(it.id);   // the ref now belongs to another thread or environment
+  const agent = app.model?.allById.get(it.agentId);
+  const sameHostOrEnv = entry.host === 'minibrain-agent' ? agent?.host === 'minibrain-agent' : entry.env === agent?.env;
+  if (entry.agentId === it.agentId && sameHostOrEnv && entry.interactionId === (it.pending_interaction_id || '')) return entry;
+  entries.delete(key);   // the ref or interaction now belongs to another thread, environment, or follow-up question
   return null;
 }
 
 function prune() {
-  for (const [ref, entry] of entries) if (entry.phase !== 'sending' && !questionLive(entry)) entries.delete(ref);
+  for (const [key, entry] of entries) {
+    if (entry.phase !== 'sending' && !questionLive(entry)) entries.delete(key);
+  }
 }
 window.addEventListener('agents-map-rebuilt', prune);
 
 // A question is read only when the user opens it, so a reload would close it. One without an answer that is not on screen,
 // or that can't be answered here, has nothing to lose.
-holdsReload(() => [...entries.values()].some(({ref, phase, drafts}) => phase !== 'closed' &&
+holdsReload(() => [...entries.values()].some(({ref, interactionId, phase, drafts}) => phase !== 'closed' && phase !== 'recorded' &&
   (phase !== 'ready' || drafts.some(draft => draft.choices.size) ||
-    [...document.querySelectorAll('.fs-question')].some(card => card.question?.ref === ref))));
+    [...document.querySelectorAll('.fs-question')].some(card =>
+      card.question?.ref === ref && (card.question?.interactionId || '') === (interactionId || '')))));
 holdsWritten(() => [...entries.values()].some(({phase, drafts}) => phase === 'ready' && drafts.some(draft => draft.text.trim())));
 
 function forgetText(entry) {
   entry.revision = '';
+  entry.wireInteractionId = '';
   entry.questions = entry.drafts = null;
 }
 
 // Masking names forgets every question but one he is answering. What remains of an answer under way is that it was given.
 export function clearQuestions() {
-  for (const [ref, entry] of entries) {
+  for (const [key, entry] of entries) {
     if (entry.phase === 'ready') continue;
     forgetText(entry);
-    if (entry.phase !== 'sending' && entry.phase !== 'recorded' && !(entry.phase === 'closed' && !entry.reload)) entries.delete(ref);
+    if (entry.phase !== 'sending' && entry.phase !== 'recorded' && !(entry.phase === 'closed' && !entry.reload)) entries.delete(key);
   }
 }
 
@@ -99,31 +144,53 @@ function parseQuestions(raw) {
   return questions;
 }
 
-const errorCode = data => data?.status === 'error' && Object.hasOwn(ANSWER_NOTICES, data.error) ? data.error : null;
+const errorCode = data => (data?.status === 'error' || data?.status === 'needs_approval' || data?.status === 'approval') &&
+  Object.hasOwn(ANSWER_NOTICES, data.error) ? data.error : null;
 
 // Reads one question, and only from a press on it. Nothing else in the page may call this.
 export async function openQuestion(it) {
   const agent = app.model?.allById.get(it.agentId);
   const known = entryOf(it);
-  if (app.ui.obfuscate || !agent || (known && !(known.phase === 'closed' && known.reload))) return;
-  const entry = {ref: it.id, agentId: agent.id, env: agent.env, phase: 'loading', revision: '', questions: null, drafts: null,
-    notice: '', reload: false};
-  entries.set(entry.ref, entry);
-  changed(entry, '');
+  if (app.ui.obfuscate || !agent || it.approval === true || it.kind === 'approval' || it.answer_in_host === true ||
+      (known && !(known.phase === 'closed' && known.reload))) return;
+  const key = questionKey(it), host = agent.host || 't3code';
+  const entry = {
+    key, ref: it.id, source: it.source || (host === 'minibrain-agent' ? 'minibrain:question' : 't3:question'),
+    interactionId: it.pending_interaction_id || '', wireInteractionId: '',
+    agentId: agent.id, env: agent.env, host,
+    askingThreadId: it.asking_thread_id || '', askingEnv: it.asking_env || agent.env || '',
+    phase: 'loading', revision: '', questions: null, drafts: null, notice: '', reload: false,
+  };
+  entries.set(key, entry);
+  changed?.(entry, '');
   let data = null;
-  try { data = await readQuestion(entry.ref); } catch (error) { data = error.data; }
-  if (entries.get(entry.ref) !== entry || app.ui.obfuscate) return;   // masked, gone or asked by another thread meanwhile
+  try { data = host === 'minibrain-agent' ? await readMinibrainQuestion(agent.id) : await readQuestion(entry.ref); }
+  catch (error) { data = error.data; }
+  if (entries.get(key) !== entry || app.ui.obfuscate) return;   // masked, gone or asked by another thread meanwhile
+  if (data?.asking_thread_id) entry.askingThreadId = data.asking_thread_id;
+  if (data?.asking_env) entry.askingEnv = data.asking_env;
   const code = errorCode(data);
   if (data?.status === 'ready') {
-    const questions = HEX.test(data.revision) ? parseQuestions(data.questions) : null;
-    if (questions) {
-      Object.assign(entry, {phase: 'ready', revision: data.revision, questions,
+    const canAnswer = host !== 'minibrain-agent' || data.can_respond !== false;
+    const hasInteraction = host !== 'minibrain-agent' || (typeof data.interaction_id === 'string' && !!data.interaction_id);
+    const questions = canAnswer && hasInteraction && HEX.test(data.revision) ? parseQuestions(data.questions) : null;
+    if (!canAnswer) close(entry, hostNotice(READ_NOTICES, 'not_connected', host), true);
+    else if (questions) {
+      Object.assign(entry, {phase: 'ready', revision: data.revision, wireInteractionId: data.interaction_id || '', questions,
         drafts: questions.map(() => ({choices: new Set(), text: '', useText: false}))});
-    } else close(entry, READ_NOTICES.unsupported);
-  } else if (code === 'gone' || code === 'unsupported' || code === 'uncertain') close(entry, READ_NOTICES[code]);
-  else close(entry, code === 'busy' ? READ_NOTICES.busy : READ_NOTICES.unavailable, true);
-  changed(entry, '');
-  if (code === 'gone') refresh();
+    } else close(entry, hostNotice(READ_NOTICES, 'unsupported', host));
+  } else if (data?.status === 'approval' || code === 'manual_approval_required') {
+    close(entry, hostNotice(READ_NOTICES, 'manual_approval_required', host));
+  } else if (data?.status === 'none' || code === 'gone' || code === 'interaction_gone') {
+    close(entry, hostNotice(READ_NOTICES, 'gone', host));
+  } else if (code === 'unsupported' || code === 'uncertain') {
+    close(entry, hostNotice(READ_NOTICES, code, host));
+  } else {
+    const reloadCode = code === 'busy' || code === 'invalid_bearer_token' || code === 'not_connected' ? code : 'unavailable';
+    close(entry, hostNotice(READ_NOTICES, reloadCode, host), true);
+  }
+  changed?.(entry, '');
+  if (data?.status === 'none' || code === 'gone' || code === 'interaction_gone') refresh();
 }
 
 // An answer is the user's own words or their choices, never both. The side not in use stays on the card, out of the answer.
@@ -148,29 +215,40 @@ function canSubmit(entry) {
 const REFUSALS = {400: 'invalid', 403: 'unavailable', 404: 'unavailable', 413: 'invalid'};
 
 async function submit(entry) {
-  if (app.ui.obfuscate || entries.get(entry.ref) !== entry || !questionLive(entry) || !canSubmit(entry)) return;
+  if (app.ui.obfuscate || entries.get(entry.key) !== entry || !questionLive(entry) || !canSubmit(entry)) return;
   const answers = entry.drafts.map(d => ({choices: picks(d), text: words(d)}));
   entry.phase = 'sending';
   entry.notice = '';
-  changed(entry, '');
+  changed?.(entry, '');
   let data = null, submitError = null;
   // Sent once. Without a clear reply it may have arrived, so it is never sent again.
-  try { data = await respondQuestion(entry.ref, entry.revision, answers); }
+  try {
+    data = entry.host === 'minibrain-agent'
+      ? await respondMinibrainQuestion({
+          agent: entry.agentId, interaction_id: entry.wireInteractionId, revision: entry.revision,
+          answers, request_id: questionRequestId(),
+        })
+      : await respondQuestion(entry.ref, entry.revision, answers);
+  }
   catch (error) { submitError = error; data = error.data; }
-  if (entries.get(entry.ref) !== entry) return;
+  if (entries.get(entry.key) !== entry) return;
+  if (data?.asking_thread_id) entry.askingThreadId = data.asking_thread_id;
+  if (data?.asking_env) entry.askingEnv = data.asking_env;
   const recorded = !submitError && data?.status === 'recorded';
-  const code = recorded ? '' : errorCode(data) || REFUSALS[submitError?.status] || 'uncertain';
+  const code = recorded ? '' : errorCode(data) || (data?.status === 'needs_approval' ? 'manual_approval_required' : null) ||
+    REFUSALS[submitError?.status] || 'uncertain';
   if (recorded) {
     forgetText(entry);
     Object.assign(entry, {phase: 'recorded', notice: RECORDED});
   } else if (code === 'invalid' || code === 'busy' || code === 'unavailable') {   // not recorded: the draft can go again
-    if (entry.questions) Object.assign(entry, {phase: 'ready', notice: ANSWER_NOTICES[code]});
-    else entries.delete(entry.ref);   // masked meanwhile
+    if (entry.questions) Object.assign(entry, {phase: 'ready', notice: hostNotice(ANSWER_NOTICES, code, entry.host)});
+    else entries.delete(entry.key);   // masked meanwhile
   } else {
     if (code !== 'uncertain') forgetText(entry);
-    close(entry, ANSWER_NOTICES[code], code === 'changed');
+    const reload = code === 'changed' || code === 'interaction_changed' || code === 'invalid_bearer_token' || code === 'not_connected';
+    close(entry, hostNotice(ANSWER_NOTICES, code, entry.host), reload);
   }
-  changed(entry, recorded ? 'recorded' : 'failed');
+  changed?.(entry, recorded ? 'recorded' : 'failed');
   prune();
   refresh();   // the map lists what is still asked
 }
@@ -180,7 +258,13 @@ const answerText = (entry, i) => words(entry.drafts[i]) || picks(entry.drafts[i]
 // How far the answer to a question is, what its card says about it, and what is answered so far.
 export function questionState(it) {
   const entry = entryOf(it);
-  return {phase: entry?.phase || '', notice: entry?.notice || '', answers: (entry?.questions || []).map((_, i) => answerText(entry, i))};
+  return {
+    phase: entry?.phase || '',
+    notice: entry?.notice || '',
+    askingThreadId: entry?.askingThreadId || it?.asking_thread_id || '',
+    askingEnv: entry?.askingEnv || it?.asking_env || entry?.env || '',
+    answers: (entry?.questions || []).map((_, i) => answerText(entry, i)),
+  };
 }
 
 /* ---------- the card's body and footer ---------- */
@@ -304,14 +388,17 @@ export function renderQuestion(it, {openLink, settle, step = null}) {
   const right = actions.appendChild(el('div', 'fs-foot-right'));
   let send = null;
 
+  const approvalOnly = !app.ui.obfuscate && (it.approval === true || it.kind === 'approval' || it.answer_in_host === true);
+  const approvalNotice = approvalOnly ? hostNotice(READ_NOTICES, 'manual_approval_required', it.host || 'minibrain-agent') : '';
+
   const sync = () => {
     for (const block of blocks) block.sync();
     const over = entry?.phase === 'ready' && entry.drafts.some(tooLong);
-    notice.textContent = over ? 'Over ' + MAX_ANSWER + ' characters' : entry?.notice || '';
+    notice.textContent = approvalOnly ? approvalNotice : over ? 'Over ' + MAX_ANSWER + ' characters' : entry?.notice || '';
     status.hidden = !notice.textContent;
     if (send) send.disabled = more ? entry.phase !== 'ready' || !complete(entry.questions[at], entry.drafts[at]) : !canSubmit(entry);
   };
-  if (entry?.questions) {
+  if (!approvalOnly && entry?.questions) {
     const change = () => { entry.notice = ''; sync(); };
     entry.questions.forEach((_, i) => {
       if (at < 0 || at === i) blocks.push(questionBlock(entry, i, change, at >= 0 && count > 1 ? `${i + 1} of ${count}` : ''));
@@ -320,23 +407,32 @@ export function renderQuestion(it, {openLink, settle, step = null}) {
   }
 
   if (!app.ui.obfuscate) {
-    if (entry?.phase === 'closed') {
+    // Host-only approvals never show an answer form; only Open in [host] (D33).
+    if (approvalOnly) {
       const link = openLink();
       if (link) right.appendChild(link);
-    }
-    if (!entry || entry.phase === 'loading' || (entry.phase === 'closed' && entry.reload)) {
-      const show = right.appendChild(el('button', 'fs-pri-btn', entry?.phase === 'loading' ? 'Loading...' : 'Show question'));
-      show.type = 'button';
-      show.disabled = entry?.phase === 'loading';
-      show.dataset.tierControl = 'question-show:' + it.id;
-      show.addEventListener('click', () => { settle(); openQuestion(it); });
-    } else if (entry.phase === 'ready' || entry.phase === 'sending') {
-      send = right.appendChild(el('button', 'fs-pri-btn', more ? 'Next question' : entry.phase === 'sending' ? 'Submitting...'
-        : entry.questions?.length > 1 ? 'Submit answers' : 'Submit answer'));
-      send.type = 'button';
-      send.dataset.action = 'submit';   // keeps Enter elsewhere on the card from pressing it
-      send.dataset.tierControl = 'question-submit:' + it.id;
-      send.addEventListener('click', () => { settle(); if (more) step.go(at + 1); else submit(entry); });
+    } else {
+      if (entry?.phase === 'closed' || entry?.phase === 'recorded') {
+        const link = openLink();
+        if (link) right.appendChild(link);
+      }
+      if (!entry || entry.phase === 'loading' || (entry.phase === 'closed' && entry.reload)) {
+        const show = right.appendChild(el('button', 'fs-pri-btn', entry?.phase === 'loading' ? 'Loading...' : 'Show question'));
+        show.type = 'button';
+        show.disabled = entry?.phase === 'loading';
+        show.dataset.tierControl = 'question-show:' + it.id;
+        show.addEventListener('click', () => { settle(); openQuestion(it); });
+      } else if (entry.phase === 'ready' || entry.phase === 'sending') {
+        const confirming = entry.phase === 'sending' && !questionLive(entry);
+        send = right.appendChild(el('button', 'fs-pri-btn', more ? 'Next question'
+          : confirming ? 'Confirming...'
+          : entry.phase === 'sending' ? 'Submitting...'
+          : entry.questions?.length > 1 ? 'Submit answers' : 'Submit answer'));
+        send.type = 'button';
+        send.dataset.action = 'submit';   // keeps Enter elsewhere on the card from pressing it
+        send.dataset.tierControl = 'question-submit:' + it.id;
+        send.addEventListener('click', () => { settle(); if (more) step.go(at + 1); else submit(entry); });
+      }
     }
   }
   sync();

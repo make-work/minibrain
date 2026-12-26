@@ -1606,16 +1606,51 @@ class T3Source:
         return {"windows": windows, "agents": agents, "links": links, "warnings": warnings}
 
     def _add_questions(self, agents, view, scope):
-        """Put a reference to each question the map can answer on its card, without any of its text."""
+        """Put a reference to each question the map can answer on its card, without any of its text.
+
+        When a question comes from a child/side-chat/workflow thread folded onto a parent card (D27),
+        include verified `asking_thread_id` and `asking_env` so follow-ups target the asking thread.
+        """
         _, threads, env_id = view
         with self._lock:
             answered = set(self._answered)   # T3 Code may still list one for a moment
         for agent in agents:
             facts = threads[agent["id"][len(AGENT_PREFIX):]]
-            waiting = [{"ref": self._question_ref(scope, env_id, facts, question), "created_at": _unix(question.created)}
-                       for question in facts["questions"] if _question_id(env_id, question) not in answered]
+            waiting = []
+            for question in facts["questions"]:
+                if _question_id(env_id, question) in answered:
+                    continue
+                entry = {"ref": self._question_ref(scope, env_id, facts, question), "created_at": _unix(question.created)}
+                if question.thread != facts["id"]:
+                    entry["asking_thread_id"] = AGENT_PREFIX + question.thread
+                    entry["asking_env"] = env_id
+                waiting.append(entry)
             if waiting:
                 agent["t3_questions"] = waiting
+
+    def live_question_info(self, ref):
+        """Deadlock-free lookup of a currently live unanswered question ref from the last collected view."""
+        if not isinstance(ref, str) or not ref:
+            return None
+        with self._lock:
+            last, scope_pair = self._last, self._scope
+            answered = set(self._answered)
+        if not last or not scope_pair:
+            return None
+        _, threads, env_id = last
+        scope = scope_pair[1]
+        for facts in threads.values():
+            for question in facts["questions"]:
+                if _question_id(env_id, question) in answered:
+                    continue
+                if hmac.compare_digest(self._question_ref(scope, env_id, facts, question), ref):
+                    return {
+                        "agent": AGENT_PREFIX + facts["id"],
+                        "asking_thread_id": AGENT_PREFIX + question.thread,
+                        "asking_env": env_id,
+                        "folded": question.thread != facts["id"],
+                    }
+        return None
 
     def _view_or_warnings(self, creds, generation):
         """(view or None, warnings) from one read of the map with this sign-in."""
@@ -1811,20 +1846,44 @@ class T3Source:
 
     # ---------------------------------------------------------------- what was replied to the user
 
-    def want_replies(self, rows):
-        """Which conversations follow_talks() reads for the user, from the graph's `threads`: those with an open card or chat
-        that he wrote about, and those in which he waits. The page tells his other threads by what is known already."""
+    def want_replies(self, rows, watched=()):
+        """Which conversations follow_talks() reads for the user: active/open/awaited/following topics (priority 0)
+        and settled/closed topics on open sessions (priority 1) so late replies still wake them on turn changes
+        even when Chat is not open."""
         wanted = {}
         for row in rows:
-            if "env" in row and (row["awaited"] or not row.get("closed")):
-                key = row["env"], strip_agent_prefix(row["agent"])
-                wanted[key] = min(row["asked"], wanted.get(key, row["asked"]))
+            if "env" not in row:
+                continue
+            key = row["env"], strip_agent_prefix(row["agent"])
+            if "disposition" in row:
+                active = bool(row.get("awaited") or row["disposition"] == "following")
+            else:
+                active = bool(row.get("awaited") or not row.get("closed"))
+            prio = 0 if active else 1
+            asked = row.get("asked") or 0
+            prev = wanted.get(key)
+            if prev is None:
+                wanted[key] = (asked, prio)
+            else:
+                wanted[key] = (min(prev[0], asked), min(prev[1], prio))
+        for env_id, session_id, since, active in watched:
+            if not env_id or not is_session_id(session_id):
+                continue
+            key = env_id, strip_agent_prefix(session_id)
+            prio = 0 if active else 1
+            since_val = since or 0
+            prev = wanted.get(key)
+            if prev is None:
+                wanted[key] = (since_val, prio)
+            else:
+                wanted[key] = (min(prev[0], since_val), min(prev[1], prio))
         self._wanted = wanted
 
     def _unread_reply(self, threads, env_id):
         """The next thread to read for the user, or None: one in which a turn ended since the last read."""
         waiting, now = [], time.monotonic()
-        for key, since in self._wanted.items():
+        for key, spec in self._wanted.items():
+            since, prio = spec if isinstance(spec, tuple) else (spec, 0)
             facts, known = threads.get(key[1]) if key[0] == env_id else None, self._outlines.get(key)
             if not facts:
                 continue
@@ -1834,7 +1893,7 @@ class T3Source:
                 known["seen"] = now
             failed, waits = self._skipped(key, facts["run"])
             if not waits and (not known or known["run"] != facts["run"] or since < known["since"]):
-                waiting.append((failed, key[1]))
+                waiting.append((failed, prio, key[1]))
         return min(waiting)[-1] if waiting else None
 
     def _read_replies(self, go, creds, generation, env_id, tid, run):
@@ -1842,7 +1901,9 @@ class T3Source:
         _NotSent when T3 Code did not answer."""
         key = env_id, tid
         # Never later than before, so that a reply on a card that is closed by now stays known.
-        since = min(self._wanted.get(key, math.inf), self._outlines.get(key, {}).get("since", math.inf))
+        spec = self._wanted.get(key, math.inf)
+        want_since = spec[0] if isinstance(spec, tuple) else spec
+        since = min(want_since, self._outlines.get(key, {}).get("since", math.inf))
         try:
             known, reads = self._read_back(creds, generation, env_id, tid, self._outlines.get(key), since, REPLY_PAGES)
         except _NotSent as refusal:

@@ -196,7 +196,7 @@ export function minibrainVersions(win) {
   const multiple = win.minibrain.length > 1;
   return win.minibrain.map(({ name, version, status }) => {
     const value = version ?? (multiple ? 'unmarked' : 'version unmarked');
-    const target = status === 'outdated' ? ' (map bundles ' + win.appVersion + ')' : '';
+    const target = status === 'outdated' ? ' (' + win.starterVersion + ' available)' : '';
     return (multiple ? name + ': ' : '') + value + target;
   }).join(', ');
 }
@@ -273,7 +273,7 @@ export function buildModel(graph, arr, layout, shared) {
       has_open_agent: !obscure && !graph.demo && w.has_open_agent === true,
       removed: removed.has(w.id), agents: [], peers: new Map(), px: 0, py: 0 };
     if (w.minibrain?.length) {
-      o.appVersion = graph.appVersion;
+      o.starterVersion = graph.starterVersion || graph.appVersion;
       o.minibrain = w.minibrain.map(({ name, version, status }, i) => ({
         name: obscure ? 'Brain ' + (i + 1) : name, version, status
       }));
@@ -305,6 +305,7 @@ export function buildModel(graph, arr, layout, shared) {
     a.needs = a.run === 'waiting' || a.run === 'failed';   // needs Attention: bar count and filter read this flag
     a.heat = heatOf(raw, graph.generated);
     a.pct = pctOf(a);
+    a.step_key = !obscure && !graph.demo && raw.step_key ? raw.step_key : null;
     a.replies = !obscure && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
     const c = Object.prototype.hasOwnProperty.call(CLI, a.cli) ? CLI[a.cli] : [a.cli, a.cli.slice(0, 2).toUpperCase()];
     a.cliName = c[0]; a.abbr = c[1];
@@ -320,11 +321,15 @@ export function buildModel(graph, arr, layout, shared) {
   }
   const allAgents = everyAgent.filter(a => !a.win.removed);
   const only = layout.subgroup && new Set(findSubgroup(layout.subgroup, arr.groups)?.sg.members);   // empty when it is gone
-  const wins = allWins.filter(w => (!w.closed || arr.windows[w.id] || arr.returning?.has(w.id))
-    && (only ? only.has(w.id) : visible(layout, w.id, members.get(w.id))));
-  const winById = new Map(wins.map(w => [w.id, w]));
+  const winById = new Map();
+  for (const w of allWins) {
+    w.inView = only ? only.has(w.id) : visible(layout, w.id, members.get(w.id));
+    if (w.inView && (!w.closed || arr.windows[w.id] || arr.returning?.has(w.id))) winById.set(w.id, w);
+  }
   const collections = Array.isArray(graph.collections) ? graph.collections : [];
-  const attention = applyCollections(collections, everyAgent, allById, obscure, graph.bridge_mode === 'off' ? [] : graph.bridges);
+  const inbox = graph.inbox ?? null;
+  const minibrainQuestions = !graph.demo && graph.minibrain_agent?.connected === true && graph.send_hosts?.['minibrain-agent'] === true;
+  const attention = applyCollections(collections, everyAgent, allById, obscure, graph.bridge_mode === 'off' ? [] : graph.bridges, inbox, minibrainQuestions);
   const roadmaps = collections.filter(c => c && c.has_graph).map((r, i) => ({
     ...r,
     title: obscure ? 'Roadmap ' + (i + 1) : r.title,
@@ -372,6 +377,12 @@ export function buildModel(graph, arr, layout, shared) {
   groupSubagents(allAgents, allById);
   graph.links.filter(raw => raw.talk).forEach(addLink);   // after folding, which a talk does not prevent
   for (const a of allAgents) if (!a.subagentCompacted) a.win.agents.push(a);
+  // Empty T3 projects stay in allWins for New chat. Rebuild restores the box as soon as it has content.
+  for (const w of allWins) {
+    w.emptyT3 = w.host === 't3code' && !w.agents.length && !w.minibrain?.length;
+    if (w.emptyT3) winById.delete(w.id);
+  }
+  const wins = [...winById.values()];
   const agents = allAgents.filter(a => !a.subagentCompacted && winById.has(a.win.id));
   const byId = new Map(agents.map(a => [a.id, a]));
   // Bridges are no oversight: they count nowhere among an agent's links. One that waits for the user is not there yet.
@@ -410,5 +421,5 @@ export function buildModel(graph, arr, layout, shared) {
         .replace(/^(?:RepoPrompt CE|Minibrain Agent) data /, 'App data ')
         .replace(/^[^:\n/]+\/[^:\n]+:/, '•••:')
       : w),
-    attention: attention, roadmaps: roadmaps };
+    attention: attention, inbox: inbox, roadmaps: roadmaps };
 }

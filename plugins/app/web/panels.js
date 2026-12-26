@@ -1,28 +1,28 @@
 // Everything around the map: the bar (stats, status, history, saves), the tooltip,
 // the filter, the table, the group index and the legend's notes.
 
-import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, topLevelIds, visible } from './state.js';
+import { app, currentLayout, findSubgroup, groupOf, hiddenWindows, staleSnapshot, topLevelIds, visible } from './state.js';
 import { $, el, ago, byName, clamp, cleanName, fmtTokens, formatSnoozeUntil, hostOfId, plural, store, svg, t3Env, uiScale } from './util.js';
 import { groupByPrefix, openMembers, restoreToMap } from './layout.js';
 import { cliOrder, duration, groupName, hasOversight, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
-import { addSave, changeBridges, changeFolders, commitSource, deleteSave, listBridges, listFolders, listSaves, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
-import { CRIT, WARN, centerOn, fit, fitWindow, frames, soloView, subframes, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
-import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, formatCalendarDay, formatTimeHHMM, setSnooze, topUserItems } from './attention.js';
+import { addSave, changeBridges, changeFolders, commitSource, deleteSave, listBridges, listFolders, listSaves, minibrainConnect, minibrainDisconnect, minibrainStatus, receiptSend, repairRoute, resolveSend, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
+import { CRIT, WARN, centerOn, fitWindow, frames, soloView, subframes, syncAgentChips, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
+import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnooze, threadsIcon, topUserItems } from './attention.js';
 import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { bridgeNotice, bridgeOutcomes, noticeText, sendNotice, taskStaleNotice } from './delivery.js';
 import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, sameSession } from './sent.js';
 import { clearScreenshot, keepScreenshotFor, screenshotScope } from './screenshot.js';
-import { holdsReload, keepsPlace, placeOf, tellsUpdate } from './reload.js';
+import { clearClosedUnderFocus, holdsReload, holdsWritten, isClosedUnderFocus, keepsPlace, placeOf, tellsUpdate } from './reload.js';
 import { keptMap } from './drafts.js';
+import { deliveryChanged } from './conversation.js';
+import { openSession, resetChatActivity } from './chat_workspace.js';
 import {
   clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage,
   isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState, unreadTalks,
 } from './focus.js';
 
 const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
-
-const STALE_MINUTES = 15;
 
 /* ---------- tooltip ---------- */
 const tip = $('tip');
@@ -138,6 +138,7 @@ function clearObfuscatedAcks() {
   if (!app.ui.obfuscate) return;
   closeLightbox(false);
   clearAllFocusEphemeral();
+  clearMinibrainAuthUi();
   // Drafts, their images and the picks stay for when names are shown again.
   for (const [k, s] of pendingSends) {
     if (s.marking) s.notice = '';
@@ -210,13 +211,76 @@ function updateCopyControls(key) {
 
 const pendingSends = new Map();
 
-// The conversation can close and open again while a message is in flight.
-// Only the currently mounted editor renders its result.
+const itemKeyFromDelivery = key => /^(?:task|fyi|followup|private):([^\n]+)/.exec(key || '')?.[1] || '';
+const hasDraftWords = draft => [draft?.title, draft?.text ?? draft].some(w => typeof w === 'string' && w.trim());
+
+function isSourceClosed(deliveryKey) {
+  const itemKey = itemKeyFromDelivery(deliveryKey);
+  if (!itemKey) return false;
+  if (isClosedUnderFocus(itemKey)) return true;
+  if (!isFocusStageOpen() || !app.model?.attention) return false;
+  const lists = [app.model.attention.allNow, app.model.attention.allLater, app.model.attention.allAck, app.model.attention.allTeam];
+  return !lists.some(list => list.some(it => (it.source + '/' + it.id) === itemKey));
+}
+
+// Protect unsent drafts, staged files/screenshots, and unsettled deliveries on cards whose source item closed underneath Focus.
+holdsWritten(() => {
+  if (!app.model) return false;
+  for (const [key, draft] of composerDrafts) {
+    if (hasDraftWords(draft) && isSourceClosed(key)) return true;
+  }
+  for (const [key, state] of pendingSends) {
+    if (!isSourceClosed(key)) continue;
+    if (hasDraftWords(state.draft) || state.screenshot || state.screenshotPending || state.attachment) return true;
+  }
+  return false;
+});
+holdsReload(() => !!app.model && [...pendingSends].some(([key, state]) =>
+  isSourceClosed(key) && (state.busy || state.marking || state.request || state.uncertain || (state.failed && state.failed !== 'not_started'))
+));
+
+function pendingIssueAgents() {
+  const ids = new Set();
+  for (const [key, state] of pendingSends) {
+    if (!(state.uncertain || (state.failed && state.failed !== 'not_started'))) continue;
+    let aid = state.target?.session_id || state.request?.target?.session_id || state.target?.agent || state.request?.target?.agent || null;
+    if (!aid && key.startsWith('[')) {
+      try { const parsed = JSON.parse(key); if (Array.isArray(parsed) && parsed[1]) aid = parsed[1]; } catch { /* ignore */ }
+    }
+    if (!aid) {
+      const itemKey = itemKeyFromDelivery(key);
+      if (itemKey && app.model?.attention) {
+        for (const list of [app.model.attention.allNow, app.model.attention.allLater, app.model.attention.allAck, app.model.attention.allTeam]) {
+          const found = list.find(it => (it.source + '/' + it.id) === itemKey);
+          if (found?.agentId) { aid = found.agentId; break; }
+        }
+      }
+    }
+    if (aid) ids.add(aid);
+  }
+  return ids;
+}
+window.addEventListener('storage', e => {
+  if ((e.key === 'agents-map.talk-seen.v1' || e.key === null) && app.model) syncRepliesPill();
+});
+
+// Delivery outlives a surface. Each subscriber only renders its own state and key.
+const deliveryViews = new Map();
 function composerKey(agent) { return JSON.stringify([agent.ws, agent.id, t3Env(agent)]); }
 
-function attachDeliveryView(state, render) {
-  state.render = render;
-  return () => { if (state.render === render) state.render = null; };
+function attachDeliveryView(key, state, render) {
+  const views = deliveryViews.get(key) || new Map();
+  deliveryViews.set(key, views);
+  views.set(render, state);
+  state.render = opts => {
+    for (const [draw, target] of views) if (target === state) draw(opts);
+    deliveryChanged(key);
+  };
+  return () => {
+    views.delete(render);
+    if (!views.size) deliveryViews.delete(key);
+    if (![...views.values()].includes(state)) state.render = null;
+  };
 }
 
 // T3 Code cannot be asked about a delivery later, nor can an app that has restarted since (`untold`), so there an uncertain
@@ -230,6 +294,7 @@ function forgetOutcome(key, state) {
   if (state.uncertain) state.target = null;
   Object.assign(state, {request: null, failed: false, uncertain: false, notice: ''});
   releasePending(key, state);
+  syncAgentChips({ issueAgents: pendingIssueAgents() });
 }
 
 function uncertainNotice(host, result) {
@@ -345,10 +410,9 @@ function chatButton(agent) {
   if (!sendEnabled(agent)) return null;
   const button = el('button', 'message-agent');
   button.type = 'button';
-  button.setAttribute('aria-haspopup', 'dialog');
-  button.setAttribute('aria-label', 'Chat with ' + agent.name);
+  button.setAttribute('aria-label', 'Session: ' + agent.name);
   button.appendChild(chatIcon());
-  button.addEventListener('click', () => openFocusStage('chat', {agentId: agent.id}));
+  button.addEventListener('click', () => openSession(agent.id, button));
   return button;
 }
 
@@ -436,7 +500,7 @@ async function submitDelivery(key, state, text, accept, itemKey, media = null) {
   state.notice = 'Sending...';
   state.render?.();
   let result;
-  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume, state.request.record, attachment); }
+  try { result = await submitSend(state.request.id, state.request.target, text, state.request.task, screenshot, state.request.allowResume, state.request.record, attachment, state.request.when || null); }
   catch (error) {
     if (error.status === 409 && error.data?.code === 'task_stale') {
       result = {accepted: false, reason: {code: 'task_stale'}};
@@ -458,6 +522,7 @@ async function submitDelivery(key, state, text, accept, itemKey, media = null) {
     state.notice = uncertainNotice(hostOfId(state.request.target.session_id), result);
   } else resetDelivery(key, state, result);
   state.render?.();
+  syncAgentChips({ issueAgents: pendingIssueAgents() });
   return stopped;
 }
 
@@ -469,7 +534,7 @@ async function checkDelivery(key, state, accept, unsettledNotice) {
   let result;
   try { result = await receiptSend(state.request.id, state.request.epoch); }
   catch { /* A failed lookup does not settle delivery. */ }
-  if (result?.accepted === true) { await accept(state.request.unrecorded ? {...result, recorded: false} : result); return; }
+  if (result?.accepted === true) { await accept(state.request.unrecorded ? {...result, recorded: false} : result); syncAgentChips({ issueAgents: pendingIssueAgents() }); return; }
   state.busy = false;
   if (result?.accepted === false && result.reason?.acceptance_unknown === false) {
     resetDelivery(key, state, result);
@@ -480,6 +545,7 @@ async function checkDelivery(key, state, accept, unsettledNotice) {
       ? unsettledNotice : 'Delivery uncertain';
   }
   state.render?.();
+  syncAgentChips({ issueAgents: pendingIssueAgents() });
 }
 
 function names(list, pick, hiddenCount) {
@@ -714,18 +780,19 @@ function resolveAgentTipMode(agent, mode) {
   return 'details';
 }
 
-// Subagents and Details switch what the card shows. Chat and the tier buttons, which carry the
+// Subagents and Details switch what the card shows. Session and the tier buttons, which carry the
 // map pills' counts, leave the card for Focus Stage, scoped to this agent.
 function tipTabs(agentObj, activeMode, current = null) {
   const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
   const canChat = sendEnabled(agentObj), subs = agentObj.subagents.length, jumps = [];
-  // The inbox's own order: Now, Backlog, FYI.
-  if (topNow.length) jumps.push({tier: 'now', label: 'Now', count: activeNowCount(topNow)});
-  const backlog = backlogSummary(topNow, topLater, agentObj.teamItems);
-  if (backlog.count || topLater.length || agentObj.comingItems.length || agentObj.teamItems.length) {
-    jumps.push({tier: 'backlog', label: 'Backlog', ...backlog});
+  const inboxCounts = projectInboxCounts(app.model, { obscure: app.ui.obfuscate, issueAgents: pendingIssueAgents() }).agentCounts(agentObj.id);
+  // The inbox's own order: Now, Threads, Backlog, FYI.
+  if (topNow.some(it => !isDismissedReply(it)) || inboxCounts.now > 0) jumps.push({tier: 'now', label: 'Now', count: inboxCounts.now});
+  if (!app.ui.obfuscate && (inboxCounts.threads > 0 || canChat)) jumps.push({tier: 'threads', label: 'Threads', count: inboxCounts.threads});
+  if (inboxCounts.backlog || topLater.some(it => !isDismissedReply(it)) || agentObj.comingItems.length || agentObj.teamItems.length) {
+    jumps.push({tier: 'backlog', label: 'Backlog', count: inboxCounts.backlog, cue: inboxCounts.backlogCue});
   }
-  if (agentObj.ackItems.length) jumps.push({tier: 'fyi', label: 'FYI', count: agentObj.ackItems.length});
+  if (inboxCounts.fyi) jumps.push({tier: 'fyi', label: 'FYI', count: inboxCounts.fyi});
   if (!canChat && !subs && !jumps.length) return null;
   const closed = !!agentObj.closed;   // muted, as its map pills are
   const signature = JSON.stringify([activeMode, canChat, subs, jumps, closed]);
@@ -736,10 +803,10 @@ function tipTabs(agentObj, activeMode, current = null) {
   if (canChat) {
     const chat = bar.appendChild(el('button', 'tip-tab t-chat'));
     chat.type = 'button';
-    chat.dataset.tipJump = 'chat';
+    chat.dataset.tipJump = 'session';
     chat.setAttribute('aria-haspopup', 'dialog');
-    chat.append(chatIcon(), 'Chat');
-    chat.addEventListener('click', () => openFocusStage('chat', {agentId: agentObj.id}));
+    chat.append(chatIcon(), 'Session');
+    chat.addEventListener('click', () => openSession(agentObj.id, chat));
   }
   const tabs = bar.appendChild(el('div', 'tip-tab-list'));
   tabs.setAttribute('role', 'tablist');
@@ -770,16 +837,15 @@ function tipTabs(agentObj, activeMode, current = null) {
   if (jumps.length) {
     const sep = bar.appendChild(el('span', 'tip-tabs-sep'));
     sep.setAttribute('aria-hidden', 'true');
-    const icons = {now: bellIcon, backlog: backlogIcon, fyi: infoIcon};
+    const icons = {now: bellIcon, threads: threadsIcon, backlog: backlogIcon, fyi: infoIcon};
     for (const {tier, label, count, cue} of jumps) {
       const btn = el('button', 'tip-tab t-tier t-' + tier + (closed ? ' closed' : (tier === 'now' && count > 0 ? ' alert' : '') + (cue ? ' prio-high' : '')));
       btn.type = 'button';
       btn.dataset.tipJump = tier;
-      btn.title = label;
       btn.setAttribute('aria-haspopup', 'dialog');
       btn.setAttribute('aria-label', label + ' (' + count + ')' + (cue ? ', ' + cue : ''));
       btn.append(icons[tier](), el('span', 'tip-tab-n', String(count)));
-      btn.addEventListener('click', () => openFocusStage(tier, {agentId: agentObj.id}));
+      btn.addEventListener('click', () => openFocusStage(tier, {agentId: agentObj.id, section: tier}));
       bar.appendChild(btn);
     }
   }
@@ -1163,12 +1229,71 @@ export function toggleTip(id, mode = null) {
   if (nextMode === 'subagents') tip.querySelector('.t-subagents')?.focus({preventScroll: true});
 }
 
-// Opens the conversation of the focused agent, or of the one whose card is open.
+function activeMapAgentId() {
+  return document.activeElement?.closest?.('.agent')?.dataset.id
+    || (app.ui.hover?.kind === 'agent' ? app.ui.hover.id : null)
+    || (app.ui.pin?.kind === 'agent' ? app.ui.pin.id : null)
+    || keptId;
+}
+
+// Opens the Details inspector for the focused, hovered, pinned, or open-tip agent.
+export function openMapDetails() {
+  const id = activeMapAgentId();
+  const agent = id && tipAgent(id);
+  if (!agent) return false;
+  toggleTip(id, 'details');
+  return true;
+}
+
+// Opens the Session view of the focused, hovered, pinned, or open-tip agent.
 export function openMapChat() {
-  const id = document.activeElement?.closest?.('.agent')?.dataset.id || keptId;
+  const id = activeMapAgentId();
   const agent = id && tipAgent(id);
   if (!agent || !sendEnabled(agent)) return false;
-  openFocusStage('chat', {agentId: id});
+  return openSession(id, agent.el);
+}
+
+// Choice 5 (Option A): open an agent's scoped Focus Stage at its highest-priority active section.
+export function openAgentCoordination(agentId, trigger = null) {
+  if (!app.model) return false;
+  const agent = tipAgent(agentId) || app.model.allById.get(agentId);
+  if (!agent) return false;
+  const counts = projectInboxCounts(app.model, { obscure: app.ui.obfuscate, issueAgents: pendingIssueAgents() }).agentCounts(agent.id);
+  const tab = pickAgentFocusTab(counts);
+  openFocusStage(tab, { agentId: agent.id, trigger, section: tab });
+  return true;
+}
+
+// Jump directly to the first unread reply in the given scope (whole map or one agent).
+export function openFirstUnread(agentId = null, trigger = null) {
+  if (!app.model || app.ui.obfuscate) return false;
+  const hit = firstUnreadTopic(app.model, {
+    agentId,
+    inScope: agentId ? () => true : inScope,
+    obscure: app.ui.obfuscate,
+  });
+  openFocusStage('unread', {
+    agentId: agentId || null,
+    itemKey: hit?.itemKey || null,
+    topicId: hit?.topicId || null,
+    unreadOnly: true,
+    trigger,
+    section: 'threads',
+  });
+  return true;
+}
+
+export function openAgentUnread(agentId, trigger = null) {
+  return openFirstUnread(agentId, trigger);
+}
+
+export function openDecideNext(trigger = null) {
+  if (!app.model || app.ui.obfuscate) return false;
+  const counts = projectInboxCounts(app.model, { inScope, obscure: app.ui.obfuscate, issueAgents: pendingIssueAgents() }).counts;
+  if (!counts.now && !activeNowCount(scopeNow)) return false;
+  openFocusStage('now', { trigger: trigger || barDecide, section: 'now' });
+  const btn = popover.querySelector('[data-fs-ctrl="decide-next"]');
+  if (btn && !btn.disabled) btn.click();
   return true;
 }
 
@@ -1332,10 +1457,15 @@ function resultRow(a, index, marked) {
   if (sendEnabled(a)) {
     const chat = el('button', 'sr-chat');
     chat.type = 'button';
-    chat.setAttribute('aria-label', 'Chat with ' + a.name);
-    chat.append(chatIcon(), 'Chat');
+    chat.setAttribute('aria-label', 'Session: ' + a.name);
+    chat.append(chatIcon(), 'Session');
     actions.appendChild(chat);
   }
+  const details = el('button', 'sr-details');
+  details.type = 'button';
+  details.setAttribute('aria-label', 'Details: ' + a.name);
+  details.append(infoIcon());
+  actions.appendChild(details);
   if (href) {
     const open = el('a', 'sr-open', 'Open ↗');
     open.href = href;
@@ -1435,13 +1565,17 @@ function returnFocus(node) {
   if (node === search) closeSearchResults();
 }
 
-function openResult(id, chat = false) {
+function openResult(id, mode = 'focus') {
   closeSearchResults();
   const a = tipAgent(id);
   if (!a) return;
-  if (chat && sendEnabled(a)) { openFocusStage('chat', {agentId: id, trigger: search}); return; }
-  keptId = id;
-  showTip({kind: 'agent', id, mode: 'details'});
+  if (mode === 'session' && sendEnabled(a)) { openSession(id, search); return; }
+  if (mode === 'details') {
+    keptId = id;
+    showTip({kind: 'agent', id, mode: 'details'});
+    return;
+  }
+  openAgentCoordination(id, search);
 }
 
 // Leaves Focus Stage for the details of one agent that takes no messages. The camera moves only when the agent is out of sight.
@@ -1457,7 +1591,7 @@ function openAgentOnMap(a) {
       $('world').classList.remove('anim');   // at once: the card is placed by where the agent is now
     }
   }
-  openResult(a.id);
+  openResult(a.id, 'details');
   card?.el?.focus({preventScroll: true});
 }
 
@@ -1480,7 +1614,7 @@ search.addEventListener('keydown', e => {
     e.preventDefault();
     if (e.repeat) return;
     const a = app.model?.allById.get(resultActiveId);
-    if (a) openResult(a.id, true);
+    if (a) openResult(a.id, 'focus');
   }
 });
 // A press in the list leaves the focus in the search box.
@@ -1501,7 +1635,8 @@ searchResults.addEventListener('pointerleave', () => hoverResult(null));
 searchResults.addEventListener('click', e => {
   const row = e.target.closest('.sr-row');
   if (!row || e.target.closest('.sr-open')) return;
-  openResult(row.dataset.id, !!e.target.closest('.sr-chat'));
+  const mode = e.target.closest('.sr-details') ? 'details' : e.target.closest('.sr-chat') ? 'session' : 'focus';
+  openResult(row.dataset.id, mode);
 });
 
 /* ---------- table ---------- */
@@ -1631,7 +1766,6 @@ export function toggleTable(show) {
     // Hidden rows would retain their original names and parent titles across obfuscation.
     $('tbody').replaceChildren(); rowById.clear(); volatileCells.clear();
   }
-  if (app.model && app.ui.autofit) fit(false, false);
 }
 
 /* ---------- bar: stats, status, history, snapshot age ---------- */
@@ -1695,10 +1829,10 @@ export function renderAge() {
     placeAge(age);
     return;
   }
-  const mins = (Date.now() / 1000 - m.generated) / 60;
   const at = new Date(m.generated * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const failed = app.ui.refreshError;
-  const stale = !failed && mins > STALE_MINUTES;
+  const stale = !failed && staleSnapshot();
+  if (failed || stale) resetChatActivity();
   age.classList.toggle('failed', !!failed);
   age.classList.toggle('stale', stale);
   if (failed) {
@@ -1708,7 +1842,7 @@ export function renderAge() {
   } else {
     age.textContent = '';
   }
-  age.title = !failed && mins > STALE_MINUTES ? 'Old snapshot' : '';
+  age.title = stale ? 'Old snapshot' : '';
   placeAge(age);
 }
 
@@ -1719,6 +1853,7 @@ export function renderView() {
   $('opt-recent').checked = app.ui.recent;
   $('opt-autopack').checked = !!app.ui.autopack;
   $('opt-autofit').checked = !!app.ui.autofit;
+  $('opt-auto-dock').checked = !!app.ui.autoDock;
   $('opt-live').checked = app.ui.live;
   $('opt-dark').checked = document.documentElement.dataset.theme
     ? document.documentElement.dataset.theme === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -1832,10 +1967,12 @@ export function renderIndex() {
   }
   // A View of one subgroup lists that one alone, under its group's name; there is nothing to show or hide.
   const single = !!layout.subgroup;
-  const groups = app.arr.groups.filter(g => !single || shown('group', g.id)).sort(byName);
+  const groups = app.arr.groups.filter(g => !single || shown('group', g.id)).sort((a, b) => app.ui.obfuscate
+    ? groupName(a).localeCompare(groupName(b), undefined, { numeric: true }) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+    : byName(a, b));
   if (groups.length) body.appendChild(el('div', 'i-head', 'Groups'));
   for (const g of groups) {
-    const wins = single ? openMembers(g) : g.members.map(id => m.allWinById.get(id)).filter(Boolean);
+    const wins = single ? openMembers(g) : g.members.map(id => m.allWinById.get(id)).filter(w => w && !w.emptyT3);
     box('group', g.id, groupName(g), shown('group', g.id) && !wins.length ? 'closed' : '', wins, () => zoomToGroup(g.id));
     if (!shown('group', g.id)) continue;
     for (const sg of g.subgroups || []) {
@@ -1846,7 +1983,7 @@ export function renderIndex() {
       body.appendChild(row);
     }
   }
-  const loose = single ? [] : m.allWins.filter(w => !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
+  const loose = single ? [] : m.allWins.filter(w => !w.emptyT3 && !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
   for (const w of loose) box('window', w.id, w.title, '', [w], () => { zoomOutAll(false); fitWindow(w, true); });
   $('btn-group-prefix').hidden = loose.filter(w => shown('window', w.id)).length < 2;
@@ -1859,14 +1996,32 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: Focus Stage (Now, Backlog, FYI, Activity), Save, Saves, Layouts and Settings ---------- */
+/* ---------- popover: Focus Stage (Now, Threads, Backlog, FYI), Save, Saves, Layouts and Settings ---------- */
 const popover = $('popover');
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
-const tierButtons = { now: $('bar-now'), backlog: $('bar-backlog'), fyi: $('bar-fyi'), chat: $('bar-replies') };   // in visual order
-const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' || kind === 'chat');
+function ensureBarButton(id, cls, afterEl, kind) {
+  let btn = $(id);
+  if (btn) return btn;
+  btn = el('button', 'bar-pill ' + cls);
+  btn.id = id;
+  btn.type = 'button';
+  btn.setAttribute('aria-haspopup', 'dialog');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-controls', 'popover');
+  btn.hidden = true;
+  if (afterEl?.parentNode) afterEl.after(btn);
+  else $('bar-tiers')?.appendChild(btn);
+  btn.addEventListener('click', () => { if (canEdit()) openTierPopover(kind, btn); });
+  return btn;
+}
+const barThreads = ensureBarButton('bar-threads', 'bar-threads', $('bar-now'), 'threads');
+const barDecide = ensureBarButton('bar-decide', 'bar-decide', $('bar-replies'), 'decide');
+const tierButtons = { now: $('bar-now'), threads: barThreads, backlog: $('bar-backlog'), fyi: $('bar-fyi'), unread: $('bar-replies'), chat: $('bar-replies'), decide: barDecide };   // in visual order
+const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' || kind === 'threads' || kind === 'unread' || kind === 'session' || kind === 'chat');
 let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [], inScope = () => true;
 
 configureFocus({
+  hideTip, closeSearchResults, toggleTable,
   openLightbox,
   refreshTaskImage,
   copyText,
@@ -2025,38 +2180,64 @@ export function renderBarTiers() {
   const {topNow, topLater} = topBarItems(m.attention.allNow.filter(inScope), m.attention.allLater.filter(inScope));
   scopeNow = topNow;
   scopeLater = topLater;
-  const {fyi, now} = tierButtons;
+  const {fyi, now, threads, backlog, decide} = tierButtons;
   const focusedPill = document.activeElement;
-  const activeNow = activeNowCount(scopeNow);
-  renderTierPill(fyi, infoIcon, scopeAck.length, 'FYI');
+  const issues = pendingIssueAgents();
+  const counts = projectInboxCounts(m, { inScope, obscure: app.ui.obfuscate, issueAgents: issues }).counts;
+  const activeNow = counts.now;
+  renderTierPill(fyi, infoIcon, counts.fyi, 'FYI');
   renderTierPill(now, bellIcon, activeNow, 'now');
+  syncThreadsPill(counts.threads);
   syncUnseenBar();
   now.classList.toggle('alert', activeNow > 0);
-  fyi.hidden = !scopeAck.length;
-  now.hidden = !scopeNow.length;
-  syncBacklogPill();
-  syncRepliesPill();
+  fyi.hidden = !counts.fyi;
+  now.hidden = !scopeNow.some(it => !isDismissedReply(it)) && !activeNow;
+  syncBacklogPill(counts.backlog, counts.backlogCue);
+  syncDecidePill(activeNow);
+  syncRepliesPill(counts.unread, issues);
   if (isTierPopoverKind(popover.dataset.kind)) fillTierPopover();
-  if (Object.values(tierButtons).includes(focusedPill) && focusedPill.hidden && !popover.contains(document.activeElement)) {
+  if ([...new Set(Object.values(tierButtons))].includes(focusedPill) && focusedPill.hidden && !popover.contains(document.activeElement)) {
     returnFocus(tierFocusTarget());
   }
 }
 
-// Counts what the Backlog tab lists for this View.
-function syncBacklogPill() {
-  const {backlog, fyi, now} = tierButtons, {count, cue} = backlogSummary(scopeNow, scopeLater, scopeTeam);
-  renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
-  backlog.classList.toggle('prio-high', !!cue);
-  backlog.hidden = !scopeLater.length && !count;
+function syncThreadsPill(count) {
+  const {threads} = tierButtons;
+  const value = String(count), name = 'Threads ' + value;
+  if (threads.dataset.count !== name) {
+    threads.dataset.count = name;
+    threads.replaceChildren(threadsIcon(), el('span', 'pill-label', 'Threads'), el('span', 'pill-n', value));
+    threads.setAttribute('aria-label', count + ' threads');
+  }
+  threads.hidden = !!app.ui.obfuscate;
 }
 
-// The conversations with something new, only while there are some. This pill is the last to be set.
-function syncRepliesPill() {
-  const {chat} = tierButtons, count = unreadTalks(inScope);
-  renderTierPill(chat, chatIcon, count, count === 1 ? 'new reply' : 'new replies');
-  chat.hidden = !count;
-  $('bar-tiers').hidden = Object.values(tierButtons).every(button => button.hidden);
+function syncDecidePill() {
+  const {decide} = tierButtons;
+  if (decide) decide.hidden = true;
+}
+
+// Counts what the Backlog tab lists for this View.
+function syncBacklogPill(count, cue) {
+  const {backlog} = tierButtons;
+  renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
+  backlog.classList.toggle('prio-high', !!cue);
+  backlog.hidden = !scopeLater.some(it => !isDismissedReply(it)) && !count;
+}
+
+// Unread state is shown via bold styling on Threads (no separate unread button) + live chip sync.
+function syncRepliesPill(projectedUnread = null, issues = null) {
+  const {unread: btn, threads} = tierButtons;
+  const issueAgents = issues || pendingIssueAgents();
+  const count = app.ui.obfuscate ? 0
+    : (projectedUnread === null
+      ? (app.model ? projectInboxCounts(app.model, { inScope, obscure: false, issueAgents }).counts.unread : unreadTalks(inScope))
+      : projectedUnread);
+  btn.hidden = true;
+  if (threads) threads.classList.toggle('has-unread', count > 0);
+  $('bar-tiers').hidden = [...new Set(Object.values(tierButtons))].every(button => button.hidden);
   $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
+  syncAgentChips({ issueAgents });
 }
 
 function syncUnseenBar() {
@@ -2071,12 +2252,17 @@ function syncSeenAcks(agents) {
 
 export function closePopover(restoreFocus = false) {
   if (popover.contains(lightboxTrigger)) closeLightbox(false);
-  const returnTo = restoreFocus && isFocusStageOpen() ? focusReturnTarget() : null;
+  const wasFocus = isFocusStageOpen();
+  const returnTo = restoreFocus && wasFocus ? focusReturnTarget() : null;
+  if (wasFocus) clearClosedUnderFocus();
   closeFocusStage();
   popPointerId = null;
   popRefreshDeferred = t3DrawDeferred = false;
   const kind = popover.dataset.kind;
-  if (kind === 'settings') hideDisplay(false);
+  if (kind === 'settings') {
+    hideDisplay(false);
+    clearMinibrainAuthUi();
+  }
   popoverTurn++;
   popover.hidden = true;
   closeSnoozePicker(false);
@@ -2088,7 +2274,7 @@ export function closePopover(restoreFocus = false) {
   popover.removeAttribute('aria-labelledby');
   $('btn-layouts').setAttribute('aria-expanded', 'false');
   for (const id of ['btn-stale-routes', 'btn-settings', 'btn-t3-alert', 'btn-add-folder']) $(id).setAttribute('aria-expanded', 'false');
-  for (const button of Object.values(tierButtons)) button.setAttribute('aria-expanded', 'false');
+  for (const button of new Set(Object.values(tierButtons))) button.setAttribute('aria-expanded', 'false');
   if (restoreFocus && kind === 'layouts') $('btn-layouts').focus();
   if (restoreFocus && kind === 'routes') returnFocus($('btn-stale-routes').hidden ? search : $('btn-stale-routes'));
   if (restoreFocus && kind === 'settings') returnFocus([popoverAnchor, $('btn-settings')].find(rendered) || search);
@@ -2150,12 +2336,20 @@ function prepareFocusStage() {
   popObfuscated = !!app.ui.obfuscate;
 }
 
-// The bar pills always mean the whole active Map view: pressing the one on screen closes it,
-// and pressing one over an agent's own list widens it.
+// The bar pills always mean the whole active Map view: unread jumps directly to the first unread reply,
+// Decide next enters rapid triage, and Threads is always reachable.
 export function openTierPopover(kind, anchor) {
   syncBarHeight();
-  if (kind !== 'chat' && isFocusStageViewWide(kind)) closePopover(true);   // a new reply always leads to that reply
-  else if (!anchor?.hidden) openFocusStage(kind);
+  if (kind === 'unread' || kind === 'chat') {
+    if (!anchor?.hidden) openFirstUnread(null, anchor);
+    return;
+  }
+  if (kind === 'decide') {
+    if (!anchor?.hidden) openDecideNext(anchor);
+    return;
+  }
+  if (kind !== 'threads' && isFocusStageViewWide(kind)) closePopover(true);
+  else if (!anchor?.hidden) openFocusStage(kind, {trigger: anchor, section: kind});
 }
 
 // The zoom can change under the open Views menu (the wheel, another tab): what it offers to save follows.
@@ -2362,19 +2556,18 @@ export function openSaveForm() {
     e.preventDefault();
     const name = cleanName(input.value);
     if (!name) { input.focus(); return; }
-    addSave(name).then(function () { closePopover(); flash('Saved "' + name + '"'); },
+    addSave(name).then(function () { closePopover(); flash(app.ui.obfuscate ? 'Saved' : 'Saved "' + name + '"', null, null, {sensitive: !app.ui.obfuscate}); },
       function (err) { flash('Not saved: ' + err.message); });
   });
   popover.appendChild(form);
   input.focus(); input.select();
 }
 
-/* ---------- Settings: desktop apps, T3 Code, bridges, watched folders and the sent history ---------- */
+/* ---------- Settings: sources (hosts + auth), bridges, watched folders and the sent history ---------- */
 // A menu beside one section at a time. Each section has a box of its own and redraws only that, and one that is
 // not on screen stays in the page: the text being typed and the step being confirmed in it are left alone.
 const settingSections = {
-  sources: {label: 'Sources', shown: () => sourcesAvailable().length > 0, mount: mountSources, sync: () => syncSources?.()},
-  t3: {label: 'T3 Code', shown: () => !!t3State(), mount: mountT3},
+  sources: {label: 'Sources', shown: () => sourcesAvailable().length > 0 || routedOverrides().length > 0, mount: mountSources, sync: () => syncSources?.()},
   bridges: {label: 'Bridges', shown: bridgesAvailable, mount: mountBridges, sync: () => syncBridges?.(),
     waiting: () => app.graph.bridges.filter(link => link.pending_from).length},
   folders: {label: 'Folders', shown: () => !!app.graph?.watch, mount: mountFolders},
@@ -2441,23 +2634,48 @@ function settingsNav() {
 export function openSettings(anchor = $('btn-settings'), {focus = '', choose = false} = {}) {
   const shown = Object.keys(settingSections).filter(id => settingSections[id].shown());
   if (!shown.length) return;
-  const focusSetting = () => ([...settingBox(settingOpen).querySelectorAll(':is(button, input):not(:disabled)')].find(rendered) ||
-    $('settings-title')).focus({preventScroll: true});
-  if (popover.dataset.kind === 'settings' && focus && !choose && settingBox(focus)) {   // open already: what is typed there stays
-    chooseSetting(focus);
-    focusSetting();
+  const focusCard = focus === 't3' ? 't3code' : focus === 'minibrain' ? 'minibrain-agent' : '';
+  const targetSection = focusCard ? 'sources' : focus;
+  const setAnchor = () => {
+    popoverAnchor = anchor;
+    for (const button of [$('btn-settings'), $('btn-add-folder'), $('btn-t3-alert')]) {
+      if (button.getAttribute('aria-controls') === 'popover') {
+        button.setAttribute('aria-expanded', String(button.id === 'btn-settings' || button === anchor));
+      }
+    }
+  };
+  const focusSetting = (cardHost = '') => {
+    const box = settingBox(settingOpen);
+    if (cardHost && settingOpen === 'sources') {
+      const card = box?.querySelector('[data-source-card="' + cardHost + '"]');
+      if (card) {
+        const target = card.querySelector('.t3-confirm [data-part="cancel"]:not(:disabled)') ||
+          [...card.querySelectorAll('[data-part]:not(:disabled)')].find(rendered) ||
+          [...card.querySelectorAll(':is(button, input, textarea):not(:disabled)')].find(rendered) || card;
+        if (target === card) card.tabIndex = -1;
+        target.scrollIntoView({block: 'nearest'});
+        target.focus({preventScroll: true});
+        return;
+      }
+    }
+    ([...(box?.querySelectorAll(':is(button, input, textarea):not(:disabled)') || [])].find(rendered) ||
+      $('settings-title')).focus({preventScroll: true});
+  };
+  if (popover.dataset.kind === 'settings' && targetSection && !choose && settingBox(targetSection)) {   // open already: what is typed there stays
+    setAnchor();
+    chooseSetting(targetSection);
+    placeSettings();
+    focusSetting(focusCard);
     return;
   }
   openPopover(anchor);
   hideDisplay(true);
-  if (shown.includes(focus)) settingChosen = focus;
+  if (shown.includes(targetSection)) settingChosen = targetSection;
   settingOpen = settingChosen;
   popover.dataset.kind = 'settings';
   popover.setAttribute('role', 'dialog');
   popover.setAttribute('aria-labelledby', 'settings-title');
-  for (const id of new Set(['btn-settings', anchor.id])) {
-    if ($(id).getAttribute('aria-controls') === 'popover') $(id).setAttribute('aria-expanded', 'true');
-  }
+  setAnchor();
   const title = el('div', 'p-title', 'Settings');
   title.id = 'settings-title';
   title.tabIndex = -1;
@@ -2468,12 +2686,21 @@ export function openSettings(anchor = $('btn-settings'), {focus = '', choose = f
   head.append(title, close);
   body.append(settingsNav(), el('div', 'settings-pane'));
   popover.append(head, body);
-  syncSettings({focus, choose});
-  focusSetting();   // from the title, the folder path takes it over once the folders are listed
+  syncSettings({focus: targetSection, choose});
+  focusSetting(focusCard);   // from the title, the folder path takes it over once the folders are listed
 }
 
 // The sections follow what the map has to set up; without any, Settings goes away. When the one on screen goes, the first takes its place.
 export function syncSettings(options = {}) {
+  if (!t3State()) {
+    Object.assign(t3, t3Reset, {doc: null, turn: t3.turn + 1, busy: '', waiting: false, hadFocus: false});
+    t3Note.textContent = '';
+    t3DrawDeferred = false;
+  }
+  if (!minibrainAuthShown()) {
+    clearMinibrainAuthUi();
+    Object.assign(mbAuth, {doc: null, turn: mbAuth.turn + 1, busy: '', hadFocus: false});
+  }
   const shown = Object.keys(settingSections).filter(id => settingSections[id].shown());
   $('btn-settings').hidden = !shown.length;
   if (popover.dataset.kind !== 'settings') return;
@@ -2542,40 +2769,116 @@ function settingTitle(id, text) {
   return title;
 }
 
-// The desktop apps whose data is on this Mac; the map reads those that are ticked.
-const sourceNames = {'minibrain-agent': 'Minibrain Agent', repoprompt: 'RepoPrompt CE'};
+// Unified Sources: one card per host, combining enable/disable toggles with host auth controls.
+const sourceOrder = ['minibrain-agent', 't3code', 'repoprompt'];
+const sourceNames = {'minibrain-agent': 'Minibrain Agent', t3code: 'T3 Code', repoprompt: 'RepoPrompt CE'};
 function sourcesAvailable() {
   if (app.ui.obfuscate || app.graph?.demo) return [];
-  return Object.keys(sourceNames).filter(host => app.graph?.sources?.[host]?.available);
+  const hosts = [];
+  if (app.graph?.sources?.['minibrain-agent']?.available === true || minibrainAuthShown()) hosts.push('minibrain-agent');
+  if (app.graph?.sources?.t3code?.available === true || !!t3State()) hosts.push('t3code');
+  if (app.graph?.sources?.repoprompt?.available === true) hosts.push('repoprompt');
+  return hosts;
 }
 const sourcesBusy = new Map();   // host -> the choice being saved; kept while Settings is closed
 let syncSources = null;
 function mountSources(box) {
-  const rows = new Map(), list = el('div'), status = el('div', 'p-status');
+  const cards = new Map(), list = el('div', 'source-cards'), status = el('div', 'p-status');
   status.setAttribute('role', 'status');
-  box.append(settingTitle('sources', 'Sources'), list, status);
+  const diagnostics = el('details', 'route-diagnostics');
+  let diagnosticSig = '';
+  box.append(settingTitle('sources', 'Sources'), list, status, diagnostics);
 
-  function row(host) {
-    const label = el('label', 'p-check'), input = el('input');
+  function createCard(host) {
+    const card = el('section', 'source-card');
+    card.dataset.sourceCard = host;
+    card.dataset.host = host;
+    const head = card.appendChild(el('div', 'source-card-head'));
+    const label = el('label', 'p-check source-card-toggle');
+    const input = el('input');
     input.type = 'checkbox';
     input.dataset.source = host;
     input.addEventListener('change', () => choose(host, input));
     label.append(input, sourceNames[host]);
-    rows.set(host, {label, input});
-    return rows.get(host);
+    const plainTitle = el('div', 'source-card-title', sourceNames[host]);
+    const pill = el('span', 't3-pill');
+    pill.hidden = true;
+    const body = el('div', 'source-card-body');
+    body.hidden = true;
+    head.append(label, plainTitle, pill);
+    card.append(body);
+    const entry = {card, head, label, input, plainTitle, pill, body, authMounted: false};
+    cards.set(host, entry);
+    return entry;
   }
+
   // Follows the map, except for a choice still being saved.
   function sync() {
     if (!box.isConnected) return;
     const hosts = sourcesAvailable();
-    for (const [host, {label}] of rows) if (!hosts.includes(host)) { label.remove(); rows.delete(host); }
-    for (const host of hosts) {
-      const {label, input} = rows.get(host) || row(host);
-      if (!label.isConnected) list.append(label);
-      input.disabled = sourcesBusy.has(host);
-      input.checked = sourcesBusy.has(host) ? sourcesBusy.get(host) : app.graph.sources[host].enabled;
+    const quiet = routedOverrides(), sig = JSON.stringify(quiet);
+    if (sig !== diagnosticSig) {
+      diagnosticSig = sig;
+      diagnostics.hidden = !quiet.length;
+      const count = quiet.reduce((n, group) => n + group.items.length, 0);
+      diagnostics.replaceChildren(el('summary', '', `Routed links · ${count}`), ...quiet.map(route => routeBlock(route, [])));
+    }
+    for (const [host, entry] of cards) {
+      if (!hosts.includes(host)) {
+        if (host === 'minibrain-agent') { mbCard = mbBody = mbPill = null; syncMinibrainAuth = null; }
+        if (host === 't3code') { t3Card = t3Body = t3Pill = null; }
+        entry.card.remove();
+        cards.delete(host);
+      }
+    }
+    let at = 0;
+    for (const host of sourceOrder) {
+      if (!hosts.includes(host)) continue;
+      const entry = cards.get(host) || createCard(host);
+      if (list.children[at] !== entry.card) list.insertBefore(entry.card, list.children[at] || null);
+      at++;
+      const hasToggle = app.graph?.sources?.[host]?.available === true;
+      entry.label.hidden = !hasToggle;
+      entry.plainTitle.hidden = hasToggle;
+      if (hasToggle) {
+        entry.input.disabled = sourcesBusy.has(host);
+        entry.input.checked = sourcesBusy.has(host) ? sourcesBusy.get(host) : app.graph.sources[host].enabled;
+      }
+      if (host === 'minibrain-agent') {
+        if (minibrainAuthShown()) {
+          if (!entry.authMounted) {
+            entry.authMounted = true;
+            mountMinibrainAuth(entry.card, entry.body, entry.pill);
+          } else {
+            syncMinibrainAuth?.();
+          }
+        } else {
+          entry.authMounted = false;
+          entry.pill.hidden = true;
+          entry.body.hidden = true;
+          entry.body.replaceChildren();
+          mbCard = mbBody = mbPill = null;
+          syncMinibrainAuth = null;
+        }
+      } else if (host === 't3code') {
+        if (t3State()) {
+          if (!entry.authMounted) {
+            entry.authMounted = true;
+            mountT3(entry.card, entry.body, entry.pill);
+          } else {
+            syncT3InSources();
+          }
+        } else {
+          entry.authMounted = false;
+          entry.pill.hidden = true;
+          entry.body.hidden = true;
+          entry.body.replaceChildren();
+          t3Card = t3Body = t3Pill = null;
+        }
+      }
     }
   }
+
   async function choose(host, input) {
     const enabled = input.checked, held = document.activeElement === input;
     status.textContent = '';
@@ -2589,13 +2892,13 @@ function mountSources(box) {
     sourcesBusy.delete(host);
     if (!box.isConnected) {   // closed meanwhile, or opened again
       syncSources?.();
-      if (problem) flash('Not changed: ' + problem);
+      if (problem && !app.ui.obfuscate && !app.graph?.demo) flash('Not changed: ' + problem, null, null, {sensitive: true});
       return;
     }
     if (problem) status.textContent = 'Not changed: ' + problem;
     sync();
     // Disabling it dropped the focus to the page; anywhere else the user has moved on.
-    if (held && document.activeElement === document.body) rows.get(host)?.input.focus({preventScroll: true});
+    if (held && document.activeElement === document.body) cards.get(host)?.input.focus({preventScroll: true});
   }
   syncSources = sync;
   sync();
@@ -2655,15 +2958,33 @@ const bridgeModes = {off: 'Off', ask: 'Ask on new pair', open: 'Open'};
 const bridgeStates = {active: 'Active', paused: 'Paused', limited: 'Rate-limited', changed: 'Environment changed', off: 'Off'};
 let syncBridges = null;
 function mountBridges(box) {
-  const modes = el('div', 'p-modes'), list = el('div'), form = el('form');
+  const modes = el('div', 'p-modes'), confirmBox = el('div', 'bridge-confirm'), list = el('div'), form = el('form');
   const first = el('select'), second = el('select'), create = el('button', '', 'Create'), status = el('div', 'p-status');
+  confirmBox.hidden = true;
   modes.setAttribute('role', 'group');
   modes.setAttribute('aria-labelledby', 'bridges-title');
   for (const [mode, label] of Object.entries(bridgeModes)) {
     const button = modes.appendChild(el('button', '', label));
     button.type = 'button';
     button.dataset.part = 'mode-' + mode;
-    button.addEventListener('click', () => { if (doc?.mode !== mode) run('mode', {mode}); });
+    button.addEventListener('click', () => {
+      if (doc?.mode === mode) return;
+      if (mode === 'open') {
+        if (pendingCount() > 0) {
+          confirmOpen = true;
+          drawConfirm(true);
+          placeSettings();
+          return;
+        }
+        confirmOpen = false;
+        drawConfirm();
+        run('mode', {mode: 'open', approve_pending: false});
+        return;
+      }
+      confirmOpen = false;
+      drawConfirm();
+      run('mode', {mode});
+    });
   }
   first.setAttribute('aria-label', 'First agent');
   second.setAttribute('aria-label', 'Second agent');
@@ -2671,8 +2992,59 @@ function mountBridges(box) {
   create.dataset.part = 'create';
   status.setAttribute('role', 'status');
   form.append(first, second, create);
-  box.append(settingTitle('bridges', 'Bridges'), modes, list, form, status);
-  let doc = null, seen = '', turn = 0, busy = false, drawn = '', ages = [];
+  box.append(settingTitle('bridges', 'Bridges'), modes, confirmBox, list, form, status);
+  let doc = null, seen = '', turn = 0, busy = false, drawn = '', ages = [], confirmOpen = false, confirmSig = '';
+  const pendingCount = () => (doc?.links || []).filter(link => link.pending_from).length;
+
+  function drawConfirm(focusDefault = false) {
+    const n = pendingCount();
+    if (!confirmOpen || !doc || doc.mode === 'open' || n === 0) {
+      confirmOpen = false;
+      confirmSig = '';
+      confirmBox.hidden = true;
+      confirmBox.textContent = '';
+      return;
+    }
+    const sig = JSON.stringify([n, busy]);
+    if (sig === confirmSig) {
+      if (focusDefault) confirmBox.querySelector('[data-part="confirm-open-only"]')?.focus({preventScroll: true});
+      return;
+    }
+    const activePart = confirmBox.contains(document.activeElement) ? document.activeElement.dataset.part : null;
+    confirmSig = sig;
+    const onlyBtn = el('button', '', 'Open for new pairs only');
+    onlyBtn.type = 'button';
+    onlyBtn.dataset.part = 'confirm-open-only';
+    onlyBtn.disabled = busy;
+    onlyBtn.addEventListener('click', () => {
+      confirmOpen = false;
+      drawConfirm();
+      run('mode', {mode: 'open', approve_pending: false});
+    });
+    const approveBtn = el('button', '', 'Open & approve ' + n + ' pending');
+    approveBtn.type = 'button';
+    approveBtn.dataset.part = 'confirm-open-approve';
+    approveBtn.disabled = busy;
+    approveBtn.addEventListener('click', () => {
+      confirmOpen = false;
+      drawConfirm();
+      run('mode', {mode: 'open', approve_pending: true});
+    });
+    const cancelBtn = el('button', '', 'Cancel');
+    cancelBtn.type = 'button';
+    cancelBtn.dataset.part = 'confirm-open-cancel';
+    cancelBtn.disabled = busy;
+    cancelBtn.addEventListener('click', () => {
+      confirmOpen = false;
+      drawConfirm();
+      placeSettings();
+      modes.querySelector('[data-part="mode-open"]')?.focus({preventScroll: true});
+    });
+    confirmBox.replaceChildren(onlyBtn, approveBtn, cancelBtn);
+    confirmBox.hidden = false;
+    if (focusDefault) onlyBtn.focus({preventScroll: true});
+    else if (activePart) confirmBox.querySelector('[data-part="' + activePart + '"]')?.focus({preventScroll: true});
+  }
 
   // In another T3 Code environment the thread with this id is another one: its name is not the bridge's or the mute's.
   const nameOf = (end, changed = false) => {
@@ -2785,7 +3157,8 @@ function mountBridges(box) {
       button.setAttribute('aria-pressed', String(button.dataset.part === 'mode-' + doc?.mode));
     }
     if (!doc) return;
-    const now = JSON.stringify([doc, busy, [...doc.links.flatMap(l => [l.a, l.b]), ...doc.mutes.flatMap(m => [m.by, m.blocked])].map(end => nameOf(end))]);
+    drawConfirm();
+    const now = JSON.stringify([doc, busy, confirmOpen, [...doc.links.flatMap(l => [l.a, l.b]), ...doc.mutes.flatMap(m => [m.by, m.blocked])].map(end => nameOf(end))]);
     if (now === drawn) { times(); return; }
     drawn = now;
     const held = heldControl();
@@ -2827,7 +3200,7 @@ function mountBridges(box) {
     draw();
     if (box.isConnected) {
       hold(held);
-      status.textContent = problem;
+      status.textContent = problem || (op === 'mode' && body?.mode === 'open' && doc?.pending_held > 0 ? doc.pending_held + ' pending held' : '');
     } else if (problem) flash(problem, null, null, {sensitive: true});   // Settings closed meanwhile
     await refreshAfterChange();
     sync();
@@ -2975,7 +3348,216 @@ function mountSent(box) {
   void sync();
 }
 
-/* ---------- T3 Code ---------- */
+/* ---------- Minibrain Agent bearer-token auth (inside Sources card) ---------- */
+const mbAuth = {doc: null, busy: '', notice: '', draft: '', pairing: false, hadFocus: false, turn: 0};
+let mbCard = null, mbBody = null, mbPill = null, syncMinibrainAuth = null;
+const mbAuthProblems = {
+  invalid_payload: 'Invalid connection JSON.',
+  invalid_bearer_token: 'Invalid or revoked token.',
+  unsupported: 'Minibrain Agent version does not support bearer-token sign-in.',
+  not_saved: 'The connection could not be saved.',
+  not_deleted: 'The saved connection could not be removed.',
+};
+
+function clearMinibrainAuthUi() {
+  mbAuth.draft = '';
+  mbAuth.notice = '';
+  mbAuth.pairing = false;
+}
+
+function minibrainAuthShown() {
+  if (app.ui.obfuscate || app.graph?.demo || !app.graph?.minibrain_agent) return false;
+  return app.graph.sources?.['minibrain-agent']?.available === true || app.graph.minibrain_agent.connected === true;
+}
+
+function formatConnectedAt(iso) {
+  if (typeof iso !== 'string' || !iso) return '';
+  const dt = new Date(iso);
+  if (!Number.isFinite(dt.getTime())) return iso;
+  return formatCalendarDay(localDate(dt)) + ' · ' + formatTimeHHMM(dt.getTime() / 1000);
+}
+
+function mountMinibrainAuth(card, body, pill) {
+  mbCard = card;
+  mbBody = body;
+  mbPill = pill;
+  mbAuth.doc = app.graph?.minibrain_agent || {connected: false, token_id: null, connected_at: null};
+  if (!mbAuth.busy) mbAuth.notice = '';
+  const note = el('div', 'p-status');
+  note.setAttribute('role', 'status');
+
+  function draw() {
+    if (!mbBody?.isConnected) return;
+    if (app.ui.obfuscate || app.graph?.demo) {
+      clearMinibrainAuthUi();
+      mbPill.hidden = true;
+      mbBody.hidden = true;
+      mbBody.replaceChildren();
+      return;
+    }
+    const doc = mbAuth.doc || {connected: false, token_id: null, connected_at: null};
+    const connected = doc.connected === true;
+    const active = document.activeElement;
+    const held = mbBody.contains(active) || (mbAuth.hadFocus && settingOpen === 'sources' && [document.body, $('settings-title')].includes(active));
+    const part = mbBody.contains(active) && active.dataset.part;
+    if (!mbAuth.busy) mbAuth.hadFocus = false;
+    mbPill.hidden = false;
+    mbPill.textContent = connected ? 'Connected' : 'Not connected';
+    mbPill.dataset.state = connected ? 'connected' : 'disconnected';
+    mbBody.hidden = false;
+    const rows = [], actions = el('div', 't3-actions');
+    if (connected) {
+      const when = formatConnectedAt(doc.connected_at);
+      rows.push(el('div', 'p-empty', when ? 'Connected · ' + when : 'Connected'));
+      const btn = el('button', '', mbAuth.busy === 'disconnect' ? 'Disconnecting...' : 'Disconnect');
+      btn.type = 'button';
+      btn.dataset.part = 'mb-disconnect';
+      btn.disabled = !!mbAuth.busy;
+      btn.addEventListener('click', () => void disconnectMinibrain());
+      actions.appendChild(btn);
+    } else if (mbAuth.pairing || mbAuth.draft || mbAuth.busy === 'connect') {
+      const input = el('textarea', 'mb-auth-input');
+      input.rows = 4;
+      input.value = mbAuth.draft;
+      input.dataset.part = 'mb-payload';
+      input.setAttribute('aria-label', 'Connection JSON');
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.disabled = !!mbAuth.busy;
+      const btn = el('button', 't3-primary', mbAuth.busy === 'connect' ? 'Connecting...' : 'Connect');
+      btn.type = 'button';
+      btn.dataset.part = 'mb-connect';
+      btn.disabled = !!mbAuth.busy || !input.value.trim();
+      const cancel = el('button', '', 'Cancel');
+      cancel.type = 'button';
+      cancel.dataset.part = 'mb-cancel';
+      cancel.disabled = !!mbAuth.busy;
+      input.addEventListener('input', () => {
+        mbAuth.draft = input.value;
+        mbAuth.notice = '';
+        note.textContent = '';
+        btn.disabled = !!mbAuth.busy || !input.value.trim();
+      });
+      btn.addEventListener('click', () => void connectMinibrain());
+      cancel.addEventListener('click', () => {
+        mbAuth.pairing = false;
+        mbAuth.draft = '';
+        mbAuth.notice = '';
+        draw();
+        mbBody?.querySelector('[data-part="mb-open-connect"]:not(:disabled)')?.focus({preventScroll: true});
+      });
+      rows.push(input);
+      actions.append(btn, cancel);
+    } else {
+      const btn = el('button', 't3-primary', 'Connect');
+      btn.type = 'button';
+      btn.dataset.part = 'mb-open-connect';
+      btn.disabled = !!mbAuth.busy;
+      btn.addEventListener('click', () => {
+        mbAuth.pairing = true;
+        mbAuth.notice = '';
+        draw();
+        mbBody?.querySelector('[data-part="mb-payload"]:not(:disabled)')?.focus({preventScroll: true});
+      });
+      actions.appendChild(btn);
+    }
+    if (actions.childElementCount) rows.push(actions);
+    note.textContent = mbAuth.notice;
+    mbBody.replaceChildren(...rows, note);
+    placeSettings();
+    if (!held) return;
+    const next = (part && mbBody.querySelector('[data-part="' + part + '"]:not(:disabled)')) ||
+      mbBody.querySelector(':is(textarea, button):not(:disabled)');
+    (next || mbCard?.querySelector('input:not(:disabled)') || $('settings-title')).focus({preventScroll: true});
+  }
+
+  async function loadStatus() {
+    if (mbAuth.busy) return;
+    const turn = ++mbAuth.turn;
+    let doc;
+    try { doc = await minibrainStatus(); } catch { return; }
+    if (!minibrainAuthShown() || !body.isConnected || mbAuth.busy || turn !== mbAuth.turn || !doc || typeof doc.connected !== 'boolean') return;
+    if (JSON.stringify(doc) !== JSON.stringify(mbAuth.doc)) {
+      mbAuth.doc = doc;
+      if (doc.connected) clearMinibrainAuthUi();
+      draw();
+    }
+  }
+
+  async function connectMinibrain() {
+    if (mbAuth.busy || !mbAuth.draft.trim() || app.ui.obfuscate || app.graph?.demo) return;
+    const raw = mbAuth.draft;
+    mbAuth.hadFocus = !!mbBody?.contains(document.activeElement);
+    const turn = ++mbAuth.turn;
+    mbAuth.busy = 'connect';
+    mbAuth.notice = '';
+    draw();
+    let result = null, notice = '';
+    try { result = await minibrainConnect(raw); }
+    catch (error) {
+      result = error.data;
+      if (error.status === 0) notice = 'The map server is not running.';
+    }
+    if (turn !== mbAuth.turn || !minibrainAuthShown()) return;
+    mbAuth.busy = '';
+    if (result?.ok && result.minibrain_agent?.connected) {
+      mbAuth.doc = result.minibrain_agent;
+      mbAuth.draft = '';
+      mbAuth.pairing = false;
+      mbAuth.notice = '';
+    } else {
+      if (result?.minibrain_agent) mbAuth.doc = result.minibrain_agent;
+      mbAuth.notice = notice || mbAuthProblems[result?.error] || 'Could not connect.';
+    }
+    if (mbBody?.isConnected) draw();
+    else if (mbAuth.notice && !app.ui.obfuscate) flash(mbAuth.notice, null, null, {sensitive: true});
+    refresh();
+  }
+
+  async function disconnectMinibrain() {
+    if (mbAuth.busy || app.ui.obfuscate || app.graph?.demo) return;
+    mbAuth.hadFocus = !!mbBody?.contains(document.activeElement);
+    const turn = ++mbAuth.turn;
+    mbAuth.busy = 'disconnect';
+    mbAuth.notice = '';
+    draw();
+    let result = null, notice = '';
+    try { result = await minibrainDisconnect(); }
+    catch (error) {
+      result = error.data;
+      if (error.status === 0) notice = 'The map server is not running.';
+    }
+    if (turn !== mbAuth.turn || !minibrainAuthShown()) return;
+    mbAuth.busy = '';
+    if (result?.ok) {
+      mbAuth.doc = result.minibrain_agent || {connected: false, token_id: null, connected_at: null};
+      mbAuth.draft = '';
+      mbAuth.pairing = false;
+      mbAuth.notice = 'Disconnected.';
+    } else {
+      if (result?.minibrain_agent) mbAuth.doc = result.minibrain_agent;
+      mbAuth.notice = notice || mbAuthProblems[result?.error] || 'Could not disconnect.';
+    }
+    if (mbBody?.isConnected) draw();
+    else if (mbAuth.notice && !app.ui.obfuscate) flash(mbAuth.notice, null, null, {sensitive: true});
+    refresh();
+  }
+
+  syncMinibrainAuth = () => {
+    if (!mbBody?.isConnected || mbAuth.busy) return;
+    const next = app.graph?.minibrain_agent;
+    if (next && JSON.stringify(next) !== JSON.stringify(mbAuth.doc)) {
+      mbAuth.turn++;
+      mbAuth.doc = next;
+      if (next.connected) clearMinibrainAuthUi();
+      draw();
+    }
+  };
+  draw();
+  void loadStatus();
+}
+
+/* ---------- T3 Code (inside Sources card) ---------- */
 // Its state, and the map's own sign-in to it: connect, approve in T3 Code when it asks for that, disconnect.
 const t3States = {
   not_installed: 'Not installed', not_running: 'Not running', disconnected: 'Not connected',
@@ -3013,13 +3595,13 @@ const t3Note = el('div', 'p-status');
 t3Note.setAttribute('role', 'status');
 // Kept while Settings is closed, so a step in progress is still shown when it opens again.
 // step: the confirmation on screen; busy: the step now running; fallback: only T3 Code's own page can approve.
-const t3 = {doc: null, turn: 0, step: '', busy: '', notice: '', fallback: false, waiting: false, approveUrl: ''};
+const t3 = {doc: null, turn: 0, step: '', busy: '', notice: '', fallback: false, waiting: false, approveUrl: '', hadFocus: false};
 const t3Reset = {step: '', notice: '', fallback: false, approveUrl: ''};
 const t3Renewal = {on: 'Renews automatically', paused: 'Automatic renewal paused', manual: 'Does not renew automatically'};
 let t3DrawDeferred = false;   // a redraw is waiting for the pointer to be released
 
-let t3Box = null;   // its section of Settings
-const t3Open = () => !!t3Box?.isConnected;
+let t3Card = null, t3Body = null, t3Pill = null;   // its card inside Settings -> Sources
+const t3Open = () => !!t3Body?.isConnected;
 function t3State() {
   const state = app.ui.obfuscate || app.graph?.demo ? '' : app.graph?.t3?.state;
   return state && Object.hasOwn(t3States, state) ? state : '';
@@ -3027,9 +3609,19 @@ function t3State() {
 
 function renderT3() {
   const state = t3State(), doc = app.graph?.t3;
-  $('btn-t3-alert').hidden = state !== 'needs_reconnect';
+  const enabled = app.graph?.sources?.t3code?.enabled !== false;
+  $('btn-t3-alert').hidden = !enabled || state !== 'needs_reconnect';
   if (!state) { t3.waiting = false; return; }
   if (t3Open() ? JSON.stringify(doc) !== JSON.stringify(t3.doc) : t3.waiting && doc.pending_fallback === false) void loadT3();
+}
+
+function syncT3InSources() {
+  if (!t3Open() || t3.busy) return;
+  const next = app.graph?.t3;
+  if (next && JSON.stringify(next) !== JSON.stringify(t3.doc)) {
+    t3.turn++;   // discard a status request begun before this snapshot
+    acceptT3Status(next);
+  }
 }
 
 // Asked again rather than taken from the map: a poll that began before a sign-in step can end after it.
@@ -3039,7 +3631,12 @@ async function loadT3() {
   const turn = ++t3.turn;
   let doc;
   try { doc = await t3Status(); } catch { return; }   // the state from the map stays on screen
-  if (t3.busy || turn !== t3.turn || !Object.hasOwn(t3States, doc?.state)) return;
+  if (!t3State() || t3.busy || turn !== t3.turn || !Object.hasOwn(t3States, doc?.state)) return;
+  acceptT3Status(doc);
+  if (doc.state !== app.graph?.t3?.state) refresh();
+}
+
+function acceptT3Status(doc) {
   const settled = t3.waiting && doc.pending_fallback === false;   // approved, refused or timed out
   const changed = settled || JSON.stringify(doc) !== JSON.stringify(t3.doc);
   // An approval still open outlasts any other news.
@@ -3051,7 +3648,6 @@ async function loadT3() {
   t3.doc = doc;
   if (changed) drawT3();
   if (settled && t3.notice && !t3Open()) flash(t3.notice, null, null, {sensitive: true});
-  if (doc.state !== app.graph?.t3?.state) refresh();
 }
 // Back from T3 Code's approval page.
 window.addEventListener('focus', () => {
@@ -3059,8 +3655,10 @@ window.addEventListener('focus', () => {
   if (t3.waiting || t3Open()) void loadT3();
 });
 
-function mountT3(box) {
-  t3Box = box;
+function mountT3(card, body, pill) {
+  t3Card = card;
+  t3Body = body;
+  t3Pill = pill;
   if (!t3.busy) Object.assign(t3, t3.waiting ? {step: ''} : t3Reset);
   t3.doc = app.graph.t3;
   drawT3();
@@ -3077,6 +3675,7 @@ function t3Button(part, label, run, cls = '') {
 }
 
 function showT3Step(step) {
+  t3.hadFocus = !!t3Body?.contains(document.activeElement);
   Object.assign(t3, {step, notice: t3.waiting ? t3.notice : ''});
   drawT3();
 }
@@ -3091,16 +3690,19 @@ function t3Confirm(title, lines, yes) {
 }
 
 function drawT3() {
-  if (!t3Open()) return;
+  if (!t3Open() || !t3State() || !t3.doc) return;
   // A button being pressed stays in place until its click has arrived.
   t3DrawDeferred = popPointerId !== null && !t3.busy;
   if (t3DrawDeferred) return;
   const {doc, step, busy} = t3, active = document.activeElement;
-  const held = settingFocused('t3'), part = t3Box.contains(active) && active.dataset.part;
-  const head = el('div', 't3-head'), title = settingTitle('t3', 'T3 Code'), pill = el('span', 't3-pill', t3States[doc.state]);
-  pill.dataset.state = doc.state;
-  head.append(title, pill);
-  const rows = [head], actions = el('div', 't3-actions');
+  const held = t3Body.contains(active) || (t3.hadFocus && settingOpen === 'sources' && [document.body, $('settings-title')].includes(active));
+  const part = t3Body.contains(active) && active.dataset.part;
+  if (!busy) t3.hadFocus = false;
+  t3Pill.hidden = false;
+  t3Pill.textContent = t3States[doc.state];
+  t3Pill.dataset.state = doc.state;
+  t3Body.hidden = false;
+  const rows = [], actions = el('div', 't3-actions');
   const say = text => rows.push(el('div', 'p-empty', text));
   const blocked = !doc.installed ? t3Problems.not_installed : !doc.running ? t3Problems.not_running
     : !doc.protocol_ok ? t3Problems.protocol_mismatch
@@ -3144,26 +3746,29 @@ function drawT3() {
   }
   if (actions.childElementCount) rows.push(actions);
   t3Note.textContent = t3.notice;
-  t3Box.replaceChildren(...rows, t3Note);
+  t3Body.replaceChildren(...rows, t3Note);
   placeSettings();
   if (!held) return;
   // A new confirmation starts on Cancel: a held Enter must not grant or remove access.
-  const next = (part && t3Box.querySelector('[data-part="' + part + '"]:not(:disabled)')) ||
-    t3Box.querySelector('[data-part="cancel"]:not(:disabled)') || t3Box.querySelector('button:not(:disabled)');
-  (next || $('settings-title')).focus({preventScroll: true});
+  const next = (part && t3Body.querySelector('[data-part="' + part + '"]:not(:disabled)')) ||
+    t3Body.querySelector('[data-part="cancel"]:not(:disabled)') || t3Body.querySelector('button:not(:disabled)');
+  (next || t3Card?.querySelector('input:not(:disabled)') || $('settings-title')).focus({preventScroll: true});
 }
 
 // Runs one sign-in step. `settle` turns the reply into what to show, or returns null for a problem.
 async function runT3(step, call, settle) {
-  if (t3.busy) return;
+  if (t3.busy || !t3State()) return;
+  const turn = ++t3.turn;
+  t3.hadFocus = !!t3Body?.contains(document.activeElement);
   Object.assign(t3, {busy: step, notice: ''});
   drawT3();
   let result = null, shown = null, notice = '';
   try {
     result = await call();
+    if (turn !== t3.turn || !t3State()) return;
     shown = await settle(result);
   } catch (error) { if (error.status === 0) notice = 'The map server is not running.'; }
-  t3.turn++;   // a status asked for during the step is out of date
+  if (turn !== t3.turn || !t3State()) return;
   Object.assign(t3, t3Reset, {busy: ''}, shown || {notice: notice || t3Problems[result?.error] ||
     (step === 'disconnect' ? 'T3 Code could not be disconnected.' : t3NotConnected)});
   if (!shown?.doc && result?.t3) t3.doc = result.t3;
@@ -3237,11 +3842,16 @@ function staleRoutes() {
   return app.ui.obfuscate || app.graph?.demo ? [] : app.graph?.stale_routes || [];
 }
 
+function routedOverrides() {
+  return app.ui.obfuscate || app.graph?.demo ? [] : app.graph?.routed_overrides || [];
+}
+
 function routeSessions() {
   const spaces = new Map((app.graph?.windows || []).map(w => [w.id, w.name]));
   const bare = id => id.slice(id.indexOf(':') + 1);   // without the app in front of it
-  const sessions = (app.graph?.agents || []).filter(a => !a.closed && !a.brain && !(isT3(a) && a.stale) && a.ws && a.tab)
-    .map(a => ({id: a.id, label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isT3(a) || isMinibrainAgent(a) ? ' · ' + hostName(a) : '')}))
+  const sessions = (app.graph?.agents || []).filter(a => app.graph.route_targets?.[a.id])
+    .map(a => ({id: a.id, digest: app.graph.route_targets[a.id], host: sourceNames[a.host || 'repoprompt'],
+      label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isT3(a) || isMinibrainAgent(a) ? ' · ' + hostName(a) : '')}))
     .sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byLabel = new Map();
   for (const s of sessions) byLabel.set(s.label, [...(byLabel.get(s.label) || []), s]);
@@ -3330,13 +3940,52 @@ function routeBlock(route, sessions) {
       routeChoice.set(route.key, select.value);
       repair.disabled = !select.value;
     });
-    repair.addEventListener('click', async () => {
-      if (!select.value) return;
-      const turn = popoverTurn;
+    repair.addEventListener('click', () => {
+      const target = sessions.find(s => s.id === select.value);
+      if (!target || !route.review_digest) return;
       select.disabled = repair.disabled = true;
+      const review = el('div', 'route-review');
+      const before = (sourceNames[route.old_host] || sourceNames.repoprompt) + ' · ' + route.old_place;
+      const after = target.host === sourceNames.repoprompt ? target.label + ' · ' + target.host : target.label;
+      review.append(el('strong', '', plural(route.collections.length, 'collection', 'collections')),
+        el('div', 'p-sub', before + ' → ' + after));
+      const cancel = el('button', '', 'Cancel'), confirm = el('button', 'confirm', 'Confirm repair');
+      cancel.type = confirm.type = 'button';
+      cancel.dataset.part = 'cancel';
+      confirm.dataset.part = 'confirm-repair';
+      const checks = [];
+      for (const c of route.collections) {
+        const label = el('label', 'p-check');
+        if (route.collections.length > 1) {
+          const check = label.appendChild(el('input'));
+          check.type = 'checkbox';
+          checks.push(check);
+          check.addEventListener('change', () => { confirm.disabled = !checks.every(input => input.checked); });
+        }
+        label.append(c.title + ' · ' + c.id);
+        review.appendChild(label);
+      }
+      confirm.disabled = checks.length > 0;
+      cancel.addEventListener('click', () => {
+        review.remove();
+        select.disabled = repair.disabled = false;
+        repair.focus();
+      });
+      confirm.addEventListener('click', () => {
+        if (!review.isConnected || !checks.every(input => input.checked) || app.ui.obfuscate || app.graph?.demo) return;
+        review.remove();
+        void submitRepair(target);
+      });
+      review.append(cancel, confirm);
+      row.after(review);
+      placePopover($('btn-stale-routes'));
+      cancel.focus();
+    });
+    async function submitRepair(target) {
+      const turn = popoverTurn;
       repair.textContent = 'Repairing…';
       try {
-        await repairRoute(route.collections.map(c => c.id), route.old_link_digest, select.value);
+        await repairRoute(route, target, !!app.ui.recent);
         routeChoice.delete(route.key);
         flash('Link repaired');
       } catch (err) {
@@ -3350,7 +3999,7 @@ function routeBlock(route, sessions) {
       routesSig = null;
       if (turn === popoverTurn) routeRefocus = {key: route.key, part: 'repair'};
       refresh();
-    });
+    }
     row.append(select, repair);
     block.appendChild(row);
   }
@@ -3358,7 +4007,9 @@ function routeBlock(route, sessions) {
     const list = el('ul', 'route-items');
     for (const it of route.items) {
       const li = el('li');
-      li.append(el('span', 'p-name', it.title), el('span', 'p-sub', it.source_title + ' · ' + it.id));
+      const routed = it.routed_to && app.model?.allById.get(it.routed_to);
+      const detail = it.source_title + ' · ' + it.id + (routed ? ' → ' + routed.name + ' · ' + routed.win.name : '');
+      li.append(el('span', 'p-name', it.title), el('span', 'p-sub', detail));
       list.appendChild(li);
     }
     const copy = el('button', 'route-copy', 'Copy IDs');
@@ -3386,12 +4037,13 @@ export function openSaves() {
   listSaves().then(function (saves) {
     if (turn !== popoverTurn) return;
     if (!saves.length) popover.appendChild(el('div', 'p-empty', 'No saved arrangements'));
-    saves.forEach(function (s) {
+    saves.forEach(function (s, i) {
       const row = el('div', 'p-row'), restore = el('button', '', 'Restore'), del = el('button', '', 'Delete');
       restore.type = 'button'; del.type = 'button';
-      row.appendChild(el('span', 'p-name', s.name));
+      const label = app.ui.obfuscate ? 'Save ' + (i + 1) : s.name;
+      row.appendChild(el('span', 'p-name', label));
       const date = stamp(s.t), count = plural(s.windows, 'window', 'windows');
-      row.appendChild(el('span', 'p-sub', s.name === date ? count : date + ' · ' + count));
+      row.appendChild(el('span', 'p-sub', label === date ? count : date + ' · ' + count));
       row.appendChild(restore); row.appendChild(del);
       restore.addEventListener('click', function () {
         if (!canEdit() || app.unsaved) return;

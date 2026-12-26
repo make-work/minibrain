@@ -14,9 +14,21 @@ const framed = window.parent !== window;
 const own = !framed && document.querySelector('meta[name="agents-map-page"]')?.content || '';
 
 const holds = [], written = [], places = new Map(), pages = [];
+const closedItems = new Set();
 // Read once: a reload by hand starts afresh. What no module has asked for yet goes along with the next reload.
 const kept = !framed && store('session', PLACE_KEY) || {};
 if (!framed) store('session', PLACE_KEY, null);
+
+// Track cards whose source item closed underneath the user while Focus was open.
+export function noteClosedUnderFocus(keys) {
+  for (const key of keys || []) if (key) closedItems.add(key);
+}
+export function pruneClosedUnderFocus(liveKeys) {
+  if (!closedItems.size) return;
+  for (const key of closedItems) if (liveKeys?.has(key)) closedItems.delete(key);
+}
+export function clearClosedUnderFocus() { closedItems.clear(); }
+export const isClosedUnderFocus = key => !!key && closedItems.has(key);
 
 // `fn` returns true while a reload would lose something the user has not sent or saved.
 export function holdsReload(fn) { holds.push(fn); }
@@ -38,7 +50,7 @@ export function placeOf(name) {
 let lastInput = Date.now(), pressed = false, pointerAt = '';
 const typed = new WeakSet();   // the fields he has typed in: others can hold a name or a time to begin with
 function onInput(e) {
-  if (e.type === 'input') typed.add(e.target);
+  if (e.type === 'input' || e.type === 'paste' || e.type === 'change') typed.add(e.target);
   if (e.type.startsWith('pointer')) {
     pressed = e.buttons > 0;
     const at = e.screenX + ',' + e.screenY;
@@ -50,7 +62,7 @@ function onInput(e) {
 // Also for the page in the frame, which has its own fields and gets its own input.
 export function watchPage(win) {
   pages.push(win);
-  for (const type of ['keydown', 'input', 'paste', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel', 'touchmove']) {
+  for (const type of ['keydown', 'input', 'change', 'paste', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel', 'touchmove']) {
     win.addEventListener(type, onInput, {capture: true, passive: true});
   }
 }
@@ -62,7 +74,22 @@ const editable = node => !!node?.matches?.('textarea, select, [contenteditable]'
 // Words in any field, whoever owns it. The filter comes back by itself, and so does a draft (drafts.js).
 const filled = ({document: doc}) =>
   [...doc.querySelectorAll('textarea, input:not(#search)')].filter(field => editable(field) && !('kept' in field.dataset) && field.value.trim());
-const pageHolds = win => !!win.document.querySelector('dialog[open]') || filled(win).length > 0;
+// Protects unsent drafts/staged files on cards whose source item closed underneath the user while Focus was open.
+function focusDraftPreserved(win) {
+  const doc = win.document;
+  if (!doc?.body?.classList.contains('focus-stage-open')) return false;
+  const stage = doc.getElementById('popover');
+  if (!stage || stage.hidden) return false;
+  if (stage.querySelector('.fs-kept, .screenshot-attachment:not([hidden]), [data-staged-file]')) return true;
+  if (closedItems.size > 0) {
+    return [...stage.querySelectorAll('textarea, input:not(#search)')].some(field => {
+      const card = field.closest('.fs-card');
+      return closedItems.has(card?.dataset.cardKey || card?.dataset.itemKey) && editable(field) && field.value.trim();
+    });
+  }
+  return false;
+}
+const pageHolds = win => !!win.document.querySelector('dialog[open]') || filled(win).length > 0 || focusDraftPreserved(win);
 function inUse(win) {
   const doc = win.document;
   return doc.hasFocus() && editable(doc.activeElement);
@@ -115,7 +142,7 @@ function onLink(e) {
   setTimeout(() => { toApp = false; });
 }
 function askFirst(e) {
-  if (leaving || toApp || !(hasWritten() || open().some(win => filled(win).some(field => typed.has(field))))) return;
+  if (leaving || toApp || !(hasWritten() || open().some(win => focusDraftPreserved(win) || filled(win).some(field => typed.has(field))))) return;
   e.preventDefault();
   e.returnValue = true;
 }

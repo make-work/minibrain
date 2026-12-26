@@ -1,8 +1,8 @@
 // Agents Map Variant B split-drawer controller: mounts the shared roadmap_view.js beside #stage.
 
 import { app } from './state.js';
-import { $, clamp, store } from './util.js';
-import { fit, fitWindow, centerOn } from './render.js';
+import { $, clamp, store, uiScale } from './util.js';
+import { centerOn } from './render.js';
 import { rebuild, setPin } from './actions.js';
 import { closeSearchResults, hideTip, syncTableSelection } from './panels.js';
 import { keepsPlace, placeOf } from './reload.js';
@@ -17,6 +17,8 @@ let mountModule = null;
 let collapsed = false;
 let activePreset = null;
 let customWidth = null;
+let requestLayout, widthPending = false, lastSize = '';
+let dragging = null;
 
 function loadWidthPref() {
   const saved = store('local', WIDTH_KEY);
@@ -33,22 +35,36 @@ function loadWidthPref() {
 }
 loadWidthPref();
 
-function applyWidth(px) {
-  const workspace = $('workspace');
-  if (!workspace || !drawer) return;
-  const ws = workspace.clientWidth || window.innerWidth;
+function clampWidth(px, ws) {
   const minW = Math.min(260, Math.max(200, Math.floor(ws * 0.25)));
-  const maxW = Math.max(minW, Math.floor(ws * 0.92));
-  const clamped = clamp(px, minW, maxW);
-  drawer.style.width = clamped + 'px';
-  return clamped;
+  return clamp(px, minW, Math.max(minW, Math.floor(ws * 0.92)));
 }
 
 function applySavedWidth() {
-  const workspace = $('workspace');
-  const ws = workspace ? workspace.clientWidth : window.innerWidth;
-  if (activePreset) return applyWidth(Math.round(ws * (activePreset / 100)));
-  return applyWidth(customWidth || Math.round(ws * 0.5));
+  const ws = $('workspace').clientWidth || window.innerWidth;
+  const width = clampWidth(activePreset ? Math.round(ws * activePreset / 100) : customWidth, ws);
+  drawer.style.width = width + 'px';
+  widthPending = false;
+  return width;
+}
+
+// Set the width before positioning chat overlays. Fit the Roadmap only if its own size changed.
+export function resizeDrawer() {
+  if (widthPending && isDrawerOpen()) applySavedWidth();
+}
+
+export function fitDrawer() {
+  if (!controller || !isDrawerOpen() || !drawer.clientWidth || !drawer.clientHeight) return;
+  const size = [drawer.clientWidth, drawer.clientHeight, uiScale()].join();
+  if (size === lastSize) return;
+  // Bar and scale changes must leave a hand-positioned Roadmap alone.
+  if (!lastSize || controller.autoFit) controller.fit();
+  lastSize = size;
+}
+
+function requestWidth() {
+  widthPending = true;
+  requestLayout();
 }
 
 function updateTabLabel() {
@@ -71,13 +87,12 @@ export function setDrawerPreset(pct) {
   customWidth = null;
   store('local', WIDTH_KEY, { preset: pct });
   if (collapsed) expandRoadmapDrawer();
-  applySavedWidth();
   if (controller) {
     controller.setActivePreset(pct);
     controller.setAsideCollapsed(pct <= 25, true);
-    requestAnimationFrame(() => controller && controller.fit());
   }
-  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
+  lastSize = '';
+  requestWidth();
 }
 
 export function collapseRoadmapDrawer() {
@@ -87,7 +102,7 @@ export function collapseRoadmapDrawer() {
   if (resizer) resizer.hidden = true;
   updateTabLabel();
   if (tabBtn) tabBtn.hidden = false;
-  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
+  requestLayout();
   return true;
 }
 
@@ -98,12 +113,9 @@ export function expandRoadmapDrawer() {
   if (tabBtn) tabBtn.hidden = true;
   drawer.hidden = false;
   if (resizer) resizer.hidden = false;
-  applySavedWidth();
   controller.refresh(app.model?.roadmaps || []);
-  requestAnimationFrame(() => {
-    if (controller) controller.fit();
-    if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
-  });
+  lastSize = '';
+  requestWidth();
   return true;
 }
 
@@ -161,9 +173,9 @@ export async function openRoadmapDrawer(roadmapId, lane = null, nodeId = null) {
     });
   } else {
     controller.load(targetId, lane, nodeId, roadmaps);
-    if (wasHidden) requestAnimationFrame(() => controller && controller.fit());
   }
-  if (wasHidden && app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
+  if (wasHidden) lastSize = '';
+  requestLayout();
 }
 
 keepsPlace('roadmap', () => {
@@ -184,7 +196,7 @@ export function closeRoadmapDrawer() {
   if (resizer) resizer.hidden = true;
   if (tabBtn) tabBtn.hidden = true;
   if (controller) { controller.destroy(); controller = null; }
-  if (app.model && (app.ui.autofit || app.ui.view.auto)) requestAnimationFrame(() => fit(false, false));
+  requestLayout();
   return true;
 }
 
@@ -210,40 +222,33 @@ export function syncDrawerObfuscate() {
 }
 
 window.addEventListener('agents-map-rebuilt', refreshDrawer);
-window.addEventListener('resize', () => {
-  if (isDrawerOpen() && activePreset) {
-    applySavedWidth();
-    if (controller) controller.fit();
-  }
-});
 if (tabBtn) tabBtn.addEventListener('click', expandRoadmapDrawer);
 
-// Draggable vertical divider
-if (resizer) {
-  let dragging = null;
+export function initDrawer(schedule) {
+  requestLayout = schedule;
+  window.addEventListener('resize', requestWidth);
+  if (!resizer) return;
   resizer.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || drawer.hidden) return;
-    dragging = { startX: e.clientX, startW: drawer.offsetWidth };
+    if (e.button !== 0 || drawer.hidden || dragging) return;
+    e.preventDefault();   // Keep the current field focused while moving the divider.
+    dragging = {id: e.pointerId, startX: e.clientX, startW: drawer.offsetWidth, ws: $('workspace').clientWidth};
     resizer.setPointerCapture(e.pointerId);
     resizer.classList.add('dragging');
   });
   resizer.addEventListener('pointermove', e => {
-    if (!dragging) return;
-    const width = applyWidth(dragging.startW + (dragging.startX - e.clientX));
+    if (dragging?.id !== e.pointerId) return;
+    if (activePreset) controller?.setActivePreset(null);
+    if (!dragging.moved) lastSize = '';
     activePreset = null;
-    customWidth = width;
-    store('local', WIDTH_KEY, width);
-    if (controller) {
-      controller.setActivePreset(null);
-      controller.fit();
-    }
+    dragging.moved = true;
+    customWidth = clampWidth(dragging.startW + dragging.startX - e.clientX, dragging.ws);
+    requestWidth();
   });
-  const end = () => {
-    if (!dragging) return;
+  const end = e => {
+    if (dragging?.id !== e.pointerId) return;
+    if (dragging.moved) store('local', WIDTH_KEY, customWidth);
     dragging = null;
     resizer.classList.remove('dragging');
-    if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
   };
-  resizer.addEventListener('pointerup', end);
-  resizer.addEventListener('pointercancel', end);
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) resizer.addEventListener(type, end);
 }

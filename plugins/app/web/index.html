@@ -6,6 +6,8 @@
 <title>Agents Map</title>
 <!-- Served by agents_map.py. No libraries, no network: the page talks only to that server. -->
 <link rel="stylesheet" href="/static/map.css">
+<link rel="stylesheet" href="/static/decorations.css">
+<link rel="stylesheet" href="/static/decorations_sets.css">
 <link rel="stylesheet" href="/static/roadmap.css">
 <link rel="manifest" href="/static/app.webmanifest">
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
@@ -100,6 +102,7 @@
       <label><input type="checkbox" id="opt-recent"> Agents without links (24 h)</label>
       <label><input type="checkbox" id="opt-autopack"> Auto-pack</label>
       <label><input type="checkbox" id="opt-autofit"> Auto-fit</label>
+      <label><input type="checkbox" id="opt-auto-dock"> Auto-dock running brains</label>
       <label><input type="checkbox" id="opt-live"> Live</label>
       <label><input type="checkbox" id="opt-obfuscate"> Obfuscate names</label>
       <div class="view-select text-size" role="group" aria-labelledby="text-size-label"><span id="text-size-label">Text size</span>
@@ -116,6 +119,8 @@
     <div id="table-scroll"><table><thead><tr id="thead-row"></tr></thead><tbody id="tbody"></tbody></table></div>
   </aside>
 </main>
+<aside id="chat-slots" aria-label="Open conversations" hidden></aside>
+<nav id="chat-tray" aria-label="Minimized conversations" hidden></nav>
 <div id="split-resizer" role="separator" aria-orientation="vertical" aria-label="Resize roadmap" hidden></div>
 <aside id="roadmap-drawer" aria-label="Roadmap" hidden></aside>
 <button id="roadmap-tab" type="button" hidden aria-label="Expand roadmap"><span class="rm-tab-arrow" aria-hidden="true">◂</span><span class="rm-tab-label">Roadmap</span></button>

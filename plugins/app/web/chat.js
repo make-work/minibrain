@@ -1,22 +1,23 @@
-// One agent's live conversation in Focus Stage. Its messages are read on demand and held only by the open pane:
-// closing it, or masking names, forgets them.
+// A live Session pane can move between a map slot and Focus without losing its log or editor.
 
 import { app } from './state.js';
 import { appendLinkedText, el, t3Env } from './util.js';
 import { formatRecordDay, formatTimeHHMM } from './attention.js';
-import { agentLink, canSendAgent } from './render.js';
+import { agentLink, canSendAgent, openInHostLink, syncOpenInHostLink } from './render.js';
 import { hostName, stateText } from './model.js';
 import { flash, refresh } from './actions.js';
-import { openChatFile, promoteSend, readChat, stopAgent } from './server.js';
+import { openChatFile, promoteSend, stopAgent } from './server.js';
+import { controllers, deliveryChanged, destination, focusSession, readActivity, sameTarget, sessionReply } from './conversation.js';
+import { queuedRead } from './read_queue.js';
 import { talks } from './marks.js';
 import { acceptedText, isSavedNotStarted, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
-import { onSentChange, recordSent, screenshotMark, sentTarget } from './sent.js';
+import { onSentChange, recordSent, screenshotMark, sentTarget, updateSentStatus } from './sent.js';
 import { keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
 import { holdsReload } from './reload.js';
 import { keepsField } from './drafts.js';
 
 const PAGE = 24;
-const POLL_MS = 2500;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HOT_MS = 30_000;          // keeps polling this long after a send, whatever the agent's state says
 const CLOCK_SLACK_MS = 300_000;
 const MAX_OUTGOING = 20;
@@ -324,10 +325,9 @@ export function renderMarkdown(text, depth = 0, files = null) {
 /* ---------- messages on their way: shown at once, until the conversation holds them ---------- */
 const outgoing = new Map();   // composer key -> [{text, at, status, attached, preview, known, matched, accepted}]
 const previews = new Map();   // composer key -> Map(message id -> the screenshot sent with it)
-let pane = null;
-
-// A message the open conversation does not show yet, or older ones being read, which a reload would not load again.
-holdsReload(() => !!pane && ((outgoing.get(pane.key) || []).some(sent => !sent.matched) || !pane.atEnd()));
+// Include accepted messages still waiting to appear, even if their slot was closed.
+holdsReload(() => [...outgoing.values()].some(rows => rows.some(sent => !sent.matched)) ||
+  [...controllers('session')].some(pane => pane.holdsReload()));
 
 function forgetOutgoing() {
   outgoing.clear();
@@ -337,13 +337,13 @@ function forgetOutgoing() {
 // Nothing of any conversation stays behind.
 export function clearChats() {
   forgetOutgoing();
-  pane?.wipe();
+  for (const pane of controllers('session')) pane.wipe();
 }
 
 onSentChange(sessionId => {   // null: the user cleared what was sent from here
   if (sessionId !== null) return;
   forgetOutgoing();
-  pane?.draw();
+  for (const pane of controllers('session')) pane.draw();
 });
 
 const oneLine = text => (text || '').replace(/\s+/g, ' ').trim();
@@ -477,27 +477,22 @@ export function progressExtraText(progress) {
 
 /* ---------- the pane ---------- */
 // The pane of this agent, made anew only for another agent or T3 Code environment: a refresh never disturbs it.
-export function mountChat(agent) {
+export function mountChat(agent, mount = focusSession) {
   const key = H.composerKey(agent);
-  if (pane?.key !== key) {
-    if (pane?.node.dataset.agentId === agent.id) pane.moved(agent);
-    unmountChat();
-    pane = createPane(agent, key);
-  } else pane.sync(agent);
+  if (mount.current?.key !== key && mount.current?.node.dataset.agentId === agent.id) mount.current.moved(agent);
+  const pane = mount.use(destination(agent), () => createPane(agent, key));
+  pane.sync(agent);
   return pane;
 }
 
-export function unmountChat() {
-  pane?.dispose();
-  pane = null;
-}
+export function unmountChat() { focusSession.release(); }
 
 function createPane(agent, key) {
   const env = t3Env(agent);
   const state = H.pendingSends.get(key) || {draft: H.composerDrafts.get(key) || ''};
   state.keepFailed = true;
   let cur = agent, disposed = false;
-  let loaded = [], earlier = null, readAt = 0, problem = '', loading = null, wantNewest = false, wantOlder = false, timer = 0, hotUntil = 0;
+  let loaded = [], earlier = null, readAt = 0, problem = '', loading = null, wantNewest = false, wantOlder = false, hotUntil = 0;
   let newest = null;   // the newest page, held back while older messages that it does not join are being read
   let progress = null, stopping = null;   // live step & Stop state; cleared on close, obfuscate, or turn end
   const promoting = new Map();            // request id -> {busy, notice}
@@ -528,16 +523,30 @@ function createPane(agent, key) {
   const progBody = progBubble.appendChild(el('span', 'chat-progress-body'));
   const progStep = progBody.appendChild(el('span', 'chat-progress-step'));
   const progExtra = progBody.appendChild(el('span', 'chat-progress-extra'));
-  const progStop = progBubble.appendChild(el('button', 'chat-stop', 'Stop'));
+  const progStop = progBubble.appendChild(el('button', 'chat-stop', 'Stop turn'));
   progStop.type = 'button';
   progStop.dataset.tierControl = 'chat-stop';
   const progNotice = progMsg.appendChild(el('div', 'chat-meta chat-progress-notice'));
   progNotice.setAttribute('role', 'status');
+  const newReplyBtn = node.appendChild(el('button', 'chat-new-reply-btn', 'New reply ↓'));
+  newReplyBtn.type = 'button';
+  newReplyBtn.hidden = true;
+  newReplyBtn.dataset.noGuard = 'true';
+  newReplyBtn.dataset.tierControl = 'chat-new-reply';
+
+  const activeTurnId = () => progress?.active_turn_id || (cur.host === 'minibrain-agent' ? cur.active_turn_id : '') || progress?.turn_id || '';
+  const canStopActive = () => {
+    const turnId = activeTurnId();
+    if (!turnId) return false;
+    if (progress?.can_stop === true) return true;
+    return cur.host === 'minibrain-agent' && !!cur.active_turn_id && UUID_RE.test(turnId) &&
+      app.graph?.minibrain_agent?.connected === true && app.graph?.send_hosts?.['minibrain-agent'] === true;
+  };
 
   async function requestStop() {
     if (disposed || app.ui.obfuscate || app.graph?.demo || stopping?.busy) return;
-    const turnId = progress?.turn_id;
-    if (!turnId || progress?.can_stop !== true) return;
+    const turnId = activeTurnId();
+    if (!turnId || !canStopActive()) return;
     const reqId = H.requestId();
     stopping = {turnId, busy: true, notice: '', settledTurn: null};
     draw();
@@ -572,6 +581,8 @@ function createPane(agent, key) {
     if (res?.ok) {
       promoting.delete(reqId);
       sent.status = 'sent';
+      deliveryChanged(key);
+      void updateSentStatus(reqId, 'sent');
       hotUntil = Date.now() + HOT_MS;
       draw();
       load();
@@ -594,6 +605,7 @@ function createPane(agent, key) {
   input.rows = 1;
   const send = row.appendChild(el('button', 'chat-send', 'Send'));
   send.type = 'submit';
+  const hostOpen = openInHostLink(agent);
   const status = el('div', 'chat-status'), notice = status.appendChild(el('span', 'send-notice'));
   notice.setAttribute('role', 'status');
   const check = status.appendChild(el('button', 'chat-check', 'Check status'));
@@ -602,32 +614,45 @@ function createPane(agent, key) {
   const stopped = H.stoppedNote();
   const attachment = screenshotControl(input, state, {
     enabled: () => canSendAgent(cur), locked: () => H.deliveryLocked(state),
-    change: () => { if (canSendAgent(cur)) drawControls(); },
+    change: () => { if (canSendAgent(cur)) drawControls(); deliveryChanged(key); },
     onPaste: () => H.stageScreenshot(key, state, screenshotScope(H.liveAgent(cur))),
     allowFiles: true, dropTarget: form,
   });
   if (attachment.button) row.insertBefore(attachment.button, send);
+  row.insertBefore(hostOpen, send);
   form.append(stopped, attachment.box, row, status);
 
   const readable = () => !disposed && !app.ui.obfuscate && !app.graph?.demo && !cur.brain;
   const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < NEAR_BOTTOM;
-  const toBottom = () => { log.scrollTop = log.scrollHeight; };
+  const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let knownIncomingIds = null;
+  const hideNewReply = () => { newReplyBtn.hidden = true; };
+  const toBottom = (smooth = false) => {
+    hideNewReply();
+    if (smooth && !reducedMotion()) log.scrollTo({top: log.scrollHeight, behavior: 'smooth'});
+    else log.scrollTop = log.scrollHeight;
+  };
+  newReplyBtn.addEventListener('click', () => {
+    if (newest) showNewest();
+    else toBottom(true);
+    look();
+  });
   // A resized window keeps the end of the conversation in view, if that is where it was.
   let atEnd = true;
   log.addEventListener('scroll', () => {
     atEnd = nearBottom();
+    if (atEnd) hideNewReply();
     if (atEnd && newest) showNewest();
     look();
   });
-  const resized = new ResizeObserver(() => { if (atEnd) toBottom(); });
+  const resized = new ResizeObserver(() => { if (activity.visible()) { if (atEnd) toBottom(); look(); } });
   resized.observe(log);
 
   /* ----- reading ----- */
   // The newest page, or the one before those shown. One request at a time; what is asked for meanwhile follows it.
   async function load(olderPage = false) {
-    clearTimeout(timer);
-    timer = 0;
-    if (!readable() || (olderPage && earlier === null)) return;
+    activity.stop();
+    if (!readable() || !activity.visible() || (olderPage && earlier === null)) return;
     if (olderPage) older.disabled = true;
     if (loading) {
       if (olderPage) wantOlder = true;
@@ -636,7 +661,7 @@ function createPane(agent, key) {
     }
     const ctrl = loading = new AbortController(), before = olderPage ? earlier : null, news = talks();
     let page;
-    try { page = await readChat(cur.id, {env, limit: PAGE, before, signal: ctrl.signal}); }
+    try { page = await queuedRead(cur, {env, limit: PAGE, before, signal: ctrl.signal}); }
     catch (error) { page = {ok: false, error: error.data?.error || (error.status === 0 ? 'server' : 'unavailable')}; }
     if (loading !== ctrl) return;   // closed or masked meanwhile: whatever came back is not shown
     loading = null;
@@ -648,12 +673,13 @@ function createPane(agent, key) {
       if (before === null) {
         mergeNewest(page);
         progress = page.progress || null;
+        const curTurn = activeTurnId();
         if (stopping && !stopping.busy) {
           if (stopping.notice === 'Stopping...') {
-            if (!progress || progress.turn_id !== stopping.turnId) stopping = null;
+            if (!curTurn || curTurn !== stopping.turnId) stopping = null;
           } else if (stopping.settledTurn === null) {
-            stopping.settledTurn = progress?.turn_id || '';
-          } else if (progress?.turn_id && progress.turn_id !== stopping.settledTurn) {
+            stopping.settledTurn = curTurn;
+          } else if (curTurn && curTurn !== stopping.settledTurn) {
             stopping = null;
           }
         }
@@ -665,7 +691,11 @@ function createPane(agent, key) {
       readAt = Date.now();
     } else problem = page?.error || 'unavailable';
     draw();
-    if (page?.ok && before === null) listed = news;
+    if (page?.ok && before === null) {
+      listed = news;
+      sessionReply(key, latestReply(page.messages)?.at);
+      deliveryChanged(key);
+    }
     look();
     if (before !== null) log.scrollTop = log.scrollHeight - from;   // what was being read stays where it was
     if (wantOlder) {
@@ -674,18 +704,40 @@ function createPane(agent, key) {
     } else if (wantNewest) {
       wantNewest = false;
       load();
-    } else schedule();
+    } else activity.schedule();
   }
 
-  // A reply that came since the first message in view has been on screen here too.
   let listed = [];
-  function look() {
-    if (document.visibilityState !== 'visible' || !nearBottom()) return;
-    const top = log.getBoundingClientRect().top;
-    const from = loaded.find(message => message.at != null && drawn.get(message.id)?.node.getBoundingClientRect().bottom > top)?.at;
-    if (from == null) return;
-    for (const t of listed) if (t.agent === cur.id && (t.env || '') === env && t.replied >= from) H.sawTalk(t, t.replied);
+  const latestReply = rows => rows.findLast(m => m.role === 'assistant' && !m.writing && m.placed !== 'unplaced' && m.at);
+  function pause() {
+    loading?.abort();
+    loading = null;
+    wantNewest = wantOlder = older.disabled = false;
   }
+  const activity = readActivity(node, {
+    load, pause,
+    poll: () => readable() && ((cur.run === 'running' && app.ui.live) || Date.now() < hotUntil),
+    candidate() {
+      if (newest || problem) return null;
+      const reply = latestReply(loaded);
+      return reply && {at: reply.at, node: drawn.get(reply.id)?.node};
+    },
+    seen(reply, full) {
+      sessionReply(key, reply.at, true);
+      // Only the foreground full transcript can acknowledge multiple inbox threads.
+      if (!full || !nearBottom()) return;
+      const edge = log.getBoundingClientRect();
+      const from = loaded.find(m => {
+        if (m.role !== 'assistant' || m.writing || m.placed === 'unplaced' || !m.at) return false;
+        const box = drawn.get(m.id)?.node.getBoundingClientRect();
+        return box && box.bottom > edge.top && box.top < edge.bottom;
+      })?.at;
+      for (const t of listed) {
+        if (t.agent === cur.id && (t.env || '') === env && t.replied >= from && t.replied <= reply.at) H.sawTalk(t, t.replied, t.topic_id || '');
+      }
+    },
+  });
+  const look = activity.look;
 
   // Older pages stay as long as the newest one still joins them, and otherwise until the end is in view again.
   function mergeNewest(page) {
@@ -707,28 +759,16 @@ function createPane(agent, key) {
     draw();
   }
 
-  function schedule() {
-    clearTimeout(timer);
-    timer = 0;
-    if (!readable() || !((cur.run === 'running' && app.ui.live) || Date.now() < hotUntil)) return;
-    timer = setTimeout(() => {
-      if (document.visibilityState === 'visible' && node.getClientRects().length) load();
-      else schedule();
-    }, POLL_MS);
-  }
-
   function wipe() {
-    loading?.abort();
-    clearTimeout(timer);
-    loading = null;
-    timer = 0;
-    wantNewest = wantOlder = older.disabled = false;
+    pause();
+    activity.stop();
     loaded = [];
     earlier = newest = null;
     progress = stopping = null;
     promoting.clear();
     problem = '';
     drawn.clear();
+    syncOpenInHostLink(hostOpen, cur);
     draw();
   }
 
@@ -788,15 +828,16 @@ function createPane(agent, key) {
         progMsg.classList.toggle('chat-typing', running);
         progBubble.hidden = !running;
         if (running) {
-          const isStopping = !!stopping?.busy || (stopping?.notice === 'Stopping...' && stopping.turnId === progress?.turn_id);
-          const canStop = !masked && !app.graph?.demo && progress?.can_stop === true && !!progress?.turn_id;
+          const curTurn = activeTurnId();
+          const isStopping = !!stopping?.busy || (stopping?.notice === 'Stopping...' && stopping.turnId === curTurn);
+          const canStop = !masked && !app.graph?.demo && canStopActive();
           progStep.textContent = isStopping && !canStop ? 'Stopping...' : (progress?.step || 'Working...');
           const extra = isStopping && !canStop ? '' : progressExtraText(progress);
           progExtra.textContent = extra;
           progExtra.hidden = !extra;
           progStop.hidden = !canStop;
           progStop.disabled = isStopping;
-          progStop.textContent = isStopping ? 'Stopping...' : 'Stop';
+          progStop.textContent = isStopping ? 'Stopping...' : 'Stop turn';
         }
         progNotice.textContent = showStopNotice && !(running && stopping.notice === 'Stopping...') ? noticeText(stopping.notice, masked) : '';
         progNotice.hidden = !progNotice.textContent;
@@ -822,12 +863,19 @@ function createPane(agent, key) {
     note.hidden = !noteText.textContent;
     retry.hidden = masked || !problem;
     log.setAttribute('aria-busy', String(!!loading && !readAt));
+    const currentIncoming = new Set(loaded.filter(m => m.role !== 'user' && !m.writing).map(m => m.id));
+    let newIncomingArrived = !!newest;
+    if (knownIncomingIds !== null) {
+      for (const id of currentIncoming) if (!knownIncomingIds.has(id)) { newIncomingArrived = true; break; }
+    }
+    if (readAt) knownIncomingIds = currentIncoming;
     if (bottom) toBottom();
+    else if (newIncomingArrived && !masked) newReplyBtn.hidden = false;
     stick = false;
   }
 
   function autosize() {
-    if (!node.isConnected) return;
+    if (!node.isConnected || !node.getClientRects().length) return;
     const bottom = nearBottom();
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 2, 140) + 'px';
@@ -857,6 +905,7 @@ function createPane(agent, key) {
     send.textContent = H.syncStopped(stopped, state, canSend ? cur : null) ? 'Send & resume' : 'Send';
     send.hidden = !!state.uncertain;
     send.disabled = !sendable();
+    syncOpenInHostLink(hostOpen, cur);
     attachment.draw();
     if (sending) attachment.box.hidden = true;
     check.hidden = !H.canCheck(state);
@@ -886,10 +935,10 @@ function createPane(agent, key) {
         stopping && !stopping.busy && stopping.notice !== 'Stopping...') {
       stopping = null;
     }
-    if (moved || (changed && !timer)) {
+    if (moved || (changed && !activity.scheduled)) {
       draw();
       load();
-    } else if (!timer && !loading) schedule();
+    } else if (!activity.scheduled && !loading) activity.schedule();
   }
 
   /* ----- sending ----- */
@@ -931,7 +980,7 @@ function createPane(agent, key) {
       }
     }
     state.render?.();
-    if (pane?.key === key) pane.watch();
+    for (const pane of controllers('session')) if (pane.key === key) pane.watch();
     setTimeout(refresh, 400);
   }
 
@@ -941,11 +990,12 @@ function createPane(agent, key) {
     if (input.value) H.composerDrafts.set(key, input.value);
     else H.composerDrafts.delete(key);
     H.forgetOutcome(key, state);
+    deliveryChanged(key);
     if (stopping && !stopping.busy && cur.run !== 'running') { stopping = null; draw(); }
     drawControls();
   });
   input.addEventListener('keydown', e => {
-    if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
     // A held Enter that opened this chat must not send its saved draft.
     if (e.repeat || state.uncertain) return;
@@ -953,7 +1003,12 @@ function createPane(agent, key) {
   });
   form.addEventListener('submit', async e => {
     e.preventDefault();
-    if (!sendable()) return;
+    if (!sendable() || !activity.visible()) return;
+    if (!sameTarget(cur)) {
+      flash(sendNotice('target_changed', cur.host) || 'Session changed');
+      void refresh();
+      return;
+    }
     if (stopping && !stopping.busy) stopping = null;
     const to = cur, words = input.value, image = state.screenshot, warned = H.stoppedShown(stopped);
     const attachedName = image?.kind === 'file' ? image.name : '';
@@ -961,13 +1016,14 @@ function createPane(agent, key) {
       known: new Set(loaded.map(message => message.id))};
     Object.assign(state, {busy: true, obfuscated: false, draft: words, sent});
     H.pendingSends.set(key, state);
+    deliveryChanged(key);
     addOutgoing(key, sent);
     stick = true;
     render();
     const ready = await H.freshTarget(state, () => H.liveAgent(to), target => H.resolveDelivery(state, target),
-      () => canSendAgent(to) && !state.obfuscated && t3Env(H.liveAgent(to)) === env, warned);
+      () => canSendAgent(to) && !state.obfuscated && sameTarget(to), warned);
     H.dropMovedScreenshot(state, to.id);
-    if (!ready || state.obfuscated || !canSendAgent(to) || state.screenshot !== image) {
+    if (!ready || state.obfuscated || !sameTarget(to) || !H.targetFits(state, to) || !canSendAgent(to) || state.screenshot !== image) {
       state.busy = false;
       const masked = app.ui.obfuscate || state.obfuscated;
       if (masked) H.releasePending(key, state);
@@ -984,7 +1040,7 @@ function createPane(agent, key) {
     H.dropMovedScreenshot(state, to.id);
     if (state.sent === sent) {   // not taken, or nobody knows
       returnDraft(sent);
-      if (pane?.key === key) pane.watch();
+      for (const pane of controllers('session')) if (pane.key === key) pane.watch();
       tellProblem(to);
     }
   });
@@ -995,15 +1051,17 @@ function createPane(agent, key) {
   older.addEventListener('click', () => load(true));
   retry.addEventListener('click', () => load());
 
-  const detach = H.attachDeliveryView(state, render);
-  sync(agent);
+  const detach = H.attachDeliveryView(key, state, render);
   if (canSendAgent(cur) && !state.request && !state.busy && !state.resolving && !state.target) {
     // Looks ahead, so a stopped thread is told before anything is sent.
     state.resolving = H.resolveDelivery(state, cur, true).finally(() => { state.resolving = null; state.render?.(); });
   }
 
   return {
-    key, node, sync, draw, wipe,
+    kind: 'session', key, node, sync, draw, wipe,
+    pending: () => !!state.busy || !!state.request || !!state.uncertain ||
+      (outgoing.get(key) || []).some(sent => sent.status === 'queued' && !sent.matched),
+    holdsReload: () => !atEnd,
     // The same thread id in another T3 Code environment: a screenshot not sent yet is dropped, the words stay.
     moved(next) { if (!state.request && !state.sent) keepScreenshotFor(state, screenshotScope(next)); },
     // Something was sent: its reply can come before the map says that the agent runs.
@@ -1027,7 +1085,7 @@ function createPane(agent, key) {
       }
     },
     // Once the pane is on the page, where its field can be measured.
-    shown() { autosize(); toBottom(); },
+    shown() { activity.sync(); autosize(); if (atEnd) toBottom(); look(); },
     focus() {
       if (form.hidden) node.focus({preventScroll: true});
       else input.focus({preventScroll: true});
@@ -1037,9 +1095,7 @@ function createPane(agent, key) {
       disposed = true;
       detach();
       resized.disconnect();
-      loading?.abort();
-      loading = null;
-      clearTimeout(timer);
+      activity.dispose();
       loaded = [];
       newest = null;
       progress = stopping = null;

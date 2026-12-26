@@ -1,17 +1,55 @@
 // Start-up and the controls in the bar and on the keyboard.
 
-import { app } from './state.js';
-import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize } from './util.js';
+import { app, staleSnapshot } from './state.js';
+import { $, TEXT_SIZE_KEY, applyTextSize, el, store, textSize, uiScale } from './util.js';
 import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { endWhenStuck, idle } from './server.js';
-import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
 import { clearAllFocusEphemeral, handleFocusKeydown, restoreFocusStage } from './focus.js';
+import { registerInboxProjector } from './attention.js';
+import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
+import { projectInbox } from './inbox.js';
 import { cancelDrag, closeMenu } from './interact.js';
-import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, openRoadmapDrawer, restoreDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
+import { closeDecorationSearch } from './decorations.js';
+import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, fitDrawer, initDrawer, openRoadmapDrawer, resizeDrawer, restoreDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
+
+registerInboxProjector(projectInbox);
+
+// Drawer width first, then floating chat overlays, then both cameras. Observers can report
+// unchanged areas again, so only repaint a camera when its own area really changed.
+let layoutFrame = 0, mapSize = '', reposition = false;
+function requestLayout() {
+  if (layoutFrame) return;
+  layoutFrame = requestAnimationFrame(() => {
+    layoutFrame = 0;
+    resizeDrawer();
+    resizeChats();
+    fitDrawer();
+    const stage = $('stage'), index = $('index');
+    if (!app.model || !stage.clientWidth) return;
+    const size = [stage.clientWidth, stage.clientHeight, index.classList.contains('collapsed') ? 0 : index.offsetWidth,
+      $('table-panel').offsetWidth, uiScale()].join();
+    if (size !== mapSize) {
+      mapSize = size;
+      if (app.ui.autofit || app.ui.view.auto) fit(false, false);
+      else applyView(false);
+    }
+    if (reposition) { reposition = false; replacePopover(); }
+  });
+}
+initDrawer(requestLayout);
+initChatWorkspace(requestLayout);
+const measure = new ResizeObserver(requestLayout);
+for (const id of ['workspace', 'stage', 'index', 'table-panel', 'roadmap-drawer', 'roadmap-tab', 'split-resizer']) measure.observe($(id));
+const changes = new MutationObserver(requestLayout);
+changes.observe(document.documentElement, {attributes: true, attributeFilter: ['style', 'class']});
+changes.observe($('table-panel'), {attributes: true, attributeFilter: ['hidden']});
+changes.observe($('index'), {attributes: true, attributeFilter: ['class']});
 
 const search = $('search');
 const obfuscationKey = 'agents-map.obfuscate.v1';
+const autoDockKey = 'agents-map.auto-dock.v1';
 const brandName = document.querySelector('meta[name=agents-map-brand]')?.content || '';
 const hasSwitcher = !!document.querySelector('#bar-left .view-switch');
 function applyObfuscation(obfuscate) {
@@ -36,6 +74,7 @@ let textSizeNow = textSize();
 applyTextSize(textSizeNow);
 app.ui.indexCollapsed = store('local', 'agents-map.index.v2') === true;
 app.ui.legendOpen = store('local', 'agents-map.legend.v1') === true;
+app.ui.autoDock = store('local', autoDockKey) === true;
 app.ui.sort = store('session', 'agents-map.sort.v2') || app.ui.sort;
 app.ui.pin = store('session', 'agents-map.pin.v2');
 search.value = store('session', queryKey()) || '';
@@ -56,7 +95,7 @@ function setBarOpen(open) {
   closePopover();
   store('local', barKey, open);
   renderBar(open);
-  if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);
+  requestLayout();
 }
 barToggle.addEventListener('click', () => setBarOpen(bar.classList.contains('collapsed')));
 barItems.addEventListener('focusin', function (e) {
@@ -94,8 +133,20 @@ $('opt-obfuscate').addEventListener('change', function () {
   store('local', obfuscationKey, obfuscate);
   setObfuscation(obfuscate);
 });
+function setAutoDock(on, persist = true) {
+  const next = !!on;
+  if (persist) store('local', autoDockKey, next);
+  if (app.ui.autoDock === next) { renderView(); return; }
+  app.ui.autoDock = next;
+  renderView();
+  onAutoDockChange(next);
+}
+$('opt-auto-dock').addEventListener('change', function () {
+  setAutoDock($('opt-auto-dock').checked);
+});
 window.addEventListener('storage', e => {
   if ((e.key === obfuscationKey || e.key === null) && store('local', obfuscationKey) === true) setObfuscation(true);
+  if (e.key === autoDockKey || e.key === null) setAutoDock(store('local', autoDockKey) === true, false);
 });
 $('opt-links').addEventListener('change', function () { setLinks($('opt-links').value); });
 $('opt-recent').addEventListener('change', function () { setRecent($('opt-recent').checked); });
@@ -119,6 +170,7 @@ async function liveTick() {
   liveTimer = 0;
   if (!liveWanted() || liveCtrl) return;   // a poll still running schedules the next one
   if (!app.model) { scheduleLive(LIVE_MS); return; }   // the first load is not done yet
+  if (staleSnapshot()) resetChatActivity();
   // A stuck server aborts with its own reason, so refresh() reports it; Live off or a hidden page aborts plainly.
   const ctrl = liveCtrl = new AbortController(), unwatch = endWhenStuck(ctrl);
   const began = performance.now();
@@ -138,7 +190,7 @@ function syncLive(delay = 0) {
   liveErrors = 0;
   if (!liveCtrl) scheduleLive(delay);
 }
-onLiveChange(() => syncLive());
+onLiveChange(() => { resetChatActivity(); syncLive(); });
 window.setInterval(function () { if (agentsVisible() && !app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
   search.value = isActiveQuery(search.value.trim().toLowerCase()) ? '' : activeQuery();
@@ -160,10 +212,9 @@ function setTextSize(size, persist = true) {
   applyTextSize(size);
   renderTextSize();
   if (!app.model) return;
-  applyView(false);
-  if (app.ui.autofit || app.ui.view.auto) fit(false, false);   // the bar may have changed height
   if (!$('tip').hidden) refreshTip();
-  replacePopover();
+  reposition = true;
+  requestLayout();
 }
 for (const b of textSizeButtons) b.addEventListener('click', () => setTextSize(b.dataset.size));
 window.addEventListener('storage', e => { if (e.key === TEXT_SIZE_KEY || e.key === null) setTextSize(textSize(), false); });
@@ -183,7 +234,7 @@ $('btn-fit').addEventListener('click', ready(function () { doFit(); }));
 $('btn-pack').addEventListener('click', ready(function () { doPack(); }));
 $('btn-table').addEventListener('click', ready(function () { toggleTable(); }));
 onViewportScopeChange(renderBarTiers);
-for (const [kind, id] of [['now', 'bar-now'], ['backlog', 'bar-backlog'], ['fyi', 'bar-fyi'], ['chat', 'bar-replies']]) {
+for (const [kind, id] of [['now', 'bar-now'], ['backlog', 'bar-backlog'], ['fyi', 'bar-fyi'], ['unread', 'bar-replies']]) {
   const anchor = $(id);
   anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
 }
@@ -211,7 +262,7 @@ $('index-toggle').addEventListener('click', ready(function () {
   app.ui.indexCollapsed = !app.ui.indexCollapsed;
   store('local', 'agents-map.index.v2', app.ui.indexCollapsed);
   renderIndex();
-  if (app.ui.autofit) fit(false, false);
+  requestLayout();
 }));
 function renderLegend() {
   $('legend').classList.toggle('collapsed', !app.ui.legendOpen);
@@ -223,7 +274,7 @@ $('legend-toggle').addEventListener('click', function () {
   app.ui.legendOpen = !app.ui.legendOpen;
   store('local', 'agents-map.legend.v1', app.ui.legendOpen);
   renderLegend();
-  if (app.model && (app.ui.autofit || app.ui.view.auto)) fit(false, false);   // the map area changed height
+  requestLayout();
 });
 $('btn-group-prefix').addEventListener('click', ready(groupByName));
 search.addEventListener('input', function () { applyFilter(); openSearchResults({typed: true}); });
@@ -260,8 +311,9 @@ export async function selectViewIndex(index) {
 }
 
 document.addEventListener('keydown', function (e) {
-  if (e.key === 'Escape' && closeLightbox()) { e.preventDefault(); return; }
+  if (e.key === 'Escape' && (cancelChatDrag() || closeLightbox())) { e.preventDefault(); return; }
   if (showingJourneys() || $('task-lightbox').open) return;
+  if (e.key !== 'Escape' && handleChatKeydown(e)) { e.preventDefault(); return; }
   if (modifiedViewDigit(e)) {
     if (e.defaultPrevented) return;
     e.preventDefault();
@@ -276,9 +328,11 @@ document.addEventListener('keydown', function (e) {
     if (!$('view-panel').hidden) { toggleView(false); return; }
     const tipOpen = !$('tip').hidden;
     hideTip();
-    if (cancelDrag() || closeMenu()) return;
-    if (closeRoadmapDrawer()) return;
+    if (cancelDrag() || closeDecorationSearch() || closeMenu()) return;
     if (!$('popover').hidden) { if (!handleFocusKeydown(e)) closePopover(true); return; }
+    if (e.target.closest('#chat-slots') && (tipOpen || e.isComposing || e.keyCode === 229)) return;
+    if (handleChatKeydown(e)) { e.preventDefault(); return; }
+    if (closeRoadmapDrawer()) return;
     // With nothing else to close, Escape steps out of a zoom one level: subgroup, group, View.
     if (!tipOpen && !search.value && e.target !== search && !app.ui.pin && app.ui.zoom && zoomStepOut(true)) return;
     // Escape clears the filter from anywhere, not only while the box has focus.
@@ -311,17 +365,14 @@ document.addEventListener('keydown', function (e) {
   else if (e.key === '/') { e.preventDefault(); search.focus(); search.select(); }
   else if ((e.key === 'f' || e.key === 'F') && canEdit()) doFit();
   else if ((e.key === 'p' || e.key === 'P') && canEdit()) doPack();
+  else if (e.key === 'd' || e.key === 'D') { if (openDecideNext()) e.preventDefault(); }
+  else if (e.key === 'i' || e.key === 'I') { if (openMapDetails()) e.preventDefault(); }
   else if (e.key === 'c' || e.key === 'C') { if (openMapChat()) e.preventDefault(); }
   else if (e.key === 't' || e.key === 'T') toggleTable();
   else if (e.key === 'l' || e.key === 'L') setLinks(nextLinks[app.ui.links]);
 });
 
-window.addEventListener('resize', function () {
-  if (!app.model) return;
-  if (app.ui.autofit || app.ui.view.auto) fit(false, false);
-  else applyView(false);
-  replacePopover();
-});
+window.addEventListener('resize', () => { reposition = true; requestLayout(); });
 
 async function syncOnFocus() {
   if (!agentsVisible() || !app.model) return;
@@ -350,7 +401,7 @@ const wanted = entryURL.searchParams.get('agent');
 initLegend();
 // Back to where the page was before it loaded itself again. What has gone meanwhile is left out.
 async function restorePlace() {
-  for (const restore of [restoreMap, restoreDrawer, restoreFocusStage]) {
+  for (const restore of [restoreMap, restoreDrawer, restoreChats, restoreFocusStage]) {
     try { await restore(); } catch (error) { console.error(error); }   // the rest can still come back
   }
 }
@@ -371,6 +422,6 @@ let initialBoot = boot().then(function () {
   const note = el('div', '', app.ui.obfuscate ? 'The map could not load' : 'The map could not load: ' + error.message);
   note.id = 'empty';
   $('stage').appendChild(note);
-}).finally(() => { initialBoot = null; });
+}).finally(() => { initialBoot = null; bootChatSettled(); });
 
 window.agents_map = { app: app, rebuild: rebuild, refresh, idle: idle, history: history, changed: changed, changeLayout, fitWindow: fitWindow, openRoadmapDrawer, closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, setDrawerPreset };   // for the page checks and the console

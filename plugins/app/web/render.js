@@ -5,11 +5,12 @@ import { canEdit, persistViewport, revealFolder } from './actions.js';
 import { groupName, hasOversight, hostName, isIdle, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, subgroupName } from './model.js';
 import { app, currentLayout, findSubgroup, groupOf, subgroupOf } from './state.js';
 import { stateText } from './model.js';
-import { activeNowCount, backlogIcon, backlogSummary, bellIcon, infoIcon, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, bellIcon, infoIcon, isDismissedReply, projectInboxCounts, topUserItems } from './attention.js';
 import { $, el, svg, clamp, plural, store, t3ThreadLink, uiScale, workspaceHref } from './util.js';
 import { CHIP_W, CHIP_H, SUB_W, SUB_H, CW, CH, nestedFramePixels, subframePixels, subframeTitleFit } from './grid.js';
 import { boxOf, openMembers, scene, sceneConflicts } from './layout.js';
 import { applyFill, fillId, groupHue, heatFill, scheme, subgroupHue, theme } from './colors.js';
+import { decorateChip } from './decorations.js';
 
 export const WARN = 60, CRIT = 80;   // context-ring thresholds, percent
 const VIEW_KEY = 'agents-map.view.v2';
@@ -80,6 +81,45 @@ function beat() {
 export function keepMoving() { if (!beatTimer) beat(); }
 still.addEventListener('change', keepMoving);
 
+// Minimal styles for Lane 3 controls without touching web/map.css.
+const lane3Styles = new CSSStyleSheet();
+lane3Styles.replaceSync(`
+  .threads-chip {
+    background: var(--surface); color: var(--ink-2); border-color: var(--border); font-weight: 400;
+  }
+  .threads-chip:hover { border-color: var(--ink-2); color: var(--ink); }
+  .threads-chip.has-unread {
+    color: var(--ink); border-color: var(--ink-2); font-weight: 700;
+  }
+  .threads-chip .att-ic { width: 11px; height: 11px; display: block; flex: none; }
+  #bar .bar-threads { background: var(--surface); color: var(--ink-2); font-weight: 450; }
+  #bar .bar-threads.has-unread { color: var(--ink); border-color: var(--ink-2); font-weight: 700; }
+  #bar .bar-threads:hover { color: var(--ink); }
+  #bar .bar-decide { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+  #bar .bar-decide:hover { filter: brightness(1.08); border-color: var(--ink); }
+  :is(#world, #view-ghost).filtering .agent.nomatch.has-delivery-issue { opacity: 1; }
+  :is(#world, #view-ghost).filtering .agent.nomatch.has-delivery-issue > :not(.tier-slot) { opacity: 0.16; }
+  .bridge-confirm {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin: 0 8px 8px; padding: 8px; border-radius: 8px;
+    border: 1px solid var(--backlog-hi-border, var(--border-strong));
+    background: var(--backlog-hi-bg, var(--surface));
+  }
+  .bridge-confirm button {
+    font: inherit; font-size: var(--text-meta); font-weight: 600;
+    padding: 4px 10px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--border-strong); background: var(--surface); color: var(--ink);
+  }
+  .bridge-confirm button[data-part="confirm-open-approve"] {
+    background: var(--ink); color: var(--surface); border-color: var(--ink);
+  }
+  .bridge-confirm button:disabled { opacity: 0.5; cursor: default; }
+  .sr-details {
+    display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  }
+`);
+document.adoptedStyleSheets.push(lane3Styles);
+
 function subagentPill(a) {
   const total = a.subagents.length, folded = a.compactedSubagents.length, idle = a.compactedSubagents.every(isIdle);
   const text = folded && folded < total ? '+' + folded + (idle ? ' idle' : ' more') : total + ' sub';
@@ -90,7 +130,31 @@ function subagentPill(a) {
   return pill;
 }
 
-function buildChip(a, bandY = 0) {
+function makeThreadsChip(count, unread) {
+  const chip = el('button', 'open-chip threads-chip' + (unread > 0 ? ' has-unread' : ''));
+  chip.type = 'button';
+  chip.dataset.threads = String(count);
+  chip.dataset.unread = String(unread);
+  chip.setAttribute('aria-label', count + (count === 1 ? ' thread' : ' threads') + (unread > 0 ? ', ' + unread + ' unread' : ''));
+  const ic = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
+  ic.appendChild(svg('path', {
+    d: 'M2 3.2A1.7 1.7 0 0 1 3.7 1.5h4.6A1.7 1.7 0 0 1 10 3.2v3.6a1.7 1.7 0 0 1-1.7 1.7H5.5L3 10.6V8.5h-.3A1.7 1.7 0 0 1 2 6.8Z',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': unread > 0 ? 1.55 : 1.2, 'stroke-linejoin': 'round'
+  }));
+  chip.append(ic, el('span', 'pill-n', String(count)));
+  return chip;
+}
+
+function makeUrgencyBadge(a, hasIssue) {
+  const cls = a.run === 'waiting' && !hasIssue ? 'waiting' : 'failed';
+  const badge = el('button', 'urgency-badge ' + cls + (hasIssue ? ' delivery-issue' : ''), '!');
+  badge.type = 'button';
+  badge.setAttribute('aria-controls', hasIssue ? 'popover' : 'tip');
+  badge.setAttribute('aria-label', hasIssue ? 'Delivery issue' : a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
+  return badge;
+}
+
+function buildChip(a, bandY = 0, projection = null) {
   const strip = !!a.subagentParent;
   const node = el('div', 'agent ' + a.cliClass);
   if (strip) node.classList.add('subagent');
@@ -98,6 +162,7 @@ function buildChip(a, bandY = 0) {
   node.tabIndex = 0;
   node.setAttribute('role', 'group');
   node.dataset.id = a.id;
+  decorateChip(node, a.id);
   node.style.left = a.cx + 'px'; node.style.top = (a.cy - bandY) + 'px';
   if (a.out.length) node.classList.add('overseer');
   if (a.brain) node.classList.add('brain');
@@ -144,7 +209,7 @@ function buildChip(a, bandY = 0) {
   if (canSendAgent(a)) {
     const chat = el('button', 'agent-chat');
     chat.type = 'button';
-    chat.setAttribute('aria-label', 'Message ' + a.name);
+    chat.setAttribute('aria-label', 'Session: ' + a.name);
     chat.appendChild(chatIcon());
     actions.appendChild(chat);
   }
@@ -161,19 +226,19 @@ function buildChip(a, bandY = 0) {
     const open = el('button', 'agent-open');
     open.type = 'button';
     open.setAttribute('aria-label', 'Reveal folder');
-    open.title = 'Reveal folder';
     open.appendChild(openIcon());
     open.addEventListener('click', () => revealFolder(a.ws));
     actions.appendChild(open);
   }
   if (actions.childElementCount) node.appendChild(actions);
 
-  // Top-left the inbox's own order, Now, Backlog, FYI, then !; Roadmap alone top-right. On a closed
-  // workspace's faded box the pills keep their counts without the alert, priority and unseen cues.
+  // Top-left the inbox's own order: Now, Backlog, FYI, unread ● U, then !; Roadmap alone top-right.
+  // On a closed workspace's faded box the pills keep their counts without the alert, priority and unseen cues.
   const {topNow, topLater} = topUserItems(a.nowItems, a.laterItems);
+  const inboxCounts = (projection || projectInboxCounts(app.model, { obscure: app.ui.obfuscate })).agentCounts(a.id);
   const tiers = el('div', 'tier-slot'), calm = el('div', 'calm-slot'), counts = [];
-  if (topNow.length) {
-    const count = activeNowCount(topNow);
+  if (topNow.some(it => !isDismissedReply(it)) || inboxCounts.now > 0) {
+    const count = projection ? inboxCounts.now : activeNowCount(topNow);
     const text = count + ' now';
     counts.push(text);
     const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : ''));
@@ -182,8 +247,8 @@ function buildChip(a, bandY = 0) {
     chip.append(bellIcon(), el('span', 'pill-n', String(count)));
     tiers.appendChild(chip);
   }
-  const {count: backlog, cue} = backlogSummary(topNow, topLater, a.teamItems);
-  if (topLater.length || backlog) {
+  const {backlog, backlogCue: cue} = inboxCounts;
+  if (topLater.some(it => !isDismissedReply(it)) || backlog) {
     const text = backlog + ' backlog' + (cue ? ', ' + cue : '');
     counts.push(text);
     const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : ''));
@@ -192,19 +257,24 @@ function buildChip(a, bandY = 0) {
     chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
     tiers.appendChild(chip);
   }
-  if (a.ackItems && a.ackItems.length) {
+  const fyiCount = projection ? inboxCounts.fyi : (a.ackItems?.length || 0);
+  if (fyiCount) {
     const ack = el('button', 'ack-pill' + (a.unseenAcks && !a.closed ? ' unseen' : ''));
     ack.type = 'button';
-    ack.setAttribute('aria-label', a.ackItems.length + ' FYI');
-    ack.append(infoIcon(), el('span', 'ack-n', String(a.ackItems.length)));
+    ack.setAttribute('aria-label', fyiCount + ' FYI');
+    ack.append(infoIcon(), el('span', 'ack-n', String(fyiCount)));
     tiers.appendChild(ack);
   }
-  if (a.run === 'waiting' || a.run === 'failed') {   // the card's own label already names the state
-    const badge = el('button', 'urgency-badge ' + a.run, '!');
-    badge.type = 'button';
-    badge.setAttribute('aria-controls', 'tip');
-    badge.setAttribute('aria-label', a.run === 'waiting' ? 'Waiting for you' : 'Last run failed');
-    tiers.appendChild(badge);
+  const threadTotal = Math.max(inboxCounts.threads || 0, inboxCounts.unread || 0);
+  if (!app.ui.obfuscate && threadTotal > 0) {
+    counts.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (inboxCounts.unread > 0 ? ', ' + inboxCounts.unread + ' unread' : ''));
+    tiers.appendChild(makeThreadsChip(threadTotal, inboxCounts.unread || 0));
+  }
+  const hasIssue = inboxCounts.issues > 0;
+  node.classList.toggle('has-delivery-issue', hasIssue);
+  if (a.run === 'waiting' || a.run === 'failed' || hasIssue) {
+    if (hasIssue) counts.push('delivery issue');
+    tiers.appendChild(makeUrgencyBadge(a, hasIssue));
   }
   if (tiers.childElementCount) node.appendChild(tiers);
 
@@ -213,7 +283,7 @@ function buildChip(a, bandY = 0) {
     const chip = el('button', 'rm-chip');
     chip.type = 'button';
     chip.setAttribute('aria-label', 'Roadmap');
-    chip.dataset.roadmap = first.id;
+    if (!app.ui.obfuscate) chip.dataset.roadmap = first.id;
     if (first.lane) chip.dataset.lane = first.lane;
     const ic = svg('svg', { viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
     ic.appendChild(svg('circle', { cx: 2.5, cy: 6, r: 1.4, fill: 'none', stroke: 'currentColor', 'stroke-width': 1.35 }));
@@ -287,20 +357,31 @@ export function canSendAgent(a) {
   return hosts ? hosts.repoprompt === true : app.graph.can_send === true;
 }
 
-// Minibrain Agent's app icon without its dark tile: four fanned cards, the front one holding a gold ring with two
-// crimson crescents. The view box fits the cards; the front one has a faint edge, to stand out from a light page.
+// Minibrain Agent Option C icon: midnight-navy squircle holding the pixel brain in amber-gold.
+let maLogoSeq = 0;
 function minibrainAgentLogo() {
-  const s = svg('svg', { viewBox: '75 79 860 860', 'aria-hidden': 'true' });
-  for (const [fill, turn] of [['#b84023', -30], ['#e36d27', -15], ['#e5a131', 0], ['#faf3e3', 15]]) {
-    const card = svg('rect', { x: 331, y: 225, width: 483, height: 601, rx: 84, fill, transform: `rotate(${turn} 339 767)` });
-    if (turn === 15) { card.setAttribute('stroke', 'rgba(46,44,42,0.32)'); card.setAttribute('stroke-width', 22); }
-    s.appendChild(card);
+  const s = svg('svg', { viewBox: '50 50 412 412', 'aria-hidden': 'true' });
+  const gradId = 'ma-logo-bg-' + (++maLogoSeq);
+  const defs = svg('defs');
+  const grad = svg('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
+  grad.appendChild(svg('stop', { offset: '0%', 'stop-color': '#242d3e' }));
+  grad.appendChild(svg('stop', { offset: '100%', 'stop-color': '#111829' }));
+  defs.appendChild(grad);
+  s.appendChild(defs);
+  s.appendChild(svg('rect', { x: 50, y: 50, width: 412, height: 412, rx: 92, fill: `url(#${gradId})` }));
+  s.appendChild(svg('rect', { x: 56, y: 56, width: 400, height: 400, rx: 86, fill: 'none', stroke: 'rgba(255,255,255,0.12)', 'stroke-width': 12 }));
+  const brain = svg('g', { transform: 'translate(64 64) scale(32)', 'shape-rendering': 'crispEdges' });
+  for (const [fill, d] of [
+    ['#f5a112', 'M3 2h3v1H3zM2 3h4v1H2zM1 4h6v1H1zM1 5h5v1H1zM1 6h4v1H1z'],
+    ['#fde487', 'M6 2h3v1H6zM6 3h4v1H6zM7 4h3v1H7zM6 5h3v1H6z'],
+    ['#fff2c5', 'M10 4h1v1h-1zM9 5h2v1H9zM8 6h3v1H8z'],
+    ['#b9570d', 'M5 6h3v1H5zM3 7h6v1H3zM4 8h4v1H4z'],
+    ['#60543c', 'M9 7h2v1H9zM9 8h2v1H9z'],
+    ['#887652', 'M8 8h1v1H8zM8 9h2v1H8z'],
+  ]) {
+    brain.appendChild(svg('path', { fill, d }));
   }
-  s.appendChild(svg('circle', { cx: 631, cy: 594, r: 173.5, fill: 'none', stroke: '#e09b28', 'stroke-width': 61 }));
-  for (const turn of [0, 180]) {
-    s.appendChild(svg('path', { fill: '#c43721', transform: `rotate(${turn} 631 594)`,
-      d: 'M453 510C490 435 555 390 624 390C725 390 797 460 797 563C797 610 782 650 753 678C770 655 772 635 771 600C771 550 745 497 705 463C672 440 635 427 595 427C535 427 480 462 453 510Z' }));
-  }
+  s.appendChild(brain);
   return s;
 }
 
@@ -317,6 +398,53 @@ export function hostBadge(it) {
     badge.appendChild(minibrainAgentLogo());
   }
   return badge;
+}
+
+function hostOpenMark(agent) {
+  const badge = hostBadge(agent);
+  if (badge) {
+    badge.removeAttribute('title');
+    badge.removeAttribute('role');
+    badge.removeAttribute('aria-label');
+    badge.setAttribute('aria-hidden', 'true');
+    return badge;
+  }
+  const mark = el('span', 'host-badge rp', 'RP');
+  mark.setAttribute('aria-hidden', 'true');
+  return mark;
+}
+
+// Standardized host-open control shown beside composers and in floating chat headers.
+export function syncOpenInHostLink(link, agent, {compact = link.classList.contains('compact')} = {}) {
+  if (agent?.id) link.dataset.hostOpenAgent = agent.id;
+  const href = !app.ui.obfuscate && !app.graph?.demo && agent && !agent.brain && !agent.closed && !agent.win?.closed
+    ? agentLink(agent) : null;
+  if (!href) {
+    link.hidden = true;
+    link.removeAttribute('href');
+    link.removeAttribute('aria-label');
+    return link;
+  }
+  const host = agent.host || (isMinibrainAgent(agent) ? 'minibrain-agent' : isT3(agent) ? 't3code' : 'repoprompt');
+  if (link.dataset.host !== host || link.dataset.compact !== (compact ? '1' : '0')) {
+    link.dataset.host = host;
+    link.dataset.compact = compact ? '1' : '0';
+    const arrow = el('span', 'host-open-arrow', '↗');
+    arrow.setAttribute('aria-hidden', 'true');
+    if (compact) link.replaceChildren(arrow);
+    else link.replaceChildren(hostOpenMark(agent), arrow);
+  }
+  link.href = href;
+  link.setAttribute('aria-label', 'Open in ' + hostName(agent));
+  link.hidden = false;
+  return link;
+}
+
+export function openInHostLink(agent, opts = {}) {
+  const link = el('a', 'host-open-link' + (opts.compact ? ' compact' : ''));
+  link.draggable = false;
+  link.dataset.noGuard = 'true';
+  return syncOpenInHostLink(link, agent, opts);
 }
 
 export function pinMark() {
@@ -448,12 +576,77 @@ export function playViewTransition(snapshot) {
   viewTransition = {ghost, nodes, timer: setTimeout(cancelViewTransition, 320)};
 }
 
+// Patch unread ● U pills and ! delivery issue badges on drawn chips in place (without rebuilding the map).
+export function syncAgentChips({ issueAgents = null } = {}) {
+  const m = app.model;
+  if (!m) return;
+  const projection = projectInboxCounts(m, { obscure: app.ui.obfuscate, issueAgents });
+  let animate = false;
+  for (const a of m.agents) {
+    const node = a.el;
+    if (!node) continue;
+    const c = projection.agentCounts(a.id);
+    const unread = app.ui.obfuscate ? 0 : (c.unread || 0);
+    const threadTotal = app.ui.obfuscate ? 0 : Math.max(c.threads || 0, unread);
+    const hasIssue = c.issues > 0;
+    const wantBadge = a.run === 'waiting' || a.run === 'failed' || hasIssue;
+    let tiers = node.querySelector('.tier-slot');
+    const curThreads = tiers?.querySelector('.threads-chip') || null;
+    const curBadge = tiers?.querySelector('.urgency-badge') || null;
+
+    if (!tiers && (threadTotal > 0 || wantBadge)) {
+      tiers = el('div', 'tier-slot');
+      node.appendChild(tiers);
+    }
+    if (threadTotal > 0) {
+      if (curThreads) {
+        const nextUnread = String(unread);
+        if (curThreads.dataset.threads !== String(threadTotal) || curThreads.dataset.unread !== nextUnread) {
+          const fresh = makeThreadsChip(threadTotal, unread);
+          curThreads.replaceWith(fresh);
+        }
+      } else if (tiers) {
+        const chip = makeThreadsChip(threadTotal, unread);
+        if (curBadge) tiers.insertBefore(chip, curBadge);
+        else tiers.appendChild(chip);
+      }
+    } else if (curThreads) {
+      curThreads.remove();
+    }
+
+    node.classList.toggle('has-delivery-issue', hasIssue);
+    if (wantBadge) {
+      const nextCls = a.run === 'waiting' && !hasIssue ? 'waiting' : 'failed';
+      const nextLabel = hasIssue ? 'Delivery issue' : a.run === 'waiting' ? 'Waiting for you' : 'Last run failed';
+      if (curBadge) {
+        curBadge.className = 'urgency-badge ' + nextCls + (hasIssue ? ' delivery-issue' : '');
+        curBadge.setAttribute('aria-controls', hasIssue ? 'popover' : 'tip');
+        curBadge.setAttribute('aria-label', nextLabel);
+      } else if (tiers) {
+        tiers.appendChild(makeUrgencyBadge(a, hasIssue));
+        animate = true;
+      }
+    } else if (curBadge) {
+      curBadge.remove();
+    }
+
+    if (tiers && !tiers.childElementCount) tiers.remove();
+    const baseCounts = (a.chipCounts || []).filter(s => !s.includes(' thread') && !s.endsWith(' unread') && s !== 'delivery issue');
+    if (threadTotal > 0) baseCounts.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (unread > 0 ? ', ' + unread + ' unread' : ''));
+    if (hasIssue) baseCounts.push('delivery issue');
+    a.chipCounts = baseCounts;
+    node.setAttribute('aria-label', chipLabel(a, baseCounts));
+  }
+  if (animate) keepMoving();
+}
+
 // Rebuilds the map's DOM from app.model. Used at start and by every Refresh, so there
 // is one drawing path.
 export function renderAll(focused = document.activeElement, stageW, stageH) {
   cancelViewTransition();
   clearZoomGlide();
   const m = app.model;
+  const projection = projectInboxCounts(m, { obscure: app.ui.obfuscate });
   const focusedChip = focused.closest('.agent');
   clearing = true;
   layerBg.textContent = ''; layerFg.textContent = ''; edgeG.textContent = '';
@@ -485,7 +678,7 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
       none.append('no agents shown');
       w.fg.appendChild(none);
     }
-    for (const a of w.agents) if (!a.subagentParent) w.fg.appendChild(buildChip(a));
+    for (const a of w.agents) if (!a.subagentParent) w.fg.appendChild(buildChip(a, 0, projection));
     for (const {parent, agents, y, h, labelH} of w.subagentBands) {
       const band = el('div', 'subagent-band');
       band.style.top = y + 'px'; band.style.height = h + 'px';
@@ -497,7 +690,7 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
         label.style.height = labelH + 'px';
         band.appendChild(label);
       }
-      for (const a of agents) band.appendChild(buildChip(a, y));
+      for (const a of agents) band.appendChild(buildChip(a, y, projection));
       w.fg.appendChild(band);
     }
     [w.bg, w.fg].forEach(function (e) { e.style.width = w.w + 'px'; e.style.height = w.h + 'px'; });
@@ -527,6 +720,7 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
         : focused.matches('.backlog-chip') ? '.backlog-chip'
+        : focused.matches('.threads-chip') ? '.threads-chip'
         : focused.matches('.urgency-badge') ? '.urgency-badge'
         : '.rm-chip'
     );
@@ -819,7 +1013,7 @@ function focusPath(focused, zoomedSg) {
 // Cards mark their app only while several are in view. With one in view, the path names it once, unless the whole map has no other.
 function viewBadge() {
   const {wins, allWins} = app.model;
-  if (app.ui.multiHost || !mixedHosts(allWins.filter(w => !w.closed || app.arr.windows[w.id]))) return null;
+  if (app.ui.multiHost || !mixedHosts(allWins.filter(w => !w.emptyT3 && (!w.closed || app.arr.windows[w.id])))) return null;
   const win = wins.find(w => !w.brain && (!zoomIds || zoomIds.has(w.id)));
   return win ? hostBadge(win) : null;
 }
@@ -1174,9 +1368,13 @@ export function zoomAt(px, py, factor, smooth = false) {
 export function centerOn(a) {
   if (!canEdit()) return;
   const view = app.ui.view, r = rectOf(a), area = visibleArea();
+  const ws = $('workspace');
+  const chatRight = ws && $('table-panel').hidden ? (parseFloat(ws.style.getPropertyValue('--chat-inset-right')) || 0) : 0;
+  const chatBottom = ws ? (parseFloat(ws.style.getPropertyValue('--chat-inset-bottom')) || 0) : 0;
+  const w = Math.max(200, area.w - chatRight), h = Math.max(200, area.h - chatBottom);
   view.k = Math.max(view.k, 0.9);
-  view.tx = area.left + area.w / 2 - (r.x + r.w / 2) * view.k;
-  view.ty = area.h / 2 - (r.y + r.h / 2) * view.k;
+  view.tx = area.left + w / 2 - (r.x + r.w / 2) * view.k;
+  view.ty = h / 2 - (r.y + r.h / 2) * view.k;
   view.auto = false;
   applyView(true);
   persistViewport();

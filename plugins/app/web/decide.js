@@ -5,12 +5,13 @@
 import { app } from './state.js';
 import { $, el, formatSnoozeUntil } from './util.js';
 import { backlogIcon } from './attention.js';
-import { agentLink } from './render.js';
+import { agentLink, openInHostLink, syncOpenInHostLink } from './render.js';
 import { hostName } from './model.js';
 import { canEdit } from './actions.js';
 import { questionLive, questionState } from './questions.js';
 import { cameUp, showWait } from './guard.js';
 import { settleTalk, startTalk, syncTalk } from './talk.js';
+import { topicIdFor } from './inbox.js';
 
 let H = null, F = null;   // what panels.js and focus.js lend; focus.js keeps the state of this view in fs.next
 const deciding = () => F.fs.next;
@@ -18,8 +19,8 @@ const cardUp = () => $('popover').querySelector('.nx-shell > .nx');
 const ownerOf = it => app.model.allById.get(it.agentId || it.closedAgentId);
 
 /* ---------- which card is up ---------- */
-function everyItem() {
-  const {allNow, allLater, allComing, allTeam} = app.model.attention, {item} = deciding(), asked = F.fs.question;
+function everyItem(round = deciding()) {
+  const {allNow, allLater, allComing, allTeam} = app.model.attention, {item} = round, asked = F.fs.question;
   const items = new Map([...allTeam, ...allComing, ...allLater, ...allNow].map(it => [F.itemKey(it), it]));
   // A question stays while the map cannot read its agent.
   if (item?.question && asked?.ref === item.id && !items.has(F.itemKey(item)) && questionLive(asked)) items.set(F.itemKey(item), item);
@@ -33,35 +34,35 @@ function onItsWay(it) {
   const state = H.pendingSends.get(F.cardKey('task', it));
   return !!state && !!(state.busy || state.marking) && !state.uncertain;
 }
-const asks = it => !!it && !F.isReadOnlyItem(it) && !it.snoozedUntil && !F.isResolvedForFocus(it) && !onItsWay(it);
+const asks = it => !!it && !F.isReadOnlyItem(it) && !it.snoozedUntil && !F.isResolvedForFocus(it) && !onItsWay(it) &&
+  !it.approval && it.kind !== 'approval' && !it.answer_in_host;
 
 // The cards that wait, in the order they come up: the one on show, those that came back, the rest of Now, then the skipped
 // ones, as long as they are in Now.
-function queue() {
-  const n = deciding(), items = everyItem(), now = F.waiting().map(F.itemKey);
+function queue(n = deciding()) {
+  if (!n) return [];
+  const items = everyItem(n), now = F.waiting().map(F.itemKey);
   const [skipped, rest] = [n.skipped.filter(key => now.includes(key)), now.filter(key => !n.skipped.includes(key))];
   return [...new Set([n.key, ...n.back, ...rest, ...skipped])].filter(key => asks(items.get(key)));
 }
 
 const without = (keys, key) => keys.filter(other => other !== key);
 
-// Brings a card up, or All clear without one.
+// Brings a card up, or Round complete without one.
 function show(key) {
   const n = deciding(), item = everyItem().get(key) || null;
   H.closeSnoozePicker(false);
   Object.assign(n, {key: item && key, item, fate: '', word: '', was: null, fresh: true});
   F.fs.selectedKey = n.key;
+  if (item) F.fs.selectedTopicId = topicIdFor(item);
   F.render();
 }
 
 function advance() {
   const n = deciding();
   n.key = null;
-  let [key] = queue();
-  if (!key && F.fs.project !== 'All') {   // the cards of one project are done: the others follow
-    F.fs.project = 'All';
-    [key] = queue();
-  }
+  const [key] = queue();
+  // Never widen the project filter silently (D22, §7.4); Round complete offers an explicit All projects action.
   show(key);
 }
 
@@ -78,6 +79,7 @@ function bringUp(key) {
 
 export function startDeciding() {
   const {selectedKey} = F.fs;
+  F.fs.pausedNext = null;
   F.fs.next = {
     key: null, item: null,   // the card on show, as he reads it: a newer version waits until he asks for it
     fate: '', word: '',      // 'changed' or 'ended' meanwhile, and what it says about that
@@ -88,8 +90,42 @@ export function startDeciding() {
     touched: new Set(),      // keys of the cards on which no option is chosen for him any more
     more: new Set(),         // keys of the cards whose text he opened
     steps: new Map(),        // question ref -> which of its questions is up
+    project: F.fs.project,
   };
   show(asks(everyItem().get(selectedKey)) ? selectedKey : queue()[0]);
+}
+
+export function pausedQueueCount() {
+  const paused = F?.fs?.pausedNext;
+  if (!paused) return 0;
+  const remaining = queue(paused).length;
+  if (!remaining && !paused.sent.size) {
+    F.fs.pausedNext = null;
+    return 0;
+  }
+  return remaining;
+}
+
+export function resumeDeciding() {
+  const paused = F.fs.pausedNext;
+  if (!paused) return startDeciding();
+  F.fs.pausedNext = null;
+  F.fs.project = paused.project || F.fs.project;
+  F.fs.next = paused;
+  const [nextKey] = queue(paused);
+  show(asks(everyItem().get(paused.key)) ? paused.key : nextKey);
+}
+
+// Pause Decide next on a receipt's conversation while keeping Resume (n) available.
+function pauseOnReceipt(line) {
+  const n = deciding();
+  if (!n || !line) return;
+  H.closeSnoozePicker(false);
+  n.project = F.fs.project;
+  const hasMore = queue(n).length > 0 || n.sent.size > 0;
+  F.fs.pausedNext = hasMore ? n : null;
+  F.fs.next = null;
+  F.inspectTopic(line.topicId || topicIdFor(line.key));
 }
 
 // Back to the list, with this card open. False when the view was not open.
@@ -97,7 +133,9 @@ export function leaveDeciding() {
   const n = deciding();
   if (!n) return false;
   H.closeSnoozePicker(false);
-  if (n.key && !F.waiting().some(it => F.itemKey(it) === n.key)) F.fs.project = 'All';
+  n.project = F.fs.project;
+  const remaining = queue(n).length;
+  F.fs.pausedNext = (remaining > 0 || n.sent.size > 0) ? n : null;
   F.fs.next = null;
   F.render();
   return true;
@@ -112,10 +150,10 @@ function tell(line) {
 // He has answered, and the next card comes up at once. `label` and `words` say what he answered; `check` asks again what
 // became of it. False outside this view.
 export function decided(it, {label = '', words = '', picture = '', text = '', check = null}) {
-  const n = deciding(), key = F.itemKey(it), agent = F.ownerLabel(it);
+  const n = deciding(), key = F.itemKey(it), topicId = topicIdFor(it), agent = F.ownerLabel(it);
   if (!n) return false;
   const name = [label, words && '“' + words + '”'].filter(Boolean).join(': ') || 'Screenshot';
-  const line = {key, hash: it.content_hash, name, picture, agent, check, text: text || `Sending to ${agent}…`};
+  const line = {key, topicId, hash: it.content_hash, title: it.title || name, name, picture, agent, check, text: text || `Sending to ${agent}…`};
   n.sent.set(key, line);
   n.last = line;
   n.back = without(n.back, key);
@@ -127,13 +165,14 @@ export function decided(it, {label = '', words = '', picture = '', text = '', ch
 // The answer arrived. `open`: its card still asks, so it comes again, at the end of this round. False when nothing here
 // tells of it.
 export function arrived(key, text, {reopen = false, open = false} = {}) {
-  const n = deciding(), line = n && (n.sent.get(key) || (n.last?.key === key ? n.last : null));
+  const n = deciding() || F?.fs?.pausedNext, line = n && (n.sent.get(key) || (n.last?.key === key ? n.last : null));
   if (!n) return false;
   n.sent.delete(key);
   if (open) n.skipped = [...without(n.skipped, key), key];
   if (line && (n.last === line || n.key === key)) {
     n.last = {...line, text, tone: 'arrived', act: reopen ? {label: 'Reopen', run: reopenLast} : null};
   }
+  if (!deciding()) return false;
   if (n.key === key) advance();   // checked on the card itself
   else syncNext();
   return !!line;
@@ -146,7 +185,7 @@ export function cameBack(key, {message = false, unsure = null, text = ''} = {}) 
   if (!it) return false;
   const state = H.pendingSends.get(message ? F.messageKey(it) : F.cardKey('task', it)), idle = state?.failed === 'not_started';
   if (state?.busy) return true;   // it is being checked
-  const line = n.sent.get(key) || (n.last?.key === key ? n.last : {key, name: it.title, agent: F.ownerLabel(it)});
+  const line = n.sent.get(key) || (n.last?.key === key ? n.last : {key, topicId: topicIdFor(it), title: it.title, name: it.title, agent: F.ownerLabel(it)});
   n.sent.delete(key);
   if (!asks(it)) return false;
   if (n.key !== key && !n.back.includes(key)) n.back.push(key);
@@ -201,9 +240,43 @@ export function snoozed() {
   advance();
 }
 
-// A question of T3 Code was read, or its answer is on its way, recorded or refused. True when the header tells of it.
+// He has dismissed the card on show without answering.
+export function dismissed(it, undoFn, opId = null) {
+  const n = deciding();
+  if (!n || !it) return false;
+  const key = F.itemKey(it), topicId = topicIdFor(it);
+  n.back = without(n.back, key);
+  n.skipped = without(n.skipped, key);
+  const line = {
+    key, topicId, opId, hash: it.content_hash, title: it.title, name: it.title, text: 'Dismissed',
+    act: undoFn ? {label: 'Undo', run: async () => {
+      const cur = deciding();
+      if (!cur || cur.last?.opId !== opId) return;
+      const pendingLine = {...cur.last, act: null};
+      tell(pendingLine);
+      const restored = await undoFn();
+      if (deciding() !== cur) return;
+      if (!restored) {
+        if (cur.last === pendingLine) tell(line);
+        return;
+      }
+      if (cur.last === pendingLine) {
+        bringUp(key);
+        tell({...pendingLine, tone: '', text: 'Restored', act: null});
+      } else if (!cur.back.includes(key) && cur.key !== key) {
+        cur.back.push(key);
+        syncNext();
+      }
+    }} : null,
+  };
+  n.last = line;
+  advance();
+  return true;
+}
+
+// A question was read, or its answer is on its way, recorded or refused. True when the header tells of it.
 export function questionMoved(entry, outcome) {
-  const n = deciding(), key = 't3:question/' + entry.ref;
+  const n = deciding(), key = (entry.source || 't3:question') + '/' + entry.ref;
   if (!n) return false;
   if (outcome === 'recorded') return arrived(key, 'Sent to ' + n.sent.get(key)?.agent);
   if (outcome) return cameBack(key, {unsure: entry.phase === 'closed' && !entry.reload});
@@ -240,6 +313,7 @@ function look() {
   if (!live && (item.question || item.bridge)) [fate, word] = ['ended', 'No longer waiting'];
   else if (!live && source && !source.incomplete) [fate, word] = ['ended', who ? who + ' closed this' : 'Closed'];
   else if (live && F.isReadOnlyItem(live)) [fate, word] = ['ended', 'No longer waiting'];
+  else if (live && F.isDismissedForFocus?.(live)) [fate, word] = ['ended', 'Dismissed in another window'];
   else if (live && F.isResolvedForFocus(live)) [fate, word] = ['ended', 'Answered in another window'];
   else if (live && face(live) !== face(item)) [fate, word] = ['changed', 'Changed just now'];
   else if (live && live.content_hash !== item.content_hash) adopt(item, live.content_hash);
@@ -345,16 +419,25 @@ function place(card, it) {
 
   // The field, with what it sends in it; the answer; and what puts the card off.
   const field = one('.fs-question-in'), discuss = control('message-send'), send = control('send'), answer = control('answer');
+  const attach = one('.fs-foot-actions .attach-btn, .fs-followup-row .attach-btn');
+  const hasFullOpen = Boolean(one('.fs-foot-right .fs-link-btn'));
+  const hostOpen = one('.fs-foot-actions .host-open-link, .fs-followup-row .host-open-link') || (!it.chatOnly && !hasFullOpen && agent ? (() => {
+    const link = openInHostLink(agent);
+    link.dataset.tierControl = 'host-open:' + F.itemKey(it);
+    return link;
+  })() : null);
   const say = one('.fs-followup-row') || (field && el('div')), bar = el('div', 'nx-say-end');
   if (say) {
+    if (attach) bar.append(attach);
+    if (hostOpen) bar.append(hostOpen);
     if (discuss) bar.append(discuss);
     say.classList.add('nx-say');
     say.append(...[field, bar].filter(Boolean));
-    say.addEventListener('click', e => { if (!e.target.closest('button, textarea')) say.querySelector('textarea').focus(); });
+    say.addEventListener('click', e => { if (!e.target.closest('button, a, textarea')) say.querySelector('textarea').focus(); });
   }
   const act = el('div', 'nx-do'), quiet = el('div', 'nx-quiet'), check = control('check'), status = one('.fs-foot > .card-send-status');
   act.append(...(one('.fs-foot-right')?.children || []));
-  const href = agent && !agent.closed ? agentLink(agent) : null;
+  const href = !app.ui.obfuscate && agent && !agent.closed ? agentLink(agent) : null;
   if (!act.childElementCount && href) act.append(H.taskLink(href, 'Open in ' + hostName(agent) + ' ↗', 'fs-pri-btn fs-link-btn'));
   if (!act.querySelector('.fs-pri-btn')) act.lastElementChild?.classList.replace('fs-sec-btn', 'fs-pri-btn');
   if (check) {
@@ -364,7 +447,8 @@ function place(card, it) {
   const own = button('fs-pri-btn nx-own', '', () => deciding().fate === 'changed' ? showChange() : leaveEnded(), 'decide-on');
   act.append(own);
   const later = button('fs-quiet-btn nx-skip', 'Skip', skip, 'skip');
-  quiet.append(...[later, one('.fs-snooze-slot'), one('.fs-foot-left > :is(.snooze-btn, .snooze-group, .snooze-badge)')].filter(Boolean));
+  const dismiss = one('.fs-foot-left > .fs-dismiss-btn');
+  quiet.append(...[later, one('.fs-snooze-slot'), one('.fs-foot-left > :is(.snooze-btn, .snooze-group, .snooze-badge)'), dismiss].filter(Boolean));
   one('.fs-foot-actions')?.remove();
   foot.append(...[one('.rc-pins-list'), one('.fs-message') || say, act, quiet].filter(Boolean));
   foot.classList.add('nx-foot');
@@ -455,14 +539,67 @@ function frame() {
   return shell;
 }
 
+// Honest round-end screen: never claims "All clear" while answers are still sending (D22, §7.4).
+function renderRoundDone(n) {
+  const sending = [...n.sent.values()];
+  const otherNow = F.fs.project !== 'All' ? (F.allWaitingCount?.() || 0) : 0;
+  if (!sending.length && !n.last && !otherNow) return F.allClear();
+  const detail = el('div', 'fs-detail');
+  const box = el('div', 'fs-all-clear');
+  if (!sending.length) {
+    const circle = el('div', 'fs-clear-circle', '✓');
+    circle.setAttribute('aria-hidden', 'true');
+    box.appendChild(circle);
+  }
+  const heading = sending.length ? `0 left · ${sending.length} sending` : 'Round complete';
+  box.appendChild(el('div', 'fs-clear-title', heading));
+  if (sending.length) {
+    const list = el('div', 'nx-round-receipts');
+    for (const line of sending) {
+      const btn = el('button', 'fs-sec-btn nx-receipt-chip');
+      btn.type = 'button';
+      btn.dataset.noGuard = 'true';
+      btn.append(el('strong', '', line.title || line.name), el('span', '', line.text));
+      btn.addEventListener('click', () => pauseOnReceipt(line));
+      list.appendChild(btn);
+    }
+    box.appendChild(list);
+  } else if (n.last?.topicId || n.last?.key) {
+    const openLast = el('button', 'fs-sec-btn', n.last.title || n.last.name);
+    openLast.type = 'button';
+    openLast.dataset.noGuard = 'true';
+    openLast.addEventListener('click', () => pauseOnReceipt(n.last));
+    box.appendChild(openLast);
+  }
+  const actions = el('div', 'fs-clear-actions');
+  if (otherNow > 0) {
+    const allProj = el('button', 'fs-sec-btn', `All projects (${otherNow})`);
+    allProj.type = 'button';
+    allProj.dataset.noGuard = 'true';
+    allProj.addEventListener('click', () => {
+      F.fs.project = 'All';
+      advance();
+    });
+    actions.appendChild(allProj);
+  }
+  const listBtn = el('button', 'fs-pri-btn', 'List');
+  listBtn.type = 'button';
+  listBtn.dataset.noGuard = 'true';
+  listBtn.addEventListener('click', leaveDeciding);
+  actions.appendChild(listBtn);
+  box.appendChild(actions);
+  detail.appendChild(box);
+  return detail;
+}
+
 // Draws what is up. On a `refresh` the card he is reading stays as it is, unless more than its number, its mark and its
 // buttons is new. `restore` gives the focus and the scroll position back.
 export function renderNext(popover, {refresh, restore}) {
   const n = deciding();
   look();
-  if (!n.item) {   // a new card comes up by itself once all is clear
+  if (!n.item) {   // only auto-populate before a round completes, not after intentional completion
     const [key] = queue();
-    if (key) return show(key);
+    if (key && !n.last && !n.sent.size) return show(key);
   }
   let shell = popover.querySelector(':scope > .nx-shell');
   if (!shell) popover.replaceChildren(shell = frame());
@@ -478,7 +615,7 @@ export function renderNext(popover, {refresh, restore}) {
     ? [active.selectionStart, active.selectionEnd] : null, scrolled = same ? old.querySelector('.nx-rest').scrollTop : 0,
     askScrolled = same ? old.querySelector('.nx-ask')?.scrollTop || 0 : 0;
   startTalk();   // the conversation on show moves over to the new drawing
-  const card = n.item ? place(F.draw(n.item), n.item) : F.allClear();
+  const card = n.item ? place(F.draw(n.item), n.item) : renderRoundDone(n);
   if (n.item) F.tagLinks(card);
   old.replaceWith(card);
   settleTalk();
@@ -511,20 +648,31 @@ function warm(key) {
 function syncHead() {
   const n = deciding(), head = $('popover').querySelector('.nx-shell > .fs-window');
   if (!head) return;
-  const left = queue().length, count = head.querySelector('.nx-left'), box = head.querySelector('.nx-last');
-  count.textContent = left ? left + ' left' : '';
+  const left = queue().length, sending = n.sent.size, count = head.querySelector('.nx-left'), box = head.querySelector('.nx-last');
+  count.textContent = left ? (sending ? `${left} left · ${sending} sending` : `${left} left`)
+    : (sending ? `0 left · ${sending} sending` : '');
   // The card that came back says itself what happened. An answer can be taken back while its card is as he answered it.
   if (n.last?.key === n.key && ['bad', 'unsure'].includes(n.last?.tone)) n.last = null;
-  if (n.last?.act?.label === 'Reopen') {
+  if (n.last?.act?.label === 'Reopen' || (n.last?.act?.label === 'Undo' && n.last?.text === 'Dismissed')) {
     const live = everyItem().get(n.last.key);
     if (!live || F.isReadOnlyItem(live) || live.content_hash !== n.last.hash || !canEdit()) n.last = {...n.last, act: null};
   }
-  const {name = '', picture = '', text = '', tone = '', act = null} = n.last || {}, shown = JSON.stringify([name, picture, text, tone, act?.label]);
+  const {name = '', picture = '', text = '', tone = '', act = null} = n.last || {}, shown = JSON.stringify([name, picture, text, tone, act?.label, !!n.last?.key]);
   if (box.dataset.shown === shown) return;
   const held = box.contains(document.activeElement);
   box.dataset.shown = shown;
   box.className = 'nx-last' + (tone && ' ' + tone);
-  box.replaceChildren(...(text ? [picture && smallPicture(picture), el('b', '', name), el('span', '', text),
+  const receiptTrigger = text && n.last?.key
+    ? (() => {
+        const btn = el('button', 'nx-last-open', name);
+        btn.type = 'button';
+        btn.dataset.fsCtrl = 'last-inspect';
+        btn.dataset.noGuard = 'true';
+        btn.addEventListener('click', () => pauseOnReceipt(deciding()?.last));
+        return btn;
+      })()
+    : (text ? el('b', '', name) : null);
+  box.replaceChildren(...(text ? [picture && smallPicture(picture), receiptTrigger, el('span', '', text),
     act && button('', act.label, () => deciding().last?.act?.run(), 'last')].filter(Boolean) : []));
   if (held) (box.querySelector('button') || cardUp())?.focus({preventScroll: true});
 }
@@ -550,6 +698,9 @@ export function syncNext() {
   held.own.textContent = n.fate === 'changed' ? 'Show change' : 'Next';
   held.later.hidden = !queue().some(key => key !== n.key);
   if (n.fate === 'ended') for (const field of card.querySelectorAll('.nx-say textarea')) field.readOnly = true;
+  for (const link of card.querySelectorAll('.host-open-link[data-host-open-agent]')) {
+    syncOpenInHostLink(link, app.model?.allById.get(link.dataset.hostOpenAgent) || null);
+  }
   syncNextButtons(card);
 }
 
@@ -590,8 +741,8 @@ function holdOld(e) {
   const n = deciding(), node = n && e.target.closest('.nx :is(button, a)');
   if (!node) return;
   look();
-  if (!n.fate || node.matches('.nx-own')) return;
-  if (!node.closest('.rc-choice-row, .rc-pin-btn, .rc-pin-del, .nx-do, [data-tier-control^="answer:"]') && !(n.fate === 'ended' && node.closest('.nx-foot'))) return;
+  if (!n.fate || node.matches('.nx-own, .host-open-link')) return;
+  if (!node.closest('.rc-choice-row, .rc-pin-btn, .rc-pin-del, .nx-do, [data-tier-control^="answer:"], .fs-dismiss-btn') && !(n.fate === 'ended' && node.closest('.nx-foot'))) return;
   e.preventDefault();
   e.stopImmediatePropagation();
   syncNext();

@@ -91,6 +91,27 @@ export function readThread(agent, {env = '', thread, signal} = {}) {
 export function listChats() { return guarded('/api/chats', null, 'GET'); }
 export function closeChat(agent, env, thread) { return guarded('/api/chats/close', {agent, ...(env ? {env} : {}), thread}); }
 
+// Unified inbox disposition & read-cursor sync (Phase 3).
+function inboxPayload({env, card_key, kind, ...rest}) {
+  if (env) rest.target = {...rest.target, env};
+  if (card_key) rest.card_key = card_key;
+  rest.kind = kind === 'question-follow' ? 'question' : kind;
+  return rest;
+}
+export function settleTopic(payload) { return guarded('/api/inbox/settle', inboxPayload(payload)); }
+export function restoreTopic(payload) { return guarded('/api/inbox/restore', payload); }
+export function markTopicSeen(topic_id, seen_cursor) { return guarded('/api/inbox/seen', {topic_id, seen_cursor}); }
+export function followTopic(payload) { return guarded('/api/inbox/follow', inboxPayload(payload)); }
+export function queryInboxTopics({disposition = '', q = '', cursor = '', limit = 50} = {}) {
+  const params = new URLSearchParams();
+  if (disposition) params.set('disposition', disposition);
+  if (q) params.set('q', q);
+  if (cursor) params.set('cursor', cursor);
+  if (limit != null) params.set('limit', String(limit));
+  const qs = params.toString();
+  return guarded('/api/inbox/topics' + (qs ? '?' + qs : ''), null, 'GET');
+}
+
 // Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
@@ -101,6 +122,16 @@ export function t3Connect() { return guarded('/api/t3/connect', {}); }
 export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback', {}); }
 export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
 export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
+// Minibrain Agent bearer-token auth (Settings -> Sources).
+export function minibrainStatus() {
+  return guarded('/api/minibrain-agent/status' + (app.ui.obfuscate ? '?obfuscate=1' : ''), null, 'GET');
+}
+export function minibrainConnect(payload) {
+  return guarded('/api/minibrain-agent/connect', {payload, ...(app.ui.obfuscate ? {obfuscate: true} : {})});
+}
+export function minibrainDisconnect() {
+  return guarded('/api/minibrain-agent/disconnect', app.ui.obfuscate ? {obfuscate: true} : {});
+}
 // Bridges between agents, and who muted whom. op: mode, create, approve, deny, pause, resume, remove or unmute.
 // Every reply is the new list; that to approve also has the receipt of the message it sent.
 export function listBridges() { return guarded('/api/bridges', null, 'GET'); }
@@ -109,23 +140,34 @@ export function changeBridges(op, body) { return guarded('/api/bridges', {op, ..
 // A question a T3 Code agent waits on, by its opaque ref. `answers`: one {choices: [option index], text} per question.
 export function readQuestion(ref) { return guarded('/api/t3/question/read', {ref}); }
 export function respondQuestion(ref, revision, answers) { return guarded('/api/t3/question/respond', {ref, revision, answers}); }
+// A pending interaction a Minibrain Agent session waits on.
+export function readMinibrainQuestion(agent) {
+  return guarded('/api/questions?' + new URLSearchParams({agent}), null, 'GET');
+}
+export function respondMinibrainQuestion({agent, interaction_id, revision, answers, request_id}) {
+  return guarded('/api/questions/answer', {agent, interaction_id, revision, answers, request_id});
+}
 
 // Stale lane-links: point these registered collections at one open session (the server builds the link).
-export function repairRoute(collections, expected_digest, target_agent_id) {
-  return guarded('/api/routes/repair', {collections, expected_digest, target_agent_id});
+export function repairRoute(route, target, recent) {
+  return guarded('/api/routes/repair', {
+    collections: route.collections.map(c => c.id), expected_digest: route.old_link_digest,
+    review_digest: route.review_digest, target_agent_id: target.id, target_digest: target.digest, recent,
+  });
 }
 
 export function resolveSend(target) { return send('/resolve', {target}); }
 // `allowResume`: the user was told that the T3 Code thread is stopped, and that this starts it again.
 // `record`: what the server writes down before it sends this, for agents to check (threads.py).
-export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false, record = null, attachment = null) {
+export function submitSend(request_id, target, text, task = null, screenshot = null, allowResume = false, record = null, attachment = null, when = null) {
   return send('', {request_id, target, text, ...(task ? {task} : {}), ...(screenshot ? {screenshot} : {}),
     ...(attachment ? {attachment} : {}),
-    ...(allowResume ? {allow_resume: true} : {}), ...(record ? {record} : {})});
+    ...(allowResume ? {allow_resume: true} : {}), ...(record ? {record} : {}),
+    ...(when ? {when} : {})});
 }
 export function receiptSend(request_id, app_epoch) { return send('/receipt', {request_id, app_epoch}); }
-export function launchSession({project, env = '', title = null, text = '', request_id, screenshot = null}) {
-  return guarded('/api/launch', {project, ...(env ? {env} : {}), ...(title ? {title} : {}), text, request_id,
+export function launchSession({host = '', project, env = '', title = null, text = '', request_id, screenshot = null}) {
+  return guarded('/api/launch', {...(host ? {host} : {}), project, ...(env ? {env} : {}), ...(title ? {title} : {}), text, request_id,
     ...(screenshot ? {screenshot} : {})});
 }
 export function promoteSend(agent, {env = '', requestId, turnId = null} = {}) {
@@ -137,6 +179,11 @@ export function stopAgent(agent, {env = '', turnId, requestId} = {}) {
 
 // Takes back the answers to one version of a card, or only its Asked mark.
 export function undoReply(payload) { return api('POST', '/api/replies', {...payload, undo: true}); }
+
+// Dismisses an open task locally (without waking its agent), or retracts that dismissal when undo is true.
+export function dismissTaskRequest(payload, undo = false) {
+  return guarded('/api/task-dismiss', {...payload, ...(undo ? {undo: true} : {})});
+}
 
 export function ackItems(items, undo = false) { return api('POST', '/api/ack', {items, undo}); }
 

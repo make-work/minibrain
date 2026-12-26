@@ -5,7 +5,7 @@
     "summary": "Renames the default FYI folder to collection.fyi with safe upgrade migration and adds a visual decision-card guide to AGENTS.md."
   },
   "app": {
-    "version": "0.10.26",
-    "summary": "Supports collection.fyi alongside legacy FYI folders with in-place --register repointing, and cuts TASKS.md in half."
+    "version": "0.10.27",
+    "summary": "Adds one searchable inbox, dismissing decisions without answering, up to three open chats, Minibrain Agent and T3 Code connections in one place, and more collection hints."
   }
 }

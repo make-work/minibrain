@@ -6,6 +6,9 @@ export const taskStaleNotice = 'Task changed; review before sending';
 const notices = new Map([
   [taskStaleNotice, ['task_stale']],
   ['Waiting for approval in RepoPrompt', ['protected_prompt', 'provider_review', 'needs_approval']],
+  ['Approval required in RepoPrompt', ['manual_approval_required']],
+  ['RepoPrompt needs to be reconnected', ['invalid_bearer_token']],
+  ['RepoPrompt is not connected', ['not_connected']],
   ['Approve connection in RepoPrompt', ['connection_approval_required']],
   ['Session changed', ['target_changed']],
   ['Session not open in RepoPrompt', ['closed_or_missing', 'target_unavailable', 'target_not_resident',
@@ -41,12 +44,13 @@ export function sendNotice(code, host) {
   return host === 't3code' && t3Notices.get(code) || notices.get(code)?.replace('RepoPrompt', hostTitle(host));
 }
 const launchNotices = new Map([
-  ['invalid_request', 'T3 Code rejected the launch'],
+  ['invalid_request', 'RepoPrompt rejected the launch'],
+  ['unsupported', 'RepoPrompt version does not support starting sessions'],
   ['outcome_unknown', 'Launch status uncertain'],
   ['in_progress', 'Starting session...'],
 ]);
-export function launchNotice(code) {
-  return launchNotices.get(code) || sendNotice(code, 't3code');
+export function launchNotice(code, host = 't3code') {
+  return launchNotices.get(code)?.replace('RepoPrompt', hostTitle(host)) || sendNotice(code, host);
 }
 
 const stopNotices = new Map([
@@ -113,4 +117,19 @@ export function acceptedText(result, name, host) {
   return (isSavedNotStarted(result) ? `Saved in ${hostTitle(host)}; ${name} did not start`
     : (result.status === 'queued' ? 'Queued for ' : 'Sent to ') + name + (result.read === false ? ', not read yet' : '')) +
     (result.recorded === false ? '; not on record' : '');
+}
+
+const inboxNotices = new Map([
+  ['newer_reply', 'Updated meanwhile'],
+  ['revision_mismatch', 'Updated meanwhile'],
+  ['op_id_conflict', 'Updated meanwhile'],
+  ['delivery_sending', 'Cannot settle right now'],
+  ['delivery_queued', 'Cannot settle right now'],
+  ['delivery_uncertain', 'Cannot settle right now'],
+  ['delivery_failed', 'Cannot settle right now'],
+  ['open_obligation', 'Cannot settle right now'],
+  ['threads_unreadable', 'Inbox unavailable'],
+]);
+export function inboxNotice(reason) {
+  return inboxNotices.get(reason) || '';
 }

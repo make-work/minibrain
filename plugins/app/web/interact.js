@@ -6,12 +6,14 @@ import { app, currentLayout, findSubgroup, groupOf, subgroupOf, LINK_COLORS } fr
 import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
 import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
+import { decorationPicker, closeDecorationPicker } from './decorations.js';
 import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, syncTableSelection, toggleTable, toggleTip } from './panels.js';
+import { applyFilter, hasFilterQuery, closePopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentUnread, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { openFocusStage } from './focus.js';
+import { FLOAT_BODY_CLICK, openSession } from './chat_workspace.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 import { holdsReload } from './reload.js';
 
@@ -116,7 +118,7 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
@@ -279,7 +281,7 @@ stage.addEventListener('keydown', function (e) {
   e.preventDefault();
   if (e.repeat) return;
   if (e.metaKey || e.ctrlKey) e.target.querySelector('.agent-open')?.click();
-  else toggleTip(e.target.dataset.id);
+  else openAgentCoordination(e.target.dataset.id, e.target);
 });
 stage.addEventListener('click', function (e) {
   if (swallowClick) { e.preventDefault(); e.stopPropagation(); return; }
@@ -288,21 +290,32 @@ stage.addEventListener('click', function (e) {
   const rmChip = e.target.closest('.rm-chip');
   if (rmChip) {
     e.preventDefault(); e.stopPropagation();
+    const agent = chip && app.model?.byId.get(chip.dataset.id);
+    const first = agent?.roadmaps?.find(r => r.mode === 'owner') || agent?.roadmaps?.[0];
     if (chip) setPin({ kind: 'agent', id: chip.dataset.id });
-    openRoadmapDrawer(rmChip.dataset.roadmap, rmChip.dataset.lane || null, null);
+    openRoadmapDrawer(rmChip.dataset.roadmap || first?.id, rmChip.dataset.lane || first?.lane || null, null);
     syncTableSelection();
+    return;
+  }
+  const threadsPill = e.target.closest('.threads-chip');
+  if (threadsPill && chip) {
+    e.preventDefault(); e.stopPropagation();
+    if (Number(threadsPill.dataset.unread) > 0) openAgentUnread(chip.dataset.id, threadsPill);
+    else openAgentCoordination(chip.dataset.id, { trigger: threadsPill, tab: 'threads' });
     return;
   }
   const pill = e.target.closest('.now-chip, .backlog-chip, .ack-pill');
   if (pill && chip) {
     e.preventDefault(); e.stopPropagation();
     const tab = pill.matches('.now-chip') ? 'now' : pill.matches('.backlog-chip') ? 'backlog' : 'fyi';
-    openFocusStage(tab, {agentId: chip.dataset.id, trigger: pill});
+    openFocusStage(tab, {agentId: chip.dataset.id, trigger: pill, section: tab});
     return;
   }
-  if (chip && e.target.closest('.urgency-badge')) {
+  const urgency = e.target.closest('.urgency-badge');
+  if (chip && urgency) {
     e.preventDefault(); e.stopPropagation();
-    toggleTip(chip.dataset.id, 'details');
+    if (urgency.classList.contains('delivery-issue')) openAgentCoordination(chip.dataset.id, urgency);
+    else toggleTip(chip.dataset.id, 'details');
     return;
   }
   if (chip && e.target.closest('.sub-pill')) {
@@ -313,7 +326,7 @@ stage.addEventListener('click', function (e) {
   const agentChat = e.target.closest('.agent-chat');
   if (agentChat && chip) {
     e.preventDefault(); e.stopPropagation();
-    openFocusStage('chat', {agentId: chip.dataset.id, trigger: agentChat});
+    openSession(chip.dataset.id, agentChat);
     return;
   }
   if (e.target.closest('.agent-open, .agent-actions')) return;
@@ -322,7 +335,7 @@ stage.addEventListener('click', function (e) {
     else if (isDrawerOpen() && syncDrawerWithAgent(app.model.byId.get(chip.dataset.id))) {
       setPin({ kind: 'agent', id: chip.dataset.id });
       syncTableSelection();
-    } else toggleTip(chip.dataset.id);
+    } else if (!FLOAT_BODY_CLICK || !openSession(chip.dataset.id, chip)) openAgentCoordination(chip.dataset.id, chip);
     return;
   }
   if (chip) togglePin({ kind: 'agent', id: chip.dataset.id });
@@ -424,6 +437,7 @@ menu.addEventListener('pointerleave', () => { menuHovered = false; });
 document.addEventListener('pointerover', e => { if (menuHovered && !menu.contains(e.target)) menuHovered = false; }, true);
 
 export function closeMenu() {
+  closeDecorationPicker();
   menuState = null; menuHovered = false;
   if (menu.hidden) return false;
   menu.hidden = true; menu.textContent = '';
@@ -454,14 +468,27 @@ function menuSig(st, t) {
 
 // Keeps the menu inside the window. Its width is measured at the left edge, where nothing squeezes it.
 function placeMenu() {
+  if (!menuState || menu.hidden) return;
   menu.style.left = menu.style.top = '8px';
-  const left = clamp(menuState.x, 8, Math.max(8, window.innerWidth - menu.offsetWidth - 8));
-  const top = clamp(menuState.y, 8, Math.max(8, window.innerHeight - menu.offsetHeight - 8));
-  menu.style.left = left + 'px'; menu.style.top = top + 'px';
+  const maxLeft = Math.max(8, window.innerWidth - menu.offsetWidth - 8);
+  const maxTop = Math.max(8, window.innerHeight - menu.offsetHeight - 8);
+  let {x, y} = menuState;
+  // Keep the chip visible for previews, including when a resize refits the map.
+  const box = menu.querySelector('.decoration-picker') && resolveMenuTarget(menuState)?.el?.getBoundingClientRect();
+  if (box) {
+    x = clamp(x, box.left, box.right);
+    y = clamp(y, box.top, box.bottom);
+    if (box.bottom + 6 <= maxTop) y = box.bottom + 6;
+    else if (box.top - 6 - menu.offsetHeight >= 8) y = box.top - 6 - menu.offsetHeight;
+    else if (box.right + 6 <= maxLeft) x = box.right + 6;
+    else if (box.left - 6 - menu.offsetWidth >= 8) x = box.left - 6 - menu.offsetWidth;
+  }
+  menu.style.left = clamp(x, 8, maxLeft) + 'px'; menu.style.top = clamp(y, 8, maxTop) + 'px';
 }
-window.addEventListener('resize', function () { if (menuState && !menu.hidden) placeMenu(); });
+window.addEventListener('resize', function () { if (menuState) requestAnimationFrame(placeMenu); });
 
 function populateMenu(st, target) {
+  closeDecorationPicker();
   menu.textContent = '';
   if (st.kind === 'agent') agentMenu(target);
   else if (st.kind === 'window') windowMenu(target);
@@ -496,6 +523,7 @@ export function refreshMenu() {
   const active = menu.contains(document.activeElement) ? document.activeElement : null;
   if (menuHovered
       || Array.from(menu.querySelectorAll('input')).some(input => input === active || input.value !== input.defaultValue)
+      || menu.querySelector('.decoration-search:not([hidden])')
       || menu.querySelector('button.confirm')) return;
   const scrolled = menu.scrollTop;
   populateMenu(menuState, target);
@@ -625,6 +653,7 @@ function sortedGroups(test) {
 function agentMenu(a) {
   const id = a.id;
   mHead(a.label);
+  mItem('Details', () => toggleTip(id, 'details'), null, 'details');
   if (a.needs && !a.seen) {
     mItem('Seen', function () {
       const cur = app.model?.byId.get(id);
@@ -632,10 +661,14 @@ function agentMenu(a) {
       markSeen(cur);
       cur.el.classList.remove('glow');
     });
-    mSep();
   }
+  mSep();
   linkRows('agents', id, a.sourceName);
   mSep();
+  if (!app.ui.obfuscate) {
+    menu.append(decorationPicker(id, closeMenu, placeMenu));
+    mSep();
+  }
   pinItem({ kind: 'agent', id: id });
 }
 
@@ -849,5 +882,5 @@ document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
   const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-replies, #btn-layouts, #view, #task-lightbox, #status')) closePopover(e.target?.id === 'focus-backdrop');
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-threads, #bar-replies, #bar-decide, #btn-layouts, #view, #task-lightbox, #status')) closePopover(e.target?.id === 'focus-backdrop');
 }, true);

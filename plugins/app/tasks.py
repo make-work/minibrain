@@ -1484,6 +1484,55 @@ def derive(items, archived=None, now=None, external_items=None, *, is_ack=False)
                     past_delivery=past_delivery)
 
 
+def collection_hints(blocks, *, text_hints=False, today=None):
+    """Advisory checks on the primary CLI snapshot only. Group by collection, never quote record text."""
+    today = today or datetime.date.today()
+    if text_hints:
+        login = os.environ.get("USER", "").strip()
+        person = r"you|your|(?:the\s+)?(?:user|founder)" + ("|" + re.escape(login) if login else "")
+        waiting = re.compile(r"\b(?:wait(?:s|ing)?\s+(?:for|on)|await(?:s|ing)?|blocked(?:\s+(?:by|on))?|"
+                             r"pending|needs?(?:\s+from)?|ready\s+for)\s+(?:" + person + r")\b", re.I)
+    for block in blocks:
+        if not SLUG.fullmatch(block["id"]):
+            continue
+        missing = high = aging = 0
+        entries, possible = [], []
+        for item in block["items"]:
+            state = item["state"]
+            if state == "awaiting-user" and block.get("role") != "acknowledgment" and item["tier"] != "ack":
+                flagged = item.get("now_flag") or item.get("now_reason")
+                if not item.get("priority"):
+                    missing += 1
+                elif (item["priority"] == "high" and not flagged and not item.get("due")
+                      and not item.get("blocked") and item["tier"] != "coming"):
+                    high += 1
+                days = item.get("days_until_due")
+                if (item["tier"] == "later" and not flagged and not item.get("blocked")
+                        and days is not None and item["lead"] < days <= SOON_WINDOW_DAYS):
+                    entries.append(item["enters_now"])
+            if state == "in-progress" and item.get("record_date"):
+                if (today - datetime.date.fromisoformat(item["record_date"])).days > 14:
+                    aging += 1
+            if text_hints and state in ("in-progress", "blocked") and SLUG.fullmatch(item["id"]):
+                fields = [item.get(k) for k in ("state_raw", "title", "summary", "next", "now_reason")]
+                if any(waiting.search(text) for text in fields + item.get("waiting_on", []) if text):
+                    possible.append(item["id"])
+        parts = []
+        if missing:
+            parts.append(f"{missing} awaiting-user without priority")
+        if high:
+            parts.append(f"advisory: {high} high without now or due (is work blocked?)")
+        if entries:
+            dates = ", ".join(sorted(set(entries)))
+            parts.append(f"advisory: {len(entries)} due within 7 days with short lead (enters Now: {dates})")
+        if aging:
+            parts.append(f"aging review: {aging} in-progress older than 14 days")
+        if possible:
+            parts.append(f"possible waits for user: {len(possible)} ({', '.join(possible)})")
+        if parts:
+            yield "hint: %s: %s" % (block["id"], " | ".join(parts))
+
+
 def has_graph_links(items, has_incoming=False):
     """True when at least one active item declares needs/serves or receives cross-collection links."""
     if has_incoming:
@@ -1543,7 +1592,7 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
     may still belong to (Route.offer). Returns path-free dicts for the page.
     A link is also alive when the app that stands in for its own (see Roster) has that session.
     """
-    roster = agents if isinstance(agents, Roster) else Roster(agents, entries)
+    roster = agents if isinstance(agents, Roster) else Roster(agents, entries, {"sessions": saved})
     saved = [address(s) for s in saved]
     ids = {(app, sid) for app, sid, _, _ in saved}
     pairs = {(app, sid, ws) for app, sid, ws, _ in saved}
@@ -1560,7 +1609,7 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
 
     groups, by_id = {}, {entry["id"]: entry for entry in entries}
 
-    def add(raw_link, lane, kind, value, entry):
+    def add(raw_link, lane, kind, value, entry, explicit_lane=None):
         parts = link_parts(raw_link, allowed_schemes)
         identity = link_identity(parts)
         if not identity or not dead(parts[0], *parts[2:]):
@@ -1569,9 +1618,13 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
         key = hashlib.sha256("\0".join((*identity, lane.lower())).encode("utf-8")).hexdigest()[:12]
         if key not in groups:
             _, _, sid, ws, tab = parts
-            groups[key] = {"key": key, "lane": _redact_host_paths(lane), "old_target": (sid or tab or ws)[:8].upper(),
+            groups[key] = {"key": key, "lane": _redact_host_paths(lane), "old_target": _redact_host_paths(sid or tab or ws)[:8].upper(),
                            "old_link_digest": lane_link_digest(raw_link, allowed_schemes),
                            "collections": [], "items": [], "_lane": lane.lower(), "_agents": set()}
+        if kind == "items":
+            routed = roster.confirmed_override(entry, explicit_lane, raw_link)
+            if routed:
+                value["routed_to"] = routed
         groups[key][kind].append(value)
         route = roster.route(entry or {"lane": "", "lane_link": ""}, lane, raw_link)
         groups[key]["_agents"].add(route.agent or route.offer)
@@ -1585,16 +1638,30 @@ def stale_lane_links(entries, item_links, saved, agents, allowed_schemes=ALLOWED
     for ref in item_links:
         add(ref["lane_link"], ref["lane"], "items", {
             "source": ref["source"], "source_title": _redact_host_paths(ref["source_title"]),
-            "id": ref["id"], "title": _redact_host_paths(ref["title"])}, by_id.get(ref["source"]))
+            "id": ref["id"], "title": _redact_host_paths(ref["title"])}, by_id.get(ref["source"]),
+            ref.get("explicit_lane", ref["lane"]))
 
     out = []
     for group in sorted(groups.values(), key=lambda g: (g["_lane"], g["key"])):
         del group["_lane"]
-        found = group.pop("_agents") - {None}
-        if len(found) == 1:
+        found = group.pop("_agents")
+        if len(found) == 1 and None not in found:
             group["suggested_id"] = found.pop()
         out.append(group)
     return out
+
+
+def _later_band(item, scheduled):
+    """Use derived calendar days so the browser and CLI rank the same snapshot."""
+    if not scheduled and item["stale"]:
+        return 5
+    high = item.get("priority") == "high"
+    days = item.get("days_until_due")
+    if high and (not scheduled or days is not None and days - item["lead"] <= SOON_WINDOW_DAYS):
+        return 1
+    if days is not None and days <= 10:
+        return 2
+    return 3 if high else 4
 
 
 def _item_sort_key(item):
@@ -1612,9 +1679,8 @@ def _item_sort_key(item):
     if tier == "ack":
         return (1, date_rank, rid)
     if tier == "later":
-        if due_date:
-            return (2, 0, item["enters_now"], rid)
-        return (2, 2 if item["stale"] else 1, prio, date_rank, rid)
+        schedule = (0, item["enters_now"] or due_date) if due_date else (1, date_rank)
+        return (2, _later_band(item, bool(due_date)), prio, schedule, rid, item.get("source", ""))
     return (3, 0 if item["state"] == "in-progress" else 1 if item["blocked"] else 2,
             due_date or "9999", rid)
 
@@ -1626,6 +1692,37 @@ def _closed_routes(rec, ids, roster):
     found = [rec["items"].get(rid) or rec["archived"].get(rid) for rid in ids]
     agents = {it["id"]: roster.route(rec["entry"], it["lane"], it["lane_link"]).agent for it in found if it and not is_open(it)}
     return {rid: agent for rid, agent in agents.items() if agent}
+
+
+def _watched_statuses(by_id, watched_keys):
+    """{card_key: 'open'|'done'|'missing'|'removed'|'unconfirmed'} for watched '<col>/<id>' card keys.
+
+    Never conflates disappearance or a read error with explicit 'done'.
+    """
+    out = {}
+    for card_key in watched_keys:
+        if not isinstance(card_key, str) or "/" not in card_key:
+            continue
+        col, _, rid = card_key.partition("/")
+        if not col or not rid:
+            continue
+        rec = by_id.get(col)
+        if rec is None:
+            out[card_key] = "removed"
+            continue
+        if rec["items"] is None:
+            out[card_key] = "unconfirmed"
+            continue
+        item = rec["items"].get(rid)
+        if item is not None:
+            out[card_key] = "open" if is_open(item) else "done"
+            continue
+        arch = (rec["archived"] or {}).get(rid)
+        if arch is not None:
+            out[card_key] = "done" if arch.get("state") == "done" else "missing"
+            continue
+        out[card_key] = "unconfirmed" if rec["incomplete"] else "missing"
+    return out
 
 
 def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, external_items=None, has_incoming=False,
@@ -2130,7 +2227,8 @@ def _collection_sigs(collection_dir, *, include_images=False):
     return (str(collection_dir), dir_sig, names is None, archive_sig, files, tuple(images), cold)
 
 
-def load_collections(entries, agents, now=None, *, include_journey=False, warning_ids=None, link_refs=None, closed_ids=()):
+def load_collections(entries, agents, now=None, *, include_journey=False, warning_ids=None, link_refs=None,
+                     closed_ids=(), watched_keys=(), watched_status_out=None):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     `agents`: a Roster of these entries, or the agents for one. Returns (blocks, warnings). Zero host paths returned.
@@ -2139,10 +2237,13 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
     A `link_refs` list receives each open record's own lane-link outside watched folders.
     A block says as `closed`, {id: agent id}, which of `closed_ids` are closed tasks of its own, and nothing else
     about them.
+    When `watched_status_out` is a dict, it receives `{card_key: 'open'|'done'|'missing'|'removed'|'unconfirmed'}`
+    for each `<col>/<id>` in `watched_keys`.
     """
     roster = agents if isinstance(agents, Roster) else Roster(agents, entries)
     include_journey = bool(include_journey)
     closed_ids = tuple(sorted(set(closed_ids)))
+    watched_keys = tuple(sorted({k for k in watched_keys if isinstance(k, str) and "/" in k}))
     today, now_tz, now_epoch = _now_parts(now)
 
     def collection_sigs():
@@ -2158,6 +2259,7 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
         roster.key,
         include_journey,
         closed_ids,
+        watched_keys,
         sigs,
     )
     with _CACHE_LOCK:
@@ -2166,7 +2268,8 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
     if hit is not None and hit[3] is not None and now_epoch is not None and now_epoch >= hit[3]:
         hit = None
     if hit is None:
-        hit = _load_collections(entries, roster, now, include_journey=include_journey, closed_ids=closed_ids)
+        hit = _load_collections(entries, roster, now, include_journey=include_journey,
+                                closed_ids=closed_ids, watched_keys=watched_keys)
         cacheable = hit[2]
         if cacheable and cold:
             warm_sigs = collection_sigs()
@@ -2209,19 +2312,21 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
     blocks, warnings = hit[0], hit[1]
     if link_refs is not None:
         link_refs.extend(dict(ref) for ref in hit[4])
+    if watched_status_out is not None:
+        watched_status_out.update(hit[5])
     notes = [note for cid, note in warnings if warning_ids is None or cid in warning_ids]
     return [dict(b) for b in blocks], notes
 
 
-def _load_collections(entries, roster, now, *, include_journey=False, closed_ids=()):
-    """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs).
+def _load_collections(entries, roster, now, *, include_journey=False, closed_ids=(), watched_keys=()):
+    """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs, watched_status).
 
     Not cacheable when any collection was partly unreadable. next_flip is the next time
     an open deadline becomes imminent or overdue, or a timed delivery passes (epoch seconds), or None. link_refs are
     the open records' own lane-links outside watched folders (raw links stay server-side).
     """
     now_epoch = _now_parts(now)[2]
-    records, _, external_items, incoming = _load_registry_graph(entries, now=now)
+    records, by_id, external_items, incoming = _load_registry_graph(entries, now=now)
     blocks, warnings = [], []
     cacheable = not any(rec["incomplete"] or rec["load_errors"] for rec in records)
     for rec in records:
@@ -2248,10 +2353,12 @@ def _load_collections(entries, roster, now, *, include_journey=False, closed_ids
     flips = [moment for moment in moments if now_epoch is not None and moment > now_epoch]
     link_refs = tuple(
         {"source": rec["entry"]["id"], "source_title": rec["entry"]["title"], "id": rid,
-         "title": item["title"] or rid, "lane": item["lane"] or rec["entry"]["lane"], "lane_link": item["lane_link"]}
+         "title": item["title"] or rid, "lane": item["lane"] or rec["entry"]["lane"],
+         "explicit_lane": item["lane"], "lane_link": item["lane_link"]}
         for rec in records if rec["items"] is not None and not rec["entry"].get("scope")
         for rid, item in sorted(rec["items"].items()) if item.get("open") and item["lane_link"])
-    return blocks, warnings, cacheable, min(flips, default=None), link_refs
+    watched_status = _watched_statuses(by_id, watched_keys) if watched_keys else {}
+    return blocks, warnings, cacheable, min(flips, default=None), link_refs, watched_status
 
 
 def document_from_registry(entries, collection_id, now=None):

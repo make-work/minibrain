@@ -24,6 +24,7 @@ are counted, not drawn. The app can add a tab without saving the tab list, so a 
 that began after the last save has the tab its index entry names.
 """
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -34,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from collections import namedtuple
@@ -237,9 +239,49 @@ def _send_target(target):
             and re.fullmatch(r"[0-9]+", target["binding_transition_generation"]) is not None)
 
 
+def _send_lookup(target):
+    return (isinstance(target, dict) and not (target.keys() - {"session_id", "workspace_id", "tab_id"})
+            and _send_uuid(target.get("session_id"))
+            and all(isinstance(v, str) and v.strip() for v in target.values()))
+
+
+def _send_bearer_token(value):
+    return (isinstance(value, str) and 1 <= len(value) <= 4096
+            and all(0x21 <= ord(ch) <= 0x7e for ch in value))
+
+
+def _send_answer(answer):
+    if not isinstance(answer, dict) or not answer:
+        return False
+    if answer.keys() == {"decision"}:
+        return answer["decision"] in ("accept", "decline", "cancel")
+    if answer.keys() - {"options", "text"}:
+        return False
+    opts, text = answer.get("options"), answer.get("text")
+    if "options" in answer:
+        if not isinstance(opts, list) or len(opts) > 64:
+            return False
+        for o in opts:
+            if not isinstance(o, str) or not o.strip() or len(o) > 256:
+                return False
+            try:
+                o.encode("utf-8")
+            except UnicodeError:
+                return False
+    if "text" in answer:
+        if not isinstance(text, str):
+            return False
+        try:
+            if len(text.encode("utf-8")) > 8192:
+                return False
+        except UnicodeError:
+            return False
+    return bool(opts) or (isinstance(text, str) and bool(text.strip()))
+
+
 def _send_ids(payload):
     """The part of a send request, or of its reply, that holds ids of the app."""
-    return payload if payload.get("op") == "receipt" else payload.get("target")
+    return payload if payload.get("op") in ("receipt", "create") else payload.get("target")
 
 
 def _map_send_ids(fields, change, product):
@@ -249,6 +291,8 @@ def _map_send_ids(fields, change, product):
 
 def send_product(payload):
     """The product whose session a send request from the map names; ValueError when its ids name both."""
+    if payload.get("op") == "revoke":
+        return MINIBRAIN_AGENT
     ids = _send_ids(payload)
     named = {is_minibrain_agent_id(ids[key]) for key in ("session_id", "workspace_id", "app_epoch")
              if key in ids} if isinstance(ids, dict) else set()
@@ -259,7 +303,7 @@ def send_product(payload):
 
 def strip_send(payload, product):
     """A send request with the ids the product's CLI knows."""
-    if payload.get("op") == "receipt":
+    if payload.get("op") in ("receipt", "create"):
         return _map_send_ids(payload, strip_product_prefix, product)
     target = payload.get("target")
     return {**payload, "target": _map_send_ids(target, strip_product_prefix, product)} if isinstance(target, dict) else payload
@@ -268,7 +312,7 @@ def strip_send(payload, product):
 def prefix_send(result, product):
     """A sanitized reply with the ids the map knows."""
     target = result.get("target")
-    return {**result, "target": _map_send_ids(target, prefix_product_id, product)} if target else result
+    return {**result, "target": _map_send_ids(target, prefix_product_id, product)} if isinstance(target, dict) else result
 
 
 def encode_direct_send(payload):
@@ -277,28 +321,83 @@ def encode_direct_send(payload):
     op = payload.get("op")
     keys = {"version", "op"}
     if op == "resolve":
-        target = payload.get("target")
-        if (not isinstance(target, dict) or target.keys() - {"session_id", "workspace_id", "tab_id"}
-                or not _send_uuid(target.get("session_id"))
-                or any(not isinstance(v, str) or not v.strip() for v in target.values())):
+        if not _send_lookup(payload.get("target")):
             raise ValueError("invalid resolve target")
         keys.add("target")
+        if "bearer_token" in payload:
+            if not _send_bearer_token(payload["bearer_token"]):
+                raise ValueError("invalid bearer token")
+            keys.add("bearer_token")
+    elif op == "pending":
+        target = payload.get("target")
+        if not (_send_lookup(target) or _send_target(target)):
+            raise ValueError("invalid pending target")
+        keys.add("target")
+        if "bearer_token" in payload:
+            if not _send_bearer_token(payload["bearer_token"]):
+                raise ValueError("invalid bearer token")
+            keys.add("bearer_token")
     elif op == "submit":
         text = payload.get("text")
         if not _send_target(payload.get("target")) or not _send_uuid(payload.get("request_id")):
             raise ValueError("invalid submit target or request ID")
-        if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > 8192:
+        try:
+            text_bytes = len(text.encode("utf-8")) if isinstance(text, str) else -1
+        except UnicodeError:
+            raise ValueError("invalid send text") from None
+        if not isinstance(text, str) or not text.strip() or text_bytes > 8192:
             raise ValueError("invalid send text")
         keys.update(("request_id", "target", "text"))
+        if "when" in payload:
+            if payload["when"] != "after_turn":
+                raise ValueError("invalid send timing")
+            keys.add("when")
+        if "bearer_token" in payload:
+            if not _send_bearer_token(payload["bearer_token"]):
+                raise ValueError("invalid bearer token")
+            keys.add("bearer_token")
     elif op == "receipt":
         if not all(_send_uuid(payload.get(key)) for key in ("request_id", "app_epoch")):
             raise ValueError("invalid receipt IDs")
         keys.update(("request_id", "app_epoch"))
+        if "bearer_token" in payload:
+            if not _send_bearer_token(payload["bearer_token"]):
+                raise ValueError("invalid bearer token")
+            keys.add("bearer_token")
+    elif op == "revoke":
+        if not _send_bearer_token(payload.get("bearer_token")):
+            raise ValueError("invalid bearer token")
+        keys.add("bearer_token")
+    elif op == "respond":
+        if (not _send_uuid(payload.get("request_id")) or not _send_target(payload.get("target"))
+                or not _send_uuid(payload.get("interaction_id")) or not _send_answer(payload.get("answer"))
+                or not _send_bearer_token(payload.get("bearer_token"))):
+            raise ValueError("invalid respond fields")
+        keys.update(("request_id", "target", "interaction_id", "answer", "bearer_token"))
+    elif op == "stop":
+        if (not _send_uuid(payload.get("request_id")) or not _send_target(payload.get("target"))
+                or not _send_uuid(payload.get("turn_id")) or not _send_bearer_token(payload.get("bearer_token"))):
+            raise ValueError("invalid stop fields")
+        keys.update(("request_id", "target", "turn_id", "bearer_token"))
+    elif op == "create":
+        text = payload.get("text")
+        try:
+            text_bytes = len(text.encode("utf-8")) if isinstance(text, str) else -1
+        except UnicodeError:
+            raise ValueError("invalid create fields") from None
+        if (not _send_uuid(payload.get("request_id")) or not _send_uuid(payload.get("workspace_id"))
+                or not isinstance(text, str) or not text.strip() or text_bytes > 8192
+                or not _send_bearer_token(payload.get("bearer_token"))):
+            raise ValueError("invalid create fields")
+        keys.update(("request_id", "workspace_id", "text", "bearer_token"))
     else:
         raise ValueError("invalid send operation")
     if payload.keys() != keys:
         raise ValueError("invalid send fields")
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeError:
+        raise ValueError("invalid send text") from None
     if len(raw) > 16384:
         raise ValueError("send payload too large")
     return raw
@@ -306,14 +405,19 @@ def encode_direct_send(payload):
 
 def direct_send_error(payload, unavailable=False):
     op = payload["op"]
-    code = "app_unavailable" if unavailable or op == "resolve" else (
-        "outcome_unknown" if op == "submit" else "receipt_unavailable")
+    read_only = op in ("resolve", "pending")
+    code = "app_unavailable" if unavailable or read_only else (
+        "receipt_unavailable" if op == "receipt" else "outcome_unknown")
     result = {"version": 1, "status": "error", "reason": {
-        "code": code, "acceptance_unknown": not unavailable and op != "resolve",
+        "code": code, "acceptance_unknown": not unavailable and not read_only,
     }}
-    if op != "resolve":
+    if op in ("submit", "receipt", "create"):
         result.update(request_id=payload["request_id"], accepted=False, persisted=False,
                       dispatched=False, transcript_item_id=None)
+    elif op in ("stop", "respond"):
+        result["request_id"] = payload["request_id"]
+    if op == "pending":
+        result["interaction"] = None
     if op != "resolve" or not unavailable:
         result["target"] = None
     return result
@@ -354,6 +458,58 @@ def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
         return direct_send_error(payload)
 
 
+def _clean_interaction_text(value, limit):
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(
+        ch for ch in value
+        if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+    )
+    cleaned = tasks._redact_host_paths(cleaned).strip()
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit]
+    return cleaned
+
+
+def _sanitize_interaction(raw):
+    if not isinstance(raw, dict):
+        return None
+    inter_id = raw.get("id")
+    kind = raw.get("kind")
+    if not _send_uuid(inter_id) or kind not in ("question", "approval"):
+        return None
+    text = _clean_interaction_text(raw.get("text") if raw.get("text") is not None else "", 8000)
+    if text is None or (kind == "question" and not text):
+        return None
+    raw_opts = raw.get("options")
+    if raw_opts is None:
+        raw_opts = []
+    if not isinstance(raw_opts, list) or len(raw_opts) > 32:
+        return None
+    options, seen_ids = [], set()
+    for opt in raw_opts:
+        if not isinstance(opt, dict):
+            return None
+        opt_id = opt.get("id")
+        if (not isinstance(opt_id, str) or not 1 <= len(opt_id.strip()) <= 256
+                or not opt_id.isprintable() or opt_id in seen_ids):
+            return None
+        label = _clean_interaction_text(opt.get("label"), 1000)
+        desc = _clean_interaction_text(opt.get("description") if opt.get("description") is not None else "", 4000)
+        if not label or desc is None:
+            return None
+        seen_ids.add(opt_id)
+        options.append({"id": opt_id, "label": label, "description": desc})
+    return {
+        "id": inter_id,
+        "kind": kind,
+        "text": text,
+        "free_text": raw.get("free_text") is True,
+        "multiple": raw.get("multiple") is True,
+        "options": options,
+    }
+
+
 def sanitize_direct_send(payload, response):
     """Project the CLI protocol onto the browser boundary, never forwarding free text."""
     if not isinstance(response, dict):
@@ -361,6 +517,7 @@ def sanitize_direct_send(payload, response):
     status = response.get("status")
     if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,40}", status):
         return direct_send_error(payload)
+    op = payload["op"]
     result = {"version": 1, "status": status}
     if "target" in response:
         target = response["target"]
@@ -368,15 +525,6 @@ def sanitize_direct_send(payload, response):
             re.fullmatch(r"[A-Za-z0-9_-]{1,256}", target[key])
             for key in SEND_TARGET_KEYS - {"window_id"}
         ) else None
-    if payload["op"] != "resolve":
-        result.update(request_id=payload["request_id"], **{
-            key: response.get(key) is True for key in ("accepted", "persisted", "dispatched")
-        })
-        item_id = response.get("transcript_item_id")
-        result["transcript_item_id"] = item_id if _send_uuid(item_id) else None
-        result.setdefault("target", None)
-        if type(response.get("accepted")) is not bool:
-            return direct_send_error(payload)
     reason = response.get("reason")
     if isinstance(reason, dict):
         code = reason.get("code")
@@ -385,6 +533,37 @@ def sanitize_direct_send(payload, response):
         }
         if type(reason.get("acceptance_unknown")) is bool:
             result["reason"]["acceptance_unknown"] = reason["acceptance_unknown"]
+    if op in ("submit", "receipt", "create"):
+        result["request_id"] = payload["request_id"]
+        result.setdefault("target", None)
+        if type(response.get("accepted")) is bool:
+            result.update({key: response.get(key) is True for key in ("accepted", "persisted", "dispatched")})
+            item_id = response.get("transcript_item_id")
+            result["transcript_item_id"] = item_id if _send_uuid(item_id) else None
+        elif (status == "error" and "reason" in result
+              and result["reason"]["code"] in ("invalid_request", "invalid_bearer_token",
+                                               "unsupported_method", "unsupported_version")):
+            result.update(accepted=False, persisted=False, dispatched=False, transcript_item_id=None)
+            if "acceptance_unknown" not in result["reason"]:
+                result["reason"]["acceptance_unknown"] = False
+        else:
+            return direct_send_error(payload)
+    elif op in ("stop", "respond"):
+        result["request_id"] = payload["request_id"]
+        result.setdefault("target", None)
+        if type(response.get("accepted")) is bool:
+            result["accepted"] = response["accepted"]
+    elif op == "pending":
+        result.setdefault("target", None)
+        if status == "waiting":
+            inter = _sanitize_interaction(response.get("interaction"))
+            if inter is None:
+                return direct_send_error(payload)
+            result["interaction"] = inter
+        else:
+            result["interaction"] = None
+    elif op == "revoke":
+        result.setdefault("target", None)
     return result
 
 
@@ -461,7 +640,9 @@ def _opt_str(entry, key):
 
 _ISO_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?([Zz]|[+-]\d\d:?\d\d)", re.ASCII)
 _PENDING_KIND_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_LIVE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,120}")
 MAX_LIVE_STATE_FILE = 8 << 20   # 8 MiB bound for AgentsMap/live-state.json
+_STEP_KEY = os.urandom(16)
 _live_state_cache = {}          # path -> ((ino, mtime_ns, size), parsed_dict_or_None)
 _live_state_seen = {}           # product host -> (pid, app_epoch)
 _live_state_reprobed = {}       # product host -> (ino, mtime_ns, size) already reprobed once
@@ -499,6 +680,23 @@ def _safe_pending_kind(value):
         return None
     text = value.strip()
     return text if _PENDING_KIND_RE.fullmatch(text) else None
+
+
+def _safe_live_id(value):
+    """Sanitize an opaque UUID/slug live-state identifier (max 120 chars, zero content)."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if _LIVE_ID_RE.fullmatch(text) else None
+
+
+def _live_pending_id(entry, state, pending):
+    is_waiting = pending or (isinstance(state, str) and state.startswith("waitingFor"))
+    return _safe_live_id(entry.get("pending_interaction_id")) if is_waiting else None
+
+
+def _live_active_turn_id(entry, state):
+    return _safe_live_id(entry.get("active_turn_id")) if state in LIVE_WORKING_STATES else None
 
 
 def _live_run_state(entry):
@@ -1151,9 +1349,14 @@ def turns(session):
         short = turn.get("retentionTier") not in (None, "full")
         taken = taken or short or any(act.get("role") not in ("system", "note", "error") for act in acts)
         text, messages = clean_request(request.get("text")), []
+        ext_meta = request.get("externalInputMetadata")
+        ext_req = ext_meta.get("requestId") if isinstance(ext_meta, dict) else None
         if text:
-            messages.append(_marked(_chat_message(request, "user", text, "turn-%d" % number), unread=not taken,
-                                    other=request.get("crossSessionAttribution") or text.startswith(threads.BRIDGE_MARK)))
+            msg = _marked(_chat_message(request, "user", text, "turn-%d" % number), unread=not taken,
+                          other=request.get("crossSessionAttribution") or text.startswith(threads.BRIDGE_MARK))
+            if _send_uuid(ext_req) and not msg.get("other"):
+                msg["request"] = ext_req.lower()
+            messages.append(msg)
         for step, act in enumerate(acts):
             said = act.get("text")
             said = said.strip() if act.get("role") == act.get("itemKind") == "assistant" and isinstance(said, str) else ""
@@ -1362,7 +1565,8 @@ def turn_progress(session):
     if turn.get("completedAt") is not None:
         return {"step": "", "since": unix_time(turn.get("completedAt")), "turn_id": None, "can_stop": False}
     request = turn.get("request") if isinstance(turn.get("request"), dict) else {}
-    turn_id = _safe_turn_id(turn.get("id") or request.get("id"))
+    req_id = request.get("id")
+    turn_id = req_id if _send_uuid(req_id) else _safe_turn_id(turn.get("id") or req_id)
 
     def usable(act):
         if act.get("quietCheckInWakeID"):
@@ -1391,34 +1595,47 @@ def _live_progress(live, sid, session):
         return None, None
     if live_state not in LIVE_WORKING_STATES:
         return None, False
+    raw_active_turn_id = lentry.get("active_turn_id")
+    active_turn_absent = raw_active_turn_id is None or (isinstance(raw_active_turn_id, str) and not raw_active_turn_id.strip())
+    live_active_turn_id = _safe_live_id(raw_active_turn_id)
     raw_turn_id = lentry.get("last_turn_id")
     turn_id_absent = raw_turn_id is None or (isinstance(raw_turn_id, str) and not raw_turn_id.strip())
     live_turn_id = _safe_turn_id(raw_turn_id)
+    effective_turn_id = live_active_turn_id if live_active_turn_id is not None else (
+        live_turn_id if active_turn_absent else None
+    )
+    effective_absent = active_turn_absent and turn_id_absent
     raw_step = lentry.get("current_step")
     step = _clean_progress_step(raw_step) if isinstance(raw_step, str) else ""
     safe_pk = _safe_pending_kind(live_pending_kind)
     fallback = turn_progress(session)
     same_turn = (isinstance(fallback, dict)
-                 and (live_turn_id is None or fallback.get("turn_id") in (None, live_turn_id)))
-    # Never inherit a disk turn_id/step when live last_turn_id was provided but rejected as unsafe.
-    can_reuse_fallback = same_turn and (live_turn_id is not None or turn_id_absent)
+                 and (effective_turn_id is None or fallback.get("turn_id") in (None, effective_turn_id)))
+    # Never inherit a disk turn_id/step when live active_turn_id or last_turn_id was provided but rejected as unsafe.
+    can_reuse_fallback = same_turn and (effective_turn_id is not None or effective_absent)
     if step:
-        turn_id = live_turn_id if live_turn_id is not None else (
-            fallback.get("turn_id") if (turn_id_absent and can_reuse_fallback) else None
+        turn_id = effective_turn_id if effective_turn_id is not None else (
+            fallback.get("turn_id") if (effective_absent and can_reuse_fallback) else None
         )
         since = (fallback.get("since") if can_reuse_fallback else None) or live["updated"]
         prog = {"step": step, "since": since, "turn_id": turn_id, "can_stop": False}
+        if live_active_turn_id is not None:
+            prog["active_turn_id"] = live_active_turn_id
         if safe_pk:
             prog["pending_kind"] = safe_pk
         return prog, True
     if can_reuse_fallback:
         prog = dict(fallback)
-        if live_turn_id is not None and prog.get("turn_id") is None:
-            prog["turn_id"] = live_turn_id
+        if effective_turn_id is not None and (live_active_turn_id is not None or prog.get("turn_id") is None):
+            prog["turn_id"] = effective_turn_id
+        if live_active_turn_id is not None:
+            prog["active_turn_id"] = live_active_turn_id
         if safe_pk:
             prog["pending_kind"] = safe_pk
         return prog, True
-    prog = {"step": "", "since": live["updated"], "turn_id": live_turn_id, "can_stop": False}
+    prog = {"step": "", "since": live["updated"], "turn_id": effective_turn_id, "can_stop": False}
+    if live_active_turn_id is not None:
+        prog["active_turn_id"] = live_active_turn_id
     if safe_pk:
         prog["pending_kind"] = safe_pk
     return prog, True
@@ -1974,9 +2191,11 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
                         used, window, replies = hit[2][0], hit[2][1], hit[2][4]
                 except OSError:
                     pass
-            live_state, _, live_pending_kind = _live_run_state(lentry)
+            live_state, live_pending, live_pending_kind = _live_run_state(lentry)
             if live_state:
                 state = live_state
+            live_pending_id = _live_pending_id(lentry, state, live_pending)
+            live_active_turn_id = _live_active_turn_id(lentry, state)
             live_used = lentry.get("context_used")
             if type(live_used) is int and live_used > 0:
                 used = live_used
@@ -2043,6 +2262,17 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
         }
         if lentry is not None and live_pending_kind:
             agents[sid]["pending_kind"] = live_pending_kind
+        if lentry is not None and live_pending_id:
+            agents[sid]["pending_interaction_id"] = live_pending_id
+        if lentry is not None and live_active_turn_id:
+            agents[sid]["active_turn_id"] = live_active_turn_id
+        if lentry is not None and live_state == "running":
+            # A dock chip can see a step change without reading chat or getting
+            # the step text. The marker is local to this session and server run.
+            step = _clean_progress_step(lentry.get("current_step"))
+            if step:
+                data = (prefixed_sid + "\0" + step).encode("utf-8")
+                agents[sid]["step_key"] = hashlib.blake2s(data, key=_STEP_KEY, digest_size=8).hexdigest()
         if replies:
             agents[sid]["replies"] = list(replies)
         if seen[wid].get("closed"):

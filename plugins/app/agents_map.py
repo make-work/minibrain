@@ -59,6 +59,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
@@ -70,10 +71,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from weakref import WeakValueDictionary
 
 import branding
+import inbox_state
 import routing
 import tasks
 import threads
-from sources import bridge, chat_files, demo, folders, parse_version, read_version_file, repoprompt, send_screenshots, t3code
+from sources import bridge, chat_files, demo, folders, minibrain_auth, parse_version, read_version_file, repoprompt, send_screenshots, t3code
 from sources.state_io import json_text, locked_path, replace_json
 
 STATE_DIR = os.path.expanduser("~/Library/Application Support/minibrain")
@@ -90,15 +92,16 @@ MAX_CHAT_PAGE = 100   # messages in one /api/chat reply
 CHAT_NUMBER = re.compile(r"[0-9]{1,15}", re.ASCII)
 CHAT_FIELDS = ("role", "at", "other", "placed", "part", "writing", "request", "kind", "hash", "status", "screenshot", "attachment")   # beside its id and text
 CHAT_THREAD = re.compile(threads.REF)
-SCREENSHOT_NOTE = ("Pasted screenshot (local PNG, expires in 7 days). "   # what a send adds for a pasted image, before its path
-                   "If permitted, view just this file read-only with your image viewer. "
-                   "If you can't open it, say so:\n")
-SCREENSHOT_END = re.compile(r"(?:\A|\n\n)" + re.escape(SCREENSHOT_NOTE) + r"[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
-    re.escape(send_screenshots.DIRECTORY), send_screenshots.NAME.pattern))
-ATTACHMENT_NOTE = "Attached file (%s, expires in 7 days). If permitted, read just this file read-only:\n"
+SCREENSHOT_NOTE = "Pasted screenshot (local PNG, expires in 7 days):\n"   # what a send adds for a pasted image, before its path
+SCREENSHOT_END = re.compile(
+    r"(?:\A|\n\n)Pasted screenshot \(local PNG, expires in 7 days\)"
+    r"(?::|\. If permitted, view just this file read-only with your image viewer\. If you can't open it, say so:)\n"
+    r"[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
+        re.escape(send_screenshots.DIRECTORY), send_screenshots.NAME.pattern))
+ATTACHMENT_NOTE = "Attached file (%s, expires in 7 days):\n"
 ATTACHMENT_END = re.compile(
-    r"(?:\A|\n\n)Attached file \((?P<name>%s), expires in 7 days\)\. "
-    r"If permitted, read just this file read-only:\n[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
+    r"(?:\A|\n\n)Attached file \((?P<name>%s), expires in 7 days\)"
+    r"(?::|\. If permitted, read just this file read-only:)\n[^\n]*[/\\]%s[/\\]%s\s*\Z" % (
         send_screenshots.SAFE_FILENAME.pattern,
         re.escape(send_screenshots.ATTACH_DIRECTORY),
         send_screenshots.ATTACH_NAME.pattern))
@@ -277,8 +280,8 @@ REQUIRED_SWITCHES = ("links", "recent")
 SETTINGS_DEFAULTS = {"current": "main", "live": True, "theme": None}
 RETIRED_SWITCHES, RETIRED_SETTINGS = ("counts", "wake"), ("transition",)   # dropped when stored state has them
 REQUIRED_SETTINGS = ("current", "live", "theme")
-# The desktop apps `settings.sources` can switch off. Stored only once the user has chosen; both are on until then.
-SOURCE_HOSTS = (repoprompt.REPOPROMPT_CE.host, repoprompt.MINIBRAIN_AGENT.host)
+# The host apps `settings.sources` can switch off. Stored only once the user has chosen; all are on until then.
+SOURCE_HOSTS = (repoprompt.REPOPROMPT_CE.host, repoprompt.MINIBRAIN_AGENT.host, t3code.HOST)
 LINK_KINDS = {"agents": ID_RE, "windows": ID_RE, "groups": GROUP_ID_RE}
 
 
@@ -384,7 +387,11 @@ def _chat_progress(progress):
     turn_id = (raw_turn_id if isinstance(raw_turn_id, str) and 1 <= len(raw_turn_id) <= 256
                and raw_turn_id.isprintable() and raw_turn_id[:1] not in ("/", "\\", "~")
                and tasks._redact_host_paths(_chat_text(raw_turn_id)) == raw_turn_id else None)
-    out = {"step": step, "since": since, "turn_id": turn_id, "can_stop": progress.get("can_stop") is True and bool(turn_id)}
+    active_turn_id = repoprompt._safe_live_id(progress.get("active_turn_id"))
+    out = {"step": step, "since": since, "turn_id": turn_id,
+           "can_stop": progress.get("can_stop") is True and bool(active_turn_id or turn_id)}
+    if active_turn_id:
+        out["active_turn_id"] = active_turn_id
     changed_files = progress.get("changed_files")
     if type(changed_files) is int and changed_files > 0:
         out["changed_files"] = changed_files
@@ -1346,6 +1353,8 @@ class Sources:
         """One page of one agent's conversation, read from its app now. `env_id`: the T3 Code environment of the thread on
         the page. With `since`, its turns instead (see threads.py)."""
         if t3code.is_session_id(agent_id):
+            if not self.sources_enabled().get(t3code.HOST, True):
+                return {"ok": False, "error": "source_off"}
             return (self.t3.read_messages(agent_id, env_id, limit, before, **since) if self.t3 is not None else
                     {"ok": False, "error": "not_connected"})
         ours = repoprompt.is_minibrain_agent_id(agent_id)
@@ -1415,10 +1424,16 @@ class Sources:
         shown = {}
         data, has_repoprompt = self._collect_products(recent, known, shown, saved_tabs)
         if self.t3 is not None:
+            t3_enabled = self.sources_enabled().get(t3code.HOST, True)
+            data["sources"][t3code.HOST] = {"available": True, "enabled": t3_enabled}
             try:
-                extra = self.t3.collect(brain_roots=shown)
-                data["t3"] = self.t3.status()
-                self.t3.follow_talks()
+                if t3_enabled:
+                    extra = self.t3.collect(brain_roots=shown)
+                    data["t3"] = self.t3.status()
+                    self.t3.follow_talks()
+                else:
+                    extra = {"windows": [], "agents": [], "links": [], "warnings": []}
+                    data["t3"] = self.t3.status()
             except Exception as error:   # one source must not take the others down; no detail that could hold a reply
                 print("T3 Code collection failed: %s" % type(error).__name__, file=sys.stderr)
                 extra = {"windows": [], "agents": [], "warnings": [t3code.UNREADABLE_WARNING]}
@@ -1488,7 +1503,7 @@ class Sources:
                 continue
             others = [b for b in (self.app_support, self.minibrain_agent_support) if b and b != base]
             roots.extend(repoprompt.workspace_roots(base, others, product=product))
-        if self.t3 is not None:
+        if self.t3 is not None and enabled.get(t3code.HOST, True):
             roots.extend(self.t3.workspace_roots())
         if self.collections_file:
             for entry in tasks.read_registry(self.collections_file)[0]:
@@ -1671,6 +1686,23 @@ def _journeys_enabled(state_dir):
     return callable(getattr(journeys, "mount", None))
 
 
+def _review_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def _route_targets(data, roster):
+    """Bind each selectable session to the exact name, host, place and address shown at review."""
+    places = {w["id"]: w.get("name") for w in data.get("windows", [])}
+    targets = {}
+    for agent in roster.open:
+        if agent.get("subagent_of") or agent.get("stale") or not agent.get("tab"):
+            continue
+        link = _workspace_open_link(agent)
+        if link and roster.linked(link) == agent["id"]:
+            targets[agent["id"]] = _review_digest((link, agent.get("name"), agent.get("ws"), places.get(agent.get("ws"))))
+    return targets
+
+
 def _stale_routes(data, entries, link_refs, saved, roster):
     """The page's stale-route groups. The links of an app are judged only while all its sessions are known: not
     those of a desktop app that is not running or whose tabs are unreadable, nor T3 Code's while its cards are old.
@@ -1681,13 +1713,28 @@ def _stale_routes(data, entries, link_refs, saved, roster):
         return []
     agents, judged = [a for a in data.get("agents", []) if not a.get("brain")], []
     if data.get("app_running") and saved.get("complete") and saved.get("sessions"):
-        running = saved.get("running", routing.DESKTOP_SCHEMES)
+        open_apps = {routing.address(s)[0] for s in saved["sessions"] if s.get("id") and not s.get("closed")}
+        running = open_apps.intersection(saved.get("running", routing.DESKTOP_SCHEMES))
         judged += [*running, *(old for old, new in roster.aliases.items() if new in running)]
     threads = [a for a in agents if a.get("host") == t3code.HOST]
-    if threads and not any(a.get("stale") for a in threads):
+    if any(not a.get("closed") for a in threads) and not any(a.get("stale") for a in threads):
         judged.append(t3code.HOST)
     known = [*saved.get("sessions", ()), *agents, *({"id": "", "ws": ws, "tab": ""} for ws in saved.get("workspaces", ()))]
-    return tasks.stale_lane_links(entries, link_refs, known, roster, allowed_schemes=judged) if judged else []
+    routes = tasks.stale_lane_links(entries, link_refs, known, roster, allowed_schemes=judged) if judged else []
+    by_id = {e["id"]: e for e in entries}
+    places = {routing.address({"ws": w["id"]})[::2]: w.get("name") for w in data.get("windows", [])}
+    for group in routes:
+        members = [by_id[c["id"]] for c in group["collections"]]
+        if not members:
+            continue
+        app, _, _, ws, _ = routing.link_parts(members[0]["lane_link"])
+        group["old_host"] = app
+        group["old_place"] = tasks._redact_host_paths(places.get((app, ws)) or ws or "Unknown workspace")
+        # A changed lane, member, place or routed owner invalidates the whole confirmation, even on the same old link.
+        group["review_digest"] = _review_digest((group["old_place"], [
+            (e["id"], str(e["collection"]), e["lane"], e["title"], routing.link_identity(routing.link_parts(e["lane_link"])), roster.owner(e))
+            for e in members]))
+    return routes
 
 
 def _mark_closed_owners(data, entries, link_refs, roster):
@@ -1713,32 +1760,35 @@ def _mark_closed_owners(data, entries, link_refs, roster):
 
 def _prune_route_items(data):
     """Acknowledged FYIs leave the map, and with them their stale-route listings."""
-    routes = data.get("stale_routes")
-    if not routes:
+    if not (data.get("stale_routes") or data.get("routed_overrides")):
         return
     shown = {(block["id"], it["id"]) for block in data.get("collections", []) for it in block["items"]}
-    kept = []
-    for route in routes:
-        items = [it for it in route["items"] if (it["source"], it["id"]) in shown]
-        if items or route["collections"]:
-            kept.append({**route, "items": items})
-    if kept:
-        data["stale_routes"] = kept
-    else:
-        del data["stale_routes"]
+    for field in ("stale_routes", "routed_overrides"):
+        kept = []
+        for route in data.pop(field, []):
+            items = [it for it in route["items"] if (it["source"], it["id"]) in shown]
+            if items or route["collections"]:
+                kept.append({**route, "items": items})
+        if kept:
+            data[field] = kept
 
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
-                   include_journey=False, warning_scope=None, stale_routes=False, closed_ids=()):
+                   include_journey=False, warning_scope=None, stale_routes=False, closed_ids=(),
+                   watched_keys=(), watched_status_out=None):
     """The source's graph document plus registered and discovered collections and warnings.
     With stale_routes (the page), also lane-links that name no saved tab (`stale_routes`)
-    and the closed sessions that unassigned items name (`closed_agent`). `closed_ids` as in tasks.load_collections."""
+    and the closed sessions that unassigned items name (`closed_agent`). `closed_ids` as in tasks.load_collections.
+    `watched_keys` / `watched_status_out` resolve explicit open/done/missing/removed/unconfirmed card statuses."""
     saved = {}
     data, brains = _snapshot(collect, recent, known, saved_tabs=saved)
     app_version = data.get("appVersion") if data.get("demo") else read_version_file(os.path.join(HERE, "VERSION"))
     if app_version:
         data["appVersion"] = app_version
-    target = parse_version(app_version) if app_version else None
+    starter = app_version if data.get("demo") else read_version_file(os.path.join(HERE, "STARTER_VERSION")) or app_version
+    if starter:
+        data["starterVersion"] = starter
+    target = parse_version(starter) if starter else None
     for window in data["windows"]:
         for brain in window.get("minibrain", []):
             version = brain["version"]
@@ -1748,13 +1798,21 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
                 brain["status"] = "known"
             else:
                 brain["status"] = "outdated" if parse_version(version) < target else "current"
-    col_notes, entries = [], []
+    col_notes, entries, registry_failed = [], [], False
     if registry is not None or collections_file:
         try:
-            entries, reg_notes = registry if registry is not None else tasks.read_registry(collections_file)
+            if registry is not None:
+                entries, reg_notes = registry
+            else:
+                raw_entries, reg_notes = tasks.read_registry_result(collections_file)
+                if raw_entries is None:
+                    registry_failed = True
+                    entries = []
+                else:
+                    entries = raw_entries
         except Exception as error:
             print("collections registry failed: %r" % error, file=sys.stderr)
-            entries, reg_notes = [], ["Collections registry is unreadable."]
+            entries, reg_notes, registry_failed = [], ["Collections registry is unreadable."], True
         col_notes.extend(reg_notes)
     entries = all_entries(entries, brains)
     if entries_out is not None:
@@ -1763,15 +1821,36 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
         link_refs, roster = [] if stale_routes else None, _roster(data, entries, saved)
         blocks, load_notes = tasks.load_collections(entries, roster, include_journey=include_journey,
                                                     warning_ids=warning_scope(entries) if warning_scope else None,
-                                                    link_refs=link_refs, closed_ids=closed_ids)
+                                                    link_refs=link_refs, closed_ids=closed_ids,
+                                                    watched_keys=watched_keys, watched_status_out=watched_status_out)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
         routes = _stale_routes(data, entries, link_refs, saved, roster) if stale_routes else []
         if routes:
-            data["stale_routes"] = routes
+            shown = {(b["id"], item["id"]): item.get("agent") for b in blocks if not b.get("incomplete") for item in b["items"]}
+            for route in routes:
+                quiet, unresolved = [], []
+                for item in route["items"]:
+                    target = item.get("routed_to")
+                    if target and shown.get((item["source"], item["id"])) == target and _exact_link(roster, target):
+                        quiet.append(item)
+                    else:
+                        item.pop("routed_to", None)
+                        unresolved.append(item)
+                if quiet:
+                    data.setdefault("routed_overrides", []).append({**route, "collections": [], "items": quiet})
+                if unresolved or route["collections"]:
+                    data.setdefault("stale_routes", []).append({**route, "items": unresolved})
+            if any(r["collections"] for r in routes):
+                data["route_targets"] = _route_targets(data, roster)
         if stale_routes:
             _mark_closed_owners(data, entries, link_refs, roster)
+    elif watched_status_out is not None and watched_keys:
+        fallback = "unconfirmed" if registry_failed else "removed"
+        for card_key in watched_keys:
+            if isinstance(card_key, str) and "/" in card_key:
+                watched_status_out[card_key] = fallback
     data["warnings"] = _cap_graph_warnings(col_notes + data["warnings"])
     return data
 
@@ -1924,6 +2003,12 @@ ACK_HASH = re.compile(r"[0-9a-f]{64}")
 ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
 QUESTION_REF = re.compile(r"[0-9a-f]{64}")
+MINIBRAIN_STOP_REASONS = frozenset({
+    "stopped", "not_running", "turn_changed", "unsupported", "in_progress",
+    "invalid_bearer_token", "not_connected", "app_unavailable", "outcome_unknown",
+    "unavailable", "source_off", "closed_or_missing", "target_unavailable",
+    "target_not_resident", "workspace_not_active",
+})
 TASK_IMAGE_SLOTS = frozenset({"prev", "a", "b", "c", "d"})
 CHROMIUM = re.compile(r'"Chromium";v="([0-9]{1,6})"')
 PREVIEW_CHROMIUM = 152   # the first version that keeps to Connection-Allowlist
@@ -1975,6 +2060,47 @@ def require_current_task(entries, task):
     if entry is None or tasks.current_task_hash(
             entry["collection"], task["id"], entry_id=entry["id"]) != task["hash"]:
         raise StaleTask("task changed")
+
+
+def dismiss_task_context(entries, task):
+    """Validate task hash and capture (owner_name, asked_dict) from the current open task file without waking any agent."""
+    entry = task_entry(entries, task["source"])
+    record = tasks._read_open_task(entry["collection"], task["id"], entry_id=entry["id"]) if entry else None
+    if record is None:
+        raise StaleTask("task changed")
+    folder, normalized, image_raws = record
+    slot_digests = {}
+    if entry["id"] is None or tasks.SLUG.fullmatch(entry["id"]):
+        for slot, _ in tasks.FILE_SLOTS:
+            raw = image_raws.get(slot, "")
+            if raw:
+                image = tasks._resolve_slot(folder, slot, raw)
+                if image:
+                    slot_digests[slot] = image[3]
+    if tasks._task_content_hash(normalized, slot_digests) != task["hash"]:
+        raise StaleTask("task changed")
+    title, headers, fields, body, _, _ = tasks._parse_record(normalized.replace("\r", "\n"))
+    item = tasks._build_item(task["id"], title, headers, fields, body, tasks._collection_name(entry["collection"]))
+    if item["state"] != "awaiting-user":
+        raise StaleTask("task changed")
+    asked = {}
+    clean_title = tasks._clean_text(tasks._redact_host_paths(item["title"] or item["id"]), 1000)
+    if clean_title:
+        asked["title"] = clean_title
+    prose = []
+    for raw_part in (item["now_reason"], item["summary"], item["next"]):
+        part = tasks._clean_text(tasks._redact_host_paths(raw_part), 4000)
+        if part and part not in prose:
+            prose.append(part)
+    if prose:
+        asked["summary"] = threads._text("\n".join(prose), 13000)
+    if item["choices"]:
+        asked["options"] = {c["key"]: threads._text(c["label"], 200) for c in item["choices"][:4]}
+        rec = next((c["key"] for c in item["choices"] if c.get("recommended")), "")
+        if rec:
+            asked["recommended"] = rec
+    owner_name = tasks._clean_text(tasks._redact_host_paths(item["lane"] or entry.get("lane") or ""), 200) or None
+    return owner_name, asked or None
 
 
 def ack_items(data):
@@ -2149,7 +2275,7 @@ def open_items(entries, sources):
     return {block["id"]: {item["id"] for item in block["items"]} for block in blocks if not block.get("incomplete")}
 
 
-def attach_replies(data, replies):
+def attach_replies(data, replies, obfuscate=False):
     """Attach matching replies without modifying cached blocks or items."""
     if not replies or "collections" not in data:
         return
@@ -2162,7 +2288,11 @@ def attach_replies(data, replies):
         for offset, item in enumerate(items):
             reply = replies.get(block["id"] + "/" + item["id"])
             if reply and reply["hash"] == item.get("content_hash"):
-                items[offset] = {**item, "reply": {field: reply[field] for field in ("replied_at", *REPLY_FIELDS)}}
+                attached = {field: reply.get(field, "") for field in ("replied_at", *REPLY_FIELDS)}
+                if obfuscate:
+                    attached["choice"] = ""
+                    attached["summary"] = "Dismissed" if attached["kind"] == "dismissal" else "Replied"
+                items[offset] = {**item, "reply": attached}
                 changed = True
         if changed:
             cols[index] = {**block, "items": items}
@@ -2267,8 +2397,14 @@ class MapServer(ThreadingHTTPServer):
         self.acks = AckStore(store.dir, self.demo_mode)
         self.threads = threads.ThreadLog(store.dir, self.demo_mode, lambda sources: open_items(self.entries(), sources))
         self.replies = threads.Replies(self.threads)
+        self.inbox = inbox_state.InboxStore(store.dir, self.demo_mode)
+        self._inbox_meta_lock = threading.Lock()
+        self._last_live_questions = {}
+        self._last_open_obligations = set()
         self.reading = {app: Collecting() for app in ("t3", "minibrain", "repoprompt")}   # one conversation at a time from each
         self.bridges = None if self.demo_mode else bridge.BridgeStore(store.dir)
+        self.minibrain_auth = None if self.demo_mode else minibrain_auth.MinibrainAuthStore(store.dir)
+        self.question_secret = secrets.token_bytes(32)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
         if self.sources:
@@ -2343,18 +2479,175 @@ class MapServer(ThreadingHTTPServer):
             return {"ok": False, "error": "unavailable"}
         return self.replies.thread(agent_id, env_id, thread, lambda since: self.sources.read_messages(agent_id, None, None, env_id, since=since))
 
-    def graph_threads(self, data):
-        """The threads he wrote in, for the graph, by what was last seen of the agents' conversations."""
-        at_work = {a["id"] for a in data["agents"] if a.get("state") in repoprompt.ACTIVE and not a.get("stale")}
-
+    def _talk_fn(self, at_work=frozenset()):
         def talk(agent, env):
             if t3code.is_session_id(agent):
                 return self.t3.outline(agent, env) if self.t3 else ((), False)
             return repoprompt.outline(agent, lambda: self.sources.read_messages(agent, None, None, since=0) if self.sources
                                       else {"ok": False}), agent in at_work
-        rows = self.replies.graph(data.get("collections", ()), talk)
+        return talk
+
+    def watched_card_keys(self, inbox_topics=None):
+        """All '<col>/<id>' card keys watched by inbox.json or threads.json."""
+        keys = set()
+        for tid, topic in (inbox_topics or {}).items():
+            ck = topic.get("card_key") or inbox_state.infer_card_key(tid)
+            if ck and "/" in ck:
+                keys.add(ck)
+        try:
+            for entries in self.threads.sent().values():
+                for entry in entries:
+                    if "source" in entry and entry.get("item"):
+                        keys.add(entry["source"] + "/" + entry["item"])
+        except OSError:
+            pass
+        return keys
+
+    def _inbox_sessions(self, inbox_topics):
+        """(extra_sessions, watched_t3) extracted from inbox topics so open sessions with followed or settled
+        topics continue watching for new replies even when Chat is closed."""
+        extra, watched_t3 = set(), []
+        t3_env_now = self.t3_env()
+        for topic in (inbox_topics or {}).values():
+            target = topic.get("target") if isinstance(topic.get("target"), dict) else {}
+            agent = (target.get("asking_thread_id") or target.get("agent")
+                     or target.get("session_id") or topic.get("agent") or "")
+            env = target.get("asking_env") or target.get("env") or target.get("env_id")
+            if not agent:
+                continue
+            if t3code.is_session_id(agent) and not env:
+                env = t3_env_now
+            extra.add((agent, env if t3code.is_session_id(agent) else None))
+            if t3code.is_session_id(agent) and env:
+                since = int(inbox_state.cursor_epoch(topic.get("settled_cursor") or topic.get("updated_at")) or 0)
+                watched_t3.append((env, agent, since, topic.get("disposition") == "following"))
+        return extra, watched_t3
+
+    def sync_inbox(self, data, all_rows, inbox_doc, inbox_ok):
+        """Run safe legacy standalone-chat migration and auto-wake checks against current graph facts."""
+        open_obligations = set()
+        for block in data.get("collections", ()):
+            if block.get("role") == "acknowledgment":
+                continue
+            for item in block.get("items", ()):
+                if item.get("state") == "awaiting-user":
+                    rep = item.get("reply")
+                    if not rep or rep.get("kind") == "ask":
+                        open_obligations.add(block["id"] + "/" + item["id"])
+        live_questions = {}
+        for agent in data.get("agents", ()):
+            for q in agent.get("t3_questions") or ():
+                ref = q.get("ref")
+                if isinstance(ref, str) and ref:
+                    live_questions[ref] = {
+                        "agent": agent["id"],
+                        "asking_thread_id": q.get("asking_thread_id"),
+                        "asking_env": q.get("asking_env"),
+                    }
+            if (agent.get("host") == repoprompt.MINIBRAIN_AGENT.host and self.minibrain_agent_connected()
+                    and not agent.get("stale") and not agent.get("closed")):
+                pkind = agent.get("pending_kind")
+                if pkind not in ("question", "approval"):
+                    state = agent.get("state")
+                    pkind = "approval" if state == "waitingForApproval" else ("question" if state == "waitingForQuestion" else None)
+                if pkind:
+                    pid = agent.get("pending_interaction_id")
+                    ref = f"{agent['id']}:{pid}" if pid else f"{agent['id']}:{pkind}"
+                    live_questions[ref] = {"agent": agent["id"]}
+        with self._inbox_meta_lock:
+            self._last_open_obligations = open_obligations
+            self._last_live_questions = live_questions
+
+        if not inbox_ok:
+            return inbox_doc, inbox_ok
+
+        # Safe legacy migration: standalone chats with legacy `closed` in threads.json and no newer reply/delivery issue.
+        candidates = []
+        titles_cache = None
+        for row in all_rows:
+            closed_at = row.get("_legacy_closed_at")
+            if closed_at is None or "/" in row["thread"]:
+                continue
+            tid = row["topic_id"]
+            if tid in inbox_doc["topics"]:
+                continue
+            if row.get("delivery") in threads.UNRESOLVED_DELIVERIES:
+                continue
+            closed_ts = int(closed_at) if type(closed_at) is int else row["asked"]
+            reply_at = row.get("reply_at")
+            if reply_at is not None and reply_at > max(closed_ts, row["asked"]):
+                continue
+            if titles_cache is None:
+                try:
+                    titles_cache = {(t["agent"], t.get("env"), t["thread"]): t["title"]
+                                    for t in self.replies.titles(all_rows=True)}
+                except OSError:
+                    titles_cache = {}
+            title = titles_cache.get((row["agent"], row.get("env"), row["thread"]), "")
+            candidates.append({
+                "topic_id": tid,
+                "settled_at": inbox_state.iso_utc(closed_ts),
+                "settled_cursor": str(max(closed_ts, row["asked"], reply_at or 0)),
+                "title": tasks._clean_text(_chat_text(title), 200) if title else "",
+                "agent": row["agent"],
+                "project": "",
+                "target": {"agent": row["agent"], **({"env": row["env"]} if row.get("env") else {})},
+            })
+        if candidates:
+            try:
+                if self.inbox.migrate_legacy_chats(candidates):
+                    inbox_doc, inbox_ok = self.inbox.snapshot_safe()
+            except OSError:
+                pass
+
+        if not inbox_ok:
+            return inbox_doc, inbox_ok
+
+        # Auto-wake settled topics on delivery issue, new open awaiting-user obligation, or newer attributable reply.
+        rows_by_topic = {}
+        for row in all_rows:
+            rows_by_topic.setdefault(row["topic_id"], []).append(row)
+        wakes = {}
+        for tid, topic in inbox_doc["topics"].items():
+            if topic.get("disposition") != "settled":
+                continue
+            trows = rows_by_topic.get(tid, ())
+            if any(r.get("delivery") in threads.UNRESOLVED_DELIVERIES for r in trows):
+                wakes[tid] = "delivery"
+                continue
+            ck = topic.get("card_key") or inbox_state.infer_card_key(tid)
+            if ck and ck in open_obligations:
+                wakes[tid] = "obligation"
+                continue
+            if tid.startswith("question:") and tid[len("question:"):] in live_questions:
+                wakes[tid] = "obligation"
+                continue
+            reply_times = [r["reply_at"] for r in trows if r.get("reply_at") is not None]
+            if reply_times:
+                latest_reply = max(reply_times)
+                cursor = topic.get("settled_cursor") or topic.get("settled_at")
+                if cursor is None or inbox_state.compare_cursors(str(latest_reply), cursor) > 0:
+                    wakes[tid] = "reply"
+        if wakes:
+            try:
+                if self.inbox.apply_wakes(wakes):
+                    inbox_doc, inbox_ok = self.inbox.snapshot_safe()
+            except OSError:
+                pass
+        return inbox_doc, inbox_ok
+
+    def graph_threads(self, data, *, inbox_topics=None, return_all=False, update_cards=True):
+        """The threads he wrote in, for the graph, by what was last seen of the agents' conversations."""
+        at_work = {a["id"] for a in data.get("agents", ()) if a.get("state") in repoprompt.ACTIVE and not a.get("stale")}
+        extra_sessions, watched_t3 = self._inbox_sessions(inbox_topics or {})
+        talk = self._talk_fn(at_work)
+        all_rows = self.replies.graph_all(data.get("collections", ()), talk,
+                                          extra_sessions=extra_sessions, update_cards=update_cards)
+        if return_all:
+            return all_rows, watched_t3
+        rows = self.replies.filter_graph_rows(all_rows, inbox=inbox_topics)
         if self.t3:
-            self.t3.want_replies(rows)
+            self.t3.want_replies(all_rows, watched=watched_t3)
         return rows
 
     def rpce_can_send(self):
@@ -2366,8 +2659,32 @@ class MapServer(ThreadingHTTPServer):
                 and (self.sources is None or self.sources.has_minibrain_agent())
                 and (self.custom_send or repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT) is not None))
 
+    def minibrain_agent_status(self):
+        if self.demo_mode or self.minibrain_auth is None:
+            return {"connected": False, "token_id": None, "connected_at": None}
+        return self.minibrain_auth.load_status()
+
+    def minibrain_agent_token(self):
+        if self.demo_mode or self.minibrain_auth is None:
+            return None
+        return self.minibrain_auth.token()
+
+    def minibrain_agent_connected(self):
+        return bool(self.minibrain_agent_can_send() and self.minibrain_agent_token())
+
+    def minibrain_question_revision(self, agent_id, interaction):
+        body = json.dumps([
+            agent_id.lower(), interaction["id"].lower(), interaction["kind"],
+            interaction["text"], interaction["free_text"], interaction["multiple"],
+            interaction["options"],
+        ], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return hmac.digest(self.question_secret, body, "sha256").hex()
+
+    def t3_source_enabled(self):
+        return self.store.sources_enabled().get(t3code.HOST, True)
+
     def t3_can_send(self):
-        return self.t3 is not None and self.t3.can_send()
+        return self.t3 is not None and self.t3_source_enabled() and self.t3.can_send()
 
     def can_send(self):
         return self.rpce_can_send() or self.minibrain_agent_can_send() or self.t3_can_send()
@@ -2477,7 +2794,11 @@ class Handler(BaseHTTPRequestHandler):
         # An agent's command is no page and names no Origin; one that is named must still be this server's.
         status = self.refused(api, method != "GET" and not bridge_op)
         if status:
-            if method == "POST" and path in ("/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send", "/api/open-file"):
+            if method == "POST" and path in (
+                "/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send",
+                "/api/open-file", "/api/minibrain-agent/connect", "/api/minibrain-agent/disconnect",
+                "/api/questions/answer",
+            ):
                 self.close_connection = True  # the guarded body was not read
             return self.reply_json(status, {"error": "refused"})
         store = self.server.store
@@ -2488,6 +2809,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.bridge_message(bridge_op)
             if path == "/api/bridges" and method in ("GET", "POST"):
                 return self.bridges(method)
+            if path.startswith("/api/minibrain-agent/"):
+                return self.minibrain_agent_route(method, path)
+            if (method, path) in (("GET", "/api/questions"), ("POST", "/api/questions/answer")):
+                return self.minibrain_questions(method, path, url.query)
+            if path.startswith("/api/inbox/"):
+                return self.inbox_route(method, path, url.query)
             if method == "POST" and path == "/api/stop":
                 return self.stop_agent()
             if method == "POST" and path == "/api/send/promote":
@@ -2505,6 +2832,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.t3_route(method, path, url.query)
             if method == "POST" and path == "/api/routes/repair":
                 return self.repair_route()
+            if method == "POST" and path == "/api/task-dismiss":
+                return self.task_dismiss()
             if method == "POST" and path == "/api/replies":
                 change = reply_change(self.body(strict=True))
                 try:
@@ -2533,7 +2862,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path.startswith("/api/task-preview/"):
                 return self.task_preview(path[len("/api/task-preview/"):])
             if method == "GET" and path == "/api/graph":
-                return self.graph(urllib.parse.parse_qs(url.query).get("recent") == ["1"])
+                qs = urllib.parse.parse_qs(url.query)
+                return self.graph(qs.get("recent") == ["1"], qs.get("obfuscate") == ["1"])
             if method == "GET" and path == "/api/chat":
                 return self.chat(url.query)
             if (method, path) in (("GET", "/api/chats"), ("POST", "/api/chats/close")):
@@ -2639,11 +2969,26 @@ class Handler(BaseHTTPRequestHandler):
             result = {"ok": False, "error": "unavailable"}
         if not result["ok"]:
             return self.reply_json(403 if result["error"] == "source_off" else 200, result)
+        if not thread:
+            seen_reqs = [
+                m["request"] for m in result["messages"]
+                if isinstance(m, dict) and m.get("role") == "user" and not m.get("other") and m.get("request")
+            ]
+            if seen_reqs:
+                try:
+                    self.server.threads.settle_seen(seen_reqs, agent, env_id)
+                except OSError:
+                    pass
+        progress = result.get("progress")
+        if (isinstance(progress, dict) and repoprompt.is_minibrain_agent_id(agent)
+                and self.server.minibrain_agent_connected()
+                and repoprompt._send_uuid(progress.get("active_turn_id") or progress.get("turn_id"))):
+            progress = {**progress, "can_stop": True}
         resolver = chat_files.Resolver(self.server.chat_files, self.server.safe_file_roots(),
                                        deny_roots=(self.server.store.dir,))
         return self.reply_json(200, {**result,
                                      "messages": [_chat_message(message, resolver) for message in result["messages"]],
-                                     "progress": _chat_progress(result.get("progress"))})
+                                     "progress": _chat_progress(progress)})
 
     def open_chat_file(self):
         """Open or reveal a previously resolved chat file by ephemeral id."""
@@ -2682,18 +3027,448 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("env")
         return agent, env_id
 
+    def _inbox_read_context(self):
+        """Gather (data, all_rows, inbox_doc, inbox_ok, watched_status) and run auto-wake for /api/chats and /api/inbox/topics."""
+        inbox_doc, inbox_ok = self.server.inbox.snapshot_safe()
+        watched_keys = self.server.watched_card_keys(inbox_doc["topics"])
+        watched_status = {}
+        data, update_cards = {"agents": [], "windows": [], "collections": []}, True
+        try:
+            data = graph_document(self.server.collect, False,
+                                  known=self.server.store.known_windows(),
+                                  collections_file=self.server.collections_file,
+                                  include_journey=False,
+                                  stale_routes=False,
+                                  closed_ids=self.server.replies.chat_ids(),
+                                  watched_keys=watched_keys,
+                                  watched_status_out=watched_status)
+        except Exception:
+            update_cards = False
+            entries = self.server.entries()
+            if entries:
+                blocks, _ = tasks.load_collections(entries, [], closed_ids=self.server.replies.chat_ids(),
+                                                   watched_keys=watched_keys, watched_status_out=watched_status)
+                data["collections"] = blocks
+            else:
+                for ck in watched_keys:
+                    watched_status[ck] = "unconfirmed"
+        try:
+            filter_acks(data, self.server.acks.snapshot())
+        except OSError:
+            pass
+        all_rows = []
+        try:
+            all_rows, _ = self.server.graph_threads(data, inbox_topics=inbox_doc["topics"],
+                                                    return_all=True, update_cards=update_cards)
+            attach_replies(data, self.server.threads.marks())
+        except OSError:
+            all_rows = []
+        inbox_doc, inbox_ok = self.server.sync_inbox(data, all_rows, inbox_doc, inbox_ok)
+        if self.server.t3 and self.server.t3_source_enabled() and all_rows:
+            _, watched_t3 = self.server._inbox_sessions(inbox_doc["topics"])
+            want_rows = [{**r, "disposition": inbox_doc["topics"].get(r["topic_id"], {}).get("disposition", "following")}
+                         for r in all_rows]
+            self.server.t3.want_replies(want_rows, watched=watched_t3)
+        return data, all_rows, inbox_doc, inbox_ok, watched_status
+
     def chats(self, closing):
-        """The titles of his conversations, or the close of a chat."""
+        """The titles of his conversations (enriched with inbox disposition & source_status), or the close of a chat."""
         if not self.page_token(require_origin=closing is not None):
             return self.reply_json(403, {"error": "refused"})
         if self.server.demo_mode:
             return self.reply_json(403, {"ok": False, "error": "demo"})
         if closing is None:
-            return self.reply_json(200, {"chats": [{**chat, "title": tasks._clean_text(_chat_text(chat["title"]), 200)}
-                                                   for chat in self.server.replies.titles()]})
+            data, all_rows, inbox_doc, _, watched_status = self._inbox_read_context()
+            topics = inbox_doc["topics"]
+            raw_chats = self.server.replies.titles(inbox=topics, graph_rows=all_rows)
+            out = []
+            for chat in raw_chats:
+                thread = chat["thread"]
+                topic_id = inbox_state.canonical_topic_id(thread)
+                card_key = thread if "/" in thread else None
+                meta = topics.get(topic_id)
+                target = (meta.get("target") if meta else None) or {}
+                asking_tid = target.get("asking_thread_id")
+                asking_env = target.get("asking_env")
+                entry = {
+                    **chat,
+                    "title": tasks._clean_text(_chat_text(chat["title"]), 200),
+                    "topic_id": topic_id,
+                    "disposition": meta["disposition"] if meta else "following",
+                    "settled_at": meta["settled_at"] if meta else None,
+                    "settled_cursor": meta["settled_cursor"] if meta else None,
+                    "seen_cursor": meta["seen_cursor"] if meta else None,
+                    "woke_reason": meta["woke_reason"] if meta else None,
+                    "source_status": watched_status.get(card_key) if card_key else None,
+                }
+                if asking_tid:
+                    entry["asking_thread_id"] = asking_tid
+                if asking_env:
+                    entry["asking_env"] = asking_env
+                out.append(entry)
+            return self.reply_json(200, {"chats": out})
         _fields(closing, ("agent", "env", "thread"), "chat request", required=("agent", "thread"))
-        self.server.threads.close_chat(*self.chat_agent(closing), _id(closing["thread"], tasks.SLUG, "thread"))
+        agent, env_id = self.chat_agent(closing)
+        thread = _id(closing["thread"], tasks.SLUG, "thread")
+        self.server.threads.close_chat(agent, env_id, thread)
+        try:
+            self.server.inbox.settle(
+                "chat:" + thread,
+                "legacy-close:" + uuid.uuid4().hex[:12],
+                meta={"agent": agent, "kind": "chat",
+                      "target": {"agent": agent, **({"env": env_id} if env_id else {})}},
+                safety_check=lambda tid, existing, ck: self.server.replies.topic_safety_facts(
+                    tid, self.server._talk_fn(), agent=agent, env=env_id),
+            )
+        except (OSError, ValueError):
+            pass
         return self.reply_json(200, {"ok": True})
+
+    # ---- shared inbox disposition, seen cursor, follow & paged discovery
+
+    def inbox_route(self, method, path, query):
+        if path == "/api/inbox/topics":
+            if method != "GET":
+                self.close_connection = True
+                return self.reply_json(404, {"error": "not found"})
+            if not self.page_token(require_origin=False):
+                return self.reply_json(403, {"error": "refused"})
+            return self.inbox_topics(query)
+        ops = {
+            "/api/inbox/settle": self.inbox_settle,
+            "/api/inbox/restore": self.inbox_restore,
+            "/api/inbox/seen": self.inbox_seen,
+            "/api/inbox/follow": self.inbox_follow,
+        }
+        handler = ops.get(path) if method == "POST" else None
+        if handler is None:
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(404, {"error": "not found"})
+        if not self.page_token(require_origin=True):
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        return handler()
+
+    def _inbox_safety_check(self, meta):
+        """Build a deadlock-free safety_check callback executed under InboxStore's lock."""
+        def check(topic_id, existing, card_key):
+            def talk(agent, env):
+                if t3code.is_session_id(agent):
+                    return self.server.t3.outline(agent, env) if self.server.t3 else ((), False)
+                if self.server.sources:
+                    found = self.server.sources.read_messages(agent, None, None, since=0)
+                    if found.get("ok"):
+                        return threads.outline(found["turns"]), False
+                return repoprompt.outline(agent, lambda: {"ok": False}), False
+            existing_target = (existing.get("target") if existing else None) or {}
+            req_target = meta.get("target") if isinstance(meta.get("target"), dict) else {}
+            hint_agent = (req_target.get("agent") or req_target.get("session_id")
+                          or meta.get("agent") or existing_target.get("agent")
+                          or (existing.get("agent") if existing else None) or None)
+            hint_env = (req_target.get("env") or req_target.get("env_id")
+                        or existing_target.get("env") or existing_target.get("env_id") or None)
+            try:
+                tfacts = self.server.replies.topic_safety_facts(
+                    topic_id, talk, card_key=card_key,
+                    agent=hint_agent if topic_id.startswith("chat:") else None,
+                    env=hint_env if topic_id.startswith("chat:") else None,
+                )
+            except OSError:
+                return {"unreadable": "threads_unreadable"}
+
+            open_obligation = False
+            source_status = None
+            if card_key and "/" in card_key:
+                raw_entries = None
+                try:
+                    raw_entries, _ = tasks.read_registry_result(self.server.collections_file)
+                except Exception:
+                    raw_entries = None
+                if raw_entries is None:
+                    source_status = "unconfirmed"
+                else:
+                    try:
+                        brains = [(brain, False) for brain in self.server.sources.brains()] if self.server.sources else []
+                    except Exception:
+                        brains = []
+                    entries = all_entries(raw_entries, brains)
+                    if entries:
+                        ws = {}
+                        blocks, _ = tasks.load_collections(entries, [], watched_keys=(card_key,), watched_status_out=ws)
+                        source_status = ws.get(card_key)
+                        try:
+                            marks = self.server.threads.marks()
+                        except OSError:
+                            return {"unreadable": "threads_unreadable"}
+                        col_id, _, item_id = card_key.partition("/")
+                        for block in blocks:
+                            if block["id"] != col_id or block.get("role") == "acknowledgment":
+                                continue
+                            for it in block["items"]:
+                                if it["id"] == item_id:
+                                    if it.get("state") == "awaiting-user":
+                                        mark = marks.get(card_key)
+                                        answered = bool(mark and mark.get("hash") == it.get("content_hash")
+                                                        and mark.get("kind") != "ask")
+                                        if not answered:
+                                            open_obligation = True
+                                    if not tfacts["fallback_meta"].get("title") and it.get("title"):
+                                        tfacts["fallback_meta"]["title"] = it["title"]
+                                    if block.get("title"):
+                                        tfacts["fallback_meta"].setdefault("project", block["title"])
+                                    break
+                    else:
+                        source_status = "removed"
+                        if self.server.demo_mode:
+                            with self.server._inbox_meta_lock:
+                                open_obligation = card_key in self.server._last_open_obligations
+            elif topic_id.startswith("question:"):
+                qref = topic_id[len("question:"):]
+                if self.server.t3 and self.server.t3.live_question_info(qref):
+                    open_obligation = True
+                else:
+                    with self.server._inbox_meta_lock:
+                        if qref in self.server._last_live_questions:
+                            open_obligation = True
+
+            return {
+                **tfacts,
+                "open_obligation": open_obligation,
+                "source_status": source_status,
+            }
+        return check
+
+    def inbox_settle(self):
+        data = self.body(strict=True)
+        allowed = ("topic_id", "expected_cursor", "expected_revision", "op_id",
+                   "title", "agent", "project", "kind", "card_key", "target")
+        _fields(data, allowed, "inbox settle request", required=("topic_id", "op_id"))
+        meta = {k: data[k] for k in ("title", "agent", "project", "kind", "card_key", "target") if k in data}
+        try:
+            status, result = self.server.inbox.settle(
+                data["topic_id"],
+                data["op_id"],
+                expected_cursor=data.get("expected_cursor"),
+                expected_revision=data.get("expected_revision"),
+                meta=meta,
+                safety_check=self._inbox_safety_check(meta),
+            )
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        except OSError as error:
+            print("inbox settle failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"ok": False, "error": "could not save inbox state"})
+        return self.reply_json(status, result)
+
+    def inbox_restore(self):
+        data = self.body(strict=True)
+        _fields(data, ("topic_id", "op_id", "undo_op_id"), "inbox restore request", required=("topic_id", "op_id"))
+        try:
+            status, result = self.server.inbox.restore(
+                data["topic_id"],
+                data["op_id"],
+                undo_op_id=data.get("undo_op_id"),
+            )
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        except OSError as error:
+            print("inbox restore failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"ok": False, "error": "could not save inbox state"})
+        return self.reply_json(status, result)
+
+    def inbox_seen(self):
+        data = self.body(strict=True)
+        _fields(data, ("topic_id", "seen_cursor"), "inbox seen request", required=("topic_id", "seen_cursor"))
+        try:
+            result = self.server.inbox.seen(data["topic_id"], data["seen_cursor"])
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        except OSError as error:
+            print("inbox seen failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"ok": False, "error": "could not save inbox state"})
+        return self.reply_json(200, result)
+
+    def inbox_follow(self):
+        data = self.body(strict=True)
+        allowed = ("topic_id", "title", "agent", "project", "kind", "card_key", "target")
+        _fields(data, allowed, "inbox follow request", required=("topic_id",))
+        meta = {k: data[k] for k in ("title", "agent", "project", "kind", "card_key", "target") if k in data}
+        try:
+            result = self.server.inbox.follow(data["topic_id"], meta=meta)
+        except ValueError as error:
+            raise Invalid(str(error)) from None
+        except OSError as error:
+            print("inbox follow failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"ok": False, "error": "could not save inbox state"})
+        return self.reply_json(200, result)
+
+    def inbox_topics(self, query):
+        try:
+            params = urllib.parse.parse_qs(query, keep_blank_values=True, max_num_fields=20)
+        except ValueError:
+            raise Invalid("query") from None
+        disposition = (params.get("disposition") or ["all"])[0]
+        if disposition not in ("all", "following", "settled"):
+            raise Invalid("disposition")
+        q = (params.get("q") or [""])[0].strip()
+        if len(q) > 200:
+            raise Invalid("q")
+        cursor_raw = (params.get("cursor") or ["0"])[0].strip() or "0"
+        if not cursor_raw.isdigit():
+            raise Invalid("cursor")
+        offset = int(cursor_raw)
+        limit_raw = (params.get("limit") or ["50"])[0].strip() or "50"
+        if not limit_raw.isdigit():
+            raise Invalid("limit")
+        limit = int(limit_raw)
+        if limit <= 0:
+            raise Invalid("limit")
+        limit = min(limit, 200)
+        if (params.get("obfuscate") or [""])[0] == "1":
+            return self.reply_json(200, {"items": [], "next_cursor": None, "total": 0})
+
+        data, all_rows, inbox_doc, _, watched_status = self._inbox_read_context()
+        topics = inbox_doc["topics"]
+        agent_names = {a["id"]: (a.get("name") or "") for a in data.get("agents", ()) if a.get("id")}
+        windows_by_id = {w["id"]: (w.get("name") or "") for w in data.get("windows", ()) if w.get("id")}
+        agent_projects = {a["id"]: windows_by_id.get(a.get("ws"), "") for a in data.get("agents", ()) if a.get("id")}
+        col_titles = {b["id"]: (b.get("title") or "") for b in data.get("collections", ()) if b.get("id")}
+        live_questions = {}
+        for agent in data.get("agents", ()):
+            for qobj in agent.get("t3_questions") or ():
+                if isinstance(qobj.get("ref"), str):
+                    live_questions[qobj["ref"]] = qobj
+
+        combined = {}
+        for tid, item in topics.items():
+            ck = item.get("card_key") or inbox_state.infer_card_key(tid)
+            target = item.get("target") or {}
+            project = item.get("project") or (col_titles.get(ck.partition("/")[0], "") if ck else "") or agent_projects.get(item.get("agent", ""), "")
+            entry = {
+                **item,
+                "project": project,
+                "source_status": watched_status.get(ck) if ck else None,
+            }
+            if tid.startswith("card:") and ck:
+                entry["thread"] = ck
+            elif tid.startswith("chat:"):
+                entry["thread"] = tid[5:]
+            env = target.get("env") or target.get("env_id")
+            if env:
+                entry["env"] = env
+            asking_tid = target.get("asking_thread_id")
+            asking_env = target.get("asking_env")
+            if tid.startswith("question:"):
+                live_q = live_questions.get(tid[len("question:"):])
+                if live_q:
+                    asking_tid = asking_tid or live_q.get("asking_thread_id")
+                    asking_env = asking_env or live_q.get("asking_env")
+            if asking_tid:
+                entry["asking_thread_id"] = asking_tid
+            if asking_env:
+                entry["asking_env"] = asking_env
+            sort_ts = max(
+                inbox_state.cursor_epoch(item.get("updated_at")) or 0.0,
+                inbox_state.cursor_epoch(item.get("settled_at")) or 0.0,
+            )
+            combined[tid] = [sort_ts, entry]
+
+        try:
+            all_titles = self.server.replies.titles(all_rows=True, graph_rows=all_rows)
+        except OSError:
+            all_titles = []
+        for trow in all_titles:
+            tid = trow["topic_id"]
+            thread = trow["thread"]
+            ck = thread if "/" in thread else None
+            clean_title = tasks._clean_text(_chat_text(trow["title"]), 200)
+            sort_ts = float(max(trow.get("asked") or 0, trow.get("replied") or 0))
+            if tid in combined:
+                cur_ts, entry = combined[tid]
+                if not entry.get("title") and clean_title:
+                    entry["title"] = clean_title
+                if not entry.get("agent") and trow.get("agent"):
+                    entry["agent"] = trow["agent"]
+                if not entry.get("project"):
+                    entry["project"] = (col_titles.get(ck.partition("/")[0], "") if ck else "") or agent_projects.get(trow["agent"], "")
+                if trow.get("env") and "env" not in entry:
+                    entry["env"] = trow["env"]
+                entry.setdefault("thread", thread)
+                if trow.get("asked"):
+                    entry["asked"] = trow["asked"]
+                if trow.get("replied") is not None:
+                    entry["replied"] = trow["replied"]
+                combined[tid][0] = max(cur_ts, sort_ts)
+            else:
+                legacy_closed = trow.get("legacy_closed_at")
+                disp = "following"
+                settled_at, settled_cursor = None, None
+                if (legacy_closed is not None and "/" not in thread
+                        and trow.get("delivery") not in threads.UNRESOLVED_DELIVERIES):
+                    closed_ts = int(legacy_closed) if type(legacy_closed) is int else (trow.get("asked") or 0)
+                    if not (trow.get("replied") and trow["replied"] > max(closed_ts, trow.get("asked") or 0)):
+                        disp = "settled"
+                        settled_at = inbox_state.iso_utc(closed_ts)
+                        settled_cursor = str(max(closed_ts, trow.get("asked") or 0))
+                project = (col_titles.get(ck.partition("/")[0], "") if ck else "") or agent_projects.get(trow["agent"], "")
+                entry = {
+                    "topic_id": tid,
+                    "disposition": disp,
+                    "settled_at": settled_at,
+                    "settled_cursor": settled_cursor,
+                    "seen_cursor": None,
+                    "woke_reason": None,
+                    "updated_at": inbox_state.iso_utc(int(sort_ts)) if sort_ts > 0 else inbox_state.iso_utc(time.time()),
+                    "title": clean_title,
+                    "agent": trow["agent"],
+                    "project": project,
+                    "kind": "fyi" if trow.get("fyi") else ("task" if ck else "chat"),
+                    "card_key": ck,
+                    "target": {"agent": trow["agent"], **({"env": trow["env"]} if trow.get("env") else {})},
+                    "last_op_id": None,
+                    "source_status": watched_status.get(ck) if ck else None,
+                    "thread": thread,
+                    **({"env": trow["env"]} if trow.get("env") else {}),
+                    **({"asked": trow["asked"]} if trow.get("asked") else {}),
+                    **({"replied": trow["replied"]} if trow.get("replied") is not None else {}),
+                }
+                combined[tid] = [sort_ts, entry]
+
+        needle = q.casefold()
+        tokens = needle.split() if needle else []
+        matched = []
+        for sort_ts, entry in combined.values():
+            if disposition != "all" and entry["disposition"] != disposition:
+                continue
+            if needle:
+                fields = (
+                    entry.get("title") or "",
+                    entry.get("agent") or "",
+                    agent_names.get(entry.get("agent") or "", ""),
+                    entry.get("project") or "",
+                    entry.get("topic_id") or "",
+                    entry.get("card_key") or "",
+                )
+                direct_hit = any(needle in f.casefold() for f in fields)
+                if not direct_hit:
+                    # Multi-word search across human-readable fields (avoid matching short digits inside opaque agent UUIDs).
+                    human = " ".join((
+                        entry.get("title") or "",
+                        agent_names.get(entry.get("agent") or "", ""),
+                        entry.get("project") or "",
+                        entry.get("topic_id") or "",
+                        entry.get("card_key") or "",
+                    )).casefold()
+                    if not (len(tokens) > 1 and all(tok in human for tok in tokens)):
+                        continue
+            matched.append((sort_ts, entry["topic_id"], entry))
+
+        matched.sort(key=lambda row: (-row[0], row[1]))
+        total = len(matched)
+        page_items = [row[2] for row in matched[offset:offset + limit]]
+        next_cursor = str(offset + limit) if (offset + limit) < total else None
+        return self.reply_json(200, {"items": page_items, "next_cursor": next_cursor, "total": total})
 
     def folders_change(self, op):
         """Change the watched folders, or reveal a discovered brain. Replies with the panel's document."""
@@ -2727,6 +3502,344 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:   # the reasons are fixed texts without paths
             return self.reply_json(400, {"error": str(error)})
         return self.reply_json(200, sources.watched())
+
+    def minibrain_agent_route(self, method, path):
+        """Status, connect and disconnect for Minibrain Agent bearer-token auth."""
+        if self.server.demo_mode or self.server.minibrain_auth is None:
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(403, {"error": "demo"})
+        if method == "GET" and path == "/api/minibrain-agent/status":
+            if not self.page_token(require_origin=False):
+                return self.reply_json(403, {"error": "refused"})
+            if urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("obfuscate") == ["1"]:
+                return self.reply_json(403, {"error": "obfuscated"})
+            return self.reply_json(200, self.server.minibrain_agent_status())
+        if method == "POST" and path == "/api/minibrain-agent/connect":
+            if not self.page_token():
+                self.close_connection = True
+                return self.reply_json(403, {"error": "refused"})
+            data = self.body(strict=True)
+            if "obfuscate" in data:
+                if _bool(data.pop("obfuscate"), "obfuscate"):
+                    return self.reply_json(403, {"error": "obfuscated"})
+            if "payload" in data:
+                _fields(data, ("payload",), "connect request", required=("payload",))
+                raw_payload = data["payload"]
+            else:
+                raw_payload = data
+            try:
+                doc = minibrain_auth.parse_connect_payload(raw_payload)
+            except ValueError:
+                return self.reply_json(400, {
+                    "ok": False, "error": "invalid_payload",
+                    "minibrain_agent": self.server.minibrain_agent_status(),
+                })
+            if self.server.minibrain_agent_can_send():
+                probe = self.deliver_minibrain_op(
+                    "resolve",
+                    {"target": {"session_id": "00000000-0000-0000-0000-000000000000"}, "bearer_token": doc["token"]},
+                    timeout=5,
+                )
+                probe_code = (probe.get("reason") or {}).get("code")
+                if probe_code == "invalid_bearer_token":
+                    return self.reply_json(400, {
+                        "ok": False, "error": "invalid_bearer_token",
+                        "minibrain_agent": self.server.minibrain_agent_status(),
+                    })
+                if probe_code in ("invalid_request", "unsupported_method", "unsupported_version"):
+                    return self.reply_json(400, {
+                        "ok": False, "error": "unsupported",
+                        "minibrain_agent": self.server.minibrain_agent_status(),
+                    })
+            try:
+                status = self.server.minibrain_auth.connect_payload(doc)
+            except OSError:
+                print("minibrain-agent auth write failed", file=sys.stderr)
+                return self.reply_json(500, {
+                    "ok": False, "error": "not_saved",
+                    "minibrain_agent": self.server.minibrain_agent_status(),
+                })
+            return self.reply_json(200, {"ok": True, "status": "connected", "minibrain_agent": status})
+        if method == "POST" and path == "/api/minibrain-agent/disconnect":
+            if not self.page_token():
+                self.close_connection = True
+                return self.reply_json(403, {"error": "refused"})
+            data = self.body(strict=True)
+            _fields(data, ("obfuscate",), "disconnect request")
+            if "obfuscate" in data and _bool(data["obfuscate"], "obfuscate"):
+                return self.reply_json(403, {"error": "obfuscated"})
+
+            def revoke_fn(tok):
+                if not self.server.minibrain_agent_can_send():
+                    return None
+                return self.deliver_minibrain_op("revoke", {"bearer_token": tok}, timeout=5)
+
+            try:
+                outcome = self.server.minibrain_auth.disconnect(revoke_fn=revoke_fn)
+            except OSError:
+                print("minibrain-agent auth delete failed", file=sys.stderr)
+                return self.reply_json(500, {
+                    "ok": False, "error": "not_deleted",
+                    "minibrain_agent": self.server.minibrain_agent_status(),
+                })
+            return self.reply_json(200, {
+                "ok": True, "status": "disconnected", "revoked": outcome["revoked"],
+                "minibrain_agent": outcome["status"],
+            })
+        if method != "GET":
+            self.close_connection = True
+        return self.reply_json(404, {"error": "not found"})
+
+    def _pending_to_response(self, agent_id, pending_res, connected):
+        status = pending_res.get("status")
+        code = (pending_res.get("reason") or {}).get("code")
+        if status == "waiting" and isinstance(pending_res.get("interaction"), dict):
+            inter = pending_res["interaction"]
+            revision = self.server.minibrain_question_revision(agent_id, inter)
+            if inter["kind"] == "approval":
+                return {
+                    "status": "approval",
+                    "host": repoprompt.MINIBRAIN_AGENT.host,
+                    "agent": agent_id,
+                    "interaction_id": inter["id"],
+                    "kind": "approval",
+                    "interaction": {
+                        "id": inter["id"], "kind": "approval", "text": "",
+                        "free_text": False, "multiple": False, "options": [],
+                    },
+                    "can_respond": False,
+                    "error": "manual_approval_required",
+                }
+            question_item = {
+                "header": "",
+                "question": inter["text"],
+                "options": [
+                    {"label": o["label"], "description": o["description"], "preview": ""}
+                    for o in inter["options"]
+                ],
+                "multiSelect": inter["multiple"],
+                "minSelections": 1,
+                "allowCustomAnswer": inter["free_text"] or not inter["options"],
+                "required": True,
+            }
+            return {
+                "status": "ready",
+                "host": repoprompt.MINIBRAIN_AGENT.host,
+                "agent": agent_id,
+                "interaction_id": inter["id"],
+                "kind": "question",
+                "revision": revision,
+                "questions": [question_item],
+                "interaction": inter,
+                "can_respond": bool(connected),
+            }
+        if status == "none":
+            return {"status": "none", "host": repoprompt.MINIBRAIN_AGENT.host, "agent": agent_id, "interaction": None}
+        if code == "invalid_bearer_token":
+            return {"status": "error", "error": "invalid_bearer_token"}
+        if code in ("invalid_request", "unsupported_method", "unsupported_version"):
+            return {"status": "error", "error": "unsupported"}
+        if code in ("closed_or_missing", "target_unavailable", "target_not_resident", "workspace_not_active"):
+            return {"status": "error", "error": "interaction_gone"}
+        return {"status": "error", "error": "unavailable"}
+
+    @staticmethod
+    def _minibrain_answers_to_wire(inter, answers):
+        """Convert T3-style [{choices: [...], text: '...'}] into Build 80 answer payload."""
+        if not isinstance(answers, list) or len(answers) != 1:
+            return None
+        item = answers[0]
+        if not isinstance(item, dict) or item.keys() != {"choices", "text"}:
+            return None
+        choices, text = item["choices"], item["text"]
+        opts = inter["options"]
+        if (not isinstance(choices, list) or any(type(n) is not int or not 0 <= n < len(opts) for n in choices)
+                or len(set(choices)) != len(choices) or not isinstance(text, str)):
+            return None
+        cleaned = text.strip()
+        if cleaned:
+            if (choices or not (inter["free_text"] or not opts)
+                    or len(cleaned) > 2048
+                    or any(unicodedata.category(ch) in ("Cc", "Cs") and ch not in "\r\n\t" for ch in cleaned)):
+                return None
+            try:
+                if len(cleaned.encode("utf-8")) > 8192:
+                    return None
+            except UnicodeError:
+                return None
+            return {"options": [], "text": cleaned}
+        if not choices or (len(choices) > 1 and not inter["multiple"]):
+            return None
+        return {"options": [opts[n]["id"] for n in sorted(choices)]}
+
+    def minibrain_questions(self, method, path, query):
+        """Read pending interactions or submit answers for Minibrain Agent sessions."""
+        if not self.page_token(require_origin=(method != "GET")):
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(403, {"status": "error", "error": "demo"})
+        if not self.server.source_enabled(repoprompt.MINIBRAIN_AGENT):
+            if method != "GET":
+                self.close_connection = True
+            return self.reply_json(403, {"status": "error", "error": "source_off"})
+
+        if method == "GET" and path == "/api/questions":
+            try:
+                fields = urllib.parse.parse_qs(query, keep_blank_values=True, max_num_fields=5)
+            except ValueError:
+                raise Invalid("question request")
+            if fields.keys() - {"agent", "ws", "tab"} or any(len(v) != 1 for v in fields.values()):
+                raise Invalid("question request")
+            token = self.server.minibrain_agent_token()
+            if "agent" in fields:
+                agent = _id(fields["agent"][0], ID_RE, "agent")
+                if not repoprompt.is_minibrain_agent_id(agent):
+                    raise Invalid("agent")
+                if not self.server.minibrain_agent_can_send():
+                    return self.reply_json(200, {"status": "error", "error": "unavailable"})
+                lookup = {"session_id": agent}
+                if "ws" in fields and fields["ws"][0]:
+                    ws_val = _id(fields["ws"][0], ID_RE, "ws")
+                    if not repoprompt.is_minibrain_agent_id(ws_val):
+                        raise Invalid("ws")
+                    lookup["workspace_id"] = ws_val
+                if "tab" in fields and fields["tab"][0]:
+                    tab_val = fields["tab"][0].strip()
+                    if not tab_val or len(tab_val) > 256:
+                        raise Invalid("tab")
+                    lookup["tab_id"] = tab_val
+                req = {"target": lookup, **({"bearer_token": token} if token else {})}
+                res = self.deliver_minibrain_op("pending", req)
+                return self.reply_json(200, self._pending_to_response(agent, res, connected=bool(token)))
+            if not self.server.minibrain_agent_can_send():
+                return self.reply_json(200, {"questions": []})
+            try:
+                snap, _ = self.server.collecting.run(
+                    lambda: _snapshot(self.server.collect, True, self.server.store.known_windows()),
+                    "questions", self.client_gone,
+                )
+            except Exception:
+                return self.reply_json(200, {"questions": []})
+            found = []
+            for agent_doc in snap.get("agents", ()):
+                is_waiting = (
+                    agent_doc.get("pending_kind") in ("question", "approval")
+                    or agent_doc.get("state") in ("waitingForQuestion", "waitingForApproval")
+                )
+                if (agent_doc.get("host") != repoprompt.MINIBRAIN_AGENT.host or agent_doc.get("stale")
+                        or agent_doc.get("closed") or not is_waiting):
+                    continue
+                lookup = {"session_id": agent_doc["id"]}
+                if agent_doc.get("ws"):
+                    lookup["workspace_id"] = agent_doc["ws"]
+                if agent_doc.get("tab"):
+                    lookup["tab_id"] = agent_doc["tab"]
+                req = {"target": lookup, **({"bearer_token": token} if token else {})}
+                item = self._pending_to_response(agent_doc["id"], self.deliver_minibrain_op("pending", req), connected=bool(token))
+                if item.get("status") in ("ready", "approval"):
+                    found.append(item)
+            return self.reply_json(200, {"questions": found})
+
+        data = self.body(strict=True)
+        _fields(
+            data, ("agent", "interaction_id", "revision", "answers", "answer", "target", "request_id"),
+            "question answer request", required=("agent", "interaction_id"),
+        )
+        agent = _id(data["agent"], ID_RE, "agent")
+        if not repoprompt.is_minibrain_agent_id(agent):
+            raise Invalid("agent")
+        interaction_id = data["interaction_id"]
+        if not repoprompt._send_uuid(interaction_id):
+            raise Invalid("interaction_id")
+        if ("answers" in data) == ("answer" in data):
+            raise Invalid("answer")
+        request_id = data.get("request_id")
+        if request_id is None:
+            request_id = str(uuid.uuid4())
+        elif not repoprompt._send_uuid(request_id):
+            raise Invalid("request_id")
+        revision = data.get("revision")
+        if revision is not None:
+            _id(revision, QUESTION_REF, "revision")
+        target = data.get("target")
+        if target is not None:
+            try:
+                target_product = repoprompt.send_product({"op": "resolve", "target": target})
+            except ValueError:
+                raise Invalid("target") from None
+            stripped_target = repoprompt.strip_send({"op": "resolve", "target": target}, repoprompt.MINIBRAIN_AGENT).get("target")
+            raw_agent = repoprompt.strip_product_prefix(agent, repoprompt.MINIBRAIN_AGENT)
+            if (target_product != repoprompt.MINIBRAIN_AGENT or not repoprompt._send_target(stripped_target)
+                    or stripped_target["session_id"].lower() != raw_agent.lower()):
+                raise Invalid("target")
+        if "answer" in data:
+            if isinstance(data["answer"], dict) and "decision" in data["answer"]:
+                return self.reply_json(200, {"status": "needs_approval", "error": "manual_approval_required"})
+            if not repoprompt._send_answer(data["answer"]):
+                raise Invalid("answer")
+        if not self.server.minibrain_agent_can_send():
+            return self.reply_json(200, {"status": "error", "error": "unavailable"})
+        token = self.server.minibrain_agent_token()
+        if not token:
+            return self.reply_json(200, {"status": "error", "error": "not_connected"})
+
+        lookup = target if target is not None else {"session_id": agent}
+        live = self.deliver_minibrain_op("pending", {"target": lookup, "bearer_token": token})
+        live_code = (live.get("reason") or {}).get("code")
+        if live_code == "invalid_bearer_token":
+            return self.reply_json(200, {"status": "error", "error": "invalid_bearer_token"})
+        if live_code in ("invalid_request", "unsupported_method", "unsupported_version"):
+            return self.reply_json(200, {"status": "error", "error": "unsupported"})
+        if live.get("status") == "none" or live_code in (
+            "closed_or_missing", "target_unavailable", "target_not_resident", "workspace_not_active",
+        ):
+            return self.reply_json(200, {"status": "error", "error": "interaction_gone"})
+        if live.get("status") != "waiting" or not isinstance(live.get("interaction"), dict) or not live.get("target"):
+            return self.reply_json(200, {"status": "error", "error": "unavailable"})
+        live_inter = live["interaction"]
+        if live_inter["id"].lower() != interaction_id.lower():
+            return self.reply_json(200, {"status": "error", "error": "interaction_changed"})
+        if live_inter["kind"] == "approval":
+            return self.reply_json(200, {"status": "needs_approval", "error": "manual_approval_required"})
+        if revision is not None:
+            cur_rev = self.server.minibrain_question_revision(agent, live_inter)
+            if not hmac.compare_digest(cur_rev, revision):
+                return self.reply_json(200, {"status": "error", "error": "interaction_changed"})
+        target = live["target"]
+
+        if "answers" in data:
+            wire_answer = self._minibrain_answers_to_wire(live_inter, data["answers"])
+            if wire_answer is None:
+                return self.reply_json(200, {"status": "error", "error": "invalid"})
+        else:
+            wire_answer = data["answer"]
+
+        res = self.deliver_minibrain_op("respond", {
+            "request_id": request_id, "target": target,
+            "interaction_id": interaction_id, "answer": wire_answer, "bearer_token": token,
+        })
+        res_status = res.get("status")
+        res_code = (res.get("reason") or {}).get("code")
+        if res_status == "needs_approval" or res_code == "manual_approval_required":
+            return self.reply_json(200, {"status": "needs_approval", "error": "manual_approval_required"})
+        if res_status in ("responded", "recorded", "answered", "accepted", "ok") or res.get("accepted") is True:
+            return self.reply_json(200, {"status": "recorded", "request_id": request_id})
+        if res_status == "interaction_gone" or res_code == "interaction_gone":
+            return self.reply_json(200, {"status": "error", "error": "interaction_gone"})
+        if res_status == "interaction_changed" or res_code == "interaction_changed":
+            return self.reply_json(200, {"status": "error", "error": "interaction_changed"})
+        if res_code in ("invalid_bearer_token", "busy"):
+            return self.reply_json(200, {"status": "error", "error": res_code})
+        if res_code in ("invalid_request", "unsupported_method", "unsupported_version"):
+            return self.reply_json(200, {"status": "error", "error": "unsupported"})
+        if (res.get("reason") or {}).get("acceptance_unknown") is True or res_code == "outcome_unknown":
+            return self.reply_json(200, {"status": "error", "error": "uncertain"})
+        return self.reply_json(200, {"status": "error", "error": "unavailable"})
 
     def t3_route(self, method, path, query):
         """Connect, disconnect and status of the T3 Code source. Replies hold fixed words and
@@ -2770,6 +3883,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.page_token():
             self.close_connection = True
             return self.reply_json(403, {"error": "refused"})
+        if not self.server.t3_source_enabled():
+            self.close_connection = True
+            return self.reply_json(403, {"status": "error", "error": "source_off"})
         data = self.body(strict=True)
         fields = ("ref",) if op == "read" else ("ref", "revision", "answers")
         _fields(data, fields, "question request", fields)
@@ -2794,8 +3910,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.demo_mode or not self.server.collections_file:
             return self.reply_json(400, {"error": "repair unavailable"})
         data = self.body(strict=True)
-        fields = ("collections", "expected_digest", "target_agent_id")
-        _fields(data, fields, "repair request", fields)
+        fields = ("collections", "expected_digest", "target_agent_id", "review_digest", "target_digest")
+        _fields(data, (*fields, "recent"), "repair request", fields)
+        recent = _bool(data.get("recent", True), "recent")
         ids = data["collections"]
         if (not isinstance(ids, list) or not 0 < len(ids) <= tasks.MAX_COLLECTIONS
                 or len(set(map(str, ids))) != len(ids)):
@@ -2804,13 +3921,15 @@ class Handler(BaseHTTPRequestHandler):
             _id(cid, tasks.SLUG, "collection")
         digest = _id(data["expected_digest"], ROUTE_DIGEST, "expected_digest")
         target = _id(data["target_agent_id"], ID_RE, "target_agent_id")
+        review = _id(data["review_digest"], ROUTE_DIGEST, "review_digest")
+        destination = _id(data["target_digest"], ROUTE_DIGEST, "target_digest")
 
         def live_link(registered):   # runs under the registry lock, so waiting for it cannot age the answer
             saved = {}
             # As in graph(): errors can disclose file paths; log them only to the terminal.
             try:
                 snapshot, brains = self.server.collecting.run(lambda: _snapshot(
-                    self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved), first=True)
+                    self.server.collect, recent, self.server.store.known_windows(), saved_tabs=saved), first=True)
             except ValueError as error:
                 print("collection failed: %r" % error, file=sys.stderr)
                 raise RouteRefused(503, "app data is being written; try again") from None
@@ -2826,8 +3945,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise RouteRefused(400, "session not open")
             # Nothing is stale in a watched brain, or while any saved tabs are unreadable.
             routes = _stale_routes(snapshot, entries, [], saved, roster)
-            stale = {c["id"] for route in routes for c in route["collections"]}
-            return link if stale.issuperset(ids) else None
+            if _route_targets(snapshot, roster).get(target) != destination:
+                return None
+            for route in routes:
+                if (route.get("review_digest") == review and route["old_link_digest"] == digest
+                        and {c["id"] for c in route["collections"]} == set(ids)):
+                    return link
+            return None
 
         try:
             updated = _repair_registry(self.server.collections_file, ids,
@@ -2854,21 +3978,28 @@ class Handler(BaseHTTPRequestHandler):
         by_id = {"approve": self.approve_bridge, "deny": store.deny, "pause": store.pause, "resume": store.resume,
                  "remove": store.remove, "unmute": store.remove_mute}
         result = None
+        pending_held = None
         try:
             if method != "GET":
                 data = self.body(strict=True)
                 op = data.get("op") if isinstance(data.get("op"), str) else None
-                fields = {"mode": ("op", "mode"), "create": ("op", "a", "b")}.get(op) or (("op", "id") if op in by_id else None)
-                if fields is None:
-                    raise Invalid("op")
-                _fields(data, fields, "bridge request", fields)
                 if op == "mode":
-                    self.bridge_mode(_choice(data["mode"], bridge.MODES, "mode"))
+                    _fields(data, ("op", "mode", "approve_pending"), "bridge request", ("op", "mode"))
+                    approve_pending = _bool(data["approve_pending"], "approve_pending") if "approve_pending" in data else False
+                    pending_held = self.bridge_mode(_choice(data["mode"], bridge.MODES, "mode"),
+                                                    approve_pending=approve_pending)
                 elif op == "create":
+                    _fields(data, ("op", "a", "b"), "bridge request", ("op", "a", "b"))
                     self.create_bridge(_id(data["a"], ID_RE, "a"), _id(data["b"], ID_RE, "b"))
-                else:
+                elif op in by_id:
+                    _fields(data, ("op", "id"), "bridge request", ("op", "id"))
                     result = by_id[op](_id(data["id"], bridge.MUTE_ID if op == "unmute" else bridge.LINK_ID, "id"))
-            return self.reply_json(200, {**store.summary(self.server.t3_env()), **({"receipt": result} if result else {})})
+                else:
+                    raise Invalid("op")
+            payload = {**store.summary(self.server.t3_env()), **({"receipt": result} if result else {})}
+            if pending_held is not None:
+                payload["pending_held"] = pending_held
+            return self.reply_json(200, payload)
         except bridge.BridgeError as error:   # fixed texts
             return self.reply_json(400, {"error": str(error)})
         except OSError as error:   # its text can hold a path
@@ -2909,16 +4040,19 @@ class Handler(BaseHTTPRequestHandler):
             raise bridge.BridgeError("agent is not open")
         self.server.bridges.create(agents[a_id], agents[b_id])
 
-    def bridge_mode(self, mode):
-        """Open lets every pair through, so it also answers the requests that wait."""
+    def bridge_mode(self, mode, approve_pending=False):
+        """Switch bridge mode. Switching to open applies to new pairs; existing pending pairs stay held
+        unless approve_pending=True (D29). Returns count of still-pending pairs."""
         store = self.server.bridges
         store.set_mode(mode)
-        for link in store.summary()["links"] if mode == "open" else ():
-            if link["pending_from"]:
-                try:
-                    self.approve_bridge(link["id"])
-                except (bridge.BridgeError, KeyError):   # answered meanwhile
-                    pass
+        if mode == "open" and approve_pending:
+            for link in store.summary()["links"]:
+                if link["pending_from"]:
+                    try:
+                        self.approve_bridge(link["id"])
+                    except (bridge.BridgeError, KeyError):   # answered meanwhile
+                        pass
+        return store.pending_count()
 
     def approve_bridge(self, link_id):
         """Approve a pair and send the message that waited for it; returns the receipt."""
@@ -3106,7 +4240,52 @@ class Handler(BaseHTTPRequestHandler):
             product = repoprompt.MINIBRAIN_AGENT if repoprompt.is_minibrain_agent_id(agent) else repoprompt.REPOPROMPT_CE
             if not self.server.source_enabled(product):
                 return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
-            return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+            token = self.server.minibrain_agent_token() if product == repoprompt.MINIBRAIN_AGENT else None
+            if product != repoprompt.MINIBRAIN_AGENT or not token:
+                return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+            if not self.server.minibrain_agent_can_send():
+                return self.reply_json(200, {"ok": False, "status": "error", "reason": "app_unavailable"})
+            if not repoprompt._send_uuid(turn_id):
+                raise Invalid("turn_id")
+            resolved = self.deliver_minibrain_op("resolve", {"target": {"session_id": agent}, "bearer_token": token})
+            if not resolved.get("target") or resolved["target"]["session_id"].lower() != agent.lower():
+                code = (resolved.get("reason") or {}).get("code")
+                if resolved.get("target"):
+                    return self.reply_json(200, {"ok": False, "status": "turn_changed", "reason": "turn_changed"})
+                if code == "invalid_bearer_token":
+                    return self.reply_json(200, {"ok": False, "status": "error", "reason": "invalid_bearer_token"})
+                if code in ("invalid_request", "unsupported_method", "unsupported_version"):
+                    return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+                if code in ("closed_or_missing", "target_unavailable", "target_not_resident", "workspace_not_active"):
+                    return self.reply_json(200, {"ok": False, "status": "not_running", "reason": "not_running"})
+                return self.reply_json(200, {
+                    "ok": False, "status": "error",
+                    "reason": code if code in MINIBRAIN_STOP_REASONS else "app_unavailable",
+                })
+            res = self.deliver_minibrain_op("stop", {
+                "request_id": request_id, "target": resolved["target"],
+                "turn_id": turn_id, "bearer_token": token,
+            })
+            res_status = res.get("status")
+            code = (res.get("reason") or {}).get("code")
+            if res_status == "stopped":
+                return self.reply_json(200, {"ok": True, "status": "stopped", "reason": "stopped"})
+            if res_status == "turn_changed" or code == "turn_changed":
+                return self.reply_json(200, {"ok": False, "status": "turn_changed", "reason": "turn_changed"})
+            if res_status == "not_running" or code == "not_running":
+                return self.reply_json(200, {"ok": False, "status": "not_running", "reason": "not_running"})
+            if code == "invalid_bearer_token":
+                return self.reply_json(200, {"ok": False, "status": "error", "reason": "invalid_bearer_token"})
+            if code in ("invalid_request", "unsupported_method", "unsupported_version"):
+                return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+            if res_status == "in_progress" or code == "in_progress":
+                return self.reply_json(200, {"ok": False, "status": "in_progress", "reason": "in_progress"})
+            return self.reply_json(200, {
+                "ok": False, "status": "error",
+                "reason": code if code in MINIBRAIN_STOP_REASONS else "outcome_unknown",
+            })
+        if not self.server.t3_source_enabled():
+            return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
         if self.server.t3 is None:
             return self.reply_json(200, {"ok": False, "status": "error", "reason": "not_connected"})
         try:
@@ -3139,6 +4318,8 @@ class Handler(BaseHTTPRequestHandler):
             if not self.server.source_enabled(product):
                 return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
             return self.reply_json(200, {"ok": False, "status": "unsupported", "reason": "unsupported"})
+        if not self.server.t3_source_enabled():
+            return self.reply_json(403, {"ok": False, "status": "error", "reason": "source_off"})
         if self.server.t3 is None:
             return self.reply_json(200, {"ok": False, "status": "error", "reason": "not_connected"})
         message_text, thread_ref, found_entry = None, None, None
@@ -3185,9 +4366,12 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self.reply_json(400, {"error": "direct send unavailable"})
         data = self.body(strict=True, screenshot_submit=(op == "submit"))
-        if data.keys() & {"version", "op"}:
+        if data.keys() & {"version", "op", "bearer_token"}:
             raise Invalid("send fields")
-        if not self.server.is_t3_send({**data, "op": op}) and not ready[self.send_product({**data, "op": op}).host]:
+        if self.server.is_t3_send({**data, "op": op}):
+            if not self.server.t3_source_enabled():
+                return self.reply_json(400, {"error": "direct send unavailable"})
+        elif not ready[self.send_product({**data, "op": op}).host]:
             # T3 Code answers for its own targets
             return self.reply_json(400, {"error": "direct send unavailable"})
         if "allow_resume" in data:
@@ -3195,6 +4379,13 @@ class Handler(BaseHTTPRequestHandler):
                 raise Invalid("send fields")
             if not self.server.is_t3_send({**data, "op": op}):   # RepoPrompt has no stopped threads
                 del data["allow_resume"]
+        if "when" in data:
+            if op != "submit" or data["when"] != "after_turn":
+                raise Invalid("send fields")
+            if (self.server.is_t3_send({**data, "op": op})
+                    or self.send_product({**data, "op": op}) != repoprompt.MINIBRAIN_AGENT
+                    or not self.server.minibrain_agent_connected()):
+                del data["when"]
         # Decode and check everything before any file is saved or the CLI is called.
         if op == "submit" and "screenshot" in data and "attachment" in data:
             raise Invalid("send fields")
@@ -3221,7 +4412,7 @@ class Handler(BaseHTTPRequestHandler):
             name = self.screenshot_name(data["app_epoch"], data["request_id"])
             attach_prefix = self.attachment_prefix(data["app_epoch"], data["request_id"])
             with self.server.screenshot_lock(name):
-                result = self.deliver_message(op, data)
+                result = self.deliver_message(op, data, attach_bearer=True)
                 # A failed lookup is not a refusal of the original submit.
                 refused = (self.definitive_refusal(result) and result.get("reason", {}).get("code") not in
                            {"app_unavailable", "receipt_unavailable", "epoch_mismatch", "in_progress"})
@@ -3231,7 +4422,7 @@ class Handler(BaseHTTPRequestHandler):
             if refused or result.get("accepted") is True:
                 result = self.settle(data["request_id"], result)
         else:
-            result = self.deliver_message(op, data)
+            result = self.deliver_message(op, data, attach_bearer=True)
         return self.reply_json(200, result)
 
     @staticmethod
@@ -3252,16 +4443,32 @@ class Handler(BaseHTTPRequestHandler):
         raise Invalid("title")
 
     def launch_session(self):
-        """Start a fresh T3 Code session in a known connected project."""
+        """Start a fresh session in a connected T3 Code project or Minibrain Agent workspace."""
         if not self.page_token():
             self.close_connection = True
             return self.reply_json(403, {"error": "refused"})
-        if self.server.demo_mode or self.server.t3 is None:
+        if self.server.demo_mode:
             self.close_connection = True
             return self.reply_json(400, {"error": "launch unavailable"})
         data = self.body(strict=True, screenshot_submit=True)
-        _fields(data, ("project", "env", "title", "text", "request_id", "screenshot"),
-                "launch request", required=("project", "request_id"))
+        _fields(data, ("host", "project", "workspace_id", "env", "title", "text", "request_id", "screenshot"),
+                "launch request", required=("request_id",))
+        host = data.get("host")
+        if host is not None and host not in (t3code.HOST, repoprompt.MINIBRAIN_AGENT.host):
+            raise Invalid("host")
+        is_minibrain = (
+            host == repoprompt.MINIBRAIN_AGENT.host
+            or ("workspace_id" in data and host is None)
+            or (host is None and isinstance(data.get("project"), str) and repoprompt.is_minibrain_agent_id(data["project"]))
+        )
+        if is_minibrain:
+            return self.launch_minibrain_session(data)
+        if not self.server.t3_source_enabled():
+            return self.reply_json(403, {"ok": False, "status": "refused", "reason": "source_off"})
+        if self.server.t3 is None:
+            return self.reply_json(400, {"error": "launch unavailable"})
+        if "project" not in data or "workspace_id" in data:
+            raise Invalid("project")
         project, request_id = data["project"], data["request_id"]
         if not isinstance(project, str) or not t3code._raw_id(project):
             raise Invalid("project")
@@ -3318,6 +4525,86 @@ class Handler(BaseHTTPRequestHandler):
             "reason": result.get("reason") or "outcome_unknown",
         })
 
+    def launch_minibrain_session(self, data):
+        """Start a fresh Minibrain Agent session via Build 80 op: create."""
+        if not self.server.source_enabled(repoprompt.MINIBRAIN_AGENT):
+            return self.reply_json(403, {"ok": False, "status": "refused", "reason": "source_off"})
+        raw_ws = data.get("workspace_id") if "workspace_id" in data else data.get("project")
+        if ("workspace_id" in data and "project" in data
+                and repoprompt.strip_product_prefix(data["workspace_id"], repoprompt.MINIBRAIN_AGENT)
+                != repoprompt.strip_product_prefix(data["project"], repoprompt.MINIBRAIN_AGENT)):
+            raise Invalid("workspace_id")
+        if not isinstance(raw_ws, str):
+            raise Invalid("workspace_id")
+        ws_id = repoprompt.strip_product_prefix(raw_ws, repoprompt.MINIBRAIN_AGENT)
+        if not repoprompt._send_uuid(ws_id):
+            raise Invalid("workspace_id")
+        request_id = data["request_id"]
+        if not repoprompt._send_uuid(request_id):
+            raise Invalid("request_id")
+        if data.get("env") not in (None, ""):
+            raise Invalid("env")
+        png = self.read_screenshot(data)
+        text = data.get("text", "")
+        if not isinstance(text, str):
+            raise Invalid("text")
+        if png is None:
+            clean_text = text.strip()
+            try:
+                encoded_len = len(clean_text.encode("utf-8"))
+            except UnicodeError:
+                raise Invalid("text") from None
+            if not 1 <= encoded_len <= 8192:
+                raise Invalid("text")
+        title = self.launch_title(data.get("title"), text, has_screenshot=png is not None)
+        token = self.server.minibrain_agent_token()
+        if not token:
+            return self.reply_json(200, {"ok": False, "status": "refused", "reason": "not_connected"})
+        if not self.server.minibrain_agent_can_send():
+            return self.reply_json(200, {"ok": False, "status": "refused", "reason": "app_unavailable"})
+
+        def run_create(message_text):
+            return self.deliver_minibrain_op("create", {
+                "request_id": request_id, "workspace_id": ws_id,
+                "text": message_text, "bearer_token": token,
+            })
+
+        if png is not None:
+            name = self.screenshot_name("launch:minibrain-agent", request_id)
+            message_text = self.screenshot_message(text, name)
+            with self.server.screenshot_lock(name):
+                try:
+                    with send_screenshots.directory(self.server.store.dir, create=True) as fd:
+                        created = send_screenshots.save(fd, name, png)
+                except OSError:
+                    raise send_screenshots.InvalidScreenshot("Could not save the pasted screenshot.") from None
+                res = run_create(message_text)
+                code = (res.get("reason") or {}).get("code")
+                if created and (self.definitive_refusal(res)
+                                or code in ("invalid_request", "invalid_bearer_token",
+                                            "unsupported_method", "unsupported_version")):
+                    self.remove_screenshot(name)
+        else:
+            res = run_create(clean_text)
+
+        target = res.get("target")
+        if res.get("accepted") is True and isinstance(target, dict) and isinstance(target.get("session_id"), str):
+            raw_sid = repoprompt.upper(repoprompt.strip_product_prefix(target["session_id"], repoprompt.MINIBRAIN_AGENT))
+            agent_id = repoprompt.prefix_product_id(raw_sid, repoprompt.MINIBRAIN_AGENT)
+            repoprompt._invalidate_dir_caches()
+            return self.reply_json(200, {
+                "ok": True, "status": "launched", "host": repoprompt.MINIBRAIN_AGENT.host,
+                "agent_id": agent_id, "thread_id": raw_sid, "title": title,
+            })
+        code = (res.get("reason") or {}).get("code")
+        if code in ("invalid_request", "unsupported_method", "unsupported_version"):
+            return self.reply_json(200, {"ok": False, "status": "refused", "reason": "unsupported"})
+        if code == "invalid_bearer_token":
+            return self.reply_json(200, {"ok": False, "status": "refused", "reason": "invalid_bearer_token"})
+        if self.definitive_refusal(res) or (res.get("reason") or {}).get("acceptance_unknown") is False:
+            return self.reply_json(200, {"ok": False, "status": "refused", "reason": code or "invalid_request"})
+        return self.reply_json(200, {"ok": False, "status": "uncertain", "reason": code or "outcome_unknown"})
+
     @staticmethod
     def sent_record(data, png):
         """Takes from a submit what the page says about it, checked, as it is written down."""
@@ -3356,13 +4643,18 @@ class Handler(BaseHTTPRequestHandler):
             record["attachment"] = attachment[0]
         if t3code.is_session_id(target["session_id"]):
             record["env"] = target["persistent_binding_generation"]
+        else:
+            # A resolved UUID can be lower-case. Record the graph's spelling so a closed card keeps its agent.
+            product = repoprompt.MINIBRAIN_AGENT if repoprompt.is_minibrain_agent_id(record["agent"]) else repoprompt.REPOPROMPT_CE
+            session = repoprompt.strip_product_prefix(record["agent"], product)
+            record["agent"] = repoprompt.prefix_product_id(session.upper(), product)
 
         def send_now():
             if attachment is not None:
                 return self.deliver_attachment(data, attachment)
             if png is not None:
                 return self.deliver_screenshot(data, png)
-            return self.deliver_message("submit", data)
+            return self.deliver_message("submit", data, attach_bearer=True)
 
         try:
             new = self.server.threads.begin(message_id, record)
@@ -3379,7 +4671,17 @@ class Handler(BaseHTTPRequestHandler):
             self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}})
             raise
         # A refused repeat need not describe the original delivery.
-        return self.settle(message_id, result) if new or result.get("accepted") is True else result
+        settled_result = self.settle(message_id, result) if new or result.get("accepted") is True else result
+        if "item" in record:
+            outcome_status = bridge.outcome(settled_result)[0]
+            if outcome_status != "refused":
+                topic_id = ("card:" + record["source"] + "/" + record["item"]) if "source" in record else ("chat:" + record["item"])
+                woke = "delivery" if outcome_status in ("uncertain", "saved_not_started") else None
+                try:
+                    self.server.inbox.follow_if_settled(topic_id, woke_reason=woke)
+                except OSError:
+                    pass
+        return settled_result
 
     def settle(self, message_id, result):
         """Write down what came of a message, whatever its card says by now. Returns the result for the page."""
@@ -3407,6 +4709,33 @@ class Handler(BaseHTTPRequestHandler):
         if not self.server.demo_mode:
             require_current_task(self.server.entries(), change)
         return self.server.threads.save_mark(key, change)
+
+    def task_dismiss(self):
+        """Dismiss an open task locally without waking its agent, or retract that dismissal when undo is true."""
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        data = self.body(strict=True)
+        _fields(data, ("source", "id", "hash", "undo"), "task dismiss request", required=("source", "id", "hash"))
+        source = _id(data.get("source"), tasks.SLUG, "dismiss source")
+        item_id = _id(data.get("id"), tasks.SLUG, "dismiss item")
+        digest = _id(data.get("hash"), ACK_HASH, "dismiss hash")
+        undo = _bool(data.get("undo", False), "dismiss undo")
+        try:
+            if undo:
+                self.server.threads.undismiss(source, item_id, digest)
+                return self.reply_json(200, {"ok": True})
+            owner_name, asked = None, None
+            if not self.server.demo_mode:
+                task = {"source": source, "id": item_id, "hash": digest}
+                owner_name, asked = dismiss_task_context(self.server.entries(), task)
+            self.server.threads.dismiss(source, item_id, digest, name=owner_name, asked=asked)
+        except threads.ActiveSend:
+            return self.reply_json(409, {"error": "send in progress", "code": "send_in_progress"})
+        except OSError as error:
+            print("task dismiss write failed: %r" % error, file=sys.stderr)
+            return self.reply_json(500, {"error": "could not save dismissal"})
+        return self.reply_json(200, {"ok": True})
 
     @staticmethod
     def read_screenshot(data):
@@ -3497,7 +4826,7 @@ class Handler(BaseHTTPRequestHandler):
                     created = send_screenshots.save(fd, name, png)
             except OSError:
                 raise send_screenshots.InvalidScreenshot('Could not save the pasted screenshot.') from None
-            result = self.deliver_message("submit", data)
+            result = self.deliver_message("submit", data, attach_bearer=True)
             # A refused replay need not describe the original delivery. Cleanup
             # is best effort, and must not change the result after handoff.
             if created and self.definitive_refusal(result):
@@ -3522,7 +4851,7 @@ class Handler(BaseHTTPRequestHandler):
                     created = send_screenshots.save_attachment(fd, prefix, disk_name, raw)
             except OSError:
                 raise send_screenshots.InvalidScreenshot('Could not save the attached file.') from None
-            result = self.deliver_message("submit", data)
+            result = self.deliver_message("submit", data, attach_bearer=True)
             if created and self.definitive_refusal(result):
                 self.remove_attachment(disk_name)
             return result
@@ -3543,7 +4872,25 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Invalid("send payload") from None
 
-    def deliver_message(self, op, data):
+    def deliver_minibrain_op(self, op, data, *, timeout=None):
+        """Send one Minibrain Agent v1.1 op, never logging tokens or payloads."""
+        product = repoprompt.MINIBRAIN_AGENT
+        payload = repoprompt.strip_send({**data, "version": 1, "op": op}, product)
+        try:
+            repoprompt.encode_direct_send(payload)
+        except ValueError:
+            raise Invalid("send payload") from None
+        kwargs = {"product": product}
+        if timeout is not None and not self.server.custom_send:
+            kwargs["timeout"] = timeout
+        try:
+            response = self.server.direct_send(payload, **kwargs)
+        except Exception:
+            print("%s direct send failed" % product.name, file=sys.stderr)
+            response = repoprompt.direct_send_error(payload)
+        return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
+
+    def deliver_message(self, op, data, *, attach_bearer=False):
         payload = {**data, "version": 1, "op": op}
         self.check_send_payload(payload)
         if self.server.is_t3_send(payload):
@@ -3555,6 +4902,14 @@ class Handler(BaseHTTPRequestHandler):
             return t3code.sanitize_direct_send(payload, response)
         product = self.send_product(payload)   # its own CLI gets its own ids, and never the other product's
         payload = repoprompt.strip_send(payload, product)
+        if attach_bearer and product == repoprompt.MINIBRAIN_AGENT:
+            tok = self.server.minibrain_agent_token()
+            if tok:
+                payload = {**payload, "bearer_token": tok}
+                try:
+                    repoprompt.encode_direct_send(payload)
+                except ValueError:
+                    raise Invalid("send payload") from None
         try:
             response = self.server.direct_send(payload, **({"product": product} if product.id_prefix else {}))
         except Exception:
@@ -3653,8 +5008,9 @@ class Handler(BaseHTTPRequestHandler):
              "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (self.headers["Host"], address)),
         ))
 
-    def graph(self, recent):
-        status, body, etag, stamp = self.server.collecting.run(lambda: self.graph_answer(recent), ("graph", recent), self.client_gone)
+    def graph(self, recent, obfuscate=False):
+        status, body, etag, stamp = self.server.collecting.run(
+            lambda: self.graph_answer(recent, obfuscate=obfuscate), ("graph", recent, obfuscate), self.client_gone)
         if status != 200:
             return self.reply_json(status, body)
         headers = (("ETag", etag), ("X-Generated", stamp.decode("ascii")))
@@ -3668,36 +5024,69 @@ class Handler(BaseHTTPRequestHandler):
         body = b'{"generated":' + stamp + (b"}" if body == b"{}" else b"," + body[1:])
         return self.reply(200, body, headers=headers)
 
-    def graph_answer(self, recent):
+    def graph_answer(self, recent, obfuscate=False):
         """(status, body, ETag, snapshot time) for every request that asks for this graph. It reads nothing from
         its own request, and everything after its turn began (see Collecting)."""
+        inbox_doc, inbox_ok = self.server.inbox.snapshot_safe()
+        watched_keys = self.server.watched_card_keys(inbox_doc["topics"])
+        watched_status = {}
         # Errors can disclose file paths; log them only to the terminal.
         try:
             data = graph_document(self.server.collect, recent,
                                   known=self.server.store.known_windows(),
                                   collections_file=self.server.collections_file,
                                   include_journey=bool(self.server.journeys),
-                                  stale_routes=not self.server.demo_mode, closed_ids=self.server.replies.chat_ids())
+                                  stale_routes=not self.server.demo_mode,
+                                  closed_ids=self.server.replies.chat_ids(),
+                                  watched_keys=watched_keys,
+                                  watched_status_out=watched_status)
         except ValueError as error:
             print("collection failed: %r" % error, file=sys.stderr)
             return 503, {"error": "app data is being written; try again"}, None, None
         except Exception as error:  # the server must outlive any unreadable app state
             print("collection failed: %r" % error, file=sys.stderr)
             return 503, {"error": "app data unreadable"}, None, None
+        if not inbox_ok:
+            data["warnings"] = _cap_graph_warnings(["Inbox state is unreadable."] + data["warnings"])
         try:
             filter_acks(data, self.server.acks.snapshot())
         except OSError as error:
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
         _prune_route_items(data)
+        if obfuscate:
+            for field in ("stale_routes", "routed_overrides", "route_targets"):
+                data.pop(field, None)
         data["threads"] = []
+        all_rows = []
         try:
-            attach_replies(data, self.server.threads.marks())
-            data["threads"] = self.server.graph_threads(data)
+            all_rows, _ = self.server.graph_threads(data, inbox_topics=inbox_doc["topics"], return_all=True)
+            attach_replies(data, self.server.threads.marks(), obfuscate=obfuscate)
         except OSError as error:
             print("reply read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
+        inbox_doc, inbox_ok = self.server.sync_inbox(data, all_rows, inbox_doc, inbox_ok)
+        if all_rows:
+            data["threads"] = self.server.replies.filter_graph_rows(all_rows, inbox=inbox_doc["topics"])
+            if self.server.t3 and self.server.t3_source_enabled():
+                _, watched_t3 = self.server._inbox_sessions(inbox_doc["topics"])
+                want_rows = [{**r, "disposition": inbox_doc["topics"].get(r["topic_id"], {}).get("disposition", "following")}
+                             for r in all_rows]
+                self.server.t3.want_replies(want_rows, watched=watched_t3)
+        elif self.server.t3 and self.server.t3_source_enabled():
+            _, watched_t3 = self.server._inbox_sessions(inbox_doc["topics"])
+            self.server.t3.want_replies((), watched=watched_t3)
+        active_topic_ids = {row["topic_id"] for row in data["threads"] if "topic_id" in row}
+        data["inbox"] = {
+            "version": inbox_state.SCHEMA_VERSION,
+            "revision": inbox_doc["revision"],
+            "topics": inbox_state.graph_topics_view(inbox_doc["topics"], active_topic_ids=active_topic_ids, obfuscate=obfuscate),
+            "watched_status": watched_status,
+        }
         live = not self.server.demo_mode and not data.get("demo")
+        if obfuscate or not live:
+            for agent in data.get("agents", ()):
+                agent.pop("step_key", None)
         if not live:
             for window in data.get("windows", ()):
                 for key in ("can_launch", "project_id", "env", "has_open_agent"):
@@ -3706,6 +5095,20 @@ class Handler(BaseHTTPRequestHandler):
                               "minibrain-agent": bool(live and self.server.minibrain_agent_can_send()),
                               "t3code": bool(live and self.server.t3_can_send())}
         data["can_send"] = any(data["send_hosts"].values())
+        if live and self.server.minibrain_auth is not None:
+            mb_status = self.server.minibrain_agent_status()
+            data["minibrain_agent"] = mb_status
+            if mb_status["connected"] and data["send_hosts"]["minibrain-agent"]:
+                open_agent_wins = {a["ws"] for a in data.get("agents", ()) if not a.get("closed") and not a.get("brain")}
+                for window in data.get("windows", ()):
+                    if (window.get("host") == repoprompt.MINIBRAIN_AGENT.host
+                            and not window.get("closed") and not window.get("brain")):
+                        raw_wid = repoprompt.strip_product_prefix(window["id"], repoprompt.MINIBRAIN_AGENT)
+                        if repoprompt._send_uuid(raw_wid):
+                            window["can_launch"] = True
+                            window["project_id"] = raw_wid
+                            if window["id"] in open_agent_wins:
+                                window["has_open_agent"] = True
         if live and self.server.bridges:
             try:
                 data["bridge_mode"], data["bridges"], data["bridge_mutes"] = self.server.bridges.graph(self.server.t3_env())
@@ -4448,7 +5851,7 @@ def hard_to_read(blocks):
 
 
 def report_answers(blocks, state_dir):
-    """Which open records have an answer to the version they show now."""
+    """Which open records have an answer or dismissal for the version they show now."""
     try:
         marks = threads.ThreadLog(os.path.expanduser(state_dir)).marks()
     except OSError:
@@ -4459,7 +5862,10 @@ def report_answers(blocks, state_dir):
             ref = block['id'] + '/' + item['id']
             mark = marks.get(ref)
             if mark and mark['kind'] != 'ask' and mark['hash'] == item.get('content_hash'):
-                print(f'notice: app answer for {ref}; read it with --answers {ref}, then update the record')
+                if mark['kind'] == 'dismissal':
+                    print(f'notice: app dismissal for {ref}; user dismissed this without answering (no approval); read --answers {ref} and review for closure')
+                else:
+                    print(f'notice: app answer for {ref}; read it with --answers {ref}, then update the record')
 
 
 def print_answers(args):
@@ -4506,8 +5912,14 @@ def lanes_unlike_names(data):
             for (lane, name), ids in found.items()]
 
 
+def print_collection_hints(data, text_hints):
+    blocks = data.get("collections", [])
+    for line in (*hard_to_read(blocks), *lanes_unlike_names(data), *tasks.collection_hints(blocks, text_hints=text_hints)):
+        print(line)
+
+
 def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
-                            *, state_dir=None):
+                            *, state_dir=None, text_hints=False):
     owned, invalid, cut = inspection
     paths = _brain_paths(brain, entries, owned)
     registered_entries = [e for e in entries if not e.get("auto_discovered")]
@@ -4550,8 +5962,7 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
     if state_dir is not None:
         report_scoped_acks(blocks, paths, state_dir)
         report_answers(blocks, state_dir)
-    for line in (*hard_to_read(blocks), *lanes_unlike_names(cur_data)):
-        print(line)
+    print_collection_hints(cur_data, text_hints)
     discovered = {e["id"] for e in entries if e.get("auto_discovered")}
     failed = cut or missing or conflicts or repoint_needed or ids - {b["id"] for b in blocks} or any(
         any(not item.get("agent") for item in b["items"]) if b["items"] else b["id"] not in discovered and not b.get("owner_id")
@@ -4779,6 +6190,7 @@ def main(argv=None):
     parser.add_argument("--closed", action="store_true",
                         help="with --json: also the RepoPrompt CE and Minibrain Agent sessions closed in the last 7 days, marked closed")
     parser.add_argument("--check-collections", action="store_true", help="print where each registered or discovered collection routes and exit")
+    parser.add_argument("--check-text-hints", action="store_true", help="with --check-collections, flag wording that may describe a wait for the user")
     parser.add_argument("--answers", metavar="ID", help="print what the user answered on a card, as JSON, and exit: "
                                                          "<id> with --brain, or <collection>/<id>")
     parser.add_argument("--login-item", choices=("on", "off"), help="start at login (on) or stop and remove that (off)")
@@ -4863,6 +6275,8 @@ def main(argv=None):
     if args.brain is not None and args.relink is None and (
             args.login_item or args.json or not (args.register is not None or args.check_collections)):
         raise SystemExit("--brain requires --register or --check-collections, not --login-item or --json")
+    if args.check_text_hints and not args.check_collections:
+        parser.error("--check-text-hints requires --check-collections")
     if args.closed and not args.json:
         raise SystemExit("--closed requires --json")
     explicit_registry = args.collections is not None
@@ -4981,11 +6395,10 @@ def main(argv=None):
             cur_data["warnings"] += tasks.preview_problems([entry for entry in entries if entry["id"] in in_scope])
             if brain is not None:
                 check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
-                                        state_dir=None if args.demo else args.state_dir)
+                                        state_dir=None if args.demo else args.state_dir, text_hints=args.check_text_hints)
             else:
                 print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
-                for line in (*hard_to_read(cur_data.get("collections", [])), *lanes_unlike_names(cur_data)):
-                    print(line)
+                print_collection_hints(cur_data, args.check_text_hints)
             return
         if args.demo:
             previous = signal.signal(signal.SIGTERM, stop_demo)

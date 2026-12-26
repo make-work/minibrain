@@ -19,6 +19,7 @@ export const app = {
     recent: true,       // also show recent agents without links
     autofit: false,
     autopack: false,    // keep the map compact while holding the latest manual move fixed
+    autoDock: false,    // keep running minibrain sessions minimized in the dock
     live: true,         // refresh on a timer
     obfuscate: false,
     multiHost: false,   // the windows shown come from more than one app, so its mark stands beside each model (render.js)
@@ -30,6 +31,8 @@ export const app = {
     refreshError: null
   }
 };
+
+export const staleSnapshot = () => Date.now() / 1000 - app.model?.generated > 15 * 60;
 
 export function groupOf(wid) {
   for (const g of app.arr.groups) if (g.members.indexOf(wid) >= 0) return g;

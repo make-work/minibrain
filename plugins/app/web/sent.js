@@ -133,6 +133,25 @@ export async function recordSent(entry) {
   } finally { clearTimeout(timer); }
 }
 
+// Updates a queued send's local status after promotion (B11).
+export async function updateSentStatus(id, status) {
+  if (!unobfuscated() || !uuid(id) || !['sent', 'queued', 'not_started'].includes(status)) return;
+  const targetId = id.toLowerCase();
+  try {
+    let changedSession = null;
+    await history(entries => {
+      if (!unobfuscated()) return null;
+      const idx = entries.findIndex(row => row.id === targetId);
+      if (idx < 0 || entries[idx].status === status) return null;
+      const next = entries.slice();
+      next[idx] = {...next[idx], status};
+      changedSession = next[idx].target?.session_id || null;
+      return next;
+    });
+    if (changedSession) notifySentChange(changedSession);
+  } catch { /* Storage must not affect promotion. */ }
+}
+
 async function writeSent({id, name, target, text, status, context, subject, at, attached, attachment} = {}) {
   try {
     if (!unobfuscated() || !uuid(id) || typeof name !== 'string' || typeof text !== 'string') return;

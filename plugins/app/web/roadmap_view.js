@@ -175,7 +175,7 @@ export function mountRoadmap(container, opts = {}) {
     pos: new Map(),
     vis: new Set(),
     size: { w: 1200, h: 700 },
-    T: { x: 36, y: 36, k: 0.78 },
+    T: { x: 36, y: 36, k: 0.78, auto: true },
     fitted: false,
     failed: opts.listFailed ? 1 : 0,
     stamp: null,
@@ -365,6 +365,12 @@ export function mountRoadmap(container, opts = {}) {
 
   function updatePopoutHref() {
     if (!popoutLink) return;
+    if (st.obfuscate) {
+      popoutLink.hidden = true;
+      popoutLink.removeAttribute('href');
+      return;
+    }
+    popoutLink.hidden = false;
     if (!st.roadmapId) { popoutLink.href = '/roadmap'; return; }
     const q = st.lane ? '?lane=' + encodeURIComponent(st.lane) : '';
     popoutLink.href = '/roadmap/' + encodeURIComponent(st.roadmapId) + q;
@@ -467,14 +473,17 @@ export function mountRoadmap(container, opts = {}) {
     laneSel.append(allOpt);
     const list = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
     if (st.lane && !list.some(([l]) => sameLane(l, st.lane))) list.unshift([st.lane, 0]);
+    const values = new Map();
     list.forEach(([lane, cnt], idx) => {
       const o = h('option', '', `${st.obfuscate ? 'Agent ' + (idx + 1) : lane} (${cnt})`);
-      o.value = lane;
+      const value = st.obfuscate ? 'lane-' + (idx + 1) : lane;
+      values.set(value, lane);
+      o.value = value;
       if (st.lane && sameLane(lane, st.lane)) o.selected = true;
       laneSel.append(o);
     });
     laneSel.onchange = () => {
-      st.lane = laneSel.value || null;
+      st.lane = laneSel.value ? (values.get(laneSel.value) ?? laneSel.value) : null;
       st.sel = null;
       updatePopoutHref();
       marks();
@@ -539,7 +548,8 @@ export function mountRoadmap(container, opts = {}) {
     return maxCol;
   }
 
-  function applyTransform() {
+  function applyTransform(manual = false) {
+    if (manual) st.T.auto = false;
     world.style.transform = `translate(${st.T.x}px,${st.T.y}px) scale(${st.T.k})`;
     world.style.setProperty('--rm-inv-k', String(1 / st.T.k));
   }
@@ -556,7 +566,7 @@ export function mountRoadmap(container, opts = {}) {
     st.T = {
       x: Math.max(16, (r.width - st.size.w * k) / 2),
       y: Math.max(36, (r.height - st.size.h * k) / 2),
-      k,
+      k, auto: true,
     };
     applyTransform();
   }
@@ -1015,8 +1025,8 @@ export function mountRoadmap(container, opts = {}) {
   }
 
   btnAtt.onclick = () => { st.attOnly = !st.attOnly; st.sel = null; marks(); renderAside(); };
-  zi.onclick = () => { st.T.k = Math.min(2.2, st.T.k * 1.25); applyTransform(); };
-  zo.onclick = () => { st.T.k = Math.max(0.2, st.T.k / 1.25); applyTransform(); };
+  zi.onclick = () => { st.T.k = Math.min(2.2, st.T.k * 1.25); applyTransform(true); };
+  zo.onclick = () => { st.T.k = Math.max(0.2, st.T.k / 1.25); applyTransform(true); };
   zf.onclick = fit;
 
   let drag = null;
@@ -1030,7 +1040,7 @@ export function mountRoadmap(container, opts = {}) {
     const nx = e.clientX - drag.x, ny = e.clientY - drag.y;
     if (Math.hypot(nx - st.T.x, ny - st.T.y) >= 3) drag.moved = true;
     st.T.x = nx; st.T.y = ny;
-    applyTransform();
+    applyTransform(true);
   };
   stage.onpointerup = stage.onpointercancel = () => {
     const moved = drag && drag.moved;
@@ -1064,7 +1074,7 @@ export function mountRoadmap(container, opts = {}) {
     st.T.x = cx - (cx - st.T.x) * (nk / st.T.k);
     st.T.y = cy - (cy - st.T.y) * (nk / st.T.k);
     st.T.k = nk;
-    applyTransform();
+    applyTransform(true);
   }, { passive: false });
 
   const onStorage = e => {
@@ -1077,6 +1087,7 @@ export function mountRoadmap(container, opts = {}) {
   window.addEventListener('storage', onStorage);
 
   if (st.failed) { updateStatus(); renderAside(); }
+  updatePopoutHref();
   fetchDoc(true);
 
   return {
@@ -1103,6 +1114,7 @@ export function mountRoadmap(container, opts = {}) {
     },
     setObfuscate(on) {
       st.obfuscate = !!on;
+      updatePopoutHref();
       if (st.doc) draw();
       else if (st.emptyReason) renderTabs();
     },
@@ -1116,6 +1128,7 @@ export function mountRoadmap(container, opts = {}) {
       sizeButtons.forEach(b => b.setAttribute('aria-pressed', String(Number(b.dataset.pct) === pct)));
     },
     fit,
+    get autoFit() { return st.T.auto; },
     current() { return { roadmapId: st.roadmapId, lane: st.lane, sel: st.sel, title: st.doc?.title || '' }; },
     destroy() {
       st.destroyed = true;

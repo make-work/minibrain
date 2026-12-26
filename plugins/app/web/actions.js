@@ -6,12 +6,12 @@ import { el, store } from './util.js';
 import { bridgeActivity, buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
 import { conflicts } from './grid.js';
 import { openMembers, packAll, packMembers, placeMissing, removeFromMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
-import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
+import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, dismissTaskRequest, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { syncFocusPendingAcks, syncFocusRunState } from './focus.js';
 import { cancelDrag, closeMenu, reconcilePointer, refreshMenu } from './interact.js';
-import { holdsReload, keepsPlace, placeOf } from './reload.js';
+import { holdsReload, keepsPlace, noteClosedUnderFocus, placeOf, pruneClosedUnderFocus } from './reload.js';
 
 let transition = false, recovering = false, historyPending = 0, dragTurn = 0, layoutTurn = 0;
 export function canEdit() { return !!app.model && !transition && !recovering && !historyPending; }
@@ -97,6 +97,19 @@ export async function takeBackReply(payload) {
   }
 }
 
+export async function dismissTaskMark(payload, undo = false) {
+  if (!canEdit()) return {saved: false, failed: false, stale: false, code: ''};
+  try {
+    await dismissTaskRequest(payload, undo);
+    replyRecorded();
+    return {saved: true, failed: false, stale: false, code: ''};
+  } catch (err) {
+    const code = err?.data?.code || '';
+    const stale = err?.status === 409 && code === 'task_stale';
+    return {saved: false, failed: true, stale, code};
+  }
+}
+
 function finishAck() {
   syncFocusPendingAcks();
   if (--ackQueued === 0 && ackNeedsRefresh) {
@@ -154,14 +167,31 @@ function followSubgroup(layout) {
   if (group && was?.layout === layout.id && was.group !== group) fit(false, canEdit());
 }
 
+function openItemKeys(model) {
+  const keys = new Set();
+  if (!model?.attention) return keys;
+  for (const list of [model.attention.allNow, model.attention.allLater, model.attention.allAck, model.attention.allTeam]) {
+    for (const it of list || []) keys.add(it.source + '/' + it.id);
+  }
+  return keys;
+}
+
 // The graph or the whole arrangement was replaced: build the model, give new windows
 // a place, redraw everything. The one drawing path, used at start and by Refresh.
 export function rebuild(focused, {adopted = false, autoPack = false, resetBaseline = false, resetPin = false, allowTransition = false} = {}) {
+  const prevKeys = document.body.classList.contains('focus-stage-open') && app.model ? openItemKeys(app.model) : null;
   if (app.model) cancelDrag();   // drag holds objects of the model being replaced
   document.getElementById('empty')?.remove();   // left by a start that could not load, or by a View whose subgroup was gone
   if (applyView()) refresh();   // undo, a restore or another tab changed which agents to fetch (busy: fetched again afterwards)
   const layout = currentLayout();
   app.model = buildModel(app.graph, app.arr, layout, app.shared);
+  if (prevKeys) {
+    const liveKeys = openItemKeys(app.model);
+    pruneClosedUnderFocus(liveKeys);
+    const closed = [];
+    for (const k of prevKeys) if (!liveKeys.has(k)) closed.push(k);
+    if (closed.length) noteClosedUnderFocus(closed);
+  }
   // Measured now: once nodes are replaced, reading a size lays out the whole map before it is finished.
   const area = visibleArea(), {clientWidth, clientHeight} = document.getElementById('stage');
   const {saveChanged, seeds, patch} = placeMissing(area.w, area.h);
@@ -288,8 +318,8 @@ export function refitChangedMap() {
 function subgroupViewStale() {
   const id = currentLayout().subgroup;
   if (!id) return false;
-  const members = new Set(findSubgroup(id)?.sg.members), {allWins, winById} = app.model;
-  return allWins.some(w => (!w.closed || app.arr.windows[w.id]) && members.has(w.id) !== winById.has(w.id));
+  const members = new Set(findSubgroup(id)?.sg.members);
+  return app.model.allWins.some(w => members.has(w.id) !== w.inView);
 }
 
 export function redraw({ manualMove = null } = {}) {
@@ -497,7 +527,7 @@ export async function setBoxHidden(kind, id, hidden) {
   if (layout.id === 'main') {
     const include = topLevelIds().filter(key => key !== id);
     const result = await changeLayout('create', {source_id: 'main', name: uniqueViewName('Custom'), include}, {fit: false});
-    if (result === 'ok') flash('Created view "' + layoutName(currentLayout()) + '"');
+    if (result === 'ok') flash('Created view "' + layoutName(currentLayout()) + '"', null, null, {sensitive: true});
     return;
   }
   const include = layout.include = hidden ? layout.include.filter(key => key !== id) : [...layout.include, id];
@@ -721,7 +751,7 @@ export async function restoreNamedSave(id, name) {
 function computeGraphKey(graph) {
   const generated = graph.generated, heat = new Map();
   const agents = graph.agents.map(function (raw) {
-    const { last, state_at, used, replies, ...agent } = raw;
+    const { last, state_at, step_key, used, replies, ...agent } = raw;
     const pct = pctOf(raw), h = heatOf(raw, generated);
     const marked = raw.stale !== true && (String(raw.state).indexOf('waitingFor') === 0 || raw.state === 'failed' || raw.state === 'error');
     heat.set(raw.id, h);
@@ -734,7 +764,7 @@ function computeGraphKey(graph) {
     const { a_to_b, b_to_a, ...bridge } = raw;
     return Object.assign(bridge, { activity: bridgeActivity(raw, { heat: heat.get(raw.b) }, graph) });
   });
-  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links, bridges, threads: undefined }));   // threads change no card
+  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links, bridges, threads: undefined, inbox: undefined }));   // threads & inbox update panels and chips in place
 }
 
 // Whether moving the snapshot time alone changes an agent's heat or a link's activity.
@@ -753,13 +783,16 @@ function thresholdsMoved(graph, before, after) {
 function showVolatile(graph) {
   const m = app.model;
   if (graph) {
+    m.inbox = graph.inbox ?? null;
     const resort = new Set();
     for (const raw of graph.agents) {
       const a = m.allById.get(raw.id);
       if (!a) continue;
       const before = a.pct;
       if (a.subagentParent && a.last !== raw.last) resort.add(a.subagentParent);
-      a.last = raw.last; a.state_at = raw.state_at; a.used = raw.used; a.pct = pctOf(raw);
+      a.last = raw.last; a.state_at = raw.state_at;
+      a.step_key = !app.ui.obfuscate && !graph.demo && raw.step_key ? raw.step_key : null;
+      a.used = raw.used; a.pct = pctOf(raw);
       a.replies = !app.ui.obfuscate && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
       updateChipContext(a, before);
     }
@@ -769,6 +802,7 @@ function showVolatile(graph) {
   m.generated = app.graph.generated;
   updateTipVolatile();
   updateTableVolatile();
+  if (graph) window.dispatchEvent(new Event('agents-map-volatile'));
   renderAge();
   renderStatus();
 }
@@ -827,6 +861,7 @@ async function load(live, signal) {
       lastEtag = res.etag || null;
       app.ui.refreshError = null;
       const key = computeGraphKey(graph), talked = JSON.stringify(graph.threads) !== JSON.stringify(app.graph?.threads);
+      const inboxChanged = JSON.stringify(graph.inbox ?? null) !== JSON.stringify(app.graph?.inbox ?? null);
       app.graph = graph;
       if (first || key !== graphKey) {
         graphKey = key;
@@ -834,7 +869,7 @@ async function load(live, signal) {
         if (first) restoreView();
       } else {
         showVolatile(graph);
-        settled = talked;   // something new in a conversation: only the panels show it
+        settled = talked || inboxChanged;   // something new in a conversation or inbox: panels and chip counters update in place
       }
       settled = clearAppliedAcks(appliedAckTurn) || settled;
     }

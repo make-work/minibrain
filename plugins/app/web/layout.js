@@ -29,6 +29,7 @@ export function scene(layoutId = currentLayout().id) {
   if (layout.id === 'main' && layout !== currentLayout()) {
     const members = membership(arr.groups);
     for (const w of app.model.allWins) {
+      if (w.emptyT3) continue;
       const p = discoveryPoint(w.id);
       if (p && !arr.windows[w.id] && !members.has(w.id) && visible(layout, w.id)) {
         boxes.set(w.id, {id: w.id, ...p, w: w.wc, h: w.hc, g: null});
@@ -52,6 +53,7 @@ export function sceneConflicts(boxes = scene()) {
 function boxesFor(arr, layout) {
   const boxes = new Map(), members = membership(arr.groups);
   for (const w of app.model.allWins) {
+    if (w.emptyT3) continue;
     const p = arr.windows[w.id], g = members.get(w.id);
     if (p && visible(layout, w.id, g)) boxes.set(w.id, {id: w.id, x: p.x, y: p.y, w: w.wc, h: w.hc, g});
   }
@@ -84,7 +86,7 @@ export function openMembers(g) {
 function laidOutMembers(g) {
   const {allWinById, winById} = app.model;
   const wins = currentLayout().subgroup ? allWinById : winById;
-  return g.members.map(id => wins.get(id)).filter(w => w && entry(w.id));
+  return g.members.map(id => wins.get(id)).filter(w => w && !w.emptyT3 && entry(w.id));
 }
 
 function readingOrder(a, b) {
@@ -132,7 +134,8 @@ export function placeMissing(viewW, viewH) {
   const members = membership(arr.groups), seeds = {main_windows: {}}, patch = {windows: {}};
   let saveChanged = false;
   // A closed window is given no place, except one just restored from Hidden: arr.returning names those until here.
-  const wins = app.model.allWins.filter(w => !w.closed || (arr.returning?.has(w.id) && !entry(w.id))).sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
+  const wins = app.model.allWins.filter(w => !w.emptyT3 && (!w.closed || (arr.returning?.has(w.id) && !entry(w.id))))
+    .sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
   const first = !boxes.size && wins.length
     ? forcePositions(wins.filter(w => !members.has(w.id) && visible(main, w.id)), boxes, viewW, viewH)
     : new Map();
@@ -345,7 +348,7 @@ export function packMembers(only = null, {group = () => true, subgroup = () => t
         members.set(id, { ...b, g: null });
       } else {
         const p = entry(id), w = app.model.allWinById.get(id);
-        if (p && w) fixed.push({ x: p.x, y: p.y, w: w.wc, h: w.hc });
+        if (p && w && !w.emptyT3) fixed.push({ x: p.x, y: p.y, w: w.wc, h: w.hc });
       }
     }
     if (members.size < 2) continue;
@@ -580,7 +583,7 @@ function seedGroup(g) {
 
 export function addToGroup(g, w) {
   if (!canJoin(g)) return false;
-  const others = g.members.map(id => app.model.allWinById.get(id)).filter(o => o && o !== w && entry(o.id));
+  const others = g.members.map(id => app.model.allWinById.get(id)).filter(o => o && !o.emptyT3 && o !== w && entry(o.id));
   leaveGroups(w.id);
   g = app.arr.groups.filter(function (x) { return x.id === g.id; })[0] || g;
   if (g.members.indexOf(w.id) < 0) g.members.push(w.id);
@@ -644,7 +647,7 @@ function takeSubgroup(parent, sg) {
 
 // Shifts these windows as one rigid block to just right of the group's own windows.
 function moveBeside(g, ids) {
-  const boxes = list => list.map(id => app.model.allWinById.get(id)).filter(w => w && entry(w.id)).map(boxOf);
+  const boxes = list => list.map(id => app.model.allWinById.get(id)).filter(w => w && !w.emptyT3 && entry(w.id)).map(boxOf);
   const settled = boxes(g.members), moving = boxes(ids);
   if (!settled.length || !moving.length) return;
   const to = bounds(settled), from = bounds(moving);

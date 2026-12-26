@@ -18,13 +18,33 @@ export function clearScreenshot(draft) {
   draft.refreshScreenshot?.();
 }
 
-function paperclipIcon() {
+export function paperclipIcon() {
   const icon = svg('svg', {width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': 'true'});
   icon.appendChild(svg('path', {
     d: 'M12.5 7.4L7.2 12.7a3.2 3.2 0 01-4.5-4.5l5.9-5.9a2.1 2.1 0 013 3L5.7 11.2a1 1 0 01-1.4-1.4l5.2-5.2',
     fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round',
   }));
   return icon;
+}
+
+// Safe read-only renderer for a staged screenshot or generic file (used by gone/moved fallbacks, C22).
+export function renderStagedAttachment(item) {
+  if (!item) return null;
+  const box = document.createElement('div');
+  box.className = 'screenshot-attachment';
+  if (item.kind === 'file' || !item.preview) {
+    const chip = document.createElement('span');
+    chip.className = 'attachment-chip';
+    chip.append(paperclipIcon(), document.createTextNode(item.name || 'Attached file'));
+    box.appendChild(chip);
+    return box;
+  }
+  const canvas = item.preview.cloneNode();
+  canvas.getContext('2d')?.drawImage(item.preview, 0, 0);
+  canvas.setAttribute('role', 'img');
+  canvas.setAttribute('aria-label', 'Attached screenshot');
+  box.appendChild(canvas);
+  return box;
 }
 
 async function normalize(file) {
@@ -121,7 +141,6 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     onPaste?.();
     const token = draft.screenshotPending = {};
     draft.screenshotPendingKind = 'file';
-    delete draft.screenshot;
     delete draft.screenshotNotice;
     draft.refreshScreenshot?.();
     try {
@@ -201,7 +220,6 @@ export function screenshotControl(input, draft, {enabled, locked, change, onPast
     onPaste?.();
     const token = draft.screenshotPending = {};
     draft.screenshotPendingKind = 'screenshot';
-    delete draft.screenshot;
     delete draft.screenshotNotice;
     draft.refreshScreenshot?.();
     try {

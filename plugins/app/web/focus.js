@@ -2,50 +2,64 @@
 
 import { app, groupOf } from './state.js';
 import { $, ago, appendLinkedText, clamp, deliveryDay, deliveryLabel, dueWord, el, formatSnoozeUntil, hostOfId, store, t3Env } from './util.js';
-import { ackPayload, activeWork, backlogSummary, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isActiveWork, isLateWork, isResolvedReply, itemFacts, itemMeta, markAckSeen, replyLine, topUserItems } from './attention.js';
-import { agentLink, canChatAgent, chatIcon, hostBadge } from './render.js';
+import { ackPayload, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, itemFacts, itemMeta, markAckSeen, replyLine } from './attention.js';
+import { agentLink, canChatAgent, chatIcon, hostBadge, openInHostLink, syncOpenInHostLink } from './render.js';
 import { hostName, stateText } from './model.js';
-import { canEdit, changeAcks, flash, isAckPending, refresh, refreshAfterChange, replyRecorded, takeBackReply } from './actions.js';
-import { closeChat, launchSession, listChats, changeBridges } from './server.js';
+import { canEdit, changeAcks, dismissTaskMark, flash, isAckPending, refresh, refreshAfterChange, replyRecorded, takeBackReply } from './actions.js';
+import { closeChat, followTopic, launchSession, listChats, markTopicSeen, queryInboxTopics, restoreTopic, settleTopic, changeBridges } from './server.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { acceptedText, bridgeOutcomes, isSavedNotStarted, launchNotice, noticeText, sentStatus, taskStaleNotice } from './delivery.js';
+import { acceptedText, bridgeOutcomes, inboxNotice, isSavedNotStarted, launchNotice, noticeText, sentStatus, taskStaleNotice } from './delivery.js';
 import { recordSent, sameSession, sentTarget } from './sent.js';
-import { clearScreenshot, keepScreenshotFor, screenshotControl, screenshotScope } from './screenshot.js';
-import { arrived, cameBack, configureDecide, decided, decideKeydown, leaveDeciding, questionMoved, renderNext, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
+import { clearScreenshot, keepScreenshotFor, renderStagedAttachment, screenshotControl, screenshotScope } from './screenshot.js';
+import { arrived, cameBack, configureDecide, decided, decideKeydown, dismissed as decidedDismissed, leaveDeciding, pausedQueueCount, questionMoved, renderNext, resumeDeciding, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
 import { cameUp, showWait } from './guard.js';
+import { deliveryChanged, ownsDelivery, sameTarget } from './conversation.js';
+import { configureChatWorkspace, parkChats, popOutButton, syncChatWorkspace } from './chat_workspace.js';
 import { clearChats, configureChat, mountChat, unmountChat } from './chat.js';
-import { clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
+import { activeTalkStatuses, clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
 import { keepsField, keptMap } from './drafts.js';
-import { clearQuestions, onQuestionChange, openQuestion, questionLive, renderQuestion } from './questions.js';
+import { clearQuestions, onQuestionChange, openQuestion, questionLive, questionState, renderQuestion } from './questions.js';
 import { chatId, chatLines, chatTitle, openingLines } from './threads.js';
-import { isUnread, markSeen, talkKey, talks } from './marks.js';
+import { broadcastInbox, isUnread, markSeen, onInboxBroadcast, talkKey, talks } from './marks.js';
+import { BACKLOG_PREVIEW, canSettleTopic, cardKeyOfTopic, FYI_GROUPS_PREVIEW, PAGE_SIZE, projectInbox, THREADS_PREVIEW, topicIdFor } from './inbox.js';
 import { holdsReload, holdsWritten, keepsPlace, placeOf } from './reload.js';
 
 const HISTORY_KEY = 'agents-map.history.v1';
 const HISTORY_MAX = 100;
 const MAX_PINS = 8;
-const WORK_PREVIEW = 3;   // Active work rows shown while decisions follow them
+const POPOVER_KIND = { now: 'now', threads: 'chat', backlog: 'backlog', fyi: 'fyi', snoozed: 'now', settled: 'chat' };
+const VALID_SECTIONS = new Set(['now', 'threads', 'backlog', 'fyi', 'snoozed', 'settled']);
 
 let H = null;
 export function configureFocus(host) {
   H = host;
   configureDecide(host, {
-    fs, itemKey, cardKey, messageKey, ownerLabel, isReadOnlyItem, isResolvedForFocus, answeringBridges, unsentMessage, wordsFor, answeredInWords,
-    render: () => renderFocusStage(), waiting: () => filterByProject(getTabData().activeNow), reopen: reopenTask, tagLinks: tagCardLinks,
+    fs, itemKey, cardKey, messageKey, ownerLabel, isReadOnlyItem, isResolvedForFocus, isDismissedForFocus, answeringBridges, unsentMessage, wordsFor, answeredInWords,
+    render: () => renderFocusStage(),
+    waiting: () => projectCurrentInbox().sections.now.map(t => t.card).filter(Boolean),
+    allWaitingCount: () => projectCurrentInbox({ project: 'All' }).counts.now,
+    inspectTopic: tid => {
+      if (!tid) { renderFocusStage(); return; }
+      selectTopic(tid, { resetDetailScroll: true, scrollRow: true });
+    },
+    reopen: reopenTask, tagLinks: tagCardLinks,
     draw: it => it.question ? renderQuestionDetail(it) : it.bridge ? renderBridgeDetail(it) : renderTaskDetail(it),
-    allClear: () => renderAllClear(getTabData()),
+    allClear: () => renderAllClear(projectCurrentInbox()),
   });
   configureChat(host);
   host.sawTalk = sawTalk;
   configureTalk(host);
-  // A reply to an FYI that he had begun before a reload stands in its field again.
-  for (const key of host.composerDrafts.keys()) if (key.startsWith('fyi:')) fyiReplyOpen.add(key.slice(4).split('\n')[0]);
+  configureChatWorkspace({
+    ...host, openFocusStage, openChat, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
+    followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask,
+  });
+  // Migrate any legacy fyi: drafts into unified messageDrafts keyed by item+session when opened.
+  onInboxBroadcast(handleInboxBroadcast);
 }
 
 /* ---------- ephemeral rich-card & Focus Stage state ---------- */
 const heroVersions = new Map();             // itemKey -> 'v1' | 'v2'
 const pinState = new Map();                 // `${message key}@${imgUrl}` -> { mode: boolean, pins: Array<{x, y, text}> }
-const fyiReplyOpen = new Set();             // itemKeys with inline FYI reply composer open
 const messageDrafts = keptMap('drafts');    // message key -> string
 const WRITTEN_TO = 'agents-map.new-chat-to.v1';   // {id, env} of the agent that what stands in New chat is for
 // The New thread window kept its threads in this browser. What never went out stands in New chat; the rest is on record.
@@ -59,37 +73,113 @@ const wordsFor = keptMap('drafts-for');     // message key -> the version of the
 const answeredInWords = new Map();          // message key -> the version of the card that an answer took words along for
 const optimisticallyResolved = new Map();   // itemKey -> { hash, summary, replied_at }
 const optimisticallyReopened = new Map();   // itemKey -> hash
-const activeChildrenMap = new WeakMap();    // original item -> active unresolved nestedChildren
-const freshAcks = new Set();                // itemKeys of FYIs first seen during this visit to the FYI tab
+const optimisticallyDismissed = new Map();  // itemKey -> { hash, replied_at, opId, settled, settledGraph }
+const optimisticallyUndismissed = new Map();// itemKey -> { hash, opId, settled, settledGraph }
+const dismissQueues = new Map();            // itemKey -> Promise chain serializing dismiss/restore
+const latestDismissOp = new Map();          // itemKey -> latest operation id
+let dismissOpSeq = 0;
+const localFollowed = new Map();            // topicId -> { followedAt, title, answerSummary, status, cardSnapshot }
+const localSettled = new Map();             // topicId -> { settledAt, settledCursor, opId, snapshot }
+const questionFollows = new Map();          // topicId -> non-content recorded question receipt + verified session handle
+const pendingLaunches = new Map();          // topicId (`launch:<op>`) -> pending new-session destination
+const fyiAckErrors = new Map();           // topicId -> { ackItem, message, to, key }
+const fyiAckPending = new Set();            // topicId currently waiting on Ack write after Reply & ack
+const recordSyncErrors = new Map();         // topicId -> { message, to, key }
+const needsReviewMap = new Map();           // topicId -> { hash }
+const freshAcks = new Set();                // itemKeys of FYIs first seen during this visit
 const fyiCollapsed = new Set();             // agent group keys collapsed in the grouped FYI rail
-
-function activeChildrenOf(it) {
-  if (!it) return [];
-  return activeChildrenMap.has(it) ? activeChildrenMap.get(it) : (it.nestedChildren || []);
-}
+let settledFetchTimer = 0;
+let settledFetchGen = 0;
+let focusHeadingOnNextRender = false;
 
 const fs = {
   open: false,
-  tab: 'now',                               // 'now' | 'backlog' | 'fyi' | 'activity' | 'chat'
+  tab: 'now',                               // legacy alias synced with section
+  section: 'now',                           // active section jump ('now' | 'threads' | 'backlog' | 'fyi' | 'snoozed' | 'settled')
   project: 'All',
+  query: '',                                // in-stage search across active + settled
   next: null,                               // Decide next, one card of Now at a time (decide.js); null: the list
-  shown: null,                              // the card last drawn beside the list, and its version: the buttons of another one wait (guard.js)
-  workExpanded: false,                      // Backlog lists all Active work, not only its first rows
-  selectedKey: null,
-  historySelectedId: null,
+  pausedNext: null,                         // paused Decide next snapshot when inspecting a receipt
+  shown: null,                              // the card last drawn beside the list, and its version: guard.js
+  expanded: {},                             // section -> visible ordinary item/group cap (pages of 30)
+  snoozedOpen: false,                       // collapsed Snoozed footer
+  settledOpen: false,                       // collapsed Settled footer
+  settledRemote: [],                        // server-returned settled topics from /api/inbox/topics
+  settledCursor: '',                        // next pagination cursor for settled archive
+  settledLoading: false,
+  selectedTopicId: null,                    // canonical topicId, independent of rail section!
+  selectedKey: null,                        // legacy itemKey mirror for decide/restore compatibility
   agentId: null,                            // one agent's items only; null covers the active Map view
-  cardAgentId: null,                        // the agent of the card last shown, whom the Chat tab goes to
-  allClear: false,                          // the list on show is empty: Chat then goes to whom this visit last wrote
-  chatFrom: null,                           // {tab, key, historyId, project, agentId}: where Chat was opened from
+  cardAgentId: null,                        // the agent of the topic last shown
+  allClear: false,
+  sessionView: false,                       // explicit Session full-transcript deep dive
+  sessionAgentId: null,
+  sessionOrigin: null,                      // { topicId, section, agentId, project, railScroll, detailScroll }
+  sessionMessageId: null,                   // target message id for Whole reply
   trigger: null,                            // {node, agentId, pill}: the map control that gets focus back
-  card: null,                               // {item, tab, idx, message, fyi, acked}: the card last shown, its place, where its words are kept, and his Ack under way
-  question: null,                           // {item, ref, agentId, env}: the question last shown
-  compose: null,                            // {id, env} of the agent the open New chat is for; {} before one is picked
-  whole: false,                             // Chat shows all that its agent and the user said, not one conversation
-  talk: null,                               // {agent, env, id, draft}: the conversation last shown on Chat
+  card: null,                               // {topicId, item, idx, message, hash, agentId, agentEnv, acked}
+  question: null,                           // {item, ref, interactionId, agentId, env, topicId}
+  compose: null,                            // {id, env} or {launch:true, ...} for New chat
+  undoBanner: null,                         // inline stage banner: { kind, text, undoLabel, undo, timer }
+  scrollSpyLock: 0,                         // suppresses scroll-spy briefly during programmatic jumps
   visit: 0,                                 // counts openings, so a late send never counts for a later one
   sentTo: null,                             // {id, ws, env, turn}: whom this visit's latest accepted message or answer went to
 };
+
+function normalizeSection(tab) {
+  if (tab === 'chat' || tab === 'activity') return 'threads';
+  if (VALID_SECTIONS.has(tab)) return tab;
+  return 'now';
+}
+
+function activeChildrenOf(it) {
+  return it?.nestedChildren || [];
+}
+
+function handleInboxBroadcast(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'settle' && msg.topicId) {
+    // Preserve any active draft in THIS tab without wiping it (§8.6 multi-tab rule).
+    localFollowed.delete(msg.topicId);
+    localSettled.set(msg.topicId, {
+      settledAt: msg.settledAt || Math.floor(Date.now() / 1000),
+      settledCursor: msg.settledCursor || 0,
+      opId: msg.opId || '',
+      snapshot: msg.snapshot || null,
+    });
+    if (isFocusStageOpen() && !holdingFocusStage()) renderFocusStage(true);
+    else H?.syncRepliesPill?.();
+  } else if ((msg.type === 'restore' || msg.type === 'follow') && msg.topicId) {
+    localSettled.delete(msg.topicId);
+    localFollowed.set(msg.topicId, { followedAt: Math.floor(Date.now() / 1000) });
+    if (isFocusStageOpen() && !holdingFocusStage()) renderFocusStage(true);
+    else H?.syncRepliesPill?.();
+  } else if (msg.type === 'task-dismiss' && msg.key && msg.hash) {
+    const opId = ++dismissOpSeq;
+    latestDismissOp.set(msg.key, opId);
+    optimisticallyUndismissed.delete(msg.key);
+    optimisticallyDismissed.set(msg.key, {
+      hash: msg.hash, replied_at: msg.replied_at || new Date().toISOString(),
+      opId, settled: true, settledGraph: app.graph,
+    });
+    replyRecorded();
+    syncChatWorkspace();
+    if (isFocusStageOpen() && !holdingFocusStage()) renderFocusStage(true);
+    else H?.syncRepliesPill?.();
+  } else if (msg.type === 'task-undismiss' && msg.key && msg.hash) {
+    const opId = ++dismissOpSeq;
+    latestDismissOp.set(msg.key, opId);
+    optimisticallyDismissed.delete(msg.key);
+    optimisticallyUndismissed.set(msg.key, {hash: msg.hash, opId, settled: true, settledGraph: app.graph});
+    replyRecorded();
+    syncChatWorkspace();
+    if (isFocusStageOpen() && !holdingFocusStage()) renderFocusStage(true);
+    else H?.syncRepliesPill?.();
+  } else if (msg.type === 'seen' || msg.type === 'seen-storage') {
+    syncMarks();
+    H?.syncRepliesPill?.();
+  }
+}
 
 // The agent the stage is scoped to, or null when it is view-wide or that agent left the View.
 function scopedAgent() {
@@ -141,6 +231,12 @@ function itemKey(it) { return it.source + '/' + it.id; }
 
 // Whose state an item's card shows. A closed owner is told, never written to: everything that sends goes by agentId.
 const ownerOf = it => app.model.allById.get(it.agentId || it.closedAgentId);
+// Closing a session does not reassign its cards. T3 session IDs are local to an environment.
+function reassigned(it, to) {
+  const id = it.agentId || it.closedAgentId;
+  const owner = ownerOf(it);
+  return !!id && (id !== to.id || (owner && t3Env(owner) !== to.env));
+}
 // An item's own link can name another session than the lane it inherits, so a known closed owner goes by its own name.
 const ownerLabel = it => it.agentName || (it.closedAgentId && ownerOf(it)?.name) || it.lane || it.sourceTitle || '';
 // The project beside that name. Where another open agent has the name too, it is the agent's own one and not the group's.
@@ -171,8 +267,19 @@ function hasActiveDelivery(deliveryKey) {
 }
 // Sent, or perhaps sent: its item must not be filed away. H.deliveryLocked says whether its text can be edited.
 const isUnsettled = state => !!(state && (state.busy || state.request || state.uncertain));
-// An FYI stays until its reply and its discussion are both settled.
-const fyiUnsettled = it => hasActiveDelivery(cardKey('fyi', it)) || hasActiveDelivery(messageKey(it));
+// An FYI stays until its reply, ack, and discussion are all settled.
+const fyiUnsettled = it => hasActiveDelivery(cardKey('fyi', it)) || hasActiveDelivery(messageKey(it)) ||
+  fyiAckPending.has(topicIdFor(it)) || fyiAckErrors.has(topicIdFor(it));
+
+function hasUnsentDraftOrMedia(it) {
+  if (!it) return false;
+  for (const key of [messageKey(it), cardKey('fyi', it)]) {
+    const state = H.pendingSends.get(key);
+    const words = (state?.draft ?? messageDrafts.get(key) ?? H.composerDrafts.get(key) ?? '').trim();
+    if (words || state?.screenshot || state?.screenshotPending || state?.failed || state?.uncertain) return true;
+  }
+  return hasPins(messageKey(it));
+}
 
 // A press that found the thread stopped sent nothing: its card comes back with the warning, even when a
 // redraw was held back or the user has moved on.
@@ -218,10 +325,13 @@ function resumeLabel(label) {
 }
 
 // Binds pasted images and attached files to a composer's delivery state. `scope` names what it was staged for.
-function cardScreenshot(input, deliveryKey, state, agent, scope, change, held = () => false, dropTarget = null) {
+function cardScreenshot(input, deliveryKey, state, agent, scope, change, held = () => false, dropTarget = null, onStage = null) {
   return screenshotControl(input, state, {
     enabled: () => H.sendEnabled(agent), locked: () => inFlight(state) || held(), change,
-    onPaste: () => H.stageScreenshot(deliveryKey, state, scope),
+    onPaste: () => {
+      H.stageScreenshot(deliveryKey, state, scope);
+      onStage?.();
+    },
     allowFiles: true, dropTarget,
   });
 }
@@ -236,11 +346,10 @@ function leaveOnEscape(field, state = null) {
   });
 }
 
-// What an image is staged for: this item, at this revision, in this agent's session.
+// What an image/file is staged for: this item and this exact agent/session (content edits trigger Review change instead of wiping attachments: C25).
 function cardScope(it) {
   if (it.fresh) return screenshotScope(null, itemKey(it));   // it goes along to whomever he picks
-  return screenshotScope(app.model.allById.get(it.agentId), itemKey(it),
-    it.talk ? 'chat' : it.content_hash || [it.title, it.summary, it.recordDate]);
+  return screenshotScope(app.model.allById.get(it.agentId), itemKey(it), it.talk ? 'chat' : 'card');
 }
 
 function liveItem(key, items) {
@@ -274,7 +383,7 @@ export function dropRevisedScreenshots() {
 
 function dropStagedScreenshots() {
   for (const [deliveryKey, state] of H.pendingSends) {
-    if (/^(task|fyi|followup|thread):/.test(deliveryKey) && !inFlight(state)) clearScreenshot(state);
+    if (/^(task|fyi|followup|thread):/.test(deliveryKey) && !ownsDelivery(deliveryKey) && !inFlight(state)) clearScreenshot(state);
   }
 }
 
@@ -298,28 +407,38 @@ function pinnedNotes(key, img) {
 
 const hasPins = key => [...pinState].some(([slot, st]) => slot.startsWith(key + '@') && st.pins.some(p => (p.text || '').trim()));
 
-function clearPins(key) {
-  const prefix = key + '@';
-  for (const k of [...pinState.keys()]) {
-    if (k === key || k.startsWith(prefix)) pinState.delete(k);
-  }
-}
-
 // Names are masked. What he has not sent yet stays: no masked card shows it or can send it.
 export function clearAllFocusEphemeral() {
   clearChats();
   clearTalks();
   optimisticallyResolved.clear();
   optimisticallyReopened.clear();
+  optimisticallyDismissed.clear();
+  optimisticallyUndismissed.clear();
+  localFollowed.clear();
+  localSettled.clear();
+  questionFollows.clear();
+  pendingLaunches.clear();
+  fyiAckErrors.clear();
+  fyiAckPending.clear();
+  recordSyncErrors.clear();
+  needsReviewMap.clear();
   clearQuestions();
   forgetSentTo();
-  fs.question = fs.compose = fs.talk = null;
+  clearUndoBanner();
+  fs.question = fs.compose = fs.sessionOrigin = fs.pausedNext = null;
+  fs.sessionView = false;
+  fs.sessionAgentId = fs.sessionMessageId = null;
+  fs.query = '';
+  fs.settledRemote = [];
+  fs.settledCursor = '';
+  fs.settledOpen = fs.snoozedOpen = false;
   chatTitles.clear();
   untitled.clear();
   freshTalks.clear();
   fyiCollapsed.clear();
   fs.project = 'All';
-  fs.historySelectedId = fs.next = null;
+  fs.next = null;
   clearTimeout(toastTimer);
   const toast = $('focus-toast');
   if (toast) {
@@ -327,6 +446,64 @@ export function clearAllFocusEphemeral() {
     toast.hidden = true;
     toast.textContent = '';
   }
+}
+
+function clearUndoBanner() {
+  if (fs.undoBanner?.timer) clearTimeout(fs.undoBanner.timer);
+  fs.undoBanner = null;
+}
+
+function showUndoBanner({ kind, text, undoLabel = 'Undo', undo = null, duration = 15000, opId = null, key = '' }) {
+  clearUndoBanner();
+  if (app.ui.obfuscate) return;
+  const banner = { kind, text, undoLabel, undo, opId, key, timer: 0 };
+  banner.timer = setTimeout(() => {
+    if (fs.undoBanner === banner) {
+      fs.undoBanner = null;
+      syncUndoBannerDom();
+    }
+  }, duration);
+  fs.undoBanner = banner;
+  syncUndoBannerDom();
+}
+
+function syncUndoBannerDom() {
+  if (!isFocusStageOpen()) return;
+  const existing = $('popover').querySelector('.fs-stage-banner');
+  if (!fs.undoBanner) {
+    existing?.remove();
+    return;
+  }
+  const built = renderUndoBanner();
+  if (existing) existing.replaceWith(built);
+  else $('popover').querySelector('.fs-detail')?.prepend(built);
+}
+
+function renderUndoBanner() {
+  const b = fs.undoBanner;
+  if (!b || app.ui.obfuscate) return null;
+  const bar = el('div', 'fs-stage-banner');
+  bar.setAttribute('role', 'status');
+  bar.appendChild(el('span', 'fs-stage-banner-text', b.text));
+  if (b.undo) {
+    const btn = el('button', 'fs-stage-banner-btn', b.undoLabel || 'Undo');
+    btn.type = 'button';
+    btn.dataset.noGuard = 'true';
+    btn.dataset.fsCtrl = 'stage-undo';
+    btn.addEventListener('click', () => {
+      const fn = b.undo;
+      clearUndoBanner();
+      fn();
+    });
+    bar.appendChild(btn);
+  }
+  const dismiss = el('button', 'fs-stage-banner-close', '×');
+  dismiss.type = 'button';
+  dismiss.dataset.noGuard = 'true';
+  dismiss.setAttribute('aria-label', 'Dismiss');
+  dismiss.addEventListener('click', () => { clearUndoBanner(); syncUndoBannerDom(); });
+  bar.appendChild(dismiss);
+  return bar;
 }
 
 function getHeroVersion(key) {
@@ -383,40 +560,10 @@ function isHistoryOf(entry, agent) {
   return entry.agentId ? entry.agentId === agent.id : entry.agentName === agent.name && !agent.place;
 }
 
-// Without an agent, forgets everything; with one, only that agent's entries.
-function clearActivityHistory(agent = null) {
-  const kept = agent ? loadActivityHistory().filter(h => !isHistoryOf(h, agent)) : [];
-  store('local', HISTORY_KEY, kept.length ? kept : null);
-  fs.historySelectedId = null;
-}
-
-function syncClearedHistoryDom() {
-  if (!isFocusStageOpen() || fs.tab !== 'activity') return;
-  const popover = $('popover');
-  if (!holdingFocusStage()) {
-    H?.refreshFocusStage?.();
-    return;
-  }
-  // Remove history rows and history-only projects in place without disturbing an active follow-up input.
-  if (!loadActivityHistory().length) {
-    popover.querySelector('.fs-divider-history')?.remove();
-    for (const node of popover.querySelectorAll('.fs-row[data-history-id]')) node.remove();
-    const data = getTabData();
-    popover.querySelector('.fs-projects')?.replaceWith(renderProjectScope(data));
-    const list = popover.querySelector('.fs-rail-list');
-    if (list && !list.querySelector('.fs-row') && !list.querySelector('.fs-rail-empty')) {
-      list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
-    }
-    const histDetail = popover.querySelector('.fs-history-detail');
-    if (histDetail) {
-      fs.historySelectedId = null;
-      histDetail.replaceWith(renderAllClear(data));
-    }
-  }
-}
-
 window.addEventListener('storage', e => {
-  if (e.key === HISTORY_KEY || e.key === null) syncClearedHistoryDom();
+  if ((e.key === HISTORY_KEY || e.key === null) && isFocusStageOpen() && !holdingFocusStage()) {
+    renderFocusStage(true);
+  }
 });
 
 /* ---------- shared rich-card helpers ---------- */
@@ -822,7 +969,7 @@ function renderHeroPreview(it, key, {editable = true, selectedChoice = null, loc
   return wrap;
 }
 
-/* ---------- Focus Stage data partitioning & recursive nested tree lookup ---------- */
+/* ---------- Focus Stage projection bridge & safety state ---------- */
 function isOptimisticallyResolved(it) {
   const opt = optimisticallyResolved.get(itemKey(it));
   return Boolean(opt && opt.hash === it.content_hash);
@@ -833,14 +980,31 @@ function isOptimisticallyReopened(it) {
   return Boolean(hash && hash === it.content_hash);
 }
 
+function isOptimisticallyDismissed(it) {
+  const opt = optimisticallyDismissed.get(itemKey(it));
+  return Boolean(opt && opt.hash === it.content_hash);
+}
+
+function isOptimisticallyUndismissed(it) {
+  const opt = optimisticallyUndismissed.get(itemKey(it));
+  return Boolean(opt && opt.hash === it.content_hash);
+}
+
+function isDismissedForFocus(it) {
+  if (isOptimisticallyDismissed(it)) return true;
+  if (isOptimisticallyUndismissed(it)) return false;
+  return isDismissedReply(it);
+}
+
 function isResolvedForFocus(it) {
+  if (isOptimisticallyDismissed(it)) return true;
+  if (isOptimisticallyUndismissed(it)) return isResolvedReply(it) && !isDismissedReply(it);
   if (isOptimisticallyResolved(it)) return true;
   if (isOptimisticallyReopened(it)) return false;
   return isResolvedReply(it);
 }
 
 function pruneOptimisticMaps(allItems) {
-  if (!optimisticallyResolved.size && !optimisticallyReopened.size) return;
   const byKey = new Map();
   const walk = list => {
     for (const it of list || []) {
@@ -861,28 +1025,43 @@ function pruneOptimisticMaps(allItems) {
       optimisticallyReopened.delete(k);
     }
   }
-}
-
-function partitionNested(children, inProgress, seenProgress) {
-  if (!children?.length) return [];
-  const kept = [];
-  for (const child of children) {
-    const k = itemKey(child);
-    const nextKids = partitionNested(child.nestedChildren, inProgress, seenProgress);
-    // Preserve original object identity so WeakMap lookups (e.g. snoozeKeys) keep working.
-    activeChildrenMap.set(child, nextKids);
-    if (isResolvedForFocus(child)) {
-      if (!seenProgress.has(k)) {
-        seenProgress.add(k);
-        inProgress.push(child);
-      }
-      // Keep any still-open descendants accessible as siblings if parent resolved.
-      for (const grand of nextKids) kept.push(grand);
-    } else {
-      kept.push(child);
+  for (const [k, opt] of [...optimisticallyDismissed.entries()]) {
+    const it = byKey.get(k);
+    if (!it || isDismissedReply(it) || it.content_hash !== opt.hash || (opt.settled && app.graph !== opt.settledGraph)) {
+      optimisticallyDismissed.delete(k);
     }
   }
-  return kept;
+  for (const [k, opt] of [...optimisticallyUndismissed.entries()]) {
+    const it = byKey.get(k);
+    if (!it || it.content_hash !== opt.hash || (opt.settled && (!isDismissedReply(it) || app.graph !== opt.settledGraph))) {
+      optimisticallyUndismissed.delete(k);
+    }
+  }
+  // Reconcile localSettled / localFollowed when server inbox confirms or wakes them.
+  const serverTopics = app.model?.inbox?.topics || app.graph?.inbox?.topics;
+  if (serverTopics && typeof serverTopics === 'object') {
+    for (const [tid, loc] of [...localSettled.entries()]) {
+      const srv = serverTopics[tid];
+      if (!srv) continue;
+      if (srv.disposition === 'settled' && Number(srv.settled_at || 0) >= Number(loc.settledAt || 0) - 5) {
+        localSettled.delete(tid);
+      } else if (srv.woke_reason || (srv.disposition === 'following' && Number(srv.updated_at || 0) > Number(loc.settledAt || 0))) {
+        localSettled.delete(tid);
+      }
+    }
+    for (const [tid] of [...localFollowed.entries()]) {
+      const srv = serverTopics[tid];
+      if (srv?.disposition === 'following') localFollowed.delete(tid);
+    }
+  }
+  for (const [tid, rec] of [...recordSyncErrors.entries()]) {
+    const live = currentItem(rec.key);
+    if (!live || isResolvedReply(live)) recordSyncErrors.delete(tid);
+  }
+  for (const [tid, rec] of [...fyiAckErrors.entries()]) {
+    const live = currentItem(rec.key);
+    if (!live || live.tier !== 'ack') fyiAckErrors.delete(tid);
+  }
 }
 
 function findInTree(items, targetKey, ancestors = []) {
@@ -897,51 +1076,59 @@ function findInTree(items, targetKey, ancestors = []) {
   return null;
 }
 
-function routePromotedChild(kid, activeNow, snoozedNow, activeBacklog) {
-  if (kid.tier === 'now') {
-    if (kid.snoozedUntil) snoozedNow.push(kid);
-    else activeNow.push(kid);
-  } else {
-    activeBacklog.push(kid);
+// The card on screen when the list dropped it without his doing: its agent closed it, or it went elsewhere.
+// Keeps drafts and staged files safe on screen with Copy draft and verified Use as follow-up (C19–C25).
+function goneCard(proj) {
+  const {topicId, item, message, fyi, acked, agentId, agentEnv} = fs.card || {};
+  if (!item || acked || topicId !== fs.selectedTopicId) return null;
+  const key = itemKey(item);
+  if (isAckPending(key) || optimisticallyResolved.has(key) || optimisticallyDismissed.has(key) || localFollowed.has(topicId) || localSettled.has(topicId)) return null;
+  if (proj?.byTopic?.has(topicId)) {
+    const liveTopic = proj.byTopic.get(topicId);
+    // If card is still in scope under the same agent & env without an incompatible owner swap, render live topic.
+    if (liveTopic.card && liveTopic.card.agentId === agentId && liveTopic.agentEnv === agentEnv) return null;
+    // If user has NO draft/attachment/pins, follow the live topic directly instead of locking a read-only snapshot.
+    if (!hasUnsentDraftOrMedia(item)) return null;
   }
-}
-
-// The question on screen when the lists dropped it though it may still be asked: its window went out of the map's
-// sight (a resize, a text size), or the map could not confirm its agent just now. It stays, with its draft.
-function heldQuestion(agent, listed) {
-  const held = fs.question, key = held && itemKey(held.item);
-  if (!held || fs.tab !== 'now' || fs.selectedKey !== key || (agent && agent.id !== held.agentId) ||
-      listed.some(it => itemKey(it) === key) || !H.agentInView(held.agentId) || !questionLive(held)) return null;
-  return currentItem(key) || held.item;
-}
-
-// The card on screen when the list dropped it without his doing: its agent closed it, or it went elsewhere. It stays, only
-// to be read, until he moves on. In its place another card would stand with its own buttons.
-function goneCard() {
-  const {item, tab, message, fyi, acked} = fs.card || {}, key = fs.selectedKey;
-  if (!item || acked || tab !== fs.tab || itemKey(item) !== key || isAckPending(key) || optimisticallyResolved.has(key)) return null;
   const live = currentItem(key), source = app.graph.collections?.find(c => c.id === item.source);
-  // Still where it was: he answered it, or moved the map or the filter away from it.
-  if (live && (isResolvedForFocus(live) || (live.agentId === item.agentId && live.tier === item.tier))) return null;
-  const by = ownerLabel(item), now = live && live.agentId !== item.agentId && ownerLabel(live);
-  const state = !live ? (source && !source.incomplete ? 'Closed' + (by && ' by ' + by) : 'Not on the map')
-    : !live.agentId ? 'Not open' : now ? 'Now with ' + now : 'Moved to ' + (live.tier === 'now' ? 'Now' : 'Backlog');
-  return {...item, gone: {state, message, fyi}, attention: false, overdue: false, priority: '', now_bucket: null, reply: null, nestedChildren: []};
+  if (live && (isResolvedForFocus(live) || (live.agentId === item.agentId && t3Env(app.model.allById.get(live.agentId)) === agentEnv && live.tier === item.tier))) {
+    return null;
+  }
+  const by = ownerLabel(item);
+  const liveAgent = live?.agentId ? app.model.allById.get(live.agentId) : null;
+  const sameSessionLive = Boolean(agentId && app.model.allById.get(agentId) &&
+    t3Env(app.model.allById.get(agentId)) === agentEnv && H.sendEnabled(app.model.allById.get(agentId)));
+  const ownerChanged = live && (live.agentId !== agentId || (liveAgent && t3Env(liveAgent) !== agentEnv));
+  const now = ownerChanged ? ownerLabel(live) : '';
+  const state = !live ? (source && !source.incomplete ? 'Closed' + (by ? ' by ' + by : '') : 'Not on the map')
+    : !live.agentId ? 'Not open'
+    : ownerChanged ? 'Moved to ' + (now || 'another agent')
+    : live.tier === 'team' ? 'In progress'
+    : 'Moved to ' + (live.tier === 'now' ? 'Now' : 'Backlog');
+  return {
+    ...item,
+    gone: {state, message, fyi, sameSessionLive: !ownerChanged && sameSessionLive, origAgentId: agentId, origEnv: agentEnv, live},
+    attention: false, overdue: false, priority: '', now_bucket: null, reply: null, nestedChildren: [],
+  };
 }
 
-// What he wrote on such a card and did not send, to read and to copy.
-function keptWords({message, fyi}) {
+// What he wrote on a closed/moved card and did not send, to read, copy, or explicitly use as follow-up (C22 safe!).
+function keptWords({message, fyi, sameSessionLive = false, origAgentId = null, origEnv = ''}, topic = null) {
   const kept = [];
-  for (const key of [message, fyi]) {
-    const state = H.pendingSends.get(key), words = state?.draft || messageDrafts.get(key) || H.composerDrafts.get(key) || '';
+  let combinedText = '';
+  let keptMedia = null;
+  let sourceKey = '';
+  for (const key of [message, fyi].filter(Boolean)) {
+    const state = H.pendingSends.get(key);
+    const words = state?.draft || messageDrafts.get(key) || H.composerDrafts.get(key) || '';
     if (state?.screenshot) {
-      const box = el('div', 'screenshot-attachment'), canvas = box.appendChild(state.screenshot.preview.cloneNode());
-      canvas.getContext('2d').drawImage(state.screenshot.preview, 0, 0);
-      canvas.setAttribute('role', 'img');
-      canvas.setAttribute('aria-label', 'Attached screenshot');
-      kept.push(box);
+      const attNode = renderStagedAttachment(state.screenshot);
+      if (attNode) kept.push(attNode);
+      if (!keptMedia) keptMedia = state.screenshot;
+      if (!sourceKey) sourceKey = key;
     }
     if (!words) continue;
+    if (!combinedText) { combinedText = words; sourceKey = key; }
     const row = el('div', 'fs-note-row fs-followup-row'), field = row.appendChild(el('textarea', 'card-note-in fs-followup-in fs-kept'));
     field.rows = 1;
     field.value = words;
@@ -950,145 +1137,262 @@ function keptWords({message, fyi}) {
     field.dataset.tierControl = 'kept:' + key;
     kept.push(row);
   }
+  if (combinedText || keptMedia) {
+    const actions = el('div', 'fs-kept-actions');
+    if (combinedText) {
+      const copyBtn = el('button', 'fs-sec-btn', 'Copy draft');
+      copyBtn.type = 'button';
+      copyBtn.dataset.noGuard = 'true';
+      copyBtn.addEventListener('click', async () => {
+        if (await H.copyText(combinedText)) showFocusToast('Draft copied');
+      });
+      actions.appendChild(copyBtn);
+    }
+    if (sameSessionLive && origAgentId && topic) {
+      const origAgent = app.model.allById.get(origAgentId);
+      if (origAgent && t3Env(origAgent) === origEnv && H.sendEnabled(origAgent)) {
+        const useBtn = el('button', 'fs-pri-btn', 'Use as follow-up');
+        useBtn.type = 'button';
+        useBtn.addEventListener('click', () => {
+          const card = resolvedCardFor(topic.cardKey || itemKey(topic.card || topic), topic.title || topic.card?.title, origAgent.id);
+          if (!card) return;
+          const targetKey = messageKey(card);
+          if (combinedText) messageDrafts.set(targetKey, combinedText);
+          if (keptMedia) {
+            const targetState = H.pendingSends.get(targetKey) || {keepFailed: true, draft: combinedText};
+            targetState.screenshot = keptMedia;
+            targetState.screenshotScope = cardScope(card);
+            H.pendingSends.set(targetKey, targetState);
+          }
+          if (sourceKey && sourceKey !== targetKey) {
+            messageDrafts.delete(sourceKey);
+            H.composerDrafts.delete(sourceKey);
+            const oldState = H.pendingSends.get(sourceKey);
+            if (oldState && !isUnsettled(oldState)) H.pendingSends.delete(sourceKey);
+          }
+          // A closed card with no previous conversation has no rail row to select yet.
+          fs.card = null;
+          showChat({agent: origAgentId, env: origEnv, thread: itemKey(card), fyi: topic.section === 'fyi'}, card.title);
+        });
+        actions.appendChild(useBtn);
+      }
+    }
+    if (actions.hasChildNodes()) kept.push(actions);
+  }
   return kept;
 }
 
-// Scoped to an agent, the lists are the ones its map card counts; otherwise the whole active Map view.
-function getTabData(agent = scopedAgent()) {
-  const {allNow, allLater} = app.model.attention;
-  pruneOptimisticMaps([...allNow, ...allLater]);   // every item, so a scope never drops another agent's state
-  let {scopeNow, scopeLater, scopeAck, scopeTeam, inScope} = H.getScopes();
-  if (agent) {
-    ({topNow: scopeNow, topLater: scopeLater} = topUserItems(agent.nowItems, agent.laterItems));
-    scopeAck = agent.ackItems;
-    scopeTeam = agent.teamItems;
-  }
-  const activeNow = [], snoozedNow = [], activeBacklog = [], inProgress = [];
-  const seenProgress = new Set();
+function collectPendingAndDrafts() {
+  const pendingByTopic = new Map();
+  const draftsByTopic = new Map();
 
-  for (const it of scopeNow) {
-    const k = itemKey(it);
-    const openKids = partitionNested(it.nestedChildren, inProgress, seenProgress);
-    activeChildrenMap.set(it, openKids);
-    if (isResolvedForFocus(it)) {
-      if (!seenProgress.has(k)) { seenProgress.add(k); inProgress.push(it); }
-      for (const kid of openKids) routePromotedChild(kid, activeNow, snoozedNow, activeBacklog);
-    } else if (it.snoozedUntil) snoozedNow.push(it);
-    else activeNow.push(it);
-  }
-
-  for (const it of scopeLater) {
-    const k = itemKey(it);
-    const openKids = partitionNested(it.nestedChildren, inProgress, seenProgress);
-    activeChildrenMap.set(it, openKids);
-    if (isResolvedForFocus(it)) {
-      if (!seenProgress.has(k)) { seenProgress.add(k); inProgress.push(it); }
-      for (const kid of openKids) routePromotedChild(kid, activeNow, snoozedNow, activeBacklog);
-    } else activeBacklog.push(it);
-  }
-
-  const held = heldQuestion(agent, activeNow);
-  if (held) activeNow.push(held);
-
-  const history = loadActivityHistory();
-  return {
-    agent,
-    scopeNow, scopeLater, scopeAck,
-    activeNow, snoozedNow,
-    nowAll: [...activeNow, ...snoozedNow],
-    activeBacklog,
-    chats: listTalks(agent, inScope),
-    activeWork: activeWork(scopeTeam),
-    coming: agent?.comingItems || [],
-    team: agent ? scopeTeam.filter(it => !isActiveWork(it)) : [],
-    inProgress,
-    history: agent ? history.filter(h => isHistoryOf(h, agent)) : history,
-  };
-}
-
-function tabProjects(data, tab) {
-  if (app.ui.obfuscate || data.agent) return [];
-  const raw = tab === 'now' ? data.nowAll
-    : tab === 'backlog' ? [...data.activeWork, ...data.activeBacklog]
-    : tab === 'chat' ? data.chats
-    : tab === 'fyi' ? data.scopeAck
-    : [...data.inProgress, ...data.history];
-  const distinct = [];
-  const seen = new Set();
-  for (const it of raw) {
-    const p = (it.projectName || '').trim();
-    if (p && !seen.has(p)) { seen.add(p); distinct.push(p); }
-  }
-  return distinct.sort((a, b) => a.localeCompare(b));   // by name, so that none moves when a card is answered
-}
-
-function filterByProject(items) {
-  if (app.ui.obfuscate || fs.project === 'All') return items;
-  return items.filter(it => (it.projectName || '').trim() === fs.project);
-}
-
-const fyiGroupKey = it => it.agentId ? 'a:' + it.agentId : it.closedAgentId ? 'c:' + it.closedAgentId : 's:' + (ownerLabel(it) || it.source || 'other');
-
-function groupFyis(items) {
-  const groups = [], byKey = new Map();
-  for (const it of items) {
-    const key = fyiGroupKey(it);
-    let g = byKey.get(key);
-    if (!g) {
-      g = {key, name: ownerLabel(it) || 'Unassigned', abbr: it.agentAbbr, cliClass: it.agentCliClass, items: []};
-      byKey.set(key, g);
-      groups.push(g);
+  const notePending = (tid, info) => {
+    if (!tid) return;
+    const prev = pendingByTopic.get(tid);
+    if (!prev || (info.hasIssue && !prev.hasIssue) || (info.isSending && !prev.isSending && !prev.hasIssue)) {
+      pendingByTopic.set(tid, {...prev, ...info});
     }
-    g.items.push(it);
-  }
-  return groups;
-}
-
-function visibleTabEntries(data, tab) {
-  if (tab === 'now') {
-    const active = filterByProject(data.activeNow);
-    const snoozed = filterByProject(data.snoozedNow);
-    return {active, snoozed, ordered: [...active, ...snoozed]};
-  }
-  if (tab === 'backlog') {
-    const active = filterByProject(data.activeBacklog), work = filterByProject(data.activeWork);
-    // Decisions follow a short preview, which never hides the selected task.
-    const shownWork = fs.workExpanded || !active.length ? work
-      : work.filter((it, i) => i < WORK_PREVIEW || itemKey(it) === fs.selectedKey);
-    return {active, work, shownWork, snoozed: [], ordered: [...shownWork, ...active, ...data.coming, ...data.team]};
-  }
-  if (tab === 'fyi') {
-    const active = filterByProject(data.scopeAck);
-    const groups = !data.agent ? groupFyis(active) : [];
-    const grouped = groups.length > 1;
-    if (!grouped) return {active, groups: [], grouped: false, allOrdered: active, snoozed: [], ordered: active};
-    const allOrdered = groups.flatMap(g => g.items);
-    const ordered = groups.flatMap(g => fyiCollapsed.has(g.key) ? [] : g.items);
-    return {active, groups, grouped: true, allOrdered, snoozed: [], ordered};
-  }
-  if (tab === 'chat') {   // opens on the first that has something new
-    const ordered = filterByProject(data.chats);
-    return {ordered, active: ordered.filter(it => isUnread(talkFor(it))), snoozed: []};
-  }
-  const inProgress = filterByProject(data.inProgress);
-  const history = app.ui.obfuscate ? [] : filterByProject(data.history);
-  return {
-    inProgress,
-    history,
-    ordered: [
-      ...inProgress.map(it => ({kind: 'progress', key: itemKey(it), item: it})),
-      ...history.map(h => ({kind: 'history', key: 'hist:' + h.id, item: h})),
-    ],
   };
+  const noteDraft = (tid, info) => {
+    if (!tid) return;
+    const prev = draftsByTopic.get(tid) || {hasDraft: false, hasAttachment: false, preparing: false, hasPins: false};
+    draftsByTopic.set(tid, {
+      hasDraft: prev.hasDraft || !!info.hasDraft,
+      hasAttachment: prev.hasAttachment || !!info.hasAttachment,
+      preparing: prev.preparing || !!info.preparing,
+      hasPins: prev.hasPins || !!info.hasPins,
+    });
+  };
+  const heldChats = new Map();
+  const topicFromDeliveryKey = key => {
+    const m = /^(?:task|fyi|followup|private):([^\n]+)/.exec(key);
+    if (!m) return '';
+    const raw = m[1];
+    if (raw === 'new-chat/new') return '';
+    if (raw.startsWith('talk:')) {
+      const slash = raw.indexOf('/');
+      if (slash > 0) {
+        const thread = raw.slice(slash + 1);
+        if (thread.includes('/')) return 'card:' + thread;
+        // The graph may already have replaced this chat with a task. The draft
+        // still names its original recipient even if the read receipt does not.
+        try {
+          const [agent, env] = JSON.parse(decodeURIComponent(raw.slice(5, slash)));
+          const talk = {agent, env, thread};
+          if (typeof agent === 'string' && typeof env === 'string') heldChats.set(talkKey(talk), talk);
+        } catch { /* Ignore malformed browser-local draft keys. */ }
+        return 'chat:' + thread;
+      }
+    }
+    return raw.includes('/') ? 'card:' + raw : 'chat:' + raw;
+  };
+
+  for (const [key, state] of H?.pendingSends || []) {
+    const tid = topicFromDeliveryKey(key);
+    if (!tid) continue;
+    const queued = state.status === 'queued';
+    const isSending = Boolean(state.busy || state.marking || queued);
+    const hasIssue = Boolean(state.failed || state.uncertain);
+    const status = state.busy ? 'sending'
+      : state.marking ? 'sending'
+      : queued ? 'queued'
+      : state.failed === 'not_started' ? 'not_started'
+      : state.uncertain ? 'uncertain'
+      : state.failed ? 'failed' : '';
+    if (status || isSending || hasIssue) {
+      notePending(tid, {status, hasIssue, isSending, queued, notice: state.notice || ''});
+    }
+    const words = (state.draft || '').trim();
+    if (words || state.screenshot || state.screenshotPending) {
+      noteDraft(tid, {hasDraft: !!words, hasAttachment: !!state.screenshot, preparing: !!state.screenshotPending});
+    }
+  }
+  for (const [key, words] of messageDrafts) {
+    if (!words || !String(words).trim()) continue;
+    const tid = topicFromDeliveryKey(key);
+    if (tid) noteDraft(tid, {hasDraft: true});
+  }
+  for (const [key, words] of H?.composerDrafts || []) {
+    if (!words || !String(words).trim()) continue;
+    const tid = topicFromDeliveryKey(key);
+    if (tid) noteDraft(tid, {hasDraft: true});
+  }
+  for (const [slot, st] of pinState) {
+    if (!st?.pins?.some(p => (p.text || '').trim())) continue;
+    const base = slot.split('@')[0];
+    const tid = topicFromDeliveryKey(base);
+    if (tid) noteDraft(tid, {hasPins: true});
+  }
+  for (const [tid, rec] of fyiAckErrors) {
+    notePending(tid, {status: 'ack_failed', hasIssue: true, isSending: false, notice: rec.message || 'Ack failed'});
+  }
+  for (const tid of fyiAckPending) {
+    notePending(tid, {status: 'ack_pending', hasIssue: false, isSending: true, notice: 'Acknowledging...'});
+  }
+  for (const [tid, rec] of recordSyncErrors) {
+    notePending(tid, {status: 'record_sync_error', hasIssue: true, isSending: false, notice: rec.message || 'Not marked answered'});
+  }
+  for (const [tid] of needsReviewMap) {
+    notePending(tid, {needsReview: true});
+  }
+  for (const [k] of reopening) {
+    notePending('card:' + k, {reopenPending: true});
+  }
+  for (const [key, talk] of heldChats) {
+    const tid = topicIdFor(talk);
+    if (!pendingByTopic.has(tid) && !draftsByTopic.has(tid)) heldChats.delete(key);
+  }
+  return {pendingByTopic, draftsByTopic, heldChats};
 }
 
-function findOwningTab(data, key, preferredTab) {
-  const order = [preferredTab, 'now', 'backlog', 'fyi', 'activity'].filter((t, i, arr) => t && arr.indexOf(t) === i);
-  for (const tab of order) {
-    if (tab === 'now' && findInTree(data.nowAll, key)) return 'now';
-    if (tab === 'backlog' && findInTree([...data.activeBacklog, ...data.activeWork, ...data.coming, ...data.team], key)) return 'backlog';
-    if (tab === 'fyi' && data.scopeAck.some(it => itemKey(it) === key)) return 'fyi';
-    if (tab === 'activity' && data.inProgress.some(it => itemKey(it) === key)) return 'activity';
+function mergeInboxWithRemoteSettled() {
+  const base = app.model?.inbox || app.graph?.inbox || null;
+  if (!fs.settledRemote.length) return base;
+  const topics = {...(base?.topics || {})};
+  for (const rec of fs.settledRemote) {
+    const tid = rec?.topic_id || rec?.topicId;
+    if (tid && !topics[tid]) topics[tid] = rec;
+  }
+  return {...(base || {version: 1, revision: 0, watched_status: {}}), topics};
+}
+
+function projectCurrentInbox(overrides = {}) {
+  if (!app.model) return projectInbox(null);
+  const {allNow = [], allLater = []} = app.model.attention;
+  pruneOptimisticMaps([...allNow, ...allLater]);
+  const agent = overrides.agentId !== undefined
+    ? (overrides.agentId ? H.agentInView(overrides.agentId) : null)
+    : scopedAgent();
+  const scopes = H?.getScopes ? H.getScopes() : {};
+  const {pendingByTopic, draftsByTopic, heldChats} = collectPendingAndDrafts();
+  const ackPendingSet = new Set();
+  for (const it of app.model.attention.allAck || []) {
+    if (isAckPending(itemKey(it))) ackPendingSet.add(itemKey(it));
+  }
+  const proj = projectInbox(app.model, {
+    agentId: agent?.id || null,
+    project: overrides.project !== undefined ? overrides.project : fs.project,
+    query: overrides.query !== undefined ? overrides.query : fs.query,
+    expanded: overrides.expanded !== undefined ? overrides.expanded : fs.expanded,
+    inScope: scopes.inScope || null,
+    graph: app.graph,
+    inbox: mergeInboxWithRemoteSettled(),
+    freshTalks: heldChats.size ? new Map([...heldChats, ...freshTalks]) : freshTalks,
+    pendingLaunches,
+    questionFollows,
+    chatTitles,
+    isUnread,
+    isResolved: isResolvedForFocus,
+    isDismissed: isDismissedForFocus,
+    pendingByTopic,
+    talkStatuses: activeTalkStatuses(),
+    draftsByTopic,
+    freshAcks,
+    ackPending: ackPendingSet,
+    localSettled,
+    localFollowed,
+    history: loadActivityHistory(),
+    obfuscate: !!app.ui.obfuscate,
+  });
+  proj.agent = agent;
+  return proj;
+}
+
+// Flat ordered list of currently visible rail topics (used by j/k, ↑/↓, and sibling advance).
+function visibleOrderedTopics(proj) {
+  const out = [];
+  for (const t of proj.preview.now.shown) out.push(t);
+  for (const t of proj.preview.threads.shown) out.push(t);
+  for (const t of proj.preview.backlog.shown) out.push(t);
+  if (proj.agent && proj.sections.backlogContext?.length && (!proj.preview.compact || fs.expanded.backlogContext)) {
+    for (const t of proj.sections.backlogContext) out.push(t);
+  }
+  if (proj.preview.fyi.grouped) {
+    for (const g of proj.preview.fyi.shownGroups) {
+      if (!fyiCollapsed.has(g.key)) {
+        for (const t of g.shown) out.push(t);
+      }
+    }
+  } else {
+    for (const t of proj.preview.fyi.shown) out.push(t);
+  }
+  if (fs.snoozedOpen) {
+    for (const t of proj.sections.snoozed) out.push(t);
+  }
+  if (fs.settledOpen || fs.query.trim()) {
+    for (const t of proj.sections.settled) out.push(t);
+  }
+  return out;
+}
+
+function firstUsefulTopicInSection(proj, section) {
+  if (section === 'now') return proj.sections.now[0] || null;
+  if (section === 'threads') return proj.sections.threads[0] || null;
+  if (section === 'backlog') {
+    return proj.sections.backlog.find(t => t.card?.tier === 'later') ||
+      proj.sections.backlog[0] ||
+      (proj.agent ? proj.sections.backlogContext[0] : null) || null;
+  }
+  if (section === 'fyi') {
+    if (proj.preview.fyi.grouped) {
+      const unseenGroup = proj.preview.fyi.groups.find(g => g.unseenCount > 0 || g.unreadCount > 0 || g.issueCount > 0) || proj.preview.fyi.groups[0];
+      if (unseenGroup) {
+        fyiCollapsed.delete(unseenGroup.key);
+        return unseenGroup.items[0] || null;
+      }
+    }
+    return proj.sections.fyi.find(t => t.freshAck || t.unread) || proj.sections.fyi[0] || null;
+  }
+  if (section === 'snoozed') return proj.sections.snoozed[0] || null;
+  if (section === 'settled') return proj.sections.settled[0] || null;
+  return null;
+}
+
+function firstAvailableTopic(proj, preferredSection = fs.section) {
+  const order = [preferredSection, 'now', 'threads', 'backlog', 'fyi'].filter((s, i, a) => s && a.indexOf(s) === i);
+  for (const sec of order) {
+    const hit = firstUsefulTopicInSection(proj, sec);
+    if (hit) return hit;
   }
   return null;
 }
@@ -1099,15 +1403,13 @@ export function isFocusStageOpen() {
   return fs.open && !popover.hidden && popover.classList.contains('focus-stage');
 }
 
-// A redraw would interrupt typing, an open preview or an open snooze picker, so Live refreshes wait. Chat's pane
-// stays through a redraw.
+// A redraw would interrupt typing, an open preview or an open snooze picker, so Live refreshes wait.
 export function holdingFocusStage() {
   const popover = $('popover');
   if (!isFocusStageOpen()) return false;
   if (selectingTalk()) return true;
   const active = document.activeElement;
-  // An empty message field has nothing to lose, and a redraw hands it the focus back.
-  if (active?.matches('.fs-kept')) return true;   // he may be copying from it
+  if (active?.matches('.fs-kept')) return true;
   if (active && popover.contains(active) && !active.closest('.fs-chat') && !(active.matches('.fs-followup-in') && !active.value) &&
       ((active instanceof HTMLInputElement && active.type !== 'checkbox' && !active.readOnly) ||
        (active instanceof HTMLTextAreaElement && !active.readOnly) ||
@@ -1126,11 +1428,14 @@ export function syncBarHeight() {
   if (bottom > 0) document.documentElement.style.setProperty('--bar-h', bottom + 'px');
 }
 
-function setActiveTabMeta(tab) {
+function setActiveTabMeta(section) {
+  const sec = normalizeSection(section);
   const popover = $('popover');
-  popover.dataset.kind = tab;
-  popover.setAttribute('aria-labelledby', tab === 'fyi' ? 'tier-ack' : 'tier-' + tab);
-  syncBarExpanded(tab);
+  const kind = POPOVER_KIND[sec] || 'now';
+  popover.dataset.kind = kind;
+  popover.dataset.section = sec;
+  popover.setAttribute('aria-labelledby', sec === 'fyi' ? 'tier-ack' : 'tier-' + kind);
+  syncBarExpanded(sec);
 }
 
 // Focus Stage and Settings take Display off the page, and its panel with it: it would cover their bottom-right corner.
@@ -1141,29 +1446,100 @@ export function hideDisplay(hidden) {
   $('btn-view').setAttribute('aria-expanded', 'false');
 }
 
-export function openFocusStage(tab, {itemKey: wantedKey = null, agentId = null, trigger = null} = {}) {
+export function openAgentStage(agentId, opts = {}) {
+  if (!app.model) return;
+  const live = agentId ? H.agentInView(agentId) : null;
+  if (!live) {
+    openFocusStage(opts.section || 'threads', {...opts, agentId});
+    return;
+  }
+  const proj = projectCurrentInbox({agentId: live.id, project: 'All', query: ''});
+  const best = opts.section
+    || (proj.counts.now > 0 ? 'now'
+      : proj.counts.threads > 0 ? 'threads'
+      : proj.counts.backlog > 0 ? 'backlog'
+      : proj.counts.fyi > 0 ? 'fyi'
+      : 'threads');
+  openFocusStage(best, {...opts, agentId: live.id});
+}
+
+export function openFocusStage(tab, {
+  itemKey: wantedKey = null,
+  agentId = null,
+  trigger = null,
+  section = null,
+  topicId: wantedTopicId = null,
+  unreadOnly = false,
+  sessionView = false,
+  sessionAgentId = null,
+} = {}) {
   if (!app.model) return;
   const popover = $('popover');
   const backdrop = $('focus-backdrop');
-  fs.next = fs.shown = null;
+  fs.next = fs.pausedNext = fs.shown = null;
+  clearUndoBanner();
   H.prepareFocusStage();
+  parkChats(true);
+  fs.sessionAgentId = null;
   fs.agentId = agentId && H.agentInView(agentId) ? agentId : null;
-  fs.chatFrom = fs.cardAgentId = fs.compose = fs.talk = null;
-  fs.whole = tab === 'chat' && canChatAgent(scopedAgent());
-  let validTab = ['now', 'backlog', 'fyi', 'activity'].includes(tab) || (tab === 'chat' && (fs.whole || !agentId)) ? tab : 'now';
-  if (wantedKey && validTab !== 'chat') {
-    const owner = findOwningTab(getTabData(), wantedKey, validTab);
-    if (owner) validTab = owner;
-  }
-  fs.open = true;
-  fs.trigger = {node: trigger, agentId, pill: MAP_PILLS[validTab]};
-  fs.tab = validTab;
+  fs.cardAgentId = fs.compose = fs.sessionOrigin = null;
+  fs.sessionMessageId = null;
+  fs.query = '';
+  fs.expanded = {};
+  fs.snoozedOpen = false;
+  fs.settledOpen = false;
   fs.project = 'All';
-  fs.workExpanded = false;
-  fs.selectedKey = wantedKey || null;
   fs.card = null;
-  fs.historySelectedId = null;
   freshAcks.clear();
+
+  const wantsSession = tab === 'session' || sessionView === true;
+  const wantsUnread = tab === 'unread' || unreadOnly === true;
+  let targetSection = normalizeSection(section || (wantsSession ? 'threads' : wantsUnread ? 'threads' : tab));
+  let resolvedTopicId = wantedTopicId || (wantedKey ? topicIdFor(wantedKey) : null);
+
+  fs.sessionView = wantsSession && !app.ui.obfuscate && canChatAgent(sessionAgentId ? H.agentInView(sessionAgentId) : scopedAgent());
+  if (fs.sessionView) {
+    fs.sessionAgentId = sessionAgentId;
+    fs.sessionOrigin = {topicId: resolvedTopicId, section: targetSection, agentId: fs.agentId, project: 'All', railScroll: 0, detailScroll: 0};
+  }
+
+  fs.open = true;
+  fs.section = targetSection;
+  fs.tab = targetSection;
+
+  const proj = projectCurrentInbox();
+  if (wantsUnread) {
+    const firstUnread = [...proj.sections.now, ...proj.sections.threads, ...proj.sections.backlog, ...proj.sections.fyi, ...proj.sections.snoozed]
+      .find(t => t.unread);
+    if (firstUnread) {
+      resolvedTopicId = firstUnread.topicId;
+      targetSection = firstUnread.section;
+    }
+  } else if (resolvedTopicId) {
+    const hit = proj.byTopic.get(resolvedTopicId) || proj.allByTopic.get(resolvedTopicId);
+    if (hit) {
+      targetSection = hit.section === 'backlogContext' ? 'backlog' : hit.section;
+      if (targetSection === 'snoozed') fs.snoozedOpen = true;
+      if (targetSection === 'settled') fs.settledOpen = true;
+    }
+  } else {
+    const pick = firstUsefulTopicInSection(proj, targetSection) || firstAvailableTopic(proj, targetSection);
+    if (pick) {
+      resolvedTopicId = pick.topicId;
+      if (!proj.sections[targetSection]?.length && targetSection !== 'threads') {
+        targetSection = pick.section === 'backlogContext' ? 'backlog' : pick.section;
+      }
+    }
+  }
+
+  // Ensure the jumped-to section is expanded enough to show its target row.
+  ensureTopicMaterialized(proj, targetSection, resolvedTopicId);
+
+  fs.section = targetSection;
+  fs.tab = targetSection;
+  fs.selectedTopicId = resolvedTopicId;
+  fs.selectedKey = resolvedTopicId ? (cardKeyOfTopic(resolvedTopicId) || resolvedTopicId) : null;
+  fs.trigger = {node: trigger, agentId, pill: MAP_PILLS[POPOVER_KIND[targetSection] || 'now']};
 
   unmountTalk();   // the conversation on show opens anew, at what came in
   hideDisplay(true);
@@ -1174,68 +1550,99 @@ export function openFocusStage(tab, {itemKey: wantedKey = null, agentId = null, 
   popover.style.top = '';
   popover.setAttribute('role', 'dialog');
   popover.setAttribute('aria-modal', 'true');
-  setActiveTabMeta(validTab);
+  setActiveTabMeta(targetSection);
 
   if (backdrop) backdrop.hidden = false;
   document.body.classList.add('focus-stage-open');
   const chat = renderFocusStage();
   if (chat) chat.focus();
-  else focusActiveTab();
+  else {
+    scrollRailToSection(targetSection, {instant: true});
+    focusActiveJump();
+  }
+}
+
+function ensureTopicMaterialized(proj, section, topicId) {
+  if (!proj?.preview) return;
+  if (proj.preview.compact && (section === 'threads' || section === 'backlog' || (section === 'fyi' && !proj.preview.fyi.grouped))) {
+    const list = proj.sections[section] || [];
+    const idx = topicId ? list.findIndex(t => t.topicId === topicId) : 0;
+    const baseCap = section === 'threads' ? THREADS_PREVIEW : BACKLOG_PREVIEW;
+    if (idx >= (fs.expanded[section] || baseCap)) {
+      fs.expanded[section] = Math.max(PAGE_SIZE, Math.ceil((idx + 1) / PAGE_SIZE) * PAGE_SIZE);
+    }
+  } else if (section === 'fyi' && proj.preview.fyi.grouped && topicId) {
+    const gIdx = proj.preview.fyi.groups.findIndex(g => g.items.some(t => t.topicId === topicId));
+    if (gIdx >= 0) {
+      const group = proj.preview.fyi.groups[gIdx];
+      fyiCollapsed.delete(group.key);
+      if (!group.shown.some(t => t.topicId === topicId)) expandFyiGroup(group.key);
+      if (gIdx >= (fs.expanded.fyi || FYI_GROUPS_PREVIEW)) {
+        fs.expanded.fyi = Math.max(PAGE_SIZE, Math.ceil((gIdx + 1) / PAGE_SIZE) * PAGE_SIZE);
+      }
+    }
+  }
+}
+
+function expandFyiGroup(key) {
+  fs.expanded.fyiItems = {...fs.expanded.fyiItems, [key]: true};
 }
 
 /* ---------- a reload after an update ---------- */
 const hasWords = draft => [draft?.title, draft?.text ?? draft].some(words => typeof words === 'string' && words.trim());
-// Whether the card of this message, delivery or pin is no longer in its list: nothing kept for it can be sent any more.
 function cardGone(deliveryKey) {
   const key = /^(?:task|fyi|followup|private):([^\n]+)/.exec(deliveryKey)?.[1];
   const list = key && app.graph.collections?.find(collection => collection.id === key.slice(0, key.lastIndexOf('/')));
   return Array.isArray(list?.items) && !list.incomplete && !currentItem(key);
 }
-// Words that are not sent, and that a reload would not bring back.
 const keptWord = (key, words) => messageDrafts.keeps(key, words) || H.composerDrafts.keeps(key, words);
 holdsWritten(() => !!app.model && [...H.composerDrafts, ...messageDrafts, ...[...H.pendingSends].map(([key, state]) => [key, state.draft])]
   .some(([key, draft]) => hasWords(draft) && !keptWord(key, draft) && !cardGone(key)));
 holdsWritten(() => !!app.model && ([...pinState].some(([key, {pins}]) => pins.length && !cardGone(key)) ||
   [...H.pendingSends].some(([key, state]) => (state.screenshot || state.screenshotPending) && !cardGone(key))));
-// "Decide next", which a reload would leave.
-holdsReload(() => !!fs.next);
-// Messages on their way or without a clear outcome, which shows for a moment. One whose agent did not start is saved.
+holdsReload(() => !!fs.next || !!fs.pausedNext);
 holdsReload(() => !!app.model && ([...H.pendingSends].some(([key, state]) => state.busy || state.marking ||
   ((state.request || state.uncertain || (state.failed && state.failed !== 'not_started')) && !cardGone(key))) ||
-  !$('focus-toast').hidden));
+  fyiAckPending.size > 0 || fyiAckErrors.size > 0 || !$('focus-toast').hidden));
 
-// Ids and places on the page only; the address in a link's key stays out.
 keepsPlace('inbox', () => {
   if (!isFocusStageOpen()) return null;
-  const {tab, agentId, project, workExpanded, selectedKey, historySelectedId, chatFrom, compose, whole, talk, trigger} = fs;
+  const {section, agentId, project, expanded, selectedTopicId, selectedKey, sessionView, sessionAgentId, sessionOrigin, compose, snoozedOpen, settledOpen, trigger} = fs;
   const view = captureFocusView($('popover'));
   if (view.fsCtrl?.startsWith('link:')) view.fsCtrl = null;
-  return {tab, agentId, project, workExpanded, selectedKey, historySelectedId, chatFrom, compose, whole, talk, from: trigger?.agentId, view,
-    versions: [...heroVersions], replies: [...fyiReplyOpen], fresh: [...freshAcks]};
+  return {
+    section, agentId, project, expanded, selectedTopicId, selectedKey, sessionView, sessionAgentId, sessionOrigin,
+    compose, snoozedOpen, settledOpen, from: trigger?.agentId, view,
+    versions: [...heroVersions], fresh: [...freshAcks],
+  };
 });
+
 export function restoreFocusStage() {
   const place = placeOf('inbox');
   if (!place) return;
-  for (const [key, version] of place.versions) heroVersions.set(key, version);
-  for (const key of place.replies) fyiReplyOpen.add(key);
-  // All that one agent said keeps the item it was opened from, which would lead away from it. The list of conversations of
-  // one agent opens like that of everyone, and is narrowed below.
-  const listed = place.tab === 'chat' && !place.whole;
-  openFocusStage(place.tab, {itemKey: place.whole ? null : place.selectedKey, agentId: listed ? null : place.agentId});
-  if (!isFocusStageOpen() || fs.tab !== place.tab) return;   // answered or closed meanwhile: its own place is the right one
-  for (const key of place.fresh) freshAcks.add(key);
-  const {workExpanded, chatFrom, selectedKey} = place;
-  Object.assign(fs, {workExpanded, chatFrom, selectedKey});
-  fs.trigger.agentId = place.from;
-  if (listed) fs.agentId = H.agentInView(place.agentId)?.id ?? null;
-  if (!app.ui.obfuscate) {   // names, and what only their real owner may see
-    const {project, historySelectedId, compose, talk} = place;
-    Object.assign(fs, {project, historySelectedId, compose, talk});
-  } else if (chatFrom) chatFrom.project = 'All';
+  for (const [key, version] of place.versions || []) heroVersions.set(key, version);
+  openFocusStage(place.section || place.tab || 'now', {
+    topicId: place.selectedTopicId || null,
+    itemKey: place.selectedTopicId ? null : place.selectedKey,
+    agentId: place.agentId,
+    sessionView: !!place.sessionView,
+    sessionAgentId: place.sessionAgentId || null,
+  });
+  if (!isFocusStageOpen()) return;
+  for (const key of place.fresh || []) freshAcks.add(key);
+  if (place.expanded && typeof place.expanded === 'object') fs.expanded = {...place.expanded};
+  fs.snoozedOpen = !!place.snoozedOpen;
+  fs.settledOpen = !!place.settledOpen;
+  if (fs.trigger) fs.trigger.agentId = place.from;
+  if (!app.ui.obfuscate) {
+    if (place.project) fs.project = place.project;
+    if (place.compose) fs.compose = place.compose;
+    if (place.sessionOrigin) fs.sessionOrigin = place.sessionOrigin;
+  }
   renderFocusStage();
   restoreScroll(place.view);
 }
-// Once more when the card's pictures are in, unless it was scrolled or redrawn since.
+
 function restoreScroll(view) {
   const popover = $('popover');
   restoreFocusView(popover, view);
@@ -1254,154 +1661,217 @@ export function closeFocusStage() {
   if (!app.ui.obfuscate) dropStagedScreenshots();
   unmountChat();
   unmountTalk();
+  clearUndoBanner();
   fs.open = false;
   forgetSentTo();
-  fs.agentId = fs.chatFrom = fs.cardAgentId = fs.compose = fs.talk = null;
-  fs.whole = false;
+  fs.agentId = fs.cardAgentId = fs.compose = fs.sessionOrigin = fs.pausedNext = null;
+  fs.sessionView = false;
+  fs.sessionAgentId = fs.sessionMessageId = null;
+  fs.query = '';
   fs.trigger = null;
   freshAcks.clear();
   fs.next = null;
   popover.classList.remove('focus-stage', 'next');
   popover.removeAttribute('aria-modal');
+  delete popover.dataset.section;
   if (backdrop) backdrop.hidden = true;
   document.body.classList.remove('focus-stage-open');
+  popover.hidden = true;
+  parkChats(false);
   hideDisplay(false);
   syncBarExpanded(null);
 }
 
-// Open with every agent of the active Map view, on this tab (or on any).
-export function isFocusStageViewWide(tab = fs.tab) {
-  return isFocusStageOpen() && !fs.agentId && fs.tab === tab;
+export function isFocusStageViewWide(tab = fs.section) {
+  return isFocusStageOpen() && !fs.agentId && fs.section === normalizeSection(tab);
 }
 
 const MAP_PILLS = {now: '.now-chip', backlog: '.backlog-chip', fyi: '.ack-pill', chat: '.agent-chat'};
 
-// Where closing puts keyboard focus: the control that opened the stage, the same pill on the
-// redrawn agent, the agent (or the parent holding it), then the top bar. Read it before closing.
 export function focusReturnTarget() {
   const {node, agentId, pill} = fs.trigger || {};
   const agent = agentId ? H.agentInView(agentId) : null;
   return [node, pill && agent?.el?.querySelector(pill), agent?.el, agent?.subagentParent?.el]
     .find(n => n?.isConnected && !n.closest('[hidden]') && n.getClientRects().length > 0 &&
-      getComputedStyle(n).visibility === 'visible') || H.tierFocusTarget(fs.tab);   // Chat on a box shows only under the pointer
+      getComputedStyle(n).visibility === 'visible') || H.tierFocusTarget(POPOVER_KIND[fs.section] || 'now');
 }
 
-function focusActiveTab() {
-  $('popover').querySelector('.fs-tab.active')?.focus({preventScroll: true});
+function focusActiveJump() {
+  $('popover').querySelector('.fs-jump-pill.active, .fs-jump-pill.located')?.focus({preventScroll: true});
 }
 
-function switchTab(tab) {
-  // Chat narrowed the stage to one agent only for itself; its list and card come back.
-  const from = fs.tab === 'chat' ? fs.chatFrom : null, back = from?.tab === tab ? from : null;
+function scrollRailToSection(section, {instant = false} = {}) {
+  const rail = $('popover').querySelector('.fs-rail-list');
+  const head = rail?.querySelector(`[data-fs-section-head="${section}"]`);
+  if (!rail || !head) return;
+  fs.scrollSpyLock = Date.now() + 450;
+  const reduced = instant || (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const top = Math.max(0, rail.scrollTop + head.getBoundingClientRect().top - rail.getBoundingClientRect().top - 4);
+  if (reduced) rail.scrollTop = top;
+  else rail.scrollTo({top, behavior: 'smooth'});
+}
+
+function jumpToSection(section, {selectFirst = true, focusSection = false} = {}) {
+  const sec = normalizeSection(section);
   H.closeSnoozePicker(false);
-  freshAcks.clear();
-  if (from) fs.agentId = from.agentId;
-  fs.chatFrom = fs.compose = fs.talk = null;
-  fs.whole = false;
-  fs.tab = tab;
-  fs.project = back?.project || 'All';
-  fs.workExpanded = false;
-  fs.selectedKey = back?.key || null;
-  fs.historySelectedId = back?.historyId || null;
-  setActiveTabMeta(tab);
+  fs.compose = null;
+  if (fs.sessionView) {
+    fs.sessionView = false;
+    fs.sessionAgentId = fs.sessionMessageId = null;
+  }
+  if (sec === 'snoozed') fs.snoozedOpen = true;
+  if (sec === 'settled') {
+    fs.settledOpen = true;
+    void loadSettledRemote(false);
+  }
+  const proj = projectCurrentInbox();
+  if (proj.preview.compact && (sec === 'threads' || sec === 'backlog' || sec === 'fyi')) {
+    fs.expanded[sec] = Math.max(fs.expanded[sec] || 0, PAGE_SIZE);
+  }
+  const switching = fs.section !== sec;
+  fs.section = sec;
+  fs.tab = sec;
+  setActiveTabMeta(sec);
+  if (selectFirst && (switching || !fs.selectedTopicId || proj.byTopic.get(fs.selectedTopicId)?.section !== sec)) {
+    const first = firstUsefulTopicInSection(proj, sec);
+    if (first) {
+      fs.selectedTopicId = first.topicId;
+      fs.selectedKey = first.cardKey || first.itemKey || first.topicId;
+    }
+  }
   renderFocusStage();
+  scrollRailToSection(sec);
+  if (focusSection) {
+    const row = $('popover').querySelector('.fs-row.active');
+    (row || $('popover').querySelector(`[data-fs-jump="${sec}"]`))?.focus({preventScroll: true});
+  }
 }
 
-// Whom Chat goes to from what is on show. A card without an open owner leads to nobody, never to an earlier recipient.
+function jumpToNextUnread() {
+  const proj = projectCurrentInbox();
+  const unreadList = [
+    ...proj.sections.now,
+    ...proj.sections.threads,
+    ...proj.sections.backlog,
+    ...proj.sections.fyi,
+    ...proj.sections.snoozed,
+  ].filter(t => t.unread);
+  if (!unreadList.length) return;
+  const curIdx = unreadList.findIndex(t => t.topicId === fs.selectedTopicId);
+  const target = unreadList[(curIdx + 1) % unreadList.length];
+  if (target.section === 'snoozed') fs.snoozedOpen = true;
+  ensureTopicMaterialized(proj, target.section, target.topicId);
+  selectTopic(target.topicId, {resetDetailScroll: true, scrollRow: true, focusRow: false});
+}
+
+// Whom Session goes to from what is on show.
 const chatTarget = () => fs.agentId || fs.cardAgentId || (fs.allClear && liveAgentOf(fs.sentTo)?.id) || null;
 
-// One agent's conversation, in the stage that is already open, at this message or at its end.
+// Explicit full-transcript Session deep dive with crisp ← Back return to the selected topic.
 function openChat(agentId, messageId = null) {
   const agent = H.agentInView(agentId);
   if (!canChatAgent(agent)) return;
   H.closeSnoozePicker(false);
-  freshAcks.clear();
-  if (!fs.whole) {
-    fs.chatFrom = {tab: fs.tab, key: fs.selectedKey, historyId: fs.historySelectedId, project: fs.project, agentId: fs.agentId};
+  if (!fs.sessionView) {
+    const pop = $('popover');
+    fs.sessionOrigin = {
+      topicId: fs.selectedTopicId,
+      section: fs.section,
+      agentId: fs.agentId,
+      project: fs.project,
+      railScroll: pop.querySelector('.fs-rail-list')?.scrollTop || 0,
+      detailScroll: pop.querySelector('.fs-scroll')?.scrollTop || 0,
+    };
   }
-  fs.agentId = agentId;
+  fs.sessionView = true;
+  fs.sessionAgentId = agentId;
+  fs.sessionMessageId = messageId || null;
   fs.compose = null;
-  fs.tab = 'chat';
-  fs.whole = true;
-  setActiveTabMeta('chat');
+  setActiveTabMeta(fs.section);
   const pane = renderFocusStage();
   if (messageId) pane?.reveal(messageId);
   else pane?.focus();
 }
 
-// Widens to the active Map view, keeping the tab and the selected item while it is still listed.
-function clearAgentScope() {
-  if (fs.whole) {   // all that one agent said: back to the list it was opened from
-    fs.chatFrom = {...(fs.chatFrom || {tab: 'now'}), agentId: null};
-    switchTab(fs.chatFrom.tab);
-    focusActiveTab();
-    return;
+function leaveSession() {
+  if (!fs.sessionView) return false;
+  const origin = fs.sessionOrigin;
+  fs.sessionView = false;
+  fs.sessionAgentId = null;
+  fs.sessionMessageId = null;
+  fs.sessionOrigin = null;
+  if (origin) {
+    fs.section = origin.section || fs.section;
+    fs.tab = fs.section;
+    if (origin.topicId) {
+      fs.selectedTopicId = origin.topicId;
+      fs.selectedKey = cardKeyOfTopic(origin.topicId) || origin.topicId;
+    }
+    if (origin.project) fs.project = origin.project;
   }
-  H.closeSnoozePicker(false);
-  fs.agentId = fs.card = null;
-  setActiveTabMeta(fs.tab);
+  setActiveTabMeta(fs.section);
   renderFocusStage();
-  focusActiveTab();
+  if (origin) {
+    const pop = $('popover');
+    const rail = pop.querySelector('.fs-rail-list'), detail = pop.querySelector('.fs-scroll');
+    if (rail && origin.railScroll) rail.scrollTop = origin.railScroll;
+    if (detail && origin.detailScroll) detail.scrollTop = origin.detailScroll;
+  }
+  $('popover').querySelector('.fs-card, .fs-row.active')?.focus({preventScroll: true});
+  return true;
 }
 
-// The top-bar pills describe the view-wide lists, so an agent scope leaves them unpressed.
-function syncBarExpanded(activeTab) {
+// Widens to the active Map view, retaining project, selected topic, and anchor where possible (§7.3).
+function clearAgentScope() {
+  H.closeSnoozePicker(false);
+  if (fs.sessionView) {
+    fs.sessionView = false;
+    fs.sessionAgentId = null;
+    fs.sessionOrigin = null;
+  }
+  fs.agentId = null;
+  fs.card = null;
+  setActiveTabMeta(fs.section);
+  renderFocusStage();
+  focusActiveJump();
+}
+
+function syncBarExpanded(activeSection) {
   if (!H?.tierButtons) return;
+  const section = activeSection && normalizeSection(activeSection);
+  const kind = section === 'settled' ? 'threads' : section === 'snoozed' ? 'now' : section;
   for (const [k, btn] of Object.entries(H.tierButtons)) {
-    btn.setAttribute('aria-expanded', String(activeTab === k && !fs.agentId));
+    btn.setAttribute('aria-expanded', String(kind === k && !fs.agentId));
   }
 }
 
-// Opening the FYI list counts as seeing it: the map pills and the bar calm at once,
-// while the rows keep their cue until this visit to the tab ends.
 function calmFyis(items) {
-  const fresh = items.filter(it => !it.ackSeen);
+  const fresh = items.filter(it => it && !it.ackSeen);
   if (!fresh.length) return;
-  const agents = new Set(), unassigned = [];
+  const byOwner = new Map();
   for (const it of fresh) {
     freshAcks.add(itemKey(it));
     const agent = app.model.allById.get(it.agentId);
-    if (agent) agents.add(agent);
-    else unassigned.push(it);
+    if (!byOwner.has(agent)) byOwner.set(agent, []);
+    byOwner.get(agent).push(it);
   }
-  for (const agent of agents) markAckSeen(agent);
-  markAckSeen({ackItems: unassigned, needMarks: []});
-  H.syncSeenAcks(agents);
+  for (const [agent, items] of byOwner) markAckSeen(agent || {ackItems: items, needMarks: []}, items);
+  H.syncSeenAcks([...byOwner.keys()].filter(agent => agent && !agent.unseenAcks));
 }
 
-const isFreshAck = it => !it.ackSeen || freshAcks.has(itemKey(it));
+const isFreshAck = it => !!it && (!it.ackSeen || freshAcks.has(itemKey(it)));
 
-// Someone else's turn: nothing to answer, so the item's card shows no delivery outcome either.
 const isReadOnlyItem = it => it.tier === 'coming' || it.tier === 'team';
 function isReadOnlyKey(key) {
   const {allComing, allTeam} = app.model.attention;
   return [...allComing, ...allTeam].some(it => itemKey(it) === key);
 }
 
-// Brings a failed item back on screen: in the current scope, then across the view, then on its own agent.
-// An item that is gone, or read-only by now, leaves the user's place alone, and so does an open conversation: the notice
-// stands by itself. A `message` can be sent about read-only work too, so that comes back. In Decide next the item comes up
-// after the one he is on.
 function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = null, fallbackAgent = '', message = false) {
-  const open = isFocusStageOpen(), readOnly = (!message && isReadOnlyKey(key)) || fs.tab === 'chat' || key.startsWith('talk:') || key.startsWith('new-chat/');
-  let agentId = fs.agentId;
+  const open = isFocusStageOpen();
   if (fs.next && cameBack(key, {message})) return;
-  const stays = readOnly || !!fs.next;
-  let owner = stays ? null : findOwningTab(getTabData(), key, preferredTab);
-  if (!owner && !stays && open && agentId) {
-    agentId = null;
-    owner = findOwningTab(getTabData(null), key, preferredTab);
-  }
-  if (!owner && !stays && open) {
-    const {allNow, allLater, allAck, allComing, allTeam} = app.model.attention;
-    const item = [...allNow, ...allLater, ...allAck, ...allComing, ...allTeam].find(it => itemKey(it) === key);
-    const own = H.agentInView(item?.agentId || item?.closedAgentId);   // a workspace closed since only picks the list
-    if (own) {
-      agentId = own.id;
-      owner = findOwningTab(getTabData(own), key, preferredTab);
-    }
-  }
-  if (!owner || !open) {
+  // A task can become read-only during a send. Its new card has no delivery controls.
+  if (!open || fs.next || isReadOnlyKey(key)) {
     if (!app.ui.obfuscate && fallbackNotice) {
       showFocusToast(fallbackNotice);
       flash(fallbackNotice, fallbackHref && fallbackAgent ? {label: 'Open ' + fallbackAgent + ' ↗', href: fallbackHref} : null,
@@ -1409,14 +1879,23 @@ function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = 
     }
     return;
   }
-  if (owner !== fs.tab) freshAcks.clear();
-  fs.agentId = agentId;
+  const tid = topicIdFor(key);
+  const proj = projectCurrentInbox();
+  const hit = proj.byTopic.get(tid) || proj.allByTopic.get(tid);
+  if (!hit) {
+    if (!app.ui.obfuscate && fallbackNotice) showFocusToast(fallbackNotice);
+    return;
+  }
+  if (!proj.byTopic.has(tid) && fs.agentId) fs.agentId = null;
+  if (!proj.byTopic.has(tid) && fs.project !== 'All') fs.project = 'All';
   fs.compose = null;
-  fs.project = 'All';
-  fs.tab = owner;
-  fs.selectedKey = key;
-  fs.historySelectedId = null;
-  setActiveTabMeta(owner);
+  fs.sessionView = false;
+  fs.sessionAgentId = null;
+  fs.selectedTopicId = hit.topicId;
+  fs.selectedKey = hit.cardKey || hit.itemKey || hit.topicId;
+  fs.section = hit.section === 'backlogContext' ? 'backlog' : hit.section;
+  fs.tab = fs.section;
+  setActiveTabMeta(fs.section);
   if (holdingFocusStage()) {
     if (!app.ui.obfuscate && fallbackNotice) showFocusToast(fallbackNotice);
     H.refreshFocusStage();
@@ -1430,17 +1909,20 @@ function captureFocusView(popover) {
   const active = document.activeElement;
   const inPop = active && popover.contains(active);
   return {
-    tab: popover.querySelector('.fs-rail')?.dataset.tab || null,
+    topicId: popover.querySelector('.fs-card')?.dataset.topicId || null,
     shellScroll: popover.querySelector('.fs-shell')?.scrollTop || 0,
     projectScroll: popover.querySelector('.fs-projects')?.scrollLeft || 0,
     railScroll: popover.querySelector('.fs-rail-list')?.scrollTop || 0,
     detailScroll: popover.querySelector('.fs-scroll')?.scrollTop || 0,
-    fsTab: inPop ? active.dataset.fsTab || null : null,
+    heading: inPop && active.matches('.fs-detail h2.fs-title'),
+    fsJump: inPop ? active.dataset.fsJump || null : null,
+    fsTopic: inPop ? active.dataset.topicId || null : null,
     fsKey: inPop ? active.dataset.fsKey || null : null,
     fsCtrl: inPop ? active.dataset.fsCtrl || null : null,
     tierCtrl: inPop ? active.dataset.tierControl || null : null,
     ackCtrl: inPop ? active.dataset.ackCtrl || null : null,
     ackKey: inPop ? active.dataset.ackKey || null : null,
+    searchSel: inPop && active.matches('.fs-search-in') ? [active.selectionStart, active.selectionEnd] : null,
     inside: inPop,
   };
 }
@@ -1451,30 +1933,40 @@ function restoreFocusView(popover, view) {
   const projects = popover.querySelector('.fs-projects');
   const rail = popover.querySelector('.fs-rail-list');
   const detail = popover.querySelector('.fs-scroll');
+  const sameTopic = !view.topicId || view.topicId === fs.selectedTopicId;
   if (shell && view.shellScroll) shell.scrollTop = view.shellScroll;
   if (projects && view.projectScroll) projects.scrollLeft = view.projectScroll;
-  if (view.tab && view.tab !== fs.tab) rail?.querySelector('.fs-row.active')?.scrollIntoView({block: 'nearest'});   // another list
-  else {
-    if (rail && view.railScroll) rail.scrollTop = view.railScroll;
-    if (detail && view.detailScroll) detail.scrollTop = view.detailScroll;
+  if (rail && view.railScroll) rail.scrollTop = view.railScroll;
+  // Never inherit mid-page detail scroll onto a DIFFERENT subject (A04).
+  if (detail && sameTopic && view.detailScroll) detail.scrollTop = view.detailScroll;
+  if (focusHeadingOnNextRender || (sameTopic && view.heading)) {
+    focusHeadingOnNextRender = false;
+    const h = popover.querySelector('.fs-detail h2.fs-title');
+    if (h) {
+      h.tabIndex = -1;
+      h.focus({preventScroll: true});
+      return;
+    }
   }
   let target = null;
-  if (view.tierCtrl) target = [...popover.querySelectorAll('[data-tier-control]')].find(n => n.dataset.tierControl === view.tierCtrl);
+  if (view.searchSel) target = popover.querySelector('.fs-search-in');
+  else if (view.tierCtrl) target = [...popover.querySelectorAll('[data-tier-control]')].find(n => n.dataset.tierControl === view.tierCtrl);
   else if (view.ackCtrl) target = [...popover.querySelectorAll('[data-ack-ctrl]')].find(n => n.dataset.ackCtrl === view.ackCtrl && n.dataset.ackKey === view.ackKey);
   else if (view.fsCtrl) target = [...popover.querySelectorAll('[data-fs-ctrl]')].find(n => n.dataset.fsCtrl === view.fsCtrl);
-  else if (view.fsTab) target = popover.querySelector(`[data-fs-tab="${view.fsTab}"]`);
+  else if (view.fsJump) target = popover.querySelector(`[data-fs-jump="${view.fsJump}"]`);
+  else if (view.fsTopic) target = [...popover.querySelectorAll('.fs-row[data-topic-id]')].find(n => n.dataset.topicId === view.fsTopic);
   else if (view.fsKey) target = [...popover.querySelectorAll('[data-fs-key]')].find(n => n.dataset.fsKey === view.fsKey);
   if (target && !target.disabled && !target.hidden && !target.closest('[hidden]')) {
     target.focus({preventScroll: true});
+    if (view.searchSel && target.setSelectionRange) target.setSelectionRange(...view.searchSel);
   }
   if (view.inside) recoverFocus();
 }
 
-// When the focused control is gone, the open card takes the focus, or Back to Map once all is clear.
 function recoverFocus() {
   const active = document.activeElement;
   if (active && active !== document.body) return;
-  $('popover').querySelector('.fs-card, .fs-all-clear .fs-pri-btn')?.focus({preventScroll: true});
+  $('popover').querySelector('.fs-card h2.fs-title, .fs-card, .fs-all-clear .fs-pri-btn')?.focus({preventScroll: true});
 }
 
 function refreshAfterReply() {
@@ -1483,7 +1975,6 @@ function refreshAfterReply() {
   recoverFocus();
 }
 
-// Links in the card's text get stable keys, so a Live refresh hands focus back to the same one.
 function tagCardLinks(detail) {
   const seen = new Map();
   for (const link of detail.querySelectorAll('.fs-scroll a:not([data-tier-control])')) {
@@ -1493,72 +1984,61 @@ function tagCardLinks(detail) {
   }
 }
 
-function collapsedStepTarget(entries, curKey, delta) {
-  const all = entries.allOrdered;
-  if (!all?.length || !curKey) return null;
-  const visible = new Set(entries.ordered.map(itemKey));
-  const allKeys = all.map(itemKey), at = allKeys.indexOf(curKey);
-  if (at < 0) return null;
-  for (let i = at + delta; i >= 0 && i < allKeys.length; i += delta) {
-    if (visible.has(allKeys[i])) return allKeys[i];
-  }
-  return null;
-}
-
+// Step continuously across ALL visible subjects in the unified rail (crossing section dividers cleanly.).
 function stepSelection(delta, {focusRow = false} = {}) {
-  const data = getTabData();
-  const entries = visibleTabEntries(data, fs.tab);
-  const list = entries.ordered;
+  const proj = projectCurrentInbox();
+  const list = visibleOrderedTopics(proj);
   if (!list.length) return;
-  const keys = fs.tab === 'activity' ? list.map(e => e.key) : list.map(itemKey);
-  let curKey = fs.tab === 'activity'
-    ? (fs.historySelectedId ? 'hist:' + fs.historySelectedId : fs.selectedKey)
-    : fs.selectedKey;
-  if (fs.tab !== 'activity' && curKey && !keys.includes(curKey)) {
-    const hit = findInTree(list, curKey);
-    if (hit?.ancestors?.length) curKey = itemKey(hit.ancestors[0]);
+  let idx = list.findIndex(t => t.topicId === fs.selectedTopicId);
+  if (idx < 0 && fs.selectedKey) {
+    // Selected nested child -> locate its ancestor root row.
+    idx = list.findIndex(t => t.card && findInTree([t.card], fs.selectedKey));
   }
-  const rawIdx = keys.indexOf(curKey);
-  if (fs.tab === 'fyi' && rawIdx < 0 && entries.grouped) {
-    const target = collapsedStepTarget(entries, curKey, delta);
-    if (target) selectEntry(target, {focusRow, resetDetailScroll: true});
-    return;
+  // A card closed while being read leaves its successor at the old index.
+  if (idx < 0 && fs.card?.topicId === fs.selectedTopicId && fs.card?.index >= 0) {
+    idx = fs.card.index - (delta > 0 ? 1 : 0);
   }
-  // From a card that has left the list, the next one is what stands in its place.
-  const left = fs.tab !== 'activity' && curKey && !keys.includes(curKey) && fs.card && fs.card.idx >= 0 && itemKey(fs.card.item) === curKey;
-  const idx = left ? fs.card.idx - (delta > 0 ? 1 : 0) : rawIdx < 0 ? (delta > 0 ? -1 : keys.length) : rawIdx;
-  const nextIdx = clamp(idx + delta, 0, keys.length - 1);
-  if (nextIdx === idx) return;
-  selectEntry(keys[nextIdx], {focusRow, resetDetailScroll: true});
+  const baseIdx = idx < 0 ? (delta > 0 ? -1 : list.length) : idx;
+  const nextIdx = clamp(baseIdx + delta, 0, list.length - 1);
+  if (nextIdx === baseIdx || !list[nextIdx]) return;
+  selectTopic(list[nextIdx].topicId, {focusRow, resetDetailScroll: true, scrollRow: true});
 }
 
-function selectEntry(key, {focusRow = false, resetDetailScroll = false} = {}) {
-  fs.compose = fs.talk = null;
-  if (fs.whole) {   // back from all that one agent said, to whom the list was for
-    fs.whole = false;
-    fs.agentId = fs.chatFrom?.agentId || null;
-    fs.chatFrom = null;
+function selectTopic(topicId, {focusRow = false, resetDetailScroll = false, scrollRow = false, focusHeading = false} = {}) {
+  fs.compose = null;
+  if (fs.sessionView) {
+    fs.sessionView = false;
+    fs.sessionAgentId = null;
+    fs.sessionMessageId = null;
+    fs.sessionOrigin = null;
   }
-  if (fs.tab === 'activity' && key.startsWith('hist:')) {
-    fs.historySelectedId = key.slice(5);
-    fs.selectedKey = null;
-  } else {
-    fs.selectedKey = key;
-    fs.historySelectedId = null;
+  const proj = projectCurrentInbox();
+  const hit = proj.byTopic.get(topicId) || proj.allByTopic.get(topicId);
+  fs.selectedTopicId = topicId;
+  fs.selectedKey = hit ? (hit.cardKey || hit.itemKey || topicId) : (cardKeyOfTopic(topicId) || topicId);
+  if (hit) {
+    const sec = hit.section === 'backlogContext' ? 'backlog' : hit.section;
+    fs.section = sec;
+    fs.tab = sec;
+    if (sec === 'snoozed') fs.snoozedOpen = true;
+    if (sec === 'settled') fs.settledOpen = true;
+    ensureTopicMaterialized(proj, sec, topicId);
+    setActiveTabMeta(sec);
   }
+  if (focusHeading) focusHeadingOnNextRender = true;
   renderFocusStage();
   const popover = $('popover');
   if (resetDetailScroll) {
     const detailScroll = popover.querySelector('.fs-scroll');
     if (detailScroll) detailScroll.scrollTop = 0;
   }
-  if (focusRow) {
-    const row = popover.querySelector('.fs-row.active');
-    if (row) {
-      row.focus({preventScroll: true});
-      row.scrollIntoView({block: 'nearest'});
-    }
-  }
+  const row = popover.querySelector('.fs-row.active');
+  if (scrollRow && row) row.scrollIntoView({block: 'nearest'});
+  if (focusRow && row) row.focus({preventScroll: true});
+}
+
+function selectEntry(key, opts = {}) {
+  selectTopic(topicIdFor(key), opts);
 }
 
 /* ---------- keyboard handler & focus trap (called from main.js while Focus Stage is open) ---------- */
@@ -1568,7 +2048,6 @@ function focusableIn(container) {
   )].filter(node => node.getClientRects().length > 0 && !node.closest('[hidden]'));
 }
 
-// On a narrow screen the whole card scrolls, so the field may be out of view.
 function focusMessage() {
   const field = $('popover').querySelector('.fs-followup-in, .fs-chat .chat-in');
   if (field?.closest('[hidden]')) return false;
@@ -1577,11 +2056,20 @@ function focusMessage() {
   return !!field;
 }
 
-const focusChatField = () => fs.tab === 'chat' && !fs.compose && focusMessage();
+const focusChatField = () => fs.sessionView && !fs.compose && focusMessage();
 
 export function handleFocusKeydown(e) {
   if (!isFocusStageOpen()) return false;
-  if (e.key === 'Escape') return leaveDeciding();   // from Decide next back to the list; false otherwise
+  if (e.key === 'Escape') {
+    if (leaveDeciding()) return true;
+    if (fs.sessionView) return leaveSession();
+    if (fs.query) {
+      fs.query = '';
+      renderFocusStage();
+      return true;
+    }
+    return false;
+  }
   const popover = $('popover');
 
   // Contain Tab / Shift+Tab within Focus Stage unless Display panel or lightbox is open.
@@ -1626,7 +2114,7 @@ export function handleFocusKeydown(e) {
     if (!e.repeat && !focusChatField()) openChat(chatTarget());
     return true;
   }
-  if (fs.whole && !fs.compose && ['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key)) return true;   // the messages scroll
+  if (fs.sessionView && !fs.compose && ['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key)) return true;
   if (e.key === 'ArrowDown' || e.key === 'j') {
     e.preventDefault();
     stepSelection(1, {focusRow: true});
@@ -1637,12 +2125,20 @@ export function handleFocusKeydown(e) {
     stepSelection(-1, {focusRow: true});
     return true;
   }
+  if (e.key === '/') {
+    const inp = popover.querySelector('.fs-search-in');
+    if (inp && !inp.hidden) {
+      e.preventDefault();
+      inp.focus();
+      inp.select();
+      return true;
+    }
+  }
   if (e.key === 'Enter') {
     if (e.repeat) { e.preventDefault(); return true; }
     const active = document.activeElement;
     const onInteractive = active && active.closest('button, a[href], input, textarea, select, [role="button"], summary');
     if (onInteractive) return true;
-    // With a message field on the card, Enter goes there: it never sends the draft, acknowledges or answers.
     if (focusMessage()) {
       e.preventDefault();
       return true;
@@ -1664,6 +2160,29 @@ export function handleFocusKeydown(e) {
 
 /* ---------- syncPendingAcks inside Focus Stage ---------- */
 let syncOpenFyi = null;   // the controls of the FYI card on show
+function isFyiTopicEligibleForBatchAck(topic) {
+  const it = topic?.card;
+  if (!it || it.role !== 'acknowledgment' || !it.content_hash) return false;
+  const k = itemKey(it);
+  if (isAckPending(k) || fyiUnsettled(it) || hasUnsentDraftOrMedia(it)) return false;
+  if (topic.hasDraft || topic.hasAttachment || topic.preparingAttachment || topic.hasIssue || topic.isSending) return false;
+  return true;
+}
+
+// A refresh can change which records fit above the fold while the mounted rows are held for typing.
+const fyiBatches = new WeakMap();
+function displayedBatch(btn, group) {
+  if (!group?.shown || fyiCollapsed.has(group.key) || !canEdit() || app.ui.obfuscate) return [];
+  const visible = new Map(group.shown.map(t => [t.topicId, t]));
+  const eligible = [];
+  for (const row of btn.closest('.fs-fyi-group').querySelectorAll('.fs-row')) {
+    const shown = rowTalks.get(row)?.topic;
+    const live = visible.get(shown?.topicId);
+    if (live && live.card.content_hash === shown.card.content_hash && isFyiTopicEligibleForBatchAck(live)) eligible.push(live);
+  }
+  return eligible;
+}
+
 export function syncFocusPendingAcks() {
   const popover = $('popover');
   if (!isFocusStageOpen()) return;
@@ -1677,15 +2196,19 @@ export function syncFocusPendingAcks() {
     if (isAckPending(k)) btn.setAttribute('aria-disabled', 'true');
     else btn.removeAttribute('aria-disabled');
     const it = liveItem(k, app.model?.attention.allAck);
-    btn.disabled = !!it && fyiUnsettled(it);
+    btn.disabled = !!it && (fyiUnsettled(it) || hasUnsentDraftOrMedia(it));
   }
   const groupAckBtns = popover.querySelectorAll('.fs-fyi-group-ack[data-fyi-group-ack]');
   if (groupAckBtns.length) {
-    const entries = visibleTabEntries(getTabData(), 'fyi');
-    const byKey = new Map(entries.groups.map(g => [g.key, g]));
+    const proj = projectCurrentInbox();
+    const byKey = new Map(proj.preview.fyi.shownGroups.map(g => [g.key, g]));
     for (const btn of groupAckBtns) {
       const g = byKey.get(btn.dataset.fyiGroupAck);
-      btn.disabled = !g || ackPayload(g.items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)))).length < 1;
+      const eligible = displayedBatch(btn, g);
+      fyiBatches.set(btn, eligible);
+      btn.hidden = eligible.length < 1;
+      btn.disabled = eligible.length < 1;
+      if (g && eligible.length >= 1) btn.textContent = `Ack ${eligible.length} · ${g.name}`;
     }
   }
 }
@@ -1708,53 +2231,71 @@ const formatDeliveryDay = it => formatCalendarDay(deliveryDay(it.deliveryDate, i
 const formatDeliveryWhen = it => formatDeliveryDay(it) + (Number.isFinite(it.deliveryAt) ? ' · ' + formatTimeHHMM(it.deliveryAt) : '');
 const formatDelivery = it => deliveryLabel(it.delivery, it.deliveryDate && formatDeliveryWhen(it));
 
-function renderRailRow(it, {active, tab, history = false, grouped = false} = {}) {
-  const key = history ? ('hist:' + it.id) : itemKey(it);
-  const talk = talkFor(it, history), fresh = tab === 'fyi' && isFreshAck(it);
-  const row = el('button', 'fs-row' + (active ? ' active' : '') + (!history && it.snoozedUntil ? ' snoozed' : '') +
-    (fresh || isUnread(talk) ? ' ack-unseen' : '') + (tab === 'fyi' && isAckPending(key) ? ' acking' : ''));
+function renderRailRow(topic, {active, grouped = false} = {}) {
+  const it = topic.card || topic;
+  const key = topic.itemKey || topic.topicId;
+  const section = topic.section;
+  const fresh = section === 'fyi' && topic.freshAck;
+  const unread = !!topic.unread;
+  const row = el('button', 'fs-row' +
+    (active ? ' active' : '') +
+    (section === 'snoozed' ? ' snoozed' : '') +
+    (section === 'settled' ? ' settled' : '') +
+    (topic.hasIssue ? ' has-issue' : '') +
+    (fresh || unread ? ' ack-unseen' : '') +
+    (section === 'fyi' && isAckPending(key) ? ' acking' : ''));
   row.type = 'button';
   row.dataset.fsKey = key;
-  rowTalks.set(row, {it, history, fresh});
-  if (history) row.dataset.historyId = it.id;
-  else row.dataset.itemKey = key;
+  row.dataset.topicId = topic.topicId;
+  row.dataset.itemKey = key;
+  rowTalks.set(row, {topic, fresh});
 
-  const said = grouped || saidByHeader(it, history), top = el('div', 'fs-row-top');
+  const said = grouped || saidByHeader(it, false), top = el('div', 'fs-row-top');
   if (!said) {
-    const disc = cliDiscEl(it.agentAbbr, it.agentCliClass, true);
+    const disc = cliDiscEl(topic.agentAbbr, topic.agentCliClass, true);
     if (disc) top.appendChild(disc);
-    const agentLabel = ownerLabel(it), project = projectOf(it);
+    const agentLabel = topic.agentName || ownerLabel(it), project = projectOf(topic);
     if (agentLabel) top.appendChild(el('span', 'fs-row-agent', agentLabel));
     if (project && project !== agentLabel) top.appendChild(el('span', 'fs-row-proj', '· ' + project));
   } else if (!grouped && otherProject(it)) top.appendChild(el('span', 'fs-row-proj', otherProject(it)));
-  else if (grouped && projectOf(it) && projectOf(it) !== ownerLabel(it)) top.appendChild(el('span', 'fs-row-proj', projectOf(it)));
+  else if (grouped && topic.projectName && topic.projectName !== topic.agentName) top.appendChild(el('span', 'fs-row-proj', topic.projectName));
   if (!said || top.hasChildNodes()) row.appendChild(top);
 
-  row.appendChild(el('div', 'fs-row-title', it.title));
+  row.appendChild(el('div', 'fs-row-title', topic.title || 'Untitled'));
 
-  const opt = !history ? optimisticallyResolved.get(key) : null;
-  const preview = app.ui.obfuscate || tab === 'chat' ? '' : history
-    ? (it.outcome || '')
-    : (it.reply?.summary || opt?.summary || it.nowReason || it.summary || it.next || '');
+  const opt = topic.card ? optimisticallyResolved.get(key) : null;
+  const preview = app.ui.obfuscate ? ''
+    : topic.deliveryNotice ? noticeText(topic.deliveryNotice, false)
+    : section === 'threads' ? (topic.statusLabel || topic.summary || '')
+    : topic.dismissed ? (it.nowReason || it.summary || it.next || topic.summary || '')
+    : (it.reply?.summary || opt?.summary || it.nowReason || it.summary || it.next || topic.summary || '');
   const line = el('div', 'fs-row-line'), when = el('span', 'fs-row-when');
-  if (preview) line.appendChild(el('span', 'fs-row-sub', preview));
-  if (!history && (tab === 'now' || tab === 'backlog') && it.priority) when.appendChild(renderPrioritySignal(it.priority));
-  const ageText = history ? ago(it.at / 1000, true) : tab === 'chat' ? ago(lastWord(talk || it.talk), true) : rowAgeText(it);
+  if (preview) line.appendChild(el('span', 'fs-row-sub' + (topic.hasIssue ? ' issue' : ''), preview));
+  if ((section === 'now' || section === 'backlog') && it.priority) when.appendChild(renderPrioritySignal(it.priority));
+  const ageText = section === 'threads' || section === 'settled'
+    ? (topic.eventAt ? ago(topic.eventAt, true) : '')
+    : topic.card ? rowAgeText(topic.card) : (topic.eventAt ? ago(topic.eventAt, true) : '');
   if (ageText) when.appendChild(el('span', 'fs-row-age' + (ageText === 'overdue' ? ' over' : ''), ageText));
   if (when.hasChildNodes()) line.appendChild(when);
   if (line.hasChildNodes()) row.appendChild(line);
 
-  // What else there is to know, in plain words: what is late or at stake first.
-  const badges = [], work = !history && isActiveWork(it), shown = !history && !app.ui.obfuscate;
-  if (work && it.overdue) badges.push(['over', 'overdue']);
-  if (shown && it.pastDelivery) badges.push(['over', 'past delivery' + (work ? ' · ' + formatDeliveryDay(it) : '')]);
-  if (shown && it.gate) badges.push([it.stakes === 'high' ? 'gate' : 'neutral', it.gate]);
-  if (work) badges.push(['neutral', it.state.replace('-', ' ')]);
-  if (shown && it.continuing) badges.push(['continuing', 'Continuing']);
-  if (shown && !it.pastDelivery && it.tier === 'team' && it.delivery) {
-    badges.push(['neutral', 'delivery ' + (formatDeliveryDay(it) || it.delivery.replace(/(\S)\s*\([^()]*\)$/, '$1'))]);   // the card has all of it
+  const badges = [], work = topic.card && isActiveWork(topic.card), shown = !app.ui.obfuscate;
+  if (topic.hasIssue) badges.push(['over', '! ' + (topic.statusLabel || 'Issue')]);
+  else if (section === 'threads' && topic.statusLabel && topic.statusLabel !== preview) {
+    badges.push([topic.statusLabel === 'Done' ? 'done' : 'neutral', topic.statusLabel]);
+  } else if (section === 'settled' && topic.dismissed) {
+    badges.push(['neutral', 'Dismissed']);
   }
-  if (!history && it.snoozedUntil) badges.push(['snoozed', 'snoozed']);
+  if (work && topic.card.overdue) badges.push(['over', 'overdue']);
+  if (shown && topic.card?.pastDelivery) badges.push(['over', 'past delivery' + (work ? ' · ' + formatDeliveryDay(topic.card) : '')]);
+  if (shown && topic.card?.gate) badges.push([topic.card.stakes === 'high' ? 'gate' : 'neutral', topic.card.gate]);
+  if (work && section !== 'threads') badges.push(['neutral', topic.card.state.replace('-', ' ')]);
+  if (shown && topic.card?.continuing) badges.push(['continuing', 'Continuing']);
+  if (shown && topic.card && !topic.card.pastDelivery && topic.card.tier === 'team' && topic.card.delivery) {
+    badges.push(['neutral', 'delivery ' + (formatDeliveryDay(topic.card) || topic.card.delivery.replace(/(\S)\s*\([^()]*\)$/, '$1'))]);
+  }
+  if (section === 'snoozed' && topic.snoozedUntil) badges.push(['snoozed', 'until ' + formatSnoozeUntil(topic.snoozedUntil)]);
+  if (topic.hasDraft || topic.hasAttachment) badges.push(['neutral', 'Draft']);
   if (badges.length) {
     const bRow = el('div', 'fs-row-badges');
     for (const [cls, text] of badges) bRow.appendChild(el('span', 'fs-badge ' + cls, text));
@@ -1762,30 +2303,26 @@ function renderRailRow(it, {active, tab, history = false, grouped = false} = {})
   }
 
   row.addEventListener('click', () => {
-    selectEntry(key, {resetDetailScroll: true});
-    if (it.question) openQuestion(it);   // a press opens it; stepping through the list does not
+    selectTopic(topic.topicId, {resetDetailScroll: true});
+    if (topic.card?.question && !topic.card.approval && topic.card.kind !== 'approval') openQuestion(topic.card);   // a press opens it; stepping through the list does not
   });
   return row;
 }
 
 /* ---------- the header of the whole window, and whose card is open ---------- */
-// An agent's group, and its workspace where that has another name.
 const projectsOf = agent => [...new Set([groupOf(agent.win.id)?.name, agent.win.name])].filter(name => name && name !== agent.name);
 
-// In one agent's window the header says whose everything is. Only a past entry from before the agent got its present
-// name still shows the old one.
 function saidByHeader(it, history = false) {
   const agent = !fs.next && scopedAgent();
   return !!agent && (history ? isHistoryOf(it, agent) && it.agentName === agent.name : ownerOf(it) === agent);
 }
 
-// What a closed agent left behind can come from a collection with a title of its own, which its header does not say.
 function otherProject(it) {
   const agent = scopedAgent();
+  if (!agent) return '';
   return app.ui.obfuscate || [...projectsOf(agent), agent.name].includes(it.projectName) ? '' : it.projectName || '';
 }
 
-// One agent in one line: its mark and name, what it is doing and with which model, or why nobody is there, and its project.
 function renderAgentLine(cls, {name, abbr, cliClass, project = '', agent = null, why = ''}, small = false) {
   const line = el('div', cls), disc = cliDiscEl(abbr, cliClass, small);
   if (disc) line.appendChild(disc);
@@ -1796,17 +2333,18 @@ function renderAgentLine(cls, {name, abbr, cliClass, project = '', agent = null,
   return line;
 }
 
-// What works on an agent rather than on one of its items: its conversation, and the link to its app.
+// Explicit Session button + external host link (↗).
 function agentTools(agent, it = null) {
   const tools = [], open = agent && !agent.closed && !app.ui.obfuscate;
   if (open && canChatAgent(agent) && H.agentInView(agent.id) && !app.graph?.demo) {
-    const chat = el('button', 'fs-chat-btn');
-    chat.type = 'button';
-    chat.dataset.fsCtrl = 'chat';
-    chat.setAttribute('aria-label', 'Chat with ' + agent.name);
-    chat.append(chatIcon(), 'Chat');
-    chat.addEventListener('click', () => openChat(agent.id));
-    tools.push(chat);
+    const sessionBtn = el('button', 'fs-chat-btn');
+    sessionBtn.type = 'button';
+    sessionBtn.dataset.fsCtrl = 'session';
+    sessionBtn.dataset.noGuard = 'true';
+    sessionBtn.setAttribute('aria-label', 'Session · ' + agent.name);
+    sessionBtn.append(chatIcon(), 'Session');
+    sessionBtn.addEventListener('click', () => openChat(agent.id));
+    tools.push(sessionBtn);
   }
   const href = open ? agentLink(agent) : null;
   if (href) {
@@ -1834,6 +2372,7 @@ function renderAgentScope(agent) {
   const clear = el('button', 'fs-scope-clear', 'Show all ');
   clear.type = 'button';
   clear.dataset.fsCtrl = 'clear-agent';
+  clear.dataset.noGuard = 'true';
   clear.setAttribute('aria-label', 'Show all');
   clear.appendChild(el('span', '', '×'));
   clear.addEventListener('click', clearAgentScope);
@@ -1841,47 +2380,101 @@ function renderAgentScope(agent) {
   return bar;
 }
 
-// Every agent, or the agents of one project (>= 2 distinct projects and !obfuscate).
-function renderProjectScope(data) {
-  const projects = tabProjects(data, fs.tab), bar = el('div', 'fs-projects');
+function renderProjectScope(proj) {
+  const projects = proj.projects || [], bar = el('div', 'fs-projects');
   if (projects.length < 2) {
     fs.project = 'All';
-    bar.appendChild(el('strong', 'fs-scope-all', 'All agents'));
+    bar.appendChild(el('strong', 'fs-scope-all', 'Everything'));
     return bar;
   }
   if (fs.project !== 'All' && !projects.includes(fs.project)) fs.project = 'All';
   for (const p of ['All', ...projects]) {
-    const chip = el('button', 'fs-proj-chip' + (fs.project === p ? ' active' : ''), p === 'All' ? 'All agents' : p);
+    const chip = el('button', 'fs-proj-chip' + (fs.project === p ? ' active' : ''), p === 'All' ? 'Everything' : p);
     chip.type = 'button';
     chip.dataset.fsCtrl = 'project:' + p;
     chip.setAttribute('aria-pressed', String(fs.project === p));
     chip.addEventListener('click', () => {
+      if (fs.project === p) return;
       fs.project = p;
-      fs.card = null;
+      const scoped = projectCurrentInbox();
+      // Only explicit opens can cross scopes. Leave drafts and files keyed to their original owner.
+      if (fs.selectedTopicId && !scoped.byTopic.has(fs.selectedTopicId) && !selectedNestedTopic(scoped)) {
+        fs.selectedTopicId = fs.selectedKey = fs.card = fs.cardAgentId = null;
+      }
+      fs.sessionView = false;
+      fs.sessionOrigin = fs.sessionAgentId = fs.sessionMessageId = null;
+      fs.compose = null;
       renderFocusStage();
       $('popover').querySelector('.fs-proj-chip.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
     });
     bar.appendChild(chip);
   }
-  bar.addEventListener('wheel', e => { if (!e.deltaX) bar.scrollLeft += e.deltaY; }, {passive: true});   // also with an ordinary mouse
+  bar.addEventListener('wheel', e => { if (!e.deltaX) bar.scrollLeft += e.deltaY; }, {passive: true});
   return bar;
 }
 
-// Whose things these are, and what works on the whole window. Without one agent it never follows the open card, so it
-// stays as it is while cards are stepped through. The three buttons at its end are always there, in the same place.
-function renderWindowHead(data, {idx = -1, total = 0, canPrev = null, canNext = null} = {}) {
+function renderWindowHead(proj, {idx = -1, total = 0} = {}) {
   const head = el('div', 'fs-window'), end = el('div', 'fs-window-end');
-  head.append(data.agent ? renderAgentScope(data.agent) : renderProjectScope(data), end);
-  const own = data.agent ? agentTools(data.agent) : [];
-  // On the Chat tab its button only keeps its room, so that the header is the same there.
-  if (fs.whole && !fs.compose) own.find(tool => tool.matches('.fs-chat-btn'))?.classList.add('here');
-  if (own.length) end.appendChild(renderTools('fs-agent-tools', own));
-  if (fs.tab === 'now' && data.activeNow.length && !app.ui.obfuscate) {
-    const next = end.appendChild(el('button', 'fs-sec-btn fs-next-btn', 'Decide next'));
-    next.type = 'button';
-    next.dataset.fsCtrl = 'decide-next';
-    next.addEventListener('click', startDeciding);
+  head.append(proj.agent ? renderAgentScope(proj.agent) : renderProjectScope(proj), end);
+
+  if (!app.ui.obfuscate) {
+    const searchIn = el('input', 'fs-search-in');
+    searchIn.type = 'search';
+    searchIn.value = fs.query;
+    searchIn.placeholder = 'Search';
+    searchIn.setAttribute('aria-label', 'Search inbox');
+    searchIn.dataset.fsCtrl = 'search';
+    searchIn.addEventListener('input', () => {
+      fs.query = searchIn.value;
+      clearTimeout(settledFetchTimer);
+      if (fs.query.trim()) {
+        settledFetchTimer = setTimeout(() => void loadSettledRemote(false), 180);
+      }
+      renderFocusStage();
+    });
+    searchIn.addEventListener('keydown', e => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        e.preventDefault();
+        if (fs.query) {
+          fs.query = '';
+          renderFocusStage();
+        } else searchIn.blur();
+      } else if (e.key === 'Enter' && !e.isComposing) {
+        const firstRow = $('popover').querySelector('.fs-rail-list .fs-row');
+        if (firstRow) {
+          e.preventDefault();
+          firstRow.focus({preventScroll: true});
+          firstRow.click();
+        }
+      }
+    });
+    end.appendChild(searchIn);
   }
+
+  const pausedCount = pausedQueueCount();
+  if (!app.ui.obfuscate && pausedCount > 0) {
+    const resume = end.appendChild(el('button', 'fs-pri-btn fs-next-btn', `Resume (${pausedCount})`));
+    resume.type = 'button';
+    resume.dataset.fsCtrl = 'decide-resume';
+    resume.dataset.noGuard = 'true';
+    resume.addEventListener('click', resumeDeciding);
+  } else if (proj.counts.now > 0 && !app.ui.obfuscate) {
+    const decideCount = proj.sections.now.filter(t => t.card && !t.card.approval && t.card.kind !== 'approval' && !t.card.answer_in_host).length;
+    if (decideCount > 0) {
+      const next = end.appendChild(el('button', 'fs-sec-btn fs-next-btn', `Decide next ${decideCount}`));
+      next.type = 'button';
+      next.dataset.fsCtrl = 'decide-next';
+      next.dataset.noGuard = 'true';
+      next.addEventListener('click', startDeciding);
+    }
+  }
+
+  const sessionAgent = fs.sessionView && fs.sessionAgentId ? H.agentInView(fs.sessionAgentId)
+    : proj.agent || (fs.cardAgentId ? H.agentInView(fs.cardAgentId) : null);
+  const own = sessionAgent ? agentTools(sessionAgent) : [];
+  if (fs.sessionView) own.find(tool => tool.matches('.fs-chat-btn'))?.classList.add('here');
+  if (own.length) end.appendChild(renderTools('fs-agent-tools', own));
 
   const step = (text, label, ctrl, delta, disabled) => {
     const btn = el('button', '', text);
@@ -1897,17 +2490,21 @@ function renderWindowHead(data, {idx = -1, total = 0, canPrev = null, canNext = 
   close.setAttribute('aria-label', 'Close');
   close.dataset.fsCtrl = 'close';
   close.addEventListener('click', () => H.closePopover(true));
-  end.appendChild(renderTools('fs-window-tools', [step('↑', 'Previous', 'prev', -1, canPrev !== null ? !canPrev : idx <= 0),
-    step('↓', 'Next', 'next', 1, canNext !== null ? !canNext : idx < 0 || idx >= total - 1), close]));
+  end.appendChild(renderTools('fs-window-tools', [
+    step('↑', 'Previous', 'prev', -1, idx <= 0),
+    step('↓', 'Next', 'next', 1, idx < 0 || idx >= total - 1),
+    close,
+  ]));
   return head;
 }
 
 const fact = (text, cls = '') => el('span', 'fs-meta-pill' + (cls && ' ' + cls), text);
 
-// The top of a card: its title with what works on the item, whose it is unless the header says so, and its facts.
 function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = null, history = false} = {}) {
   const top = el('div', 'fs-top'), row = top.appendChild(el('div', 'fs-title-row'));
-  row.appendChild(el('h2', 't-reason fs-title', title));
+  const h = el('h2', 't-reason fs-title', title);
+  h.tabIndex = -1;
+  row.appendChild(h);
   if (beside) row.appendChild(beside);
   tools = tools.filter(Boolean);
   if (tools.length) row.appendChild(renderTools('fs-item-tools', tools));
@@ -1917,7 +2514,7 @@ function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = n
     const line = top.appendChild(el('div', 'fs-agent-line'));
     line.appendChild(renderAgentLine('fs-agent-facts', {name: ownerLabel(it), abbr: it.agentAbbr, cliClass: it.agentCliClass,
       project: projectOf(it), agent: history ? null : ownerOf(it), why: it.agent_why}, true));
-    const owner = app.model.allById.get(it.agentId);   // a past item's agent can have a namesake by now
+    const owner = app.model.allById.get(it.agentId);
     const own = history && !(owner && isHistoryOf(it, owner)) ? [] : agentTools(owner, it.id && !history ? it : null);
     if (own.length) line.appendChild(renderTools('fs-agent-tools', own));
   }
@@ -1925,7 +2522,6 @@ function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = n
   return top;
 }
 
-// Copies the item's id and title.
 function copyTool(it) {
   if (app.ui.obfuscate || !it.id) return null;
   const key = itemKey(it), btn = el('button', 'copy-ref');
@@ -1948,7 +2544,7 @@ function copyTool(it) {
 }
 
 function roadmapTool(it) {
-  if (!it.has_graph || !it.source) return null;
+  if (!it?.has_graph || !it.source) return null;
   const btn = el('button', '', 'Roadmap');
   btn.type = 'button';
   btn.dataset.tierControl = 'roadmap:' + itemKey(it);
@@ -1958,7 +2554,7 @@ function roadmapTool(it) {
   });
   return btn;
 }
-// Opens the HTML page that the card's record names.
+
 function pageTool(it) {
   if (app.ui.obfuscate || !it?.preview) return null;
   const link = H.taskLink(it.preview, 'Open page');
@@ -1968,125 +2564,217 @@ function pageTool(it) {
   return link;
 }
 
-const lateCount = items => items.filter(isLateWork).length;
-const lateBadge = late => el('span', 'fs-tab-cnt prio-high', late + ' late');
-
-function renderCountedDivider(label, count, late = 0) {
-  const head = el('div', 'fs-divider', label + ' ');
-  head.appendChild(el('span', 'fs-tab-cnt', String(count)));
-  if (late) head.append(' ', lateBadge(late));
+function renderSectionHead(section, label, count, {cls = '', collapsible = false, open = true, onToggle = null, countHidden = false} = {}) {
+  const head = el('div', 'fs-sec-head' + (collapsible ? ' collapsible' : ''));
+  head.dataset.fsSectionHead = section;
+  if (collapsible) {
+    const btn = el('button', 'fs-sec-toggle');
+    btn.type = 'button';
+    btn.dataset.fsCtrl = 'section-toggle:' + section;
+    btn.setAttribute('aria-expanded', String(open));
+    btn.append(el('span', 'fs-fyi-group-chev', open ? '▾' : '▸'), el('span', 'fs-sec-label', label));
+    if (!countHidden && count > 0) btn.append(el('span', 'fs-tab-cnt' + (cls ? ' ' + cls : ''), String(count)));
+    btn.addEventListener('click', onToggle);
+    head.appendChild(btn);
+  } else {
+    head.append(el('span', 'fs-sec-label', label));
+    if (!countHidden) head.append(el('span', 'fs-tab-cnt' + (cls ? ' ' + cls : ''), String(count)));
+  }
   return head;
 }
 
-// Opens and closes the rest of Active work in place, naming how much of it is late.
-function renderWorkToggle({work, shownWork}) {
-  const hidden = work.filter(it => !shownWork.includes(it)), late = lateCount(hidden);
-  const btn = el('button', 'fs-work-toggle', fs.workExpanded ? 'Show fewer' : `Show ${hidden.length} more`);
-  if (late) btn.append(' ', lateBadge(late));
+function renderShowMoreBtn(section, hiddenCount, onExpand) {
+  const btn = el('button', 'fs-work-toggle fs-show-more', `Show ${hiddenCount} more`);
   btn.type = 'button';
-  btn.dataset.fsCtrl = 'toggle-work';
-  btn.setAttribute('aria-expanded', String(fs.workExpanded));
-  btn.addEventListener('click', () => {
-    fs.workExpanded = !fs.workExpanded;
-    renderFocusStage();
-  });
+  btn.dataset.fsCtrl = 'show-more:' + section;
+  btn.addEventListener('click', onExpand);
   return btn;
 }
 
-function renderRail(data, entries, activeRootKey) {
-  const rail = el('aside', 'fs-rail');
-  rail.dataset.tab = fs.tab;
-
-  // Single-line tabs
-  const tabsBar = el('div', 'fs-tabs');
-  tabsBar.setAttribute('role', 'tablist');
-  const nowCnt = data.activeNow.length;
-  const backlogCnt = data.activeBacklog.length + data.activeWork.length;
-  const backlogCue = backlogSummary(data.scopeNow, data.scopeLater, data.activeWork).cue;
-  const fyiCnt = data.scopeAck.length;
-  const fyiUnseen = data.scopeAck.some(it => !it.ackSeen);
-  const actCnt = data.inProgress.length, unread = unreadCount(data);
-
-  const tabs = [
-    {id: 'now', label: 'Now', count: nowCnt, cls: nowCnt > 0 ? 'urgent' : ''},
-    {id: 'backlog', label: 'Backlog', count: backlogCnt, cls: backlogCue ? 'prio-high' : ''},
-    {id: 'fyi', label: 'FYI', count: fyiCnt, cls: fyiUnseen ? 'unseen' : ''},
-    {id: 'activity', label: 'Activity', count: actCnt, cls: ''},
-    {id: 'chat', label: 'Chat', count: unread, cls: 'unseen'},
-  ];
-  tabsBar.style.setProperty('--digits', tabs.map(t => t.count).join('').length);
-  for (const t of tabs) {
-    const isAct = fs.tab === t.id;
-    const btn = el('button', 'fs-tab' + (isAct ? ' active' : ''));
-    btn.type = 'button';
-    btn.dataset.fsTab = t.id;
-    btn.setAttribute('role', 'tab');
-    btn.setAttribute('aria-selected', String(isAct));
-    if (isAct) btn.id = t.id === 'fyi' ? 'tier-ack' : 'tier-' + t.id;
-    btn.append(t.label);
-    const count = el('span', 'fs-tab-cnt' + (t.cls ? ' ' + t.cls : ''), String(t.count));
-    count.hidden = t.id === 'chat' && !t.count;   // it counts what is new, not what is there
-    btn.append(' ', count);
-    btn.addEventListener('click', () => {
-      if (fs.tab !== t.id || fs.compose || fs.whole) switchTab(t.id);
-    });
-    tabsBar.appendChild(btn);
+function updateScrollSpy(list, jumpBar) {
+  if (Date.now() < fs.scrollSpyLock) return;
+  const heads = [...list.querySelectorAll('[data-fs-section-head]')];
+  if (!heads.length) return;
+  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 12;
+  let current = heads[0].dataset.fsSectionHead;
+  if (atBottom) {
+    const lastOrdinary = heads.filter(h => ['now', 'threads', 'backlog', 'fyi'].includes(h.dataset.fsSectionHead)).at(-1);
+    if (lastOrdinary) current = lastOrdinary.dataset.fsSectionHead;
+  } else {
+    const threshold = list.getBoundingClientRect().top + 26;
+    for (const h of heads) {
+      if (h.getBoundingClientRect().top <= threshold) current = h.dataset.fsSectionHead;
+      else break;
+    }
   }
-  rail.appendChild(tabsBar);
+  for (const pill of jumpBar.querySelectorAll('.fs-jump-pill[data-fs-jump]')) {
+    pill.classList.toggle('located', pill.dataset.fsJump === current);
+  }
+}
 
-  if (!app.ui.obfuscate && (data.agent ? H.sendEnabled(data.agent) : (chatAgents().length || launchableProjects().length))) {
+function renderUnreadPill(count) {
+  const unreadBtn = el('button', 'fs-jump-pill fs-unread-pill');
+  unreadBtn.type = 'button';
+  unreadBtn.dataset.fsCtrl = 'jump-unread';
+  unreadBtn.dataset.noGuard = 'true';
+  unreadBtn.setAttribute('aria-label', `${count} unread ${count === 1 ? 'thread' : 'threads'}`);
+  const dot = el('span', 'fs-unread-dot');
+  dot.setAttribute('aria-hidden', 'true');
+  unreadBtn.append(dot, el('span', 'fs-unread-n', String(count)));
+  unreadBtn.addEventListener('click', jumpToNextUnread);
+  return unreadBtn;
+}
+
+function backlogJump(kind, target, label) {
+  const button = el('button', 'fs-backlog-jump', label);
+  button.type = 'button';
+  button.dataset.fsCtrl = 'backlog:' + kind;
+  button.addEventListener('click', () => {
+    if (!projectCurrentInbox().byTopic.has(target.topicId)) return renderFocusStage();
+    selectTopic(target.topicId, {focusRow: true, resetDetailScroll: true, scrollRow: true});
+  });
+  return button;
+}
+
+function renderRail(proj, activeTopicId) {
+  const rail = el('aside', 'fs-rail');
+  rail.dataset.section = fs.section;
+
+  // Sticky jump bar: Now N, Threads T, Backlog B, FYI F, ● U (only when U > 0)
+  const jumpBar = el('nav', 'fs-jump-bar');
+  jumpBar.setAttribute('aria-label', 'Sections');
+  const backlogCue = proj.sections.backlog.some(({card}) => card && (card.priority === 'high' || (isActiveWork(card) && isLateWork(card))));
+  const fyiUnseen = proj.sections.fyi.some(t => t.freshAck || t.unread);
+  const pills = [
+    {id: 'now', label: 'Now', count: proj.counts.now, cls: proj.counts.now > 0 ? 'urgent' : '', unread: false, alwaysEnabled: false},
+    {id: 'threads', label: 'Threads', count: proj.counts.threads, cls: '', unread: proj.counts.unread > 0, alwaysEnabled: true},
+    {id: 'backlog', label: 'Backlog', count: proj.counts.backlog, cls: backlogCue ? 'prio-high' : '', unread: false, alwaysEnabled: !!proj.sections.backlogContext?.length},
+    {id: 'fyi', label: 'FYI', count: proj.counts.fyi, cls: fyiUnseen ? 'unseen' : '', unread: fyiUnseen, alwaysEnabled: false},
+  ];
+  for (const p of pills) {
+    const isAct = fs.section === p.id;
+    const btn = el('button', 'fs-jump-pill' + (isAct ? ' active located' : '') + (p.unread ? ' has-unread' : ''));
+    btn.type = 'button';
+    btn.dataset.fsJump = p.id;
+    if (isAct) btn.id = p.id === 'fyi' ? 'tier-ack' : 'tier-' + (POPOVER_KIND[p.id] || p.id);
+    btn.disabled = !p.alwaysEnabled && p.count === 0;
+    btn.setAttribute('aria-current', isAct ? 'location' : 'false');
+    btn.append(p.label, ' ', el('span', 'fs-tab-cnt' + (p.cls ? ' ' + p.cls : ''), String(p.count)));
+    btn.addEventListener('click', () => {
+      if (p.id === 'threads' && proj.counts.unread > 0) jumpToNextUnread();
+      else jumpToSection(p.id, {selectFirst: true});
+    });
+    jumpBar.appendChild(btn);
+  }
+  rail.appendChild(jumpBar);
+
+  if (!app.ui.obfuscate && (proj.agent ? H.sendEnabled(proj.agent) : (chatAgents().length || launchableProjects().length))) {
     const start = el('button', 'fs-new-chat', '+ New chat');
     start.type = 'button';
     start.dataset.fsCtrl = 'new-chat';
+    start.dataset.noGuard = 'true';
     start.setAttribute('aria-expanded', String(!!fs.compose));
-    start.addEventListener('click', () => openNewChat(data.agent || H.agentInView(fs.cardAgentId)));
+    start.addEventListener('click', () => openNewChat(proj.agent || H.agentInView(fs.cardAgentId)));
     rail.appendChild(start);
   }
 
-  // Rail list
+  const {high, dueThisWeek, hiddenHigh, hiddenLate} = proj.preview.backlog;
+  const highLabel = count => count === 1 ? 'high decision' : 'high decisions';
+  const highJump = !proj.counts.now && high.length && high[0].topicId !== activeTopicId
+    ? backlogJump('high', high[0], `View ${high.length} ${highLabel(high.length)}`) : null;
+  if (highJump) {
+    highJump.hidden = true;
+    rail.appendChild(highJump);
+  }
+
+  // Continuous sectioned rail list
   const list = el('div', 'fs-rail-list');
-  list.addEventListener('scroll', () => list.classList.toggle('scrolled', list.scrollTop > 0), {passive: true});
-  if (fs.tab === 'now') {
-    for (const it of entries.active) {
-      list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'now'}));
+  list.addEventListener('scroll', () => {
+    list.classList.toggle('scrolled', list.scrollTop > 0);
+    updateScrollSpy(list, jumpBar);
+  }, {passive: true});
+
+  // 1. Now
+  if (proj.sections.now.length > 0 || fs.section === 'now') {
+    const sec = el('section', 'fs-section');
+    sec.dataset.fsSection = 'now';
+    sec.appendChild(renderSectionHead('now', 'Now', proj.counts.now, {cls: proj.counts.now > 0 ? 'urgent' : ''}));
+    for (const t of proj.preview.now.shown) {
+      sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
     }
-    if (entries.snoozed.length) {
-      list.appendChild(el('div', 'fs-divider', 'Snoozed'));
-      for (const it of entries.snoozed) {
-        list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'now'}));
-      }
+    if (!proj.sections.now.length) sec.appendChild(el('div', 'fs-sec-empty', 'No open decisions'));
+    list.appendChild(sec);
+  }
+
+  // 2. Threads (always reachable even at 0)
+  {
+    const sec = el('section', 'fs-section');
+    sec.dataset.fsSection = 'threads';
+    sec.appendChild(renderSectionHead('threads', 'Threads', proj.counts.threads));
+    for (const t of proj.preview.threads.shown) {
+      sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
     }
-    if (!entries.active.length && !entries.snoozed.length) {
-      list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
+    if (proj.preview.threads.hidden > 0) {
+      sec.appendChild(renderShowMoreBtn('threads', proj.preview.threads.hidden, () => {
+        fs.expanded.threads = (fs.expanded.threads || THREADS_PREVIEW) + PAGE_SIZE;
+        renderFocusStage();
+      }));
     }
-  } else if (fs.tab === 'backlog') {
-    const {active, work, shownWork} = entries;
-    if (work.length) {
-      list.appendChild(renderCountedDivider('Active work', work.length, lateCount(work)));
-      for (const it of shownWork) {
-        list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'backlog'}));
-      }
-      if (active.length) {
-        if (shownWork.length < work.length || (fs.workExpanded && work.length > WORK_PREVIEW)) {
-          list.appendChild(renderWorkToggle(entries));
+    if (!proj.sections.threads.length) sec.appendChild(el('div', 'fs-sec-empty', 'No active threads'));
+    list.appendChild(sec);
+  }
+
+  // 3. Backlog
+  if (proj.sections.backlog.length > 0 || (proj.agent && proj.sections.backlogContext.length > 0)) {
+    const sec = el('section', 'fs-section');
+    sec.dataset.fsSection = 'backlog';
+    sec.appendChild(renderSectionHead('backlog', 'Backlog', proj.counts.backlog, {cls: backlogCue ? 'prio-high' : ''}));
+    const jumps = el('div', 'fs-backlog-jumps');
+    if (dueThisWeek.length) jumps.appendChild(backlogJump('week', dueThisWeek[0], `Due this week · ${dueThisWeek.length}`));
+    if (hiddenLate.length) jumps.appendChild(backlogJump('late', hiddenLate[0], `Late work · ${hiddenLate.length}`));
+    if (hiddenHigh.length && (!highJump || hiddenHigh[0] !== high[0])) {
+      jumps.appendChild(backlogJump('more-high', hiddenHigh[0], `${hiddenHigh.length} more ${highLabel(hiddenHigh.length)}`));
+    }
+    if (jumps.childElementCount) sec.appendChild(jumps);
+    for (const t of proj.preview.backlog.shown) {
+      sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
+    }
+    if (proj.preview.backlog.hidden > 0) {
+      sec.appendChild(renderShowMoreBtn('backlog', proj.preview.backlog.hidden, () => {
+        fs.expanded.backlog = (fs.expanded.backlog || BACKLOG_PREVIEW) + PAGE_SIZE;
+        renderFocusStage();
+      }));
+    }
+    if (proj.agent && proj.sections.backlogContext.length > 0) {
+      const ctxOpen = !proj.preview.compact || !!fs.expanded.backlogContext;
+      const ctxBtn = el('button', 'fs-work-toggle', ctxOpen ? 'Hide context' : `Context (${proj.sections.backlogContext.length})`);
+      ctxBtn.type = 'button';
+      ctxBtn.dataset.fsCtrl = 'toggle-backlog-ctx';
+      ctxBtn.setAttribute('aria-expanded', String(ctxOpen));
+      ctxBtn.addEventListener('click', () => {
+        fs.expanded.backlogContext = !ctxOpen;
+        renderFocusStage();
+      });
+      if (proj.preview.compact) sec.appendChild(ctxBtn);
+      else sec.appendChild(el('div', 'fs-divider', 'Context'));
+      if (ctxOpen) {
+        for (const t of proj.sections.backlogContext) {
+          sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
         }
-        list.appendChild(renderCountedDivider('Later decisions', active.length));
       }
     }
-    for (const it of active) {
-      list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'backlog'}));
-    }
-    for (const [label, items] of [['Coming once others deliver', data.coming], ['Team open', data.team]]) {
-      if (!items.length) continue;
-      list.appendChild(el('div', 'fs-divider', label));
-      for (const it of items) list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'backlog'}));
-    }
-    if (!entries.ordered.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
-  } else if (fs.tab === 'fyi') {
-    if (entries.grouped) {
-      for (const g of entries.groups) {
+    list.appendChild(sec);
+  }
+
+  // 4. FYI (grouped by agent at multi-agent scale, flat in single-agent scope)
+  if (proj.sections.fyi.length > 0) {
+    const sec = el('section', 'fs-section');
+    sec.dataset.fsSection = 'fyi';
+    sec.appendChild(renderSectionHead('fyi', 'FYI', proj.counts.fyi, {cls: fyiUnseen ? 'unseen' : ''}));
+    if (proj.preview.fyi.grouped) {
+      for (const g of proj.preview.fyi.shownGroups) {
         const collapsed = fyiCollapsed.has(g.key);
-        const sec = el('div', 'fs-fyi-group' + (collapsed ? ' collapsed' : ''));
+        const grp = el('div', 'fs-fyi-group' + (collapsed ? ' collapsed' : ''));
         const head = el('div', 'fs-fyi-group-head');
         const toggle = el('button', 'fs-fyi-group-toggle');
         toggle.type = 'button';
@@ -2096,8 +2784,7 @@ function renderRail(data, entries, activeRootKey) {
         const disc = cliDiscEl(g.abbr, g.cliClass, true);
         if (disc) toggle.appendChild(disc);
         toggle.appendChild(el('span', 'fs-fyi-group-name', g.name));
-        const unseen = g.items.some(it => isFreshAck(it) || isUnread(talkFor(it)));
-        const cnt = el('span', 'fs-tab-cnt' + (unseen ? ' unseen' : ''), String(g.items.length));
+        const cnt = el('span', 'fs-tab-cnt' + (g.unseenCount > 0 || g.unreadCount > 0 ? ' unseen' : ''), String(g.items.length));
         cnt.dataset.fyiGroupCnt = g.key;
         toggle.appendChild(cnt);
         toggle.addEventListener('click', () => {
@@ -2106,121 +2793,179 @@ function renderRail(data, entries, activeRootKey) {
           renderFocusStage();
         });
         head.appendChild(toggle);
-        if (canEdit() && ackPayload(g.items).length >= 1) {
-          const ackBtn = el('button', 'fs-fyi-group-ack', 'Ack all');
+        // Scoped Ack N · Agent: only shown when expanded, strictly excluding drafts/attachments/pending/failed sends (A24).
+        const eligible = !collapsed ? g.shown.filter(isFyiTopicEligibleForBatchAck) : [];
+        if (!app.ui.obfuscate && canEdit() && eligible.length >= 1) {
+          const ackBtn = el('button', 'fs-fyi-group-ack', `Ack ${eligible.length} · ${g.name}`);
           ackBtn.type = 'button';
           ackBtn.dataset.fsCtrl = 'fyi-ack-group:' + g.key;
           ackBtn.dataset.fyiGroupAck = g.key;
-          ackBtn.disabled = ackPayload(g.items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)))).length < 1;
-          ackBtn.addEventListener('click', () => ackFyiBatch(g.items, {minCount: 1, data}));
+          fyiBatches.set(ackBtn, eligible);
+          ackBtn.addEventListener('click', () => {
+            const current = projectCurrentInbox();
+            const live = displayedBatch(ackBtn, current.preview.fyi.shownGroups.find(group => group.key === g.key));
+            const displayed = fyiBatches.get(ackBtn);
+            if (!live.length || live.length !== displayed.length || live.some((t, i) => t.topicId !== displayed[i].topicId)) {
+              renderFocusStage();
+              return;
+            }
+            void ackFyiBatch(live, {groupName: g.name, proj: current});
+          });
           head.appendChild(ackBtn);
         }
-        sec.appendChild(head);
+        grp.appendChild(head);
         if (!collapsed) {
-          for (const it of g.items) {
-            sec.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'fyi', grouped: true}));
+          for (const t of g.shown) {
+            grp.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId, grouped: true}));
           }
+          if (g.hidden) grp.appendChild(renderShowMoreBtn('fyi:' + g.key, g.hidden, () => {
+            expandFyiGroup(g.key);
+            renderFocusStage();
+            const firstNew = g.items.find(t => !g.shown.includes(t));
+            const row = [...$('popover').querySelectorAll('.fs-row')].find(r => r.dataset.topicId === firstNew?.topicId);
+            row?.focus({preventScroll: true});
+            row?.scrollIntoView({block: 'nearest'});
+          }));
         }
-        list.appendChild(sec);
+        sec.appendChild(grp);
+      }
+      if (proj.preview.fyi.hiddenGroups > 0) {
+        sec.appendChild(renderShowMoreBtn('fyi', proj.preview.fyi.hiddenItems || proj.preview.fyi.hiddenGroups, () => {
+          fs.expanded.fyi = (fs.expanded.fyi || FYI_GROUPS_PREVIEW) + PAGE_SIZE;
+          renderFocusStage();
+        }));
       }
     } else {
-      for (const it of entries.active) {
-        list.appendChild(renderRailRow(it, {active: itemKey(it) === activeRootKey, tab: 'fyi'}));
+      for (const t of proj.preview.fyi.shown) {
+        sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
       }
-    }
-    if (!entries.active.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
-  } else if (fs.tab === 'chat') {
-    for (const it of entries.ordered) list.appendChild(renderRailRow(it, {active: !fs.whole && itemKey(it) === activeRootKey, tab: 'chat'}));
-    if (!entries.ordered.length) list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
-  } else {
-    if (entries.inProgress.length) {
-      list.appendChild(el('div', 'fs-divider', 'In progress'));
-      for (const it of entries.inProgress) {
-        list.appendChild(renderRailRow(it, {
-          active: !fs.historySelectedId && itemKey(it) === activeRootKey,
-          tab: 'activity',
+      if (proj.preview.fyi.hidden > 0) {
+        sec.appendChild(renderShowMoreBtn('fyi', proj.preview.fyi.hidden, () => {
+          fs.expanded.fyi = (fs.expanded.fyi || BACKLOG_PREVIEW) + PAGE_SIZE;
+          renderFocusStage();
         }));
       }
     }
-    if (!app.ui.obfuscate && entries.history.length) {
-      const head = el('div', 'fs-divider fs-divider-row fs-divider-history');
-      head.appendChild(el('span', '', 'History'));
-      const clearBtn = el('button', 'fs-clear-history', 'Clear');
-      clearBtn.type = 'button';
-      clearBtn.dataset.fsCtrl = 'clear-history';
-      clearBtn.addEventListener('click', () => {
-        // The agent this list was drawn for: a Live refresh may drop it before the click, and that must not clear everyone's.
-        clearActivityHistory(data.agent);
+    list.appendChild(sec);
+  }
+
+  // 5. Snoozed (collapsed footer; omitted when empty)
+  if (proj.sections.snoozed.length > 0) {
+    const sec = el('section', 'fs-section fs-footer-section');
+    sec.dataset.fsSection = 'snoozed';
+    sec.appendChild(renderSectionHead('snoozed', 'Snoozed', proj.counts.snoozed, {
+      collapsible: true, open: fs.snoozedOpen,
+      onToggle: () => { fs.snoozedOpen = !fs.snoozedOpen; renderFocusStage(); },
+    }));
+    if (fs.snoozedOpen) {
+      for (const t of proj.sections.snoozed) {
+        sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
+      }
+    }
+    list.appendChild(sec);
+  }
+
+  // 6. Settled (quiet collapsed footer, no badge; searchable & paginated)
+  if (!app.ui.obfuscate) {
+    const showSettled = fs.settledOpen || !!fs.query.trim();
+    const sec = el('section', 'fs-section fs-footer-section fs-settled-section');
+    sec.dataset.fsSection = 'settled';
+    sec.appendChild(renderSectionHead('settled', 'Settled', proj.counts.settled, {
+      collapsible: true, open: showSettled, countHidden: !fs.query.trim(),
+      onToggle: () => {
+        fs.settledOpen = !fs.settledOpen;
+        if (fs.settledOpen) void loadSettledRemote(false);
         renderFocusStage();
-      });
-      head.appendChild(clearBtn);
-      list.appendChild(head);
-      for (const h of entries.history) {
-        list.appendChild(renderRailRow(h, {
-          active: fs.historySelectedId === h.id,
-          tab: 'activity',
-          history: true,
-        }));
+      },
+    }));
+    if (showSettled) {
+      for (const t of proj.sections.settled) {
+        sec.appendChild(renderRailRow(t, {active: !fs.sessionView && t.topicId === activeTopicId}));
+      }
+      if (fs.settledLoading) {
+        sec.appendChild(el('div', 'fs-sec-empty', 'Loading...'));
+      } else if (!proj.sections.settled.length) {
+        sec.appendChild(el('div', 'fs-sec-empty', fs.query.trim() ? 'No settled matches' : 'No settled topics'));
+      } else if (fs.settledCursor) {
+        sec.appendChild(renderShowMoreBtn('settled', 30, () => void loadSettledRemote(true)));
       }
     }
-    if (!entries.inProgress.length && (!entries.history.length || app.ui.obfuscate)) {
-      list.appendChild(el('div', 'fs-rail-empty', 'Nothing here'));
+    list.appendChild(sec);
+  }
+
+  rail.appendChild(list);
+  if (highJump) {
+    const row = [...list.querySelectorAll('.fs-row')].find(r => r.dataset.topicId === high[0].topicId);
+    if (!row) highJump.hidden = false;
+    else {
+      // Measure after mount and scroll restoration. A row already in the rail viewport needs no shortcut.
+      const syncHighJump = () => {
+        if (!list.isConnected) return;
+        const bounds = list.getBoundingClientRect(), target = row.getBoundingClientRect();
+        highJump.hidden = target.bottom > bounds.top && target.top < bounds.bottom;
+      };
+      list.addEventListener('scroll', syncHighJump, {passive: true});
+      requestAnimationFrame(syncHighJump);
     }
   }
-  rail.appendChild(list);
   return rail;
 }
 
-// One press from All clear to this agent on the map.
+// One press from empty state to an agent's Session or map card.
 function renderAgentJump(agent) {
   const ref = {id: agent.id, ws: agent.ws, env: t3Env(agent)};
   const row = el('div', 'fs-clear-agent');
-  const go = el('button', 'fs-sec-btn', (H.sendEnabled(agent) ? 'Chat with ' : 'Show ') + agent.name);
+  const go = el('button', 'fs-sec-btn', (H.sendEnabled(agent) ? 'Session · ' : 'Show ') + agent.name);
   go.type = 'button';
   go.dataset.fsCtrl = 'open-agent';
   go.addEventListener('click', () => {
-    const live = liveAgentOf(ref);   // a press holds back the redraw that would have dropped this button
+    const live = liveAgentOf(ref);
     if (!live) renderFocusStage();
     else if (H.sendEnabled(live)) openChat(live.id);
     else H.openAgentOnMap(live);
   });
   row.appendChild(go);
-  if (!agent.brain && agent !== scopedAgent()) row.appendChild(agentStatus(agent));   // which the header says of its own
+  if (!agent.brain && agent !== scopedAgent()) row.appendChild(agentStatus(agent));
   return row;
 }
 
-function renderAllClear(data) {
+function renderAllClear(proj) {
   const detail = el('div', 'fs-detail');
   const box = el('div', 'fs-all-clear');
-  const circle = el('div', 'fs-clear-circle', '✓');
-  circle.setAttribute('aria-hidden', 'true');
-  if (fs.tab === 'chat') box.append(el('div', 'fs-clear-title', 'No conversations'));
-  else box.append(circle, el('div', 'fs-clear-title', 'All clear'));
-  const agent = !fs.next && (data.agent || liveAgentOf(fs.sentTo));
+  const titleText = fs.query.trim() ? 'No matches' : 'No open items';
+  if (!fs.query.trim()) {
+    const circle = el('div', 'fs-clear-circle', '✓');
+    circle.setAttribute('aria-hidden', 'true');
+    box.appendChild(circle);
+  }
+  box.appendChild(el('div', 'fs-clear-title', titleText));
+  const agent = !fs.next && (proj.agent || liveAgentOf(fs.sentTo));
   if (agent && !agent.closed && !agent.win.closed) box.appendChild(renderAgentJump(agent));
 
   const actions = el('div', 'fs-clear-actions');
-  const addJump = (tabId, label) => {
-    const b = el('button', 'fs-sec-btn', label);
-    b.type = 'button';
-    b.addEventListener('click', () => {
-      switchTab(tabId);
-      focusActiveTab();
-    });
-    actions.appendChild(b);
-  };
-  if (fs.tab !== 'now' && data.activeNow.length > 0) {
-    addJump('now', `Now (${data.activeNow.length})`);
+  if (fs.query.trim()) {
+    const clearSearch = el('button', 'fs-sec-btn', 'Clear search');
+    clearSearch.type = 'button';
+    clearSearch.dataset.noGuard = 'true';
+    clearSearch.addEventListener('click', () => { fs.query = ''; renderFocusStage(); });
+    actions.appendChild(clearSearch);
+  } else if (!app.ui.obfuscate && (proj.agent ? H.sendEnabled(proj.agent) : (chatAgents().length || launchableProjects().length))) {
+    const start = el('button', 'fs-sec-btn', '+ New chat');
+    start.type = 'button';
+    start.dataset.noGuard = 'true';
+    start.addEventListener('click', () => openNewChat(proj.agent || null));
+    actions.appendChild(start);
   }
-  const backlogCnt = data.activeBacklog.length + data.activeWork.length;
-  if (fs.tab !== 'backlog' && backlogCnt > 0) {
-    addJump('backlog', `Backlog (${backlogCnt})`);
-  }
-  if (fs.tab !== 'fyi' && data.scopeAck.length > 0) {
-    addJump('fyi', `FYI (${data.scopeAck.length})`);
+  if (!app.ui.obfuscate && !fs.settledOpen && proj.counts.settled > 0) {
+    const settledBtn = el('button', 'fs-sec-btn', 'Settled');
+    settledBtn.type = 'button';
+    settledBtn.dataset.noGuard = 'true';
+    settledBtn.addEventListener('click', () => jumpToSection('settled'));
+    actions.appendChild(settledBtn);
   }
   const back = el('button', 'fs-pri-btn', 'Back to Map');
   back.type = 'button';
+  back.dataset.noGuard = 'true';
   back.addEventListener('click', () => H.closePopover(true));
   actions.appendChild(back);
   box.appendChild(actions);
@@ -2315,19 +3060,23 @@ function carryCardDraft(card, from = null) {
   }
 }
 
-// Names the exact item and says what the message is not, for the agent that reads it.
+// Keep host decisions and acknowledgments separate from ordinary task discussion.
 function discussionPrefix(it, agent, tab) {
   const kind = tab === 'fyi' ? 'FYI' : it.bridge ? 'request' : 'task';
-  return `Re: ${kind} ${itemKey(it)} - ${it.title}\n` +
-    `Discussion only: not an answer, choice, approval or acknowledgment. The ${kind} stays open` +
-    (it.chatOnly ? `, and its decision is made directly in ${hostName(agent)}` : '') + '.\n' + (it.bridge ? '' : replyTo(it) + '\n') + '\n';
+  const message = tab === 'fyi' ? 'Discussion only: not an acknowledgment. The FYI stays open.'
+    : it.bridge || it.chatOnly ? `Discussion only: not an answer, choice, approval or acknowledgment. The ${kind} stays open` +
+      (it.chatOnly ? `, and its decision is made directly in ${hostName(agent)}` : '') + '.'
+    : 'Discussion message: sending this does not auto-close the card or submit a formal choice. Leave the task open for questions alone; update or close it if the user resolves it or asks to stop.';
+  return `Re: ${kind} ${itemKey(it)} - ${it.title}\n${message}\n` + (it.bridge ? '' : replyTo(it) + '\n') + '\n';
 }
 
 // Opens the reply that a part comes from; null without an agent, or with one that has closed.
 const wholeReply = agent => agent && canChatAgent(H.agentInView(agent.id)) ? id => openChat(agent.id, id) : null;
 
 // What he and this agent said about the item, as the last part of its card; null where there can be nothing.
-const cardTalk = (it, agent, options = {}) => mountTalk(agent || wroteWith(it), threadOf(it), {whole: wholeReply(agent), ...options});
+const cardTalk = (it, agent, options = {}) => mountTalk(agent || wroteWith(it), threadOf(it), {
+  whole: wholeReply(agent), topicId: options.topicId || topicIdFor(it), ...options,
+});
 // Whom he last wrote to about it, where its agent has closed: the app still has what was said.
 function wroteWith(it) {
   const talk = it.talk || talks().filter(t => t.thread === threadOf(it)).sort((a, b) => lastWord(b) - lastWord(a))[0];
@@ -2343,7 +3092,7 @@ function unsentMessage(key) {
 // An accepted message or answer stands in the conversation on its card, also when that card is in Activity by then.
 function noteTalk(it, req, result, kind, hash) {
   const {to} = req;
-  noteSent({id: to.id, env: to.env}, req.chat || threadOf(it), {request: req.id, text: req.text, kind, hash, status: sentStatus(result),
+  noteSent(to, req.chat || threadOf(it), {request: req.id, text: req.text, kind, hash, status: sentStatus(result),
     screenshot: !!req.attached, attachment: req.attachment || '', preview: req.preview || null});
 }
 
@@ -2355,7 +3104,7 @@ const wrote = key => { const {words, image, preparing} = unsentMessage(key); ret
 // A task card answers with the same words. Its buttons are the `row` below the field, where it places `send`. `onEnter`: Enter
 // answers there. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
 // arrived with one, so only an edit, told to `edit`, makes them new.
-function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false}) {
+function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null, hideHostOpen = false}) {
   const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity' && !closedCard;
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
   state.keepFailed = true;
@@ -2397,17 +3146,26 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   if (!it.chatOnly) {
     const imageScope = cardScope(it);
     if (!inFlight(state)) keepScreenshotFor(state, imageScope);
-    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync(), held, form);
+    attachment = cardScreenshot(input, deliveryKey, state, agent, imageScope, () => sync(), held, form, () => {
+      if (it.content_hash) wordsFor.set(deliveryKey, it.content_hash);
+    });
   }
   if (attachment?.button) attachment.button.dataset.tierControl = 'attach:' + key;
+  const hostOpen = hideHostOpen ? null : openInHostLink(agent);
+  if (hostOpen) hostOpen.dataset.tierControl = 'host-open:' + key;
   if (row) {
     const left = row.querySelector('.fs-foot-left');
-    if (attachment?.button && left) left.append(attachment.button);
-    else if (attachment?.button) row.prepend(attachment.button);
+    if (left) {
+      if (attachment?.button) left.append(attachment.button);
+      if (hostOpen) left.append(hostOpen);
+    } else {
+      row.prepend(...[attachment?.button, hostOpen].filter(Boolean));
+    }
     form.append(input, row);
   } else {
     form.append(input);
     if (attachment?.button) form.append(attachment.button);
+    if (hostOpen) form.append(hostOpen);
     form.append(send);
   }
   const stopped = H.stoppedNote();
@@ -2435,6 +3193,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     if (resetDraft) input.value = '';
     const over = tooLong(), busy = !!state.busy;
     syncLock();
+    if (hostOpen) syncOpenInHostLink(hostOpen, app.model ? app.model.allById.get(agent.id) || null : agent);
     send.textContent = H.syncStopped(stopped, state, agent) ? resumeLabel(label) : label;
     send.hidden = !!state.uncertain;
     attachment?.draw();
@@ -2446,7 +3205,9 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     change();
   }
 
-  state.render = opts => {
+  const detach = compact ? H.attachDeliveryView(deliveryKey, state, sync) : null;
+  if (!compact) state.render = opts => {
+    deliveryChanged(deliveryKey);
     const revised = dropRevisedScreenshots();
     syncFocusPendingAcks();
     if (!isFocusStageOpen() && !isReadOnlyKey(key)) return;
@@ -2493,11 +3254,18 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
 
   // The item may have been revised, closed or handed to another agent while typing held back the redraw.
   function itemChanged() {
+    if (compact && !compact.fits()) return true;
     if (chatting || closedCard) return false;
     const live = currentItem(key);
     return !live || messageKey(live) !== deliveryKey || live.content_hash !== it.content_hash;
   }
   function reviewAgain() {
+    if (state.obfuscated || app.ui.obfuscate) return;
+    if (!isFocusStageOpen()) {
+      flash('Item changed');
+      syncChatWorkspace();
+      return;
+    }
     showFocusToast('Item changed; review before sending');
     if (box.contains(document.activeElement)) box.closest('.fs-card')?.focus({preventScroll: true});
     refreshAfterReply();
@@ -2519,12 +3287,12 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     edited();
   });
   input.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       if (!e.repeat) form.requestSubmit();   // a held Enter that came to this field must not send the saved draft
     }
   });
-  if (!it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
+  if (!compact && !it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
   form.addEventListener('submit', e => {
     e.preventDefault();
     (onEnter || sendMessage)();
@@ -2532,8 +3300,9 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   if (onEnter) send.addEventListener('click', sendMessage);
   async function sendMessage() {
     const words = input.value, text = words + (pins?.text() || ''), dropPins = pins?.take(), image = state.screenshot;
-    if (!H.sendEnabled(agent) || state.busy || state.request || held() || spent() || state.screenshotPending || (!words.trim() && !image) || tooLong()) return;
-    if (itemChanged()) { reviewAgain(); return; }
+    if (state.busy || state.request || held() || spent() || state.screenshotPending || (!words.trim() && !image) || tooLong()) return;
+    if (!sameTarget(agent) || itemChanged()) { reviewAgain(); return; }
+    if (!H.sendEnabled(agent)) return;
     const warned = H.stoppedShown(stopped), to = pressedFor(agent);
     state.busy = true;
     state.obfuscated = false;
@@ -2542,7 +3311,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     sync();
     syncFocusPendingAcks();
     await H.resolveForSend(state, agent, warned);
-    const changed = itemChanged();
+    const changed = !sameTarget(agent) || itemChanged() || (state.target && !H.targetFits(state, agent));
     if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.screenshot !== image) {
       state.busy = false;
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
@@ -2558,6 +3327,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       record: recordOf(text, chat), preview: image?.preview || null,
       context: chatting ? 'Agents Map · Chat' : tab === 'fyi' ? 'Agents Map · FYI discussion' : open ? 'Agents Map · Task discussion' : cardKind === 'FYI' ? 'Agents Map · FYI follow-up' : 'Agents Map · Task reply',
       attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
+      when: it.fresh && agent.host === 'minibrain-agent' && app.graph?.minibrain_agent?.connected === true ? 'after_turn' : null,
       // The server refuses a revision that is no longer current. It keeps none of this, and does not look up FYIs.
       task: open && tab !== 'fyi' && it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null,
     };
@@ -2567,9 +3337,9 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     syncFocusPendingAcks();
   }
   checkBtn.addEventListener('click', () => {
-    if (H.sendEnabled(agent)) H.checkDelivery(deliveryKey, state, accept, lockedNotice(agent));
+    if (H.sendEnabled(agent)) H.checkDelivery(deliveryKey, state, state.request?.onAccepted || accept, lockedNotice(agent));
   });
-  return {box, send, sync, syncLock, edited, locked: () => H.deliveryLocked(state)};
+  return {box, send, state, sync, syncLock, edited, detach, locked: () => H.deliveryLocked(state)};
 }
 
 // Tells the agent that an answer no longer counts. It is withdrawn already, so nothing depends on this line arriving, and
@@ -2614,67 +3384,29 @@ async function tellReopened(it, agent, href) {
     href && !masked ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: !masked});
 }
 
-/* ---------- Focus Stage: conversations, and New chat ---------- */
+/* ---------- Focus Stage: conversations, Settle / Restore, and New chat ---------- */
 const chatTitles = new Map();   // talkKey -> a chat's first line or a closed card's title, as far as this page knows
 const untitled = new Set();     // those the server had none for
 const freshTalks = new Map();   // talkKey -> a chat that this page began, until the map lists it
-const rowTalks = new WeakMap(); // row -> {it, history, fresh}: what its mark is for
+const rowTalks = new WeakMap(); // row -> {topic, fresh}: what its mark is for
 const lastWord = t => Math.max(t?.asked || 0, t?.replied || 0);
 
-// The name of what the user and the agent say about this item: a chat's own, or its card.
 const threadOf = it => it.talk ? it.talk.thread : itemKey(it);
-// The map's entry for it, with its times; null where he wrote nothing. A past item is known by its card.
-function talkFor(it, history = false) {
-  const agent = history ? it.agentId : it.talk?.agent || it.agentId;
-  if (!agent) return null;
-  const env = history ? it.agentEnv : it.talk ? it.talk.env || '' : t3Env(app.model.allById.get(agent)), thread = history ? it.key : threadOf(it);
-  return talks().find(t => t.thread === thread && t.agent === agent && (t.env || '') === (env || '')) || null;
-}
 
-// A conversation that is not about an open card: a chat, or a card that is done. No collection id can hold a colon.
+// B16 fix: match history fallback strictly by BOTH agent id AND T3 environment!
 function chatItem(talk, title = '') {
-  const known = app.model.allById.get(talk.agent), agent = known && t3Env(known) === (talk.env || '') ? known : null;
+  const known = app.model.allById.get(talk.agent), env = talk.env || '';
+  const agent = known && t3Env(known) === env ? known : null;
   const id = talk.thread.split('/').pop();
+  const histMatch = loadActivityHistory().find(h =>
+    h.key === talk.thread && (h.agentEnv || '') === env && (!h.agentId || h.agentId === talk.agent)
+  );
   return {
-    talk, source: 'talk:' + encodeURIComponent(JSON.stringify([talk.agent, talk.env || ''])), id: talk.thread,
-    title: title || chatTitles.get(talkKey(talk)) || loadActivityHistory().find(h => h.key === talk.thread)?.title || chatTitle('', id) || 'Chat',
+    talk, source: 'talk:' + encodeURIComponent(JSON.stringify([talk.agent, env])), id: talk.thread,
+    title: title || talk.title || chatTitles.get(talkKey(talk)) || histMatch?.title || chatTitle('', id) || 'Chat',
     agentId: agent?.id ?? null, closedAgentId: agent ? null : talk.agent, agentName: agent?.name ?? '',
     agentAbbr: agent?.abbr ?? '', agentCliClass: agent?.cliClass ?? '', projectName: agent ? groupOf(agent.win.id)?.name || agent.win.name : '',
   };
-}
-
-// Every conversation he wrote in, the latest first. A closed one is back while it has something new, and stays as long as
-// it is open here. A card that is open is listed as that card.
-function listTalks(agent, inScope) {
-  const listed = talks(), known = new Set(listed.map(talkKey));
-  for (const key of freshTalks.keys()) if (known.has(key)) freshTalks.delete(key);
-  const all = app.ui.obfuscate ? [] : [...freshTalks.values(), ...listed];
-  return all.filter(t => !t.closed || isUnread(t) || (t.awaited && t.thread.includes('/')) || (fs.tab === 'chat' && isSameTalk(fs.talk, t)))
-    .sort((a, b) => lastWord(b) - lastWord(a))
-    .map(t => {
-      const card = t.thread.includes('/') ? currentItem(t.thread) : null;
-      return card?.agentId === t.agent ? card : chatItem(t, card?.title);
-    })
-    .filter(it => agent ? it.agentId === agent.id
-      : inScope(!it.agentId || app.model.byId.has(it.agentId) ? it : {...it, agentId: null, closedAgentId: it.agentId}));
-}
-// A chat that becomes a task keeps its short id.
-const isSameTalk = (was, t) => !!was && was.agent === t.agent && was.env === (t.env || '') && was.id === t.thread.split('/').pop();
-
-// The conversation on show stays on show when its card closes or when it becomes a task, and what stands in its field goes along.
-const talkOf = it => talkFor(it) || it.talk;
-const followTalk = ordered => fs.selectedKey && fs.talk && ordered.find(it => talkOf(it) && isSameTalk(fs.talk, talkOf(it))) || null;
-function keepTalk(cur) {
-  const was = fs.talk, talk = cur && talkOf(cur);
-  if (!talk) return;
-  const draftItem = cur.talk?.thread.includes('/') ? resolvedCardFor(cur.talk.thread, cur.title, cur.agentId) || cur : cur;
-  const draft = messageKey(draftItem);
-  if (was && was.draft !== draft && isSameTalk(was, talk) && messageDrafts.has(was.draft) && !messageDrafts.has(draft)) {
-    messageDrafts.set(draft, messageDrafts.get(was.draft));
-    messageDrafts.delete(was.draft);
-  }
-  fs.selectedKey = itemKey(cur);
-  fs.talk = {agent: talk.agent, env: talk.env || '', id: talk.thread.split('/').pop(), draft};
 }
 
 // Titles are asked for when a chat is listed that this page can't name.
@@ -2686,124 +3418,704 @@ async function askTitles() {
   try { ({chats} = await listChats()); } catch { return; }
   if (app.ui.obfuscate || !Array.isArray(chats)) return;
   for (const chat of chats) if (chat.title) chatTitles.set(talkKey(chat), chatTitle(chat.title));
-  if (isFocusStageOpen() && fs.tab === 'chat') H.refreshFocusStage();
+  if (isFocusStageOpen()) H.refreshFocusStage();
 }
 
-/* ----- something new ----- */
-const unreadCount = data => data.chats.filter(it => isUnread(talkFor(it))).length;
-export const unreadTalks = inScope => listTalks(null, inScope).filter(it => isUnread(talkFor(it))).length;
+async function loadSettledRemote(append = false) {
+  if (app.ui.obfuscate || app.graph?.demo) return;
+  if (append && !fs.settledCursor) return;
+  const gen = ++settledFetchGen;
+  fs.settledLoading = true;
+  if (isFocusStageOpen()) syncSettledLoading();
+  try {
+    const res = await queryInboxTopics({
+      disposition: 'settled',
+      q: fs.query.trim(),
+      cursor: append ? fs.settledCursor : '',
+      limit: PAGE_SIZE,
+    });
+    if (gen !== settledFetchGen || app.ui.obfuscate) return;
+    const rows = Array.isArray(res?.topics) ? res.topics : Array.isArray(res?.items) ? res.items : [];
+    fs.settledRemote = append ? [...fs.settledRemote, ...rows] : rows;
+    fs.settledCursor = typeof res?.next_cursor === 'string' ? res.next_cursor : '';
+  } catch (err) {
+    // Gracefully degrade when backend Lane 1 endpoint returns 404 or is unavailable.
+    if (gen !== settledFetchGen) return;
+    if (!append) fs.settledRemote = [];
+    fs.settledCursor = '';
+  } finally {
+    if (gen === settledFetchGen) {
+      fs.settledLoading = false;
+      if (isFocusStageOpen() && !holdingFocusStage()) renderFocusStage(true);
+      else syncSettledLoading();
+    }
+  }
+}
 
-// Marks come and go in place, also while something else holds back a redraw.
+function syncSettledLoading() {
+  const sec = $('popover')?.querySelector('[data-fs-section="settled"]');
+  if (sec) sec.setAttribute('aria-busy', String(fs.settledLoading));
+}
+
+/* ----- unread marks & cross-tab sync ----- */
+export function unreadTalks(inScope) {
+  if (!app.model || app.ui.obfuscate) return 0;
+  return projectInbox(app.model, {
+    inScope, graph: app.graph, freshTalks, pendingLaunches, questionFollows,
+    isUnread, isResolved: isResolvedForFocus, isDismissed: isDismissedForFocus, localSettled, localFollowed, obfuscate: false,
+  }).counts.unread;
+}
+
 function syncMarks() {
   if (!isFocusStageOpen()) return;
+  const proj = projectCurrentInbox();
   for (const row of $('popover').querySelectorAll('.fs-row')) {
-    const {it, history, fresh} = rowTalks.get(row);
-    row.classList.toggle('ack-unseen', fresh || isUnread(talkFor(it, history)));
+    const meta = rowTalks.get(row);
+    if (!meta) continue;
+    const liveTopic = proj.allByTopic.get(meta.topic.topicId) || meta.topic;
+    row.classList.toggle('ack-unseen', meta.fresh || !!liveTopic.unread);
   }
   const groupCnts = $('popover').querySelectorAll('[data-fyi-group-cnt]');
   if (groupCnts.length) {
-    const byKey = new Map(visibleTabEntries(getTabData(), 'fyi').groups.map(g => [g.key, g]));
+    const byKey = new Map((proj.preview.fyi.groups || []).map(g => [g.key, g]));
     for (const cnt of groupCnts) {
       const g = byKey.get(cnt.dataset.fyiGroupCnt);
-      cnt.classList.toggle('unseen', !!g && g.items.some(it => isFreshAck(it) || isUnread(talkFor(it))));
+      cnt.classList.toggle('unseen', !!g && (g.unseenCount > 0 || g.unreadCount > 0));
     }
   }
-  const count = $('popover').querySelector('[data-fs-tab=chat] .fs-tab-cnt'), unread = unreadCount(getTabData());
-  if (!count) return;
-  count.textContent = String(unread);
-  count.hidden = !unread;
+  const unreadPill = $('popover').querySelector('.fs-unread-pill');
+  if (proj.counts.unread > 0) {
+    if (unreadPill) {
+      unreadPill.hidden = false;
+      const n = unreadPill.querySelector('.fs-unread-n');
+      if (n) n.textContent = String(proj.counts.unread);
+      unreadPill.setAttribute('aria-label', `${proj.counts.unread} unread ${proj.counts.unread === 1 ? 'thread' : 'threads'}`);
+    } else {
+      $('popover').querySelector('.fs-jump-bar')?.appendChild(renderUnreadPill(proj.counts.unread));
+    }
+  } else {
+    unreadPill?.remove();
+  }
+  // Refresh ✓ Settle availability in place if unread just cleared on the currently open topic!
+  const settleBtn = $('popover').querySelector('[data-tier-control^="settle:"]');
+  if (settleBtn && fs.selectedTopicId) {
+    const curTopic = proj.byTopic.get(fs.selectedTopicId);
+    if (curTopic) {
+      const gate = canSettleTopic(curTopic);
+      settleBtn.hidden = !gate.ok;
+      settleBtn.disabled = !gate.ok;
+    }
+  }
 }
-export function sawTalk(t, until) {
-  if (!markSeen(t, until)) return;
+
+export function sawTalk(t, until, topicId = '') {
+  const tid = topicId || topicIdFor(t);
+  if (!markSeen(t, until, tid)) return;
+  if (tid && Number.isFinite(until) && !app.ui.obfuscate && !app.graph?.demo) {
+    markTopicSeen(tid, until).catch(() => {});   // gracefully ignore 404 during standalone frontend testing
+  }
   syncMarks();
   H.syncRepliesPill();
+  syncChatWorkspace();
 }
 
-/* ----- one chat ----- */
-function renderChatDetail(it) {
-  const {talk} = it, agent = app.model.allById.get(it.agentId), href = agent ? agentLink(agent) : null, isChat = !talk.thread.includes('/');
-  const detail = el('div', 'fs-detail fs-card fs-one-chat');
-  detail.dataset.itemKey = itemKey(it);
-  detail.tabIndex = -1;
-  const scroll = detail.appendChild(el('div', 'fs-scroll'));
-  scroll.appendChild(renderCardTop(it, {facts: talk.closed ? [fact(isChat ? 'Closed' : 'Resolved')] : []}));
-  if (!agent) scroll.appendChild(el('p', 'fs-sub', 'This agent is no longer on the map'));
-  const said = cardTalk(it, agent);
-  if (said) scroll.appendChild(said);
-  if (!isChat) {
-    const card = resolvedCardFor(talk.thread, it.title, it.agentId);
-    if (card) detail.dataset.cardKey = itemKey(card);
-    const cardKind = talk.fyi || loadActivityHistory().find(h => h.key === talk.thread)?.kind === 'fyi' ? 'FYI' : 'task';
-    if (!app.ui.obfuscate && H.sendEnabled(agent) && card) {
-      carryCardDraft(card, it);
-      const foot = detail.appendChild(el('div', 'fs-foot')), row = el('div', 'fs-foot-actions');
-      row.appendChild(el('div', 'fs-foot-left'));
-      const right = row.appendChild(el('div', 'fs-foot-right'));
-      const message = renderMessageBox(card, {agent, href, tab: 'activity', cardKind, closedCard: true, row});
-      right.appendChild(message.send);
-      foot.appendChild(message.box);
-      message.sync();
-      return detail;
+function snapshotTopic(topic) {
+  if (!topic) return null;
+  return {
+    topicId: topic.topicId,
+    cardKey: topic.cardKey || '',
+    itemKey: topic.itemKey || topic.topicId,
+    kind: topic.kind || 'task',
+    title: topic.title || '',
+    summary: topic.summary || '',
+    agentId: topic.agentId || null,
+    closedAgentId: topic.closedAgentId || null,
+    agentEnv: topic.agentEnv || '',
+    agentName: topic.agentName || '',
+    agentAbbr: topic.agentAbbr || '',
+    agentCliClass: topic.agentCliClass || '',
+    host: topic.host || '',
+    projectName: topic.projectName || '',
+    isChat: !!topic.isChat,
+    talk: topic.talk ? {...topic.talk} : null,
+    sourceStatus: topic.sourceStatus || 'done',
+    eventAt: topic.eventAt || Math.floor(Date.now() / 1000),
+    askingThreadId: topic.askingThreadId || '',
+    askingEnv: topic.askingEnv || '',
+  };
+}
+
+function nextSiblingAfterSettle(proj, topicId) {
+  const threads = proj.sections.threads || [];
+  const idx = threads.findIndex(t => t.topicId === topicId);
+  if (idx >= 0) {
+    const next = threads[idx + 1] || threads[idx - 1];
+    if (next) return {topicId: next.topicId, section: 'threads'};
+  }
+  for (const sec of ['now', 'threads', 'backlog', 'fyi']) {
+    const hit = (proj.sections[sec] || []).find(t => t.topicId !== topicId);
+    if (hit) return {topicId: hit.topicId, section: sec};
+  }
+  return {topicId: null, section: 'threads'};
+}
+
+async function settleSelectedTopic(shown, slot = null) {
+  // A press can span an inbox update, a send, a new draft or a transfer to Focus.
+  const proj = projectCurrentInbox();
+  const tid = shown.topicId, topic = proj.allByTopic.get(tid);
+  if (!canSettleTopic(topic).ok || topic.agentId !== shown.agentId || topic.agentEnv !== shown.agentEnv ||
+      topic.card?.content_hash !== shown.card?.content_hash || topic.talk?.thread !== shown.talk?.thread ||
+      topic.talk?.replied !== shown.talk?.replied || (slot && !slot.fits())) return;
+  const settledAt = Math.floor(Date.now() / 1000);
+  const settledCursor = Math.max(Number(topic.talk?.replied) || 0, Number(topic.talk?.asked) || 0, Number(topic.eventAt) || 0, settledAt);
+  const opId = H.requestId();
+  const snap = snapshotTopic(topic);
+  const prevFollowed = localFollowed.get(tid) || null;
+  const next = nextSiblingAfterSettle(proj, tid);
+
+  localFollowed.delete(tid);
+  localSettled.set(tid, {settledAt, settledCursor, opId, snapshot: snap});
+  if (!slot && fs.selectedTopicId === tid) {
+    fs.selectedTopicId = next.topicId;
+    fs.selectedKey = next.topicId ? (cardKeyOfTopic(next.topicId) || next.topicId) : null;
+    fs.section = next.section;
+    fs.tab = next.section;
+    setActiveTabMeta(fs.section);
+  }
+  broadcastInbox({type: 'settle', topicId: tid, settledAt, settledCursor, opId, snapshot: snap});
+  const undoSettle = () => {
+    if (localSettled.get(tid)?.opId === opId) void restoreSelectedTopic(tid, {undoOpId: opId, reselect: !slot, prevFollowed, snap});
+  };
+  if (slot) slot.undo(undoSettle);
+  else {
+    renderFocusStage();
+    showUndoBanner({kind: 'settle', text: 'Settled', undoLabel: 'Undo', undo: undoSettle});
+  }
+  H.syncRepliesPill();
+
+  try {
+    await settleTopic({
+      topic_id: tid,
+      expected_cursor: topic.talk?.replied || topic.talk?.asked || topic.eventAt || 0,
+      op_id: opId,
+      title: topic.title || '',
+      agent: topic.agentId || topic.closedAgentId || '',
+      env: topic.agentEnv || '',
+      project: topic.projectName || '',
+      kind: topic.kind || 'task',
+      card_key: topic.cardKey || '',
+    });
+    if (localSettled.get(tid)?.opId === opId && topic.isChat && topic.talk && !topic.talk.closed) {
+      closeChat(topic.talk.agent, topic.talk.env, topic.talk.thread).catch(() => {});
     }
-    const kept = card ? keptWords({message: messageKey(card), fyi: cardKey('fyi', card)}) : [];
-    if (kept.length) detail.appendChild(el('div', 'fs-foot')).append(...kept);
-    return detail;
+    setTimeout(refresh, 300);
+  } catch (err) {
+    if (err?.status === 404) {
+      // Backend Lane 1 not running yet: fall back to legacy closeChat for standalone chats while keeping local settle.
+      if (topic.isChat && topic.talk && !topic.talk.closed) {
+        closeChat(topic.talk.agent, topic.talk.env, topic.talk.thread).catch(() => {});
+      }
+      return;
+    }
+    if (localSettled.get(tid)?.opId !== opId) return;
+    localSettled.delete(tid);
+    if (prevFollowed) localFollowed.set(tid, prevFollowed);
+    broadcastInbox({type: 'restore', topicId: tid});
+    if (slot) slot.undo(null);
+    else clearUndoBanner();
+    (slot ? flash : showFocusToast)(inboxNotice(err?.data?.reason) || 'Not settled');
+    H.syncRepliesPill();
+    if (isFocusStageOpen()) renderFocusStage();
+  }
+}
+
+async function restoreSelectedTopic(topicId, {undoOpId = '', reselect = true, prevFollowed = null, snap = null, silent = false} = {}) {
+  const prevSettled = localSettled.get(topicId) || null;
+  localSettled.delete(topicId);
+  localFollowed.set(topicId, prevFollowed || {followedAt: Math.floor(Date.now() / 1000), cardSnapshot: snap});
+  if (reselect && isFocusStageOpen()) {
+    fs.selectedTopicId = topicId;
+    fs.selectedKey = cardKeyOfTopic(topicId) || topicId;
+    fs.section = 'threads';
+    fs.tab = 'threads';
+    setActiveTabMeta('threads');
+  }
+  broadcastInbox({type: 'restore', topicId});
+  syncChatWorkspace();
+  H.syncRepliesPill();
+  if (isFocusStageOpen()) renderFocusStage();
+  try {
+    await restoreTopic({
+      topic_id: topicId,
+      op_id: H.requestId(),
+      ...(undoOpId ? {undo_op_id: undoOpId} : {}),
+    });
+    setTimeout(refresh, 300);
+  } catch (err) {
+    if (err?.status === 404) return;   // graceful standalone degradation
+    if (prevSettled) localSettled.set(topicId, prevSettled);
+    localFollowed.delete(topicId);
+    if (prevSettled) broadcastInbox({type: 'settle', topicId, ...prevSettled});
+    syncChatWorkspace();
+    H.syncRepliesPill();
+    if (!silent) (isFocusStageOpen() ? showFocusToast : flash)(inboxNotice(err?.data?.reason) || 'Not restored');
+    if (isFocusStageOpen()) renderFocusStage();
+  }
+}
+
+function nextSiblingAfterDismiss(proj, topicId, fromSection) {
+  const list = proj.sections[fromSection] || [];
+  const idx = list.findIndex(t => t.topicId === topicId);
+  if (idx >= 0) {
+    const next = list[idx + 1] || list[idx - 1];
+    if (next) return {topicId: next.topicId, section: fromSection};
+  }
+  for (const sec of ['now', 'backlog', 'threads', 'fyi']) {
+    const hit = (proj.sections[sec] || []).find(t => t.topicId !== topicId);
+    if (hit) return {topicId: hit.topicId, section: sec};
+  }
+  return {topicId: null, section: fromSection};
+}
+
+function serverHasSendingDelivery(key) {
+  return talks().some(t => t.thread === key && (t.delivery === 'sending' || t.delivery === 'queued'));
+}
+
+function enqueueDismissOp(key, run) {
+  const prev = dismissQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(run);
+  const settled = next.finally(() => {
+    if (dismissQueues.get(key) === settled) dismissQueues.delete(key);
+  });
+  dismissQueues.set(key, settled);
+  return next;
+}
+
+async function dismissTask(it) {
+  const key = itemKey(it), tid = topicIdFor(it), hash = it?.content_hash;
+  if (app.ui.obfuscate || !canEdit() || !hash || isOptimisticallyDismissed(it)) return false;
+  const deliveryKey = cardKey('task', it), pinsKey = messageKey(it);
+  if (inFlight(H.pendingSends.get(deliveryKey) || {}) || hasActiveDelivery(pinsKey) || serverHasSendingDelivery(key)) return false;
+  const projBefore = projectCurrentInbox();
+  const fromSection = projBefore.byTopic.get(tid)?.section || (it.tier === 'now' ? (it.snoozedUntil ? 'snoozed' : 'now') : 'backlog');
+  const nextTarget = nextSiblingAfterDismiss(projBefore, tid, fromSection);
+  const replied_at = new Date().toISOString();
+  const opId = ++dismissOpSeq;
+
+  latestDismissOp.set(key, opId);
+  optimisticallyUndismissed.delete(key);
+  optimisticallyDismissed.set(key, {hash, replied_at, opId, settled: false, settledGraph: null});
+  if (fs.next) {
+    decidedDismissed(it, () => restoreDismissedTask(it, {reselect: false, fromDecide: true}), opId);
+  } else {
+    if (fs.selectedTopicId === tid) {
+      fs.selectedTopicId = nextTarget.topicId;
+      fs.selectedKey = nextTarget.topicId ? (cardKeyOfTopic(nextTarget.topicId) || nextTarget.topicId) : null;
+      fs.section = nextTarget.section;
+      fs.tab = nextTarget.section;
+      setActiveTabMeta(fs.section);
+    }
+    renderFocusStage();
+    showUndoBanner({
+      kind: 'dismiss',
+      opId,
+      key,
+      text: 'Dismissed',
+      undoLabel: 'Undo',
+      undo: () => void restoreDismissedTask(it, {reselect: true}),
+    });
+  }
+  syncChatWorkspace();
+  H.syncRepliesPill();
+
+  const res = await enqueueDismissOp(key, () => dismissTaskMark({source: it.source, id: it.id, hash}, false));
+  const isLatest = latestDismissOp.get(key) === opId;
+  if (!res.saved) {
+    if (optimisticallyDismissed.get(key)?.opId === opId) optimisticallyDismissed.delete(key);
+    if (fs.next?.last?.opId === opId) fs.next.last = null;
+    if (fs.undoBanner?.opId === opId) clearUndoBanner();
+    if (isLatest) {
+      showFocusToast(res.stale ? 'Task changed; refresh to review' : res.code === 'send_in_progress' ? 'Send in progress' : 'Could not dismiss task');
+      if (res.stale) refresh();
+      syncChatWorkspace();
+      if (isFocusStageOpen()) renderFocusStage();
+      H.syncRepliesPill();
+    }
+    return false;
+  }
+  const opt = optimisticallyDismissed.get(key);
+  if (opt?.opId === opId) {
+    opt.settled = true;
+    opt.settledGraph = app.graph;
+  }
+  if (isLatest) {
+    broadcastInbox({type: 'task-dismiss', key, topicId: tid, hash, replied_at});
+    syncChatWorkspace();
+    H.syncRepliesPill();
+  }
+  return true;
+}
+
+async function restoreDismissedTask(it, {reselect = true, fromDecide = false} = {}) {
+  const key = itemKey(it), tid = topicIdFor(it), hash = it?.content_hash;
+  if (app.ui.obfuscate || !canEdit() || !hash || isOptimisticallyUndismissed(it)) return false;
+  const prevDismissed = optimisticallyDismissed.get(key) || null;
+  const opId = ++dismissOpSeq;
+  latestDismissOp.set(key, opId);
+  optimisticallyDismissed.delete(key);
+  optimisticallyUndismissed.set(key, {hash, opId, settled: false, settledGraph: null});
+  if (fs.undoBanner?.kind === 'dismiss' && fs.undoBanner?.key === key) clearUndoBanner();
+  if (reselect && isFocusStageOpen() && !fs.next) {
+    const live = currentItem(key) || it;
+    const isSnoozedNow = live.tier === 'now' && !!live.snoozedUntil;
+    const targetSec = isSnoozedNow ? 'snoozed' : (live.tier === 'now' ? 'now' : 'backlog');
+    if (isSnoozedNow) fs.snoozedOpen = true;
+    fs.selectedTopicId = tid;
+    fs.selectedKey = key;
+    fs.section = targetSec;
+    fs.tab = targetSec;
+    focusHeadingOnNextRender = true;
+    setActiveTabMeta(targetSec);
+  }
+  if (isFocusStageOpen() && !fromDecide) renderFocusStage();
+  syncChatWorkspace();
+  H.syncRepliesPill();
+
+  const res = await enqueueDismissOp(key, () => dismissTaskMark({source: it.source, id: it.id, hash}, true));
+  const isLatest = latestDismissOp.get(key) === opId;
+  if (!res.saved) {
+    if (optimisticallyUndismissed.get(key)?.opId === opId) optimisticallyUndismissed.delete(key);
+    if (isLatest && prevDismissed) optimisticallyDismissed.set(key, prevDismissed);
+    if (isLatest) {
+      showFocusToast('Could not restore task');
+      syncChatWorkspace();
+      if (isFocusStageOpen()) renderFocusStage();
+      H.syncRepliesPill();
+    }
+    return false;
+  }
+  const opt = optimisticallyUndismissed.get(key);
+  if (opt?.opId === opId) {
+    opt.settled = true;
+    opt.settledGraph = app.graph;
+  }
+  if (isLatest) {
+    broadcastInbox({type: 'task-undismiss', key, topicId: tid, hash});
+    syncChatWorkspace();
+    H.syncRepliesPill();
+  }
+  return true;
+}
+
+function resumeWatchOnSend(topic) {
+  if (!topic) return;
+  const tid = topic.topicId;
+  const wasSettled = topic.section === 'settled' || localSettled.has(tid);
+  localSettled.delete(tid);
+  localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000), cardSnapshot: snapshotTopic(topic)});
+  if (wasSettled) {
+    if (isFocusStageOpen() && fs.selectedTopicId === tid) {
+      fs.section = 'threads';
+      fs.tab = 'threads';
+      setActiveTabMeta('threads');
+    }
+    broadcastInbox({type: 'restore', topicId: tid});
+    restoreTopic({topic_id: tid, op_id: H.requestId()}).catch(() => {});
+  } else {
+    broadcastInbox({type: 'follow', topicId: tid});
+    followTopic({
+      topic_id: tid,
+      title: topic.title || '',
+      agent: topic.agentId || topic.closedAgentId || '',
+      env: topic.agentEnv || '',
+      project: topic.projectName || '',
+      kind: topic.kind || 'task',
+      card_key: topic.cardKey || '',
+    }).catch(() => {});
+  }
+}
+
+/* ----- Unified Thread / Settled / Question-Follow / Launch Detail ----- */
+function nextNowButton(proj) {
+  if (!proj || proj.counts.now <= 0) return null;
+  const btn = el('button', 'fs-sec-btn fs-next-now-btn', `Next Now (${proj.counts.now})`);
+  btn.type = 'button';
+  btn.dataset.noGuard = 'true';
+  btn.dataset.fsCtrl = 'next-now';
+  btn.addEventListener('click', () => {
+    const liveProj = projectCurrentInbox();
+    const first = liveProj.sections.now[0];
+    if (!first) { renderFocusStage(); return; }
+    selectTopic(first.topicId, {resetDetailScroll: true, scrollRow: true, focusHeading: true});
+  });
+  return btn;
+}
+
+function threadItem(topic, agent) {
+  if (topic.isChat) return chatItem(topic.talk || {agent: agent.id, env: topic.agentEnv, thread: topic.topicId.slice(5)}, topic.title);
+  return topic.card || resolvedCardFor(topic.cardKey, topic.title, agent.id);
+}
+
+function followedThread(topic) {
+  resumeWatchOnSend(topic);
+  if (topic.isChat && topic.talk?.closed) {
+    freshTalks.set(talkKey(topic.talk), {...topic.talk, asked: Math.floor(Date.now() / 1000), closed: false});
+  }
+}
+
+function renderThreadDetail(topic, proj) {
+  const tid = topic.topicId;
+  const liveCard = topic.card || null;
+  const isSettled = topic.section === 'settled';
+  const agent = topic.agentId ? app.model.allById.get(topic.agentId) : null;
+  const validAgent = agent && t3Env(agent) === (topic.agentEnv || '') ? agent : null;
+  const href = !app.ui.obfuscate && validAgent ? agentLink(validAgent) : null;
+
+  const detail = el('div', 'fs-detail fs-card fs-thread-detail' + (isSettled ? ' is-settled' : '') + (topic.dismissed ? ' dismissed' : topic.resolved ? ' answered' : ''));
+  detail.dataset.topicId = tid;
+  detail.dataset.itemKey = topic.itemKey || tid;
+  if (topic.cardKey) detail.dataset.cardKey = topic.cardKey;
+  detail.tabIndex = -1;
+
+  const scroll = detail.appendChild(el('div', 'fs-scroll'));
+  const facts = [];
+  if (topic.statusLabel) {
+    facts.push(fact(topic.statusLabel, topic.hasIssue ? 'over' : topic.statusLabel === 'Done' ? 'done' : ''));
+  }
+  if (isSettled && topic.settledAt) facts.push(fact(ago(topic.settledAt)));
+  const cardForTop = liveCard || {
+    id: topic.cardKey?.split('/').pop() || tid,
+    source: topic.cardKey?.includes('/') ? topic.cardKey.slice(0, topic.cardKey.lastIndexOf('/')) : '',
+    title: topic.title,
+    agentId: validAgent?.id || null,
+    closedAgentId: validAgent ? null : (topic.closedAgentId || null),
+    agentName: topic.agentName,
+    agentAbbr: topic.agentAbbr,
+    agentCliClass: topic.agentCliClass,
+    projectName: topic.projectName,
+  };
+  scroll.appendChild(renderCardTop(cardForTop, {
+    title: topic.title || 'Conversation',
+    facts,
+    tools: liveCard ? [roadmapTool(liveCard), pageTool(liveCard)] : [],
+  }));
+
+  // Record sync warning if accepted by host but server outcome write failed (A09).
+  const syncErr = recordSyncErrors.get(tid);
+  if (syncErr && !app.ui.obfuscate) {
+    const warn = el('div', 'fs-inline-alert bad');
+    warn.setAttribute('role', 'status');
+    warn.appendChild(el('span', '', syncErr.message));
+    if (href) warn.appendChild(H.taskLink(href, 'Open ' + validAgent.name + ' ↗', 'fs-text-btn'));
+    scroll.appendChild(warn);
   }
 
-  const foot = detail.appendChild(el('div', 'fs-foot')), row = el('div', 'fs-foot-actions');
-  const left = row.appendChild(el('div', 'fs-foot-left')), right = row.appendChild(el('div', 'fs-foot-right'));
-  const close = el('button', 'fs-quiet-btn', 'Close');
-  close.type = 'button';
-  close.dataset.tierControl = 'close-chat:' + itemKey(it);
-  close.hidden = !!talk.closed;
-  close.addEventListener('click', () => endChat(it, close));
-  left.appendChild(close);
-  const message = H.sendEnabled(agent) ? renderMessageBox(it, {agent, href, tab: 'chat', row,
-    change: () => { close.disabled = hasActiveDelivery(messageKey(it)); },
-    accepted: () => { if (talk.closed) showChat({...talk, asked: Date.now() / 1000, closed: false}, it.title); }}) : null;
-  if (message) {
-    right.appendChild(message.send);
-    foot.appendChild(message.box);
-    message.sync();
-  } else foot.appendChild(row);
+  // Launch pending / uncertain card
+  if (topic.kind === 'launch' && topic.launch) {
+    const box = el('div', 'fs-thread-card');
+    box.appendChild(el('div', 'fs-thread-sub', topic.launch.notice || (topic.launchState === 'uncertain' ? 'Launch status uncertain' : 'Starting session...')));
+    if (topic.launch.words && !app.ui.obfuscate) {
+      box.appendChild(el('div', 'fs-thread-sub', topic.launch.words));
+    }
+    scroll.appendChild(box);
+  }
+
+  // Live question recorded receipt & verified session follow (A14, A15, D27)
+  if (topic.kind === 'question-follow') {
+    const qf = topic.questionFollow || {};
+    const card = el('div', 'fs-thread-card');
+    card.appendChild(el('div', 'fs-history-outcome', '✓ Answer recorded'));
+    const sideThread = qf.askingThreadId && qf.askingThreadId !== topic.agentId;
+    if (sideThread) {
+      const sideAgent = app.model.allById.get(qf.askingThreadId);
+      const sideHref = sideAgent && t3Env(sideAgent) === (qf.askingEnv || topic.agentEnv) ? agentLink(sideAgent) : href;
+      if (sideHref) card.appendChild(H.taskLink(sideHref, 'Open in ' + hostName(validAgent || {host: topic.host}) + ' ↗', 'fs-sec-btn fs-link-btn'));
+    } else if (validAgent && canChatAgent(validAgent) && !app.ui.obfuscate) {
+      const openSess = el('button', 'fs-sec-btn', 'Session · ' + validAgent.name);
+      openSess.type = 'button';
+      openSess.dataset.noGuard = 'true';
+      openSess.addEventListener('click', () => openChat(validAgent.id));
+      card.appendChild(openSess);
+    }
+    scroll.appendChild(card);
+  }
+
+  // Expandable original question & decision summary for answered or dismissed tasks
+  const optDismissed = liveCard ? optimisticallyDismissed.get(itemKey(liveCard)) : null;
+  const opt = liveCard ? (optimisticallyResolved.get(itemKey(liveCard)) || (optDismissed ? {kind: 'dismissal', summary: 'Dismissed without answering', replied_at: optDismissed.replied_at} : null)) : null;
+  const followedMeta = localFollowed.get(tid) || null;
+  const replyObj = liveCard?.reply || opt || (followedMeta?.answerSummary ? {summary: followedMeta.answerSummary} : null);
+  const srcCard = liveCard || followedMeta?.originalCard || null;
+  if (replyObj && !app.ui.obfuscate) {
+    const sum = el('details', 'fs-decision-summary');
+    sum.open = true;
+    const summaryRow = sum.appendChild(el('summary', 'fs-decision-summary-head'));
+    summaryRow.appendChild(el('strong', '', topic.dismissed ? 'Dismissed' : (replyObj.summary || 'Answered')));
+    if (replyObj.replied_at) summaryRow.appendChild(H.replyTime(replyObj));
+    const prose = srcCard ? cardProse(srcCard) : [];
+    const hasChoices = !!(srcCard?.choices && srcCard.choices.length);
+    if (prose.length || srcCard?.impact || hasChoices) {
+      const body = el('div', 'fs-thread-sub');
+      for (const p of prose) {
+        const para = el('p', 'fs-decision-prose');
+        appendLinkedText(para, p);
+        body.appendChild(para);
+      }
+      if (srcCard?.impact) {
+        const imp = el('p', 'fs-decision-impact');
+        appendLinkedText(imp, 'Impact: ' + srcCard.impact);
+        body.appendChild(imp);
+      }
+      if (hasChoices) {
+        const list = el('ul', 'fs-decision-choices');
+        for (const c of srcCard.choices) {
+          const li = el('li');
+          li.append(el('strong', '', c.key + ': '), document.createTextNode(c.label || ''));
+          if (c.note) li.append(el('span', 'fs-decision-choice-note', ' · ' + c.note));
+          list.appendChild(li);
+        }
+        body.appendChild(list);
+      }
+      sum.appendChild(body);
+    }
+    scroll.appendChild(sum);
+  } else if (topic.historyEntry && !app.ui.obfuscate) {
+    const card = el('div', 'fs-thread-card');
+    card.appendChild(el('div', 'fs-history-outcome', '✓ ' + topic.historyEntry.outcome));
+    scroll.appendChild(card);
+  }
+
+  if (!validAgent && topic.kind !== 'launch') {
+    scroll.appendChild(el('p', 'fs-sub', 'This agent is no longer on the map'));
+  }
+
+  // Mount live attributable thread conversation
+  const threadKey = topic.talk?.thread || topic.cardKey || (topic.isChat ? tid.slice(5) : '');
+  const talkAgent = validAgent || (topic.talk ? {id: topic.talk.agent, env: topic.talk.env || '', host: hostOfId(topic.talk.agent), name: topic.agentName || 'The agent'} : null);
+  if (talkAgent && threadKey && topic.kind !== 'launch' && topic.kind !== 'question-follow' && (!topic.dismissed || topic.talk)) {
+    const said = mountTalk(talkAgent, threadKey, {whole: wholeReply(validAgent), topicId: tid});
+    if (said) scroll.appendChild(said);
+  }
+
+  // Footer: quiet left (Reopen / ✓ Settle / Restore), right (Next Now (n) + follow-up Send ↵)
+  const foot = detail.appendChild(el('div', 'fs-foot'));
+  const actionsRow = el('div', 'fs-foot-actions');
+  const footLeft = actionsRow.appendChild(el('div', 'fs-foot-left'));
+  const footRight = actionsRow.appendChild(el('div', 'fs-foot-right'));
+
+  let reopenBtn = null;
+  let settleBtn = null;
+
+  // Reopen only while the live card is still at the answered revision (never on dismissed tasks).
+  const canReopenLive = !isSettled && !topic.dismissed && liveCard && isResolvedForFocus(liveCard) && !recordSyncErrors.has(tid) && liveCard.tier !== 'team' && canEdit();
+  if (canReopenLive) {
+    reopenBtn = el('button', 'fs-quiet-btn', 'Reopen');
+    reopenBtn.type = 'button';
+    reopenBtn.dataset.tierControl = 'reopen:' + itemKey(liveCard);
+    reopenBtn.addEventListener('click', async () => {
+      const fKey = messageKey(liveCard);
+      if (hasActiveDelivery(fKey)) return;
+      const turn = H.getPopoverTurn();
+      reopenBtn.disabled = true;
+      if (await reopenTask(liveCard)) {
+        localFollowed.delete(tid);
+        if (H.getPopoverTurn() !== turn || !isFocusStageOpen()) return;
+        const targetSec = liveCard.tier === 'now' ? 'now' : 'backlog';
+        fs.section = targetSec;
+        fs.tab = targetSec;
+        fs.selectedTopicId = tid;
+        fs.selectedKey = itemKey(liveCard);
+        focusHeadingOnNextRender = true;
+        setActiveTabMeta(targetSec);
+        renderFocusStage();
+      } else if (reopenBtn.isConnected) {
+        reopenBtn.disabled = false;
+      }
+    });
+    footLeft.appendChild(reopenBtn);
+  }
+
+  // Restore button on Settled or dismissed topics (no automatic send; hidden under Obfuscate!)
+  if (isSettled || topic.dismissed) {
+    if (!app.ui.obfuscate) {
+      const restoreBtn = el('button', 'fs-sec-btn', 'Restore');
+      restoreBtn.type = 'button';
+      restoreBtn.dataset.noGuard = 'true';
+      restoreBtn.dataset.tierControl = 'restore:' + tid;
+      restoreBtn.disabled = !canEdit() || Boolean(topic.dismissed && liveCard && isOptimisticallyUndismissed(liveCard));
+      restoreBtn.addEventListener('click', () => {
+        if (topic.dismissed && liveCard) void restoreDismissedTask(liveCard, {reselect: true});
+        else void restoreSelectedTopic(tid, {reselect: true});
+      });
+      footLeft.appendChild(restoreBtn);
+    }
+  } else {
+    // ✓ Settle on eligible Threads / completed topics (withheld automatically by canSettleTopic!)
+    const gate = canSettleTopic(topic);
+    settleBtn = el('button', 'fs-quiet-btn fs-settle-btn', '✓ Settle');
+    settleBtn.type = 'button';
+    settleBtn.dataset.tierControl = 'settle:' + tid;
+    settleBtn.hidden = !gate.ok;
+    settleBtn.disabled = !gate.ok;
+    settleBtn.addEventListener('click', () => void settleSelectedTopic(topic));
+    footLeft.appendChild(settleBtn);
+  }
+
+  const pop = (!topic.dismissed || (!isSettled && topic.talk)) ? popOutButton(validAgent, topic) : null;
+  if (pop) footRight.appendChild(pop);
+  const nextNow = nextNowButton(proj);
+  if (nextNow) footRight.appendChild(nextNow);
+
+  // Follow-up composer (sending from Settled immediately resumes watch in Threads; withheld on dismissed tasks until restored)
+  let message = null;
+  const sideQuestion = topic.kind === 'question-follow' && topic.askingThreadId && topic.askingThreadId !== topic.agentId;
+  if (!app.ui.obfuscate && !topic.dismissed && validAgent && H.sendEnabled(validAgent) && !sideQuestion && topic.kind !== 'launch') {
+    const targetItem = threadItem(topic, validAgent), tabArg = topic.isChat ? 'chat' : 'activity';
+    const closedCard = !topic.isChat && !liveCard, cardKind = topic.kind === 'fyi' ? 'FYI' : 'task';
+    if (closedCard && targetItem) carryCardDraft(targetItem);
+    if (targetItem) {
+      const fKey = messageKey(targetItem);
+      message = renderMessageBox(targetItem, {
+        agent: validAgent, href, tab: tabArg, cardKind, closedCard, row: actionsRow,
+        change: () => {
+          const busy = hasActiveDelivery(fKey) || wrote(fKey);
+          if (reopenBtn) reopenBtn.disabled = !canEdit() || !isResolvedForFocus(liveCard) || hasActiveDelivery(fKey);
+          if (settleBtn) {
+            const liveGate = canSettleTopic({...topic, hasDraft: wrote(fKey), isSending: hasActiveDelivery(fKey)});
+            settleBtn.hidden = !liveGate.ok;
+            settleBtn.disabled = !liveGate.ok || busy;
+          }
+        },
+        accepted: () => followedThread(topic),
+      });
+      footRight.appendChild(message.send);
+      foot.appendChild(message.box);
+      message.sync();
+    }
+  }
+  if (!message && (footLeft.hasChildNodes() || footRight.hasChildNodes())) {
+    foot.appendChild(actionsRow);
+  }
   return detail;
 }
 
-async function endChat(it, button) {
-  const {talk} = it;
-  button.disabled = true;
-  try { await closeChat(talk.agent, talk.env, talk.thread); }
-  catch (error) {
-    button.disabled = false;
-    showFocusToast('Not closed: ' + error.message);
-    return;
-  }
-  talk.closed = true;
-  freshTalks.delete(talkKey(talk));
-  recordActivityHistory({key: talk.thread, kind: 'chat', title: it.title, outcome: 'Closed', agentId: talk.agent, agentEnv: talk.env,
-    agentName: it.agentName, agentAbbr: it.agentAbbr, agentCliClass: it.agentCliClass, projectName: it.projectName});
-  if (fs.tab === 'chat' && fs.selectedKey === itemKey(it)) {
-    fs.selectedKey = findNextKey(getTabData(), 'chat', itemKey(it));
-    fs.talk = null;
-  }
-  refreshAfterReply();
-  refresh();
-}
-
-// The conversation of this chat, open to go on with.
+// Legacy helper retained for New chat accepted flow: mounts new chat in Threads immediately.
 function showChat(talk, title) {
+  const tid = topicIdFor(talk);
   if (title) chatTitles.set(talkKey(talk), title);
   freshTalks.set(talkKey(talk), talk);
+  localSettled.delete(tid);
+  localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000)});
   if (!isFocusStageOpen()) return;
-  const it = chatItem(talk);
-  fs.compose = fs.chatFrom = fs.talk = null;
-  fs.whole = false;
-  fs.tab = 'chat';
-  fs.project = 'All';
-  fs.selectedKey = itemKey(it);
-  fs.historySelectedId = null;
+  fs.compose = null;
+  fs.sessionView = false;
+  fs.sessionAgentId = null;
+  fs.section = 'threads';
+  fs.tab = 'threads';
+  fs.selectedTopicId = tid;
+  fs.selectedKey = talk.thread;
   if (fs.agentId && fs.agentId !== talk.agent) fs.agentId = null;
-  setActiveTabMeta('chat');
+  setActiveTabMeta('threads');
   renderFocusStage();
   focusMessage();
 }
@@ -2811,16 +4123,21 @@ function showChat(talk, title) {
 /* ----- New chat: whom he writes to, and the field ----- */
 const TILES = 6;
 const agentRef = agent => ({id: agent.id, env: t3Env(agent)});
-const launchRef = win => ({launch: true, project: win.project_id, winId: win.id, env: win.env || ''});
+const launchRef = win => ({launch: true, host: win.host || 't3code', project: win.project_id, winId: win.id, env: win.env || ''});
 // The agents that can be written to now.
 const chatAgents = () => [...app.model.allById.values()].filter(a => H.sendEnabled(a) && H.agentInView(a.id));
-// Connected T3 Code projects that can start a fresh session in this View.
-const launchAvailable = win => !app.ui.obfuscate && !app.graph?.demo && app.graph?.send_hosts?.t3code === true &&
-  !!win && win.host === 't3code' && win.can_launch === true && !!win.project_id;
+// Connected T3 Code projects and Minibrain Agent workspaces that can start a fresh session in this View.
+function launchAvailable(win) {
+  const live = app.model?.allWinById.get(win?.id);
+  if (app.ui.obfuscate || app.graph?.demo || !live?.inView || live.removed || live.closed || !live.can_launch ||
+      !live.project_id || live.project_id !== win.project_id || live.env !== win.env || live.host !== win.host) return false;
+  if (live.host === 't3code') return live.sourceName.trim().toLowerCase() !== 'no project' && app.graph?.send_hosts?.t3code === true;
+  return live.host === 'minibrain-agent' && app.graph?.send_hosts?.['minibrain-agent'] === true && app.graph?.minibrain_agent?.connected === true;
+}
 function launchableProjects() {
-  if (app.ui.obfuscate || app.graph?.demo || app.graph?.send_hosts?.t3code !== true || !app.model) return [];
+  if (app.ui.obfuscate || app.graph?.demo || !app.model) return [];
   const label = w => groupOf(w.id)?.name || w.name;
-  return app.model.wins.filter(launchAvailable)
+  return app.model.allWins.filter(launchAvailable)
     .sort((a, b) => label(a).localeCompare(label(b)) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 const projectHasOpenAgent = win => !!win && (win.has_open_agent === true ||
@@ -2940,22 +4257,36 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
     const words = input.value, image = state.screenshot;
     if (state.busy || state.screenshotPending || (!words.trim() && !image) || tooLong() || !launchAvailable(launchWin)) return;
     const prev = state.launchPending;
-    const sameRetry = prev && prev.project === launchWin.project_id && prev.env === (launchWin.env || '') &&
+    const winHost = launchWin.host || 't3code';
+    const sameRetry = prev && (prev.host || 't3code') === winHost && prev.project === launchWin.project_id && prev.env === (launchWin.env || '') &&
       prev.text === words && prev.screenshot === (image?.base64 || null);
     const requestId = sameRetry ? prev.requestId : H.requestId();
-    const sameLaunchTarget = () => !!fs.compose?.launch && fs.compose.project === launchWin.project_id &&
-      (fs.compose.env || '') === (launchWin.env || '');
+    const launchTid = 'launch:' + requestId;
+    const label = launchWin.name;
     state.busy = true;
     state.failed = false;
     state.uncertain = false;
     state.notice = '';
     state.draft = words;
     H.pendingSends.set(deliveryKey, state);
-    sync();
+    // Mount a pending destination immediately in Threads so the user can watch or move on (D16/D17, §9 row 11).
+    pendingLaunches.set(launchTid, {
+      opId: requestId, project: launchWin.project_id, projectName: label, env: launchWin.env || '',
+      host: winHost, title: chatTitle(words, '') || `New session · ${label}`,
+      words, state: 'starting', notice: 'Starting session...', at: Math.floor(Date.now() / 1000), agentId: null,
+    });
+    fs.compose = null;
+    fs.section = 'threads';
+    fs.tab = 'threads';
+    fs.selectedTopicId = launchTid;
+    fs.selectedKey = launchTid;
+    setActiveTabMeta('threads');
+    renderFocusStage();
+
     let res = null, errNotice = '', uncertain = false;
     try {
       res = await launchSession({
-        project: launchWin.project_id, env: launchWin.env || '', text: words, request_id: requestId,
+        host: winHost, project: launchWin.project_id, env: launchWin.env || '', text: words, request_id: requestId,
         screenshot: image?.base64 || null,
       });
     } catch (err) {
@@ -2973,34 +4304,39 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
       state.notice = '';
       H.pendingSends.delete(deliveryKey);
       store('session', WRITTEN_TO, null);
+      const watchingLaunch = isFocusStageOpen() && fs.selectedTopicId === launchTid;
       await refresh();
       if (!H.agentInView(res.agent_id)) {
         await new Promise(done => setTimeout(done, 250));
         await refresh();
       }
-      if (isFocusStageOpen() && !app.ui.obfuscate && sameLaunchTarget() && H.agentInView(res.agent_id)) {
+      pendingLaunches.delete(launchTid);
+      if (watchingLaunch && isFocusStageOpen() && !app.ui.obfuscate && fs.selectedTopicId === launchTid && H.agentInView(res.agent_id)) {
         openChat(res.agent_id);
       } else if (!app.ui.obfuscate) {
-        if (sameLaunchTarget()) {
-          fs.compose = null;
-          if (isFocusStageOpen()) renderFocusStage();
-        }
-        showFocusToast('Started session in ' + launchWin.name);
+        if (isFocusStageOpen()) renderFocusStage();
+        showFocusToast('Started session in ' + label);
       }
       return;
     }
     state.busy = false;
     state.failed = true;
+    const noticeMsg = errNotice || launchNotice(res?.reason, winHost) || 'Could not start session';
     if (res?.status === 'uncertain' || uncertain) {
       state.uncertain = true;
-      state.launchPending = {requestId, project: launchWin.project_id, env: launchWin.env || '', text: words, screenshot: image?.base64 || null};
+      state.launchPending = {requestId, host: winHost, project: launchWin.project_id, env: launchWin.env || '', text: words, screenshot: image?.base64 || null};
+      pendingLaunches.set(launchTid, {
+        ...(pendingLaunches.get(launchTid) || {}),
+        state: 'uncertain', notice: noticeMsg,
+      });
     } else {
       state.uncertain = false;
       delete state.launchPending;
+      pendingLaunches.delete(launchTid);
     }
-    state.notice = errNotice || launchNotice(res?.reason) || 'Could not start session';
-    if (isFocusStageOpen()) state.render?.();
-    else if (!app.ui.obfuscate) flash(launchWin.name + ': ' + state.notice, null, 15000, {sensitive: true});
+    state.notice = noticeMsg;
+    if (isFocusStageOpen()) renderFocusStage();
+    else if (!app.ui.obfuscate) flash(label + ': ' + noticeMsg, null, 15000, {sensitive: true});
   });
   return {box, send, sync};
 }
@@ -3008,7 +4344,8 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
 function renderNewChat() {
   const agents = chatAgents(), projects = launchableProjects();
   const launchWin = fs.compose.launch
-    ? projects.find(w => w.project_id === fs.compose.project && (w.env || '') === (fs.compose.env || '')) || null
+    ? projects.find(w => w.project_id === fs.compose.project && (w.env || '') === (fs.compose.env || '') &&
+        (!fs.compose.host || (w.host || 't3code') === fs.compose.host)) || null
     : null;
   const agent = !fs.compose.launch
     ? agents.find(a => a.id === fs.compose.id && t3Env(a) === fs.compose.env) || null
@@ -3054,10 +4391,10 @@ function renderNewChat() {
     for (const win of projects) {
       const btn = list.appendChild(el('button', 'fs-launch-row'));
       btn.type = 'button';
-      btn.dataset.tierControl = 'launch-in:' + win.project_id;
+      btn.dataset.tierControl = 'launch-in:' + (win.host || 't3code') + ':' + win.project_id;
       btn.setAttribute('aria-pressed', String(win === launchWin));
       const words = el('span', 'fs-launch-name'), group = groupOf(win.id)?.name;
-      words.append(el('b', '', win.name));
+      words.append(el('b', '', `New session · ${hostName(win)} · ${win.name}`));
       if (group && group !== win.name) words.append(el('small', '', group));
       btn.append(el('span', 'fs-launch-plus', '+'), words);
       if (projectHasOpenAgent(win)) btn.append(el('span', 'fs-launch-tag', 'open agent'));
@@ -3202,6 +4539,7 @@ function renderTaskDetail(it, ancestors = []) {
   if (!readOnly) syncRevision();
 
   const detail = el('div', 'fs-detail fs-card' + (it.snoozedUntil ? ' snoozed' : ''));
+  detail.dataset.topicId = topicIdFor(it);
   detail.dataset.itemKey = key;
   detail.dataset.stakes = it.stakes || '';
   detail.tabIndex = -1;
@@ -3260,6 +4598,9 @@ function renderTaskDetail(it, ancestors = []) {
     for (const button of detail.querySelectorAll('.rc-pin-btn, .rc-pin-del')) button.disabled = held;
   }
 
+  const tidTask = topicIdFor(it);
+  const needsCardReview = () => !readOnly && (needsReviewMap.has(tidTask) || (wrote(pinsKey) && wordsFor.get(pinsKey) && wordsFor.get(pinsKey) !== it.content_hash));
+
   function clearFailed() {
     H.forgetOutcome(deliveryKey, state);
     syncRevision();
@@ -3267,6 +4608,8 @@ function renderTaskDetail(it, ancestors = []) {
   }
   function pick(choiceKey) {
     clearFailed();
+    needsReviewMap.delete(tidTask);
+    if (it.content_hash) wordsFor.set(pinsKey, it.content_hash);
     H.cardChoices.set(deliveryKey, choiceKey);
     renderFocusStage();
   }
@@ -3382,17 +4725,27 @@ function renderTaskDetail(it, ancestors = []) {
   const answers = editable && !it.chatOnly && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
   const message = H.sendEnabled(agent) && !it.gone ? renderMessageBox(it, {
     agent, href, tab: origTab, pins: pinnedNotes(pinsKey, activeHeroImage(it, key, shown)),
-    change: messageChanged, held: () => !!state.taken && inFlight(state), spent: () => !!state.taken && !!state.uncertain,
+    change: messageChanged, held: () => (!!state.taken && inFlight(state)) || needsCardReview(), spent: () => !!state.taken && !!state.uncertain,
     // An uncertain answer without words of his stays: these are not part of it.
     edit: () => { if (!state.uncertain || state.taken) clearFailed(); },
-    row: actionsRow, onEnter: answers && isPlain ? () => { if (!primaryBtn.disabled) runSend(buildAnswer()); } : null,
+    row: actionsRow, hideHostOpen: Boolean(it.chatOnly && href),
+    onEnter: answers && isPlain ? () => { if (!primaryBtn.disabled) runSend(buildAnswer()); } : null,
   }) : null;
   if (message) footRight.appendChild(message.send);
   message?.box.addEventListener('compositionstart', () => { composing = true; });
   message?.box.addEventListener('compositionend', () => { composing = false; messageChanged(); });
   if (!readOnly && !(it.chatOnly && message)) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
 
+  let dismissBtn = null;
   if (!app.ui.obfuscate) {
+    const canDismiss = !readOnly && (it.tier === 'now' || it.tier === 'later') && it.role !== 'acknowledgment' && !it.question && !it.bridge && !!it.content_hash && canEdit();
+    if (canDismiss) {
+      dismissBtn = el('button', 'fs-quiet-btn fs-dismiss-btn', 'Dismiss');
+      dismissBtn.type = 'button';
+      dismissBtn.dataset.tierControl = 'dismiss:' + key;
+      dismissBtn.addEventListener('click', () => void dismissTask(it));
+      footLeft.prepend(dismissBtn);
+    }
     if (it.attention && canEdit()) {
       if (it.snoozedUntil) {
         footLeft.prepend(H.snoozeBadge(it));
@@ -3406,21 +4759,35 @@ function renderTaskDetail(it, ancestors = []) {
           const open = H.getSnoozePicker()?.trigger === snBtn;
           H.closeSnoozePicker(false);
           if (!open && canEdit()) {
-            const nextKey = !fs.next && fs.tab === 'now' && fs.selectedKey === key ? nextAfterSnooze(key) : null;
+            const curTid = topicIdFor(it);
+            const nextKey = !fs.next && fs.selectedTopicId === curTid ? nextAfterSnooze(curTid) : null;
             H.openSnoozePicker(snBtn, it, snoozeSlot, () => {
               if (fs.next) { snoozed(); return; }
-              if (fs.tab !== 'now' || fs.selectedKey !== key) return;
-              const entries = visibleTabEntries(getTabData(), 'now');
+              if (fs.selectedTopicId !== curTid) return;
               const live = liveItem(key, app.model?.attention.allNow);
-              const fallback = entries.active[0] || entries.snoozed.find(x => itemKey(x) !== key);
-              const target = (nextKey && entries.ordered.some(x => itemKey(x) === nextKey)) ? nextKey : (fallback ? itemKey(fallback) : key);
-              fs.selectedKey = target;
-              if (!app.ui.obfuscate && live?.snoozedUntil) showFocusToast('Snoozed until ' + formatSnoozeUntil(live.snoozedUntil));
+              const proj = projectCurrentInbox();
+              const target = (nextKey && proj.byTopic.has(nextKey)) ? nextKey : (proj.sections.now[0]?.topicId || null);
+              if (target) {
+                fs.selectedTopicId = target;
+                fs.selectedKey = cardKeyOfTopic(target) || target;
+              }
+              if (!app.ui.obfuscate && live?.snoozedUntil) {
+                showUndoBanner({
+                  kind: 'snooze',
+                  text: 'Snoozed until ' + formatSnoozeUntil(live.snoozedUntil),
+                  undoLabel: 'Undo',
+                  undo: () => {
+                    const liveNow = liveItem(key, app.model?.attention.allNow);
+                    if (liveNow?.snoozedUntil) H.applySnooze(liveNow, null);
+                    selectTopic(curTid, {resetDetailScroll: true, scrollRow: true});
+                  },
+                });
+              }
               renderFocusStage();
-              if (target !== key) {
+              if (target && target !== curTid) {
                 const detailScroll = $('popover').querySelector('.fs-scroll');
                 if (detailScroll) detailScroll.scrollTop = 0;
-                $('popover').querySelector('.fs-card')?.focus({preventScroll: true});
+                $('popover').querySelector('.fs-card h2.fs-title, .fs-card')?.focus({preventScroll: true});
               }
             });
           }
@@ -3430,10 +4797,10 @@ function renderTaskDetail(it, ancestors = []) {
     }
   }
 
-  // `asking`: the card still asks, so what was picked stays picked.
-  function clearAnswer(asking = false) {
+  // `asking`: the card still asks, so what was picked stays picked. Only drop pins that were actually sent (C24).
+  function clearAnswer(asking = false, dropSentPins = null) {
     if (!asking || !choices.length) H.cardChoices.delete(deliveryKey);
-    clearPins(pinsKey);
+    if (dropSentPins) dropSentPins();
     if (state.taken) {
       messageDrafts.delete(pinsKey);
       const box = H.pendingSends.get(pinsKey);
@@ -3444,6 +4811,7 @@ function renderTaskDetail(it, ancestors = []) {
 
   async function finalizeAcceptedTask(req, result) {
     const {to} = req;   // not `agent`: the task can be with another one by now
+    const tid = topicIdFor(it);
     noteSentTo(to, req.target);
     if (H.sentAvailable()) {
       void recordSent({
@@ -3452,14 +4820,14 @@ function renderTaskDetail(it, ancestors = []) {
         attachment: req.attachment,
       });
     }
-    const message = acceptedText(result, to.name, to.host);
-    if (!app.ui.obfuscate && !state.obfuscated) noteTalk(it, req, result, req.record.kind, it.content_hash);
+    const msg = acceptedText(result, to.name, to.host);
+    if (!app.ui.obfuscate && !state.obfuscated) noteTalk(it, req, result, req.record.kind, req.task.hash);
     if (isSavedNotStarted(result)) {
-      H.clearAcceptedSend(deliveryKey, state);
-      clearAnswer(true);
-      state.busy = false;
-      warnNotStarted(deliveryKey, state, message, to);
-      state.render?.({resetDraft: true});
+      // Keep draft/attachment recoverable when saved without start (A10).
+      H.pendingSends.delete(deliveryKey);
+      Object.assign(state, {request: null, target: null, busy: false, uncertain: false});
+      warnNotStarted(deliveryKey, state, msg, to);
+      state.render?.({resetDraft: false});
       refreshAfterReply();
       setTimeout(refresh, 400);
       return;
@@ -3467,22 +4835,49 @@ function renderTaskDetail(it, ancestors = []) {
     state.busy = false;
     state.request = null;
     state.marking = true;
-    state.notice = app.ui.obfuscate ? '' : message;
-    // Being carried out by now, the task is something to read: it stays selected.
-    if (fs.tab !== 'chat' && fs.selectedKey === key && !isReadOnlyKey(key)) fs.selectedKey = findNextKey(getTabData(), origTab, key);
-    optimisticallyResolved.set(key, {
-      hash: it.content_hash,
-      summary: req.record.mark.summary,
-      replied_at: new Date().toISOString(),
-    });
-    // Sending redrew this card, so find it by key: a focused note or pin would hold back the next card.
-    const field = document.activeElement, card = field?.closest('.fs-card');
-    if (card?.dataset.itemKey === key && field.matches('.card-note-in, .rc-pin-in')) card.focus({preventScroll: true});
-    refreshAfterReply();
+    state.notice = app.ui.obfuscate ? '' : msg;
+    const origCardSnap = {
+      tier: it.tier, summary: it.summary, nowReason: it.nowReason, next: it.next,
+      impact: it.impact, choices: it.choices,
+    };
     const failed = result.settled === false;
-    if (failed) optimisticallyResolved.delete(key);
-    else replyRecorded();
-    clearAnswer(failed);
+    const live = currentItem(key);
+    const moved = live && reassigned(live, to);
+    if (failed) {
+      // A09: accepted by host but server outcome write failed; stay on this topic with explicit warning.
+      recordSyncErrors.set(tid, {key, message: msg + '; not marked answered', to});
+      localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000), answerSummary: req.record.mark.summary, originalCard: origCardSnap});
+    } else if (!moved) {
+      recordSyncErrors.delete(tid);
+      optimisticallyResolved.set(key, {
+        hash: req.task.hash,
+        summary: req.record.mark.summary,
+        replied_at: new Date().toISOString(),
+      });
+      localSettled.delete(tid);
+      localFollowed.set(tid, {
+        followedAt: Math.floor(Date.now() / 1000),
+        answerSummary: req.record.mark.summary,
+        originalCard: origCardSnap,
+        agentId: to.id, agentEnv: to.env || '', status: sentStatus(result),
+      });
+      // Phase 1 Stay-on-Conversation (Choice 1 Option A):
+      // Keep THAT conversation on screen in Threads (Now -1, Threads +1); never auto-jump.
+      if (!fs.next && fs.selectedTopicId === tid) {
+        fs.section = 'threads';
+        fs.tab = 'threads';
+        setActiveTabMeta('threads');
+        focusHeadingOnNextRender = true;
+      }
+      followTopic({
+        topic_id: tid, card_key: key, title: req.subject, agent: to.id, env: to.env,
+        project: to.projectName, kind: 'task',
+      }).catch(() => {});
+      broadcastInbox({type: 'follow', topicId: tid});
+      replyRecorded();
+    }
+    clearAnswer(failed, req.dropPins);
+    needsReviewMap.delete(tid);
     state.uncertain = false;
     state.marking = false;
     H.pendingSends.delete(deliveryKey);
@@ -3492,11 +4887,13 @@ function renderTaskDetail(it, ancestors = []) {
         agentId: to.id, agentEnv: to.env, agentName: to.name, agentAbbr: to.abbr, agentCliClass: to.cliClass,
         projectName: to.projectName,
       });
-      const told = arrived(key, message, {reopen: !failed, open: failed});   // its header says it, but not what he may have to act on
-      if (!told || failed || result.recorded === false) {
-        showFocusToast(message);
-        flash(failed ? message + '; could not mark answered' : message,
-          to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
+      const told = arrived(key, msg, {reopen: !failed, open: failed});
+      if (!told || failed || moved || result.recorded === false) {
+        showFocusToast(msg);
+        if (failed || moved || result.recorded === false || isReadOnlyKey(key)) {
+          flash(failed ? msg + '; not marked answered' : msg,
+            to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
+        }
       }
     }
     state.render?.({resetDraft: true});
@@ -3505,21 +4902,21 @@ function renderTaskDetail(it, ancestors = []) {
   }
 
   async function runSend({kind, choiceKey = '', text, summary, words, said}) {
-    const box = messageAlong(), image = box?.image;
+    const box = messageAlong(), image = box?.image, tid = topicIdFor(it);
     if (inFlight(state) || state.uncertain || box?.preparing || messageBusy() || !it.content_hash || (kind === 'choice' && !choiceKey) || (!text && !image) || tooLong(text) ||
         !H.sendEnabled(agent)) return;
-    // Words typed for another version of the card: the first press says so, and the next one sends them. An option picked on
-    // this version says he has seen it, for what goes out with that option.
-    if (box?.words && wordsFor.get(pinsKey) !== it.content_hash && !(said.kind !== 'answer' && said.choice && ownPick()) && state.notice !== taskStaleNotice) {
-      wordsFor.set(pinsKey, it.content_hash);
-      showFocusToast(taskStaleNotice);
+    // Draft & revision safety (C19/C20): if the card changed under a draft, show Review change instead of sending blindly.
+    if (box?.words && wordsFor.get(pinsKey) && wordsFor.get(pinsKey) !== it.content_hash && !(said.kind !== 'answer' && said.choice && ownPick())) {
+      needsReviewMap.set(tid, {hash: it.content_hash});
+      renderFocusStage();
       return;
     }
+    const dropPins = pinnedNotes(pinsKey, activeHeroImage(it, key, shown)).take();
     state.taken = !!(box?.words || image);
     if (state.taken) answeredInWords.set(pinsKey, it.content_hash);
     if (state.taken && box.state) H.forgetOutcome(pinsKey, box.state);
     const warned = H.stoppedShown(stopped), to = state.to = recipient(agent, it, href);
-    if (sel) H.cardChoices.set(deliveryKey, sel.key);   // pressed, so picked, if it can't be sent
+    if (sel) H.cardChoices.set(deliveryKey, sel.key);
     state.obfuscated = false;
     state.busy = true;
     H.pendingSends.set(deliveryKey, state);
@@ -3540,7 +4937,7 @@ function renderTaskDetail(it, ancestors = []) {
 
     const task = {source: it.source, id: it.id, hash: it.content_hash};
     state.request = {
-      id: H.requestId(), epoch: state.target.app_epoch, target: state.target, task,
+      id: H.requestId(), epoch: state.target.app_epoch, target: state.target, task, dropPins,
       name: agent.name, subject: it.title, text, attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
       preview: image?.preview || null,
       record: cardRecord(it, agent, said.kind, words, {...said, stakes: it.stakes,
@@ -3645,7 +5042,8 @@ function renderTaskDetail(it, ancestors = []) {
     const isLocked = inFlight(state);
     const payload = isPlain ? buildAnswer() : buildPayload(actions[0]);
     const over = tooLong(payload.text);
-    const unsent = unsentMessage(pinsKey), waits = isLocked || unsent.preparing || messageBusy() || !it.content_hash;
+    const unsent = unsentMessage(pinsKey), reviewPending = needsCardReview();
+    const waits = isLocked || reviewPending || unsent.preparing || messageBusy() || !it.content_hash;
     syncPins();
     checkBtn.hidden = !H.canCheck(state) || !!state.marking;
     checkBtn.disabled = !!(state.busy || state.marking);
@@ -3679,6 +5077,9 @@ function renderTaskDetail(it, ancestors = []) {
       b.hidden = !!state.uncertain;
       b.disabled = waits || outdated || unchosen || over;
     }
+    if (dismissBtn) {
+      dismissBtn.disabled = !canEdit() || !it.content_hash || isLocked || hasActiveDelivery(pinsKey) || messageBusy() || serverHasSendingDelivery(key) || isOptimisticallyDismissed(it);
+    }
     syncTalkTools();
   }
 
@@ -3707,9 +5108,26 @@ function renderTaskDetail(it, ancestors = []) {
 
   if (it.gone) {
     detail.dataset.gone = 'true';
-    foot.replaceChildren(...keptWords(it.gone));
+    foot.replaceChildren(...keptWords(it.gone, {topicId: topicIdFor(it), cardKey: key, title: it.title, card: it}));
     if (foot.hasChildNodes()) detail.appendChild(foot);
     return detail;
+  }
+  if (needsCardReview()) {
+    const revBar = el('div', 'fs-inline-alert warn');
+    revBar.setAttribute('role', 'status');
+    revBar.appendChild(el('span', '', 'Changed'));
+    const reviewBtn = el('button', 'fs-sec-btn', 'Review change');
+    reviewBtn.type = 'button';
+    reviewBtn.dataset.noGuard = 'true';
+    reviewBtn.addEventListener('click', () => {
+      needsReviewMap.delete(tidTask);
+      wordsFor.set(pinsKey, it.content_hash);
+      H.cardChoices.set(deliveryKey, '');
+      H.cardHashes.set(deliveryKey, it.content_hash);
+      renderFocusStage();
+    });
+    revBar.appendChild(reviewBtn);
+    foot.prepend(revBar);
   }
   if (message) foot.appendChild(message.box);
   else if (footLeft.hasChildNodes() || footRight.hasChildNodes()) foot.appendChild(actionsRow);
@@ -3721,6 +5139,7 @@ function renderTaskDetail(it, ancestors = []) {
 function askCard(it, className) {
   const agent = app.model.allById.get(it.agentId);
   const detail = el('div', 'fs-detail fs-card ' + className);
+  detail.dataset.topicId = topicIdFor(it);
   detail.dataset.itemKey = itemKey(it);
   detail.tabIndex = -1;
   const scroll = detail.appendChild(el('div', 'fs-scroll'));
@@ -3782,10 +5201,15 @@ function renderBridgeDetail(it) {
 
 function renderQuestionDetail(it) {
   const {detail, scroll, agent} = askCard(it, 'fs-question');
+  const tid = topicIdFor(it);
+  detail.dataset.topicId = tid;
   const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
-  detail.question = fs.question = {item: it, ref: it.id, agentId: it.agentId, env: agent?.env};
+  detail.question = fs.question = {
+    item: it, ref: it.id, source: it.source, host: agent?.host, interactionId: it.pending_interaction_id || '',
+    agentId: it.agentId, env: agent?.env, topicId: tid,
+  };
   const {nodes, foot} = renderQuestion(it, {
-    openLink: () => href && H.taskLink(href, 'Open in T3 Code ↗', 'fs-sec-btn fs-link-btn'),
+    openLink: () => href && H.taskLink(href, 'Open in ' + hostName(agent) + ' ↗', 'fs-sec-btn fs-link-btn'),
     // The pressed button is about to go, and a focused field would hold back the redraw.
     settle: () => detail.focus({preventScroll: true}),
     step: stepOf(it.id),
@@ -3795,53 +5219,87 @@ function renderQuestionDetail(it) {
   return detail;
 }
 
-// True when the question on screen was answered or withdrawn: its card then goes at once, even while typing. In Decide next
-// the card stays, and says so.
+// Keep question detail in place while submitting or recorded so it transitions smoothly to Threads (A14/A15).
 export function questionCardGone() {
   const card = !fs.next && isFocusStageOpen() && $('popover').querySelector('.fs-question');
-  return !!card && !questionLive(card.question);
+  if (!card?.question) return false;
+  const st = questionState(card.question.item);
+  if (st.phase === 'sending' || st.phase === 'recorded') return false;
+  return !questionLive(card.question);
 }
 
 const answeredFor = new WeakMap();   // question entry -> whom its answer under way is for, never what it says
 onQuestionChange((entry, outcome) => {
   const open = isFocusStageOpen();
-  if (entry.phase === 'sending') {   // the press on Submit
+  const sameEnv = agent => !!agent && (agent.env || '') === (entry.env || '');
+  const tid = topicIdFor({question: true, agentId: entry.agentId, id: entry.ref, pending_interaction_id: entry.interactionId});
+  if (entry.phase === 'sending') {
     const agent = app.model.allById.get(entry.agentId);
-    if (agent?.env === entry.env) answeredFor.set(entry, pressedFor(agent));
-  } else if (outcome === 'recorded') noteSentTo(answeredFor.get(entry));
+    if (sameEnv(agent)) answeredFor.set(entry, pressedFor(agent));
+  } else if (outcome === 'recorded') {
+    noteSentTo(answeredFor.get(entry));
+    const agent = app.model.allById.get(entry.agentId);
+    const liveTitle = fs.question?.ref === entry.ref ? (fs.question.item?.title || 'Question') : 'Question';
+    questionFollows.set(tid, {
+      topicId: tid, ref: entry.ref, interactionId: entry.interactionId || '',
+      agentId: entry.agentId, env: entry.env || '', host: entry.host || agent?.host || 't3code',
+      askingThreadId: entry.askingThreadId || '', askingEnv: entry.askingEnv || entry.env || '',
+      title: liveTitle, agentName: agent?.name || '', agentAbbr: agent?.abbr || '', agentCliClass: agent?.cliClass || '',
+      projectName: agent?.win ? (groupOf(agent.win.id)?.name || agent.win.name || '') : '',
+      recordedAt: Math.floor(Date.now() / 1000),
+    });
+    localSettled.delete(tid);
+    localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000)});
+    followTopic({topic_id: tid, kind: 'question', agent: entry.agentId, env: entry.env || '', title: liveTitle}).catch(() => {});
+    if (open && !fs.next && fs.selectedTopicId === tid) {
+      fs.section = 'threads';
+      fs.tab = 'threads';
+      setActiveTabMeta('threads');
+      focusHeadingOnNextRender = true;
+    }
+  }
   const told = open && questionMoved(entry, outcome);
-  const shown = open && $('popover').querySelector('.fs-question')?.question.ref === entry.ref;
-  // The next refresh can take the card of an ended question, and its notice with it: the bar says it too.
+  const shown = open && $('popover').querySelector('.fs-question')?.question?.ref === entry.ref;
   const ended = entry.phase === 'closed' && !entry.reload;
   if (outcome && entry.notice && !app.ui.obfuscate) {
     if (outcome === 'recorded') {
       if (open && !told) showFocusToast(entry.notice);
       else if (!open) flash(entry.notice, null, 15000, {sensitive: true});
     } else if ((!shown && !told) || ended) {
-      // Another environment can hold the same thread id: only the thread that asked is offered.
-      const agent = app.model.allById.get(entry.agentId), href = agent?.env === entry.env ? agentLink(agent) : null;
+      const agent = app.model.allById.get(entry.agentId), href = sameEnv(agent) ? agentLink(agent) : null;
       flash(entry.notice, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
     }
   }
-  // All clear can be up already: the map may stop listing a question before its answer is confirmed.
   if (shown || outcome === 'recorded') refreshAfterReply();
 });
 
-/* ---------- Focus Stage: FYI Detail Pane ---------- */
-function renderFyiDetail(it, data, filteredFyiItems) {
-  const popover = $('popover');
+/* ---------- Focus Stage: Unified Single-Composer FYI Detail Pane (A19–A22) ---------- */
+function renderFyiDetail(topic, proj) {
+  const it = topic.card;
+  const tid = topic.topicId;
   const key = itemKey(it);
   const agent = app.model.allById.get(it.agentId);
-  const editable = H.sendEnabled(agent);
+  const editable = H.sendEnabled(agent) && !it.gone;
   const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
 
+  // Migrate any legacy fyi: draft key into unified messageKey(it) once.
+  const legacyFyiKey = cardKey('fyi', it);
+  const deliveryKey = messageKey(it);
+  if (!it.gone && H.composerDrafts.has(legacyFyiKey) && !messageDrafts.has(deliveryKey)) {
+    messageDrafts.set(deliveryKey, H.composerDrafts.get(legacyFyiKey));
+    H.composerDrafts.delete(legacyFyiKey);
+  }
+
   const detail = el('div', 'fs-detail fs-card ack' + (isFreshAck(it) ? ' ack-unseen' : '') + (isAckPending(key) ? ' acking' : ''));
+  detail.dataset.topicId = tid;
   detail.dataset.itemKey = key;
   detail.tabIndex = -1;
 
   const scroll = el('div', 'fs-scroll'), date = formatRecordDate(it);
-  scroll.appendChild(renderCardTop(it, {facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : [...(date ? [date] : []), ...itemFacts(it)].map(text => fact(text)),
-    tools: [copyTool(it), roadmapTool(it)]}));
+  scroll.appendChild(renderCardTop(it, {
+    facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : [...(date ? [date] : []), ...itemFacts(it)].map(text => fact(text)),
+    tools: [copyTool(it), roadmapTool(it)],
+  }));
 
   if (!app.ui.obfuscate) {
     const body = el('div', 'tier-body fs-body');
@@ -3870,231 +5328,231 @@ function renderFyiDetail(it, data, filteredFyiItems) {
     }
     if (body.hasChildNodes()) scroll.appendChild(body);
   }
-  const talk = cardTalk(it, agent);
+  const talk = cardTalk(it, agent, {topicId: tid});
   if (talk) scroll.appendChild(talk);
   detail.appendChild(scroll);
 
   const foot = el('div', 'fs-foot');
   if (it.gone) {
-    foot.append(...keptWords(it.gone));
+    detail.dataset.gone = 'true';
+    foot.append(...keptWords(it.gone, topic));
     if (foot.hasChildNodes()) detail.appendChild(foot);
     return detail;
   }
-  const replyDraftKey = cardKey('fyi', it);
-  const replyState = H.pendingSends.get(replyDraftKey) || {keepFailed: true, draft: H.composerDrafts.get(replyDraftKey) || ''};
-  replyState.keepFailed = true;
-  const prefix = cardPrefix(it, 'FYI');
-  let message = null;
-  let replyInput = null;
-  let replyShot = null;
-  const stopped = H.stoppedNote();
-  let replySendBtn = null;
-  let replyToggle = null;
-  let ackBtn = null;
-  let ackAllBtn = null;
-  const status = el('div', 'card-send-status');
-  const notice = el('span');
-  notice.setAttribute('role', 'status');
-  const checkBtn = el('button', '', 'Check status');
-  checkBtn.type = 'button';
-  const failOpen = href ? H.taskLink(href, 'Open ' + agent.name + ' ↗') : null;
-  status.append(notice, checkBtn);
-  if (failOpen) status.appendChild(failOpen);
 
-  const showFyiComposer = editable && (fyiReplyOpen.has(key) || replyState.busy || replyState.request || replyState.failed || replyState.uncertain);
-
-  const eligibleFilteredFyis = () => filteredFyiItems.filter(a => !fyiUnsettled(a));
-
-  function syncFyiReply() {
-    const text = replyInput ? replyInput.value : (replyState.draft || '');
-    const over = new TextEncoder().encode(prefix + text).length > 8192;
-    const busy = !!replyState.busy;
-    if (replyInput) replyInput.readOnly = H.deliveryLocked(replyState);
-    const resumes = H.syncStopped(stopped, replyState, replySendBtn ? agent : null);
-    if (replySendBtn) {
-      replySendBtn.textContent = resumes ? 'Send & resume' : 'Reply & ack ↵';
-      replySendBtn.hidden = !!replyState.uncertain;
-      // It also acknowledges, so it waits for a discussion that is still under way.
-      replySendBtn.disabled = busy || !!replyState.request || hasActiveDelivery(messageKey(it)) || isAckPending(key) || over || !!replyState.screenshotPending ||
-        (!text.trim() && !replyState.screenshot);
-    }
-    replyShot?.draw();
-    message?.syncLock();   // one message at a time, whichever of the two it is
-    if (replyToggle) replyToggle.disabled = fyiUnsettled(it);
-    if (ackBtn) ackBtn.disabled = fyiUnsettled(it);
-    if (ackAllBtn) {
-      const livePayload = ackPayload(eligibleFilteredFyis());
-      ackAllBtn.disabled = livePayload.length < 4;
-    }
-    checkBtn.hidden = !H.canCheck(replyState);
-    checkBtn.disabled = busy;
-    if (failOpen) syncFailOpen(failOpen, replyState.failed || replyState.uncertain, replyState, agent, href);
-    notice.textContent = over ? 'Over 8192 bytes' : noticeText(replyState.notice, app.ui.obfuscate);
-    status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
-  }
-
-  replyState.render = ({resetDraft = false} = {}) => {
-    const revised = dropRevisedScreenshots();
-    syncFocusPendingAcks();
-    if (!isFocusStageOpen()) return;
-    if (detail.isConnected) {
-      if (resetDraft && replyInput) replyInput.value = '';
-      if (revised) renderFocusStage();
-      else syncFyiReply();
-    }
-    else if (replyState.failed || replyState.uncertain) {
-      fyiReplyOpen.add(key);
-      const to = contactOf(replyState, agent, href);
-      focusFailedItem('fyi', key, replyState.notice, to.href, to.name);
-    }
-  };
-
-  async function acceptFyiReply(result) {
-    const req = H.clearAcceptedSend(replyDraftKey, replyState), {to} = req;   // not `agent`, as for a task
-    noteSentTo(to, req.target);
-    if (H.sentAvailable()) {
-      void recordSent({
-        id: req.id, name: to.name, target: sentTarget(req.target, to), text: req.text,
-        status: sentStatus(result), context: 'Agents Map · FYI reply', subject: req.subject, attached: req.attached,
-        attachment: req.attachment,
-      });
-    }
-    replyState.busy = false;
-    fyiReplyOpen.delete(key);
-    H.composerDrafts.delete(replyDraftKey);
-    syncFocusPendingAcks();
-    const activeEl = document.activeElement;
-    if (activeEl?.matches('.card-note-in') && activeEl.dataset.tierControl === 'fyi-note:' + key) {
-      activeEl.closest('.fs-card')?.focus({preventScroll: true});
-    }
-    const msg = acceptedText(result, to.name, to.host);
-    if (!app.ui.obfuscate && !replyState.obfuscated) noteTalk(it, req, result, 'acknowledgment', it.content_hash);
-    if (isSavedNotStarted(result)) {
-      warnNotStarted(replyDraftKey, replyState, msg, to);
-      replyState.render?.({resetDraft: true});
-      refreshAfterReply();
-      setTimeout(refresh, 400);
-      return;
-    }
-    if (fs.tab === 'fyi' && fs.selectedKey === key) fs.selectedKey = findNextKey(getTabData(), 'fyi', key);
-    // Use the content_hash captured at submit time, never a newer live record hash.
-    const ackBatch = req.ackItem ? [req.ackItem] : ackPayload([it]);
-    const {saved, failed} = ackBatch.length ? await changeAcks(ackBatch, false, {silent: true}) : {saved: false, failed: false};
-    if (!app.ui.obfuscate && !failed) {
+  // Split Reply & ack error recovery (A22): send succeeded, Ack failed -> inline Retry Ack without re-sending!
+  const ackErr = fyiAckErrors.get(tid);
+  if (ackErr && !app.ui.obfuscate) {
+    const bar = el('div', 'fs-inline-alert warn');
+    bar.setAttribute('role', 'status');
+    bar.appendChild(el('span', '', 'Reply sent · Ack failed'));
+    const retryBtn = el('button', 'fs-pri-btn', 'Retry Ack');
+    retryBtn.type = 'button';
+    retryBtn.dataset.noGuard = 'true';
+    retryBtn.dataset.tierControl = 'retry-ack:' + key;
+    retryBtn.addEventListener('click', async () => {
+      retryBtn.disabled = true;
+      fyiAckPending.add(tid);
+      const {saved} = await changeAcks([ackErr.ackItem], false, {silent: true});
+      fyiAckPending.delete(tid);
       if (saved) {
-        recordActivityHistory({
-          key, kind: 'fyi', title: req.subject, outcome: 'Replied & acknowledged',
-          agentId: to.id, agentEnv: to.env, agentName: to.name, agentAbbr: to.abbr, agentCliClass: to.cliClass,
-          projectName: to.projectName,
+        fyiAckErrors.delete(tid);
+        localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000), cardSnapshot: snapshotTopic(topic)});
+        if (fs.selectedTopicId === tid) {
+          fs.section = 'threads';
+          fs.tab = 'threads';
+          setActiveTabMeta('threads');
+        }
+        showUndoBanner({
+          kind: 'ack', text: 'Replied & acked', undoLabel: 'Undo Ack',
+          undo: () => void changeAcks([ackErr.ackItem], true, {silent: true}),
         });
       }
-      showFocusToast(msg);
-      flash(msg, to.href ? {label: 'Open ' + to.name + ' ↗', href: to.href} : null, 15000, {sensitive: true});
-    }
-    refreshAfterReply();
-    setTimeout(refresh, 400);
-  }
-
-  if (showFyiComposer) {
-    const form = el('form', 'fs-note-row');
-    replyInput = el('input', 'card-note-in fs-note-in');
-    replyInput.type = 'text';
-    replyInput.value = replyState.draft || '';
-    keepsField(replyInput, replyDraftKey);
-    replyInput.placeholder = `Reply to ${agent.name}...`;
-    replyInput.setAttribute('aria-label', `Reply to ${agent.name}`);
-    replyInput.dataset.tierControl = 'fyi-note:' + key;
-    replySendBtn = el('button', 'fs-sec-btn', 'Reply & ack ↵');
-    replySendBtn.type = 'submit';
-    form.append(replyInput, replySendBtn);
-    const imageScope = cardScope(it);
-    if (!inFlight(replyState)) keepScreenshotFor(replyState, imageScope);
-    replyShot = cardScreenshot(replyInput, replyDraftKey, replyState, agent, imageScope, () => syncFyiReply(), () => false, form);
-    if (replyShot.button) form.insertBefore(replyShot.button, replySendBtn);
-    replyInput.addEventListener('input', () => {
-      replyState.draft = replyInput.value;
-      if (replyInput.value) H.composerDrafts.set(replyDraftKey, replyInput.value);
-      else H.composerDrafts.delete(replyDraftKey);
-      H.forgetOutcome(replyDraftKey, replyState);
-      syncFyiReply();
-      syncFocusPendingAcks();
+      renderFocusStage();
     });
-    leaveOnEscape(replyInput, replyState);
-    form.addEventListener('submit', async e => {
-      e.preventDefault();
-      const words = replyInput.value, image = replyState.screenshot;
-      if (!H.sendEnabled(agent) || fyiUnsettled(it) || isAckPending(key) || replyState.screenshotPending ||
-          (!words.trim() && !image) ||
-          new TextEncoder().encode(prefix + words).length > 8192) return;
-      const warned = H.stoppedShown(stopped), to = replyState.to = recipient(agent, it, href);
-      replyState.busy = true;
-      replyState.obfuscated = false;
-      replyState.draft = words;
-      replyState.keepFailed = true;
-      H.pendingSends.set(replyDraftKey, replyState);
-      syncFyiReply();
-      syncFocusPendingAcks();
-      await H.resolveForSend(replyState, agent, warned);
-      if (!replyState.target || !H.sendEnabled(agent) || replyState.screenshot !== image) {
-        replyState.busy = false;
-        if (!(replyState.failed || H.isStopped(replyState, agent)) || app.ui.obfuscate || replyState.obfuscated) H.releasePending(replyDraftKey, replyState);
-        if (H.isStopped(replyState, agent)) fyiReplyOpen.add(key);
-        replyState.render?.();
-        showStopped(replyState, agent, 'fyi', key, href);
-        return;
-      }
-      replyState.request = {
-        id: H.requestId(), epoch: replyState.target.app_epoch, target: replyState.target,
-        name: agent.name, text: words, subject: it.title || it.id || '',
-        context: 'Agents Map · FYI reply', attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
-        ackItem: it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null,
-        record: cardRecord(it, agent, 'acknowledgment', words), preview: image?.preview || null,
-      };
-      if (await H.submitDelivery(replyDraftKey, replyState, prefix + words, acceptFyiReply, key, image)) {
-        fyiReplyOpen.add(key);
-        showStopped(replyState, agent, 'fyi', key, href);
-      }
-      syncFocusPendingAcks();
-    });
-    checkBtn.addEventListener('click', () => {
-      if (H.sendEnabled(agent)) H.checkDelivery(replyDraftKey, replyState, acceptFyiReply, lockedNotice(agent));
-    });
-    foot.append(stopped, replyShot.box, form);
+    bar.appendChild(retryBtn);
+    foot.appendChild(bar);
   }
-  if (editable) {
-    message = renderMessageBox(it, {agent, href, tab: 'fyi', change: () => syncFyiReply(), held: () => hasActiveDelivery(replyDraftKey) || isAckPending(key)});
-  }
-  foot.appendChild(status);
 
   const actionsRow = el('div', 'fs-foot-actions');
-  const footLeft = el('div', 'fs-foot-left');
-  const footRight = el('div', 'fs-foot-right');
+  const footLeft = actionsRow.appendChild(el('div', 'fs-foot-left'));
+  const footRight = actionsRow.appendChild(el('div', 'fs-foot-right'));
 
-  if (editable) {
-    replyToggle = el('button', 'fs-quiet-btn' + (showFyiComposer ? ' active' : ''), 'Reply & ack');
-    replyToggle.type = 'button';
-    replyToggle.dataset.fsCtrl = 'fyi-reply:' + key;
-    replyToggle.addEventListener('click', () => {
-      if (fyiReplyOpen.has(key)) {
-        fyiReplyOpen.delete(key);
-        clearScreenshot(replyState);
-      } else {
-        fyiReplyOpen.add(key);
-      }
-      renderFocusStage();
-      if (fyiReplyOpen.has(key)) popover.querySelector('.fs-note-in')?.focus({preventScroll: true});
-    });
-    footLeft.append(replyToggle);
+  const replyPrefix = cardPrefix(it, 'FYI');
+  let ackBtn = null;
+  let replyAckBtn = null;
+  let message = null;
+
+  // Live item + revision validation identical to Discuss (A21).
+  function fyiItemChanged() {
+    const live = currentItem(key);
+    return !live || live.tier !== 'ack' || messageKey(live) !== deliveryKey || live.content_hash !== it.content_hash;
   }
 
-  // Acknowledge ONLY currently displayed (filtered) FYIs that have no active/uncertain reply delivery.
-  if (canEdit() && ackPayload(filteredFyiItems).length >= 4) {
-    ackAllBtn = el('button', 'ack-all fs-sec-btn', 'Ack all');
-    ackAllBtn.type = 'button';
-    ackAllBtn.dataset.ackKey = '';
-    ackAllBtn.dataset.ackCtrl = 'Ack all';
-    ackAllBtn.addEventListener('click', () => ackFyiBatch(filteredFyiItems, {minCount: 4, data}));
-    footRight.appendChild(ackAllBtn);
+  async function runReplyAndAck() {
+    if (!editable || !canEdit() || fyiUnsettled(it) || isAckPending(key)) return;
+    // Reply & ack and Discuss share one editor, including its delivery lock and status.
+    const state = message.state;
+    const words = (state.draft ?? messageDrafts.get(deliveryKey) ?? '').trim(), image = state.screenshot;
+    if (state.busy || state.request || state.screenshotPending || (!words && !image)) return;
+    if (new TextEncoder().encode(replyPrefix + (state.draft || '')).length > 8192) return;
+    if (fyiItemChanged()) {
+      showFocusToast('Item changed; review before sending');
+      refreshAfterReply();
+      return;
+    }
+    const stoppedEl = foot.querySelector('.stopped-note');
+    const warned = stoppedEl ? H.stoppedShown(stoppedEl) : false;
+    const to = state.to = recipient(agent, it, href);
+    const capturedAck = it.content_hash ? {source: it.source, id: it.id, hash: it.content_hash} : null;
+    const rawWords = state.draft ?? messageDrafts.get(deliveryKey) ?? '';
+
+    H.forgetOutcome(deliveryKey, state);
+    state.busy = true;
+    state.obfuscated = false;
+    state.draft = rawWords;
+    state.keepFailed = true;
+    H.pendingSends.set(deliveryKey, state);
+    message.sync();
+    syncFocusPendingAcks();
+
+    await H.resolveForSend(state, agent, warned);
+    const changed = fyiItemChanged();
+    if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.screenshot !== image) {
+      state.busy = false;
+      if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
+      if (changed) {
+        showFocusToast('Item changed; review before sending');
+        refreshAfterReply();
+        return;
+      }
+      state.render?.();
+      showStopped(state, agent, 'fyi', key, href, true);
+      return;
+    }
+
+    const onAccepted = async result => {
+      const req = H.clearAcceptedSend(deliveryKey, state);
+      noteSentTo(req.to, req.target);
+      messageDrafts.delete(deliveryKey);
+      if (H.sentAvailable()) {
+        void recordSent({
+          id: req.id, name: req.to.name, target: sentTarget(req.target, req.to), text: req.text,
+          status: sentStatus(result), context: 'Agents Map · FYI reply', subject: req.subject, attached: req.attached,
+          attachment: req.attachment,
+        });
+      }
+      state.busy = false;
+      const msg = acceptedText(result, req.to.name, req.to.host);
+      if (!app.ui.obfuscate && !state.obfuscated) noteTalk(it, req, result, 'acknowledgment', it.content_hash);
+      if (isSavedNotStarted(result)) {
+        warnNotStarted(deliveryKey, state, msg, req.to);
+        state.render?.({resetDraft: true});
+        refreshAfterReply();
+        setTimeout(refresh, 400);
+        return;
+      }
+      // A late receipt belongs to the original agent. Never acknowledge the revised or reassigned FYI.
+      const live = currentItem(key);
+      if (!live || live.tier !== 'ack' || live.content_hash !== it.content_hash || reassigned(live, req.to)) {
+        if (!app.ui.obfuscate && !state.obfuscated) {
+          showFocusToast(msg);
+          flash(msg, req.to.href ? {label: 'Open ' + req.to.name + ' ↗', href: req.to.href} : null, 15000, {sensitive: true});
+        }
+        state.render?.({resetDraft: true});
+        refreshAfterReply();
+        return;
+      }
+      // Keep conversation on screen in Threads; execute Ack as an explicit separate step (A21/A22)!
+      localSettled.delete(tid);
+      localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000), cardSnapshot: snapshotTopic(topic),
+        agentId: req.to.id, agentEnv: req.to.env || '', status: sentStatus(result)});
+      followTopic({topic_id: tid, card_key: key, title: req.subject, agent: req.to.id, env: req.to.env, project: req.to.projectName, kind: 'fyi'}).catch(() => {});
+      broadcastInbox({type: 'follow', topicId: tid});
+      state.render?.({resetDraft: true});
+
+      if (req.ackItem) {
+        fyiAckPending.add(tid);
+        syncFocusPendingAcks();
+        const {saved, failed} = await changeAcks([req.ackItem], false, {silent: true});
+        fyiAckPending.delete(tid);
+        if (failed || !saved) {
+          // Never drop the card when Ack fails; expose inline Retry Ack.
+          fyiAckErrors.set(tid, {ackItem: req.ackItem, message: msg, to: req.to, key});
+          refreshAfterReply();
+          return;
+        }
+        fyiAckErrors.delete(tid);
+        if (fs.selectedTopicId === tid) {
+          fs.section = 'threads';
+          fs.tab = 'threads';
+          setActiveTabMeta('threads');
+          focusHeadingOnNextRender = true;
+        }
+        if (!app.ui.obfuscate) {
+          recordActivityHistory({
+            key, kind: 'fyi', title: req.subject, outcome: 'Replied & acknowledged',
+            agentId: req.to.id, agentEnv: req.to.env, agentName: req.to.name, agentAbbr: req.to.abbr,
+            agentCliClass: req.to.cliClass, projectName: req.to.projectName,
+          });
+          showUndoBanner({
+            kind: 'ack', text: 'Replied & acked', undoLabel: 'Undo Ack',
+            undo: () => void changeAcks([req.ackItem], true, {silent: true}),
+          });
+        }
+      }
+      refreshAfterReply();
+      setTimeout(refresh, 400);
+    };
+
+    state.request = {
+      id: H.requestId(), epoch: state.target.app_epoch, target: state.target,
+      name: agent.name, text: rawWords, subject: it.title || it.id || '',
+      context: 'Agents Map · FYI reply', attached: !!image, attachment: image?.kind === 'file' ? image.name : '', allowResume: warned, to,
+      ackItem: capturedAck, onAccepted,
+      record: cardRecord(it, agent, 'acknowledgment', rawWords), preview: image?.preview || null,
+    };
+
+    if (await H.submitDelivery(deliveryKey, state, replyPrefix + rawWords, onAccepted, key, image)) {
+      showStopped(state, agent, 'fyi', key, href, true);
+    }
+    syncFocusPendingAcks();
+  }
+
+  function syncFyiControls() {
+    const unsent = unsentMessage(deliveryKey);
+    const hasDraft = Boolean(unsent.words || unsent.image || unsent.preparing);
+    const state = H.pendingSends.get(deliveryKey);
+    const unsettled = fyiUnsettled(it);
+    const over = new TextEncoder().encode(replyPrefix + (state?.draft || messageDrafts.get(deliveryKey) || '')).length > 8192;
+    // Empty field -> Ack; typing reveals Discuss ↵ and Reply & ack in the same row!
+    if (message?.send) message.send.hidden = !hasDraft || !!state?.uncertain;
+    if (replyAckBtn) {
+      replyAckBtn.hidden = !hasDraft || !!state?.uncertain;
+      replyAckBtn.disabled = unsettled || isAckPending(key) || !!unsent.preparing || over || (!unsent.words && !unsent.image);
+      const stoppedNote = foot.querySelector('.stopped-note');
+      replyAckBtn.textContent = stoppedNote && !stoppedNote.hidden ? 'Reply, ack & resume' : 'Reply & ack';
+    }
+    if (ackBtn) {
+      ackBtn.hidden = hasDraft;
+      ackBtn.disabled = unsettled || hasDraft || isAckPending(key);
+    }
+  }
+
+  if (editable) {
+    message = renderMessageBox(it, {
+      agent, href, tab: 'fyi', row: actionsRow,
+      change: () => syncFyiControls(),
+      held: () => fyiAckPending.has(tid) || isAckPending(key),
+    });
+    footRight.appendChild(message.send);
+    if (canEdit() && it.content_hash) {
+      replyAckBtn = el('button', 'fs-pri-btn', 'Reply & ack');
+      replyAckBtn.type = 'button';
+      replyAckBtn.dataset.tierControl = 'fyi-reply-ack:' + key;
+      replyAckBtn.addEventListener('click', runReplyAndAck);
+      footRight.appendChild(replyAckBtn);
+    }
   }
 
   const singlePayload = ackPayload([it]);
@@ -4105,71 +5563,103 @@ function renderFyiDetail(it, data, filteredFyiItems) {
     ackBtn.dataset.ackCtrl = 'ack';
     if (isAckPending(key)) ackBtn.setAttribute('aria-disabled', 'true');
     ackBtn.addEventListener('click', async () => {
-      if (isAckPending(key) || fyiUnsettled(it)) return;
-      fs.selectedKey = findNextKey(data, 'fyi', key);
-      const {saved} = await changeAcks(singlePayload);
-      if (saved && !app.ui.obfuscate) {
-        recordActivityHistory({
-          key, kind: 'fyi', title: it.title, outcome: 'Acknowledged',
-          agentId: it.agentId, agentEnv: t3Env(agent), agentName: ownerLabel(it), agentAbbr: it.agentAbbr,
-          agentCliClass: it.agentCliClass, projectName: it.projectName,
-        });
-        showFocusToast('Acknowledged');
+      if (isAckPending(key) || fyiUnsettled(it) || hasUnsentDraftOrMedia(it)) return;
+      const liveProj = projectCurrentInbox();
+      const fyiList = liveProj.sections.fyi;
+      const curIdx = fyiList.findIndex(t => t.topicId === tid);
+      const nextTopic = fyiList[curIdx + 1] || fyiList[curIdx - 1] || firstAvailableTopic(liveProj, 'fyi');
+      const nextTid = nextTopic && nextTopic.topicId !== tid ? nextTopic.topicId : null;
+      const {saved} = await changeAcks(singlePayload, false, {silent: true});
+      if (saved) {
+        if (fs.selectedTopicId === tid) {
+          fs.selectedTopicId = nextTid;
+          fs.selectedKey = nextTid ? (cardKeyOfTopic(nextTid) || nextTid) : null;
+        }
+        if (!app.ui.obfuscate) {
+          recordActivityHistory({
+            key, kind: 'fyi', title: it.title, outcome: 'Acknowledged',
+            agentId: it.agentId, agentEnv: t3Env(agent), agentName: ownerLabel(it), agentAbbr: it.agentAbbr,
+            agentCliClass: it.agentCliClass, projectName: it.projectName,
+          });
+          showUndoBanner({
+            kind: 'ack', text: 'Acknowledged', undoLabel: 'Undo',
+            undo: async () => {
+              await changeAcks(singlePayload, true, {silent: true});
+              selectTopic(tid, {resetDetailScroll: true, scrollRow: true});
+            },
+          });
+        }
+        renderFocusStage();
       }
     });
     footRight.appendChild(ackBtn);
   }
 
-  syncOpenFyi = () => { if (detail.isConnected) syncFyiReply(); };
-  syncFyiReply();
-  message?.sync();
-  actionsRow.append(footLeft, footRight);
-  foot.appendChild(actionsRow);
-  if (message) foot.appendChild(message.box);
+  syncOpenFyi = () => { if (detail.isConnected) syncFyiControls(); };
+  if (message) {
+    foot.appendChild(message.box);
+    message.sync();
+  } else if (footLeft.hasChildNodes() || footRight.hasChildNodes()) {
+    foot.appendChild(actionsRow);
+  }
+  syncFyiControls();
   detail.appendChild(foot);
   return detail;
 }
 
-async function ackFyiBatch(items, {minCount = 1, data = null} = {}) {
-  const eligible = items.filter(a => !fyiUnsettled(a) && !isAckPending(itemKey(a)));
-  const livePayload = ackPayload(eligible);
-  if (livePayload.length < minCount) { syncOpenFyi?.(); return false; }
-  const batchKeys = new Set(livePayload.map(p => p.source + '/' + p.id));
-  if (fs.tab === 'fyi' && fs.selectedKey && batchKeys.has(fs.selectedKey)) {
-    const entries = visibleTabEntries(data || getTabData(), 'fyi');
-    const pool = entries.ordered.length ? entries.ordered : (entries.allOrdered || entries.active);
-    const remaining = pool.find(a => !batchKeys.has(itemKey(a)));
-    fs.selectedKey = remaining ? itemKey(remaining) : null;
-  }
-  // With each agent's environment, which can change while the server answers.
-  const candidates = eligible.filter(a => a.role === 'acknowledgment' && a.content_hash)
-    .map(a => [a, t3Env(app.model?.allById.get(a.agentId))]);
-  const {saved, savedKeys} = await changeAcks(livePayload);
+// Scoped group Ack N · Agent: strictly excludes drafts, staged files, pending/failed sends, and collapsed rows (A24/A25).
+async function ackFyiBatch(topics, {groupName = '', proj = null} = {}) {
+  const eligibleTopics = topics.filter(isFyiTopicEligibleForBatchAck);
+  const eligibleItems = eligibleTopics.map(t => t.card);
+  const livePayload = ackPayload(eligibleItems);
+  if (!livePayload.length) { syncOpenFyi?.(); return false; }
+  const skipped = topics.length - livePayload.length;
+  const batchTopicIds = new Set(eligibleTopics.map(t => t.topicId));
+  const prevTopicId = fs.selectedTopicId;
+  const candidates = eligibleItems.map(a => [a, t3Env(app.model?.allById.get(a.agentId))]);
+
+  const {saved, savedKeys} = await changeAcks(livePayload, false, {silent: true});
   const confirmed = new Set(savedKeys || []);
-  if (saved && !app.ui.obfuscate) {
-    for (const [a, agentEnv] of candidates.reverse()) {
-      if (!confirmed.has(itemKey(a))) continue;
-      recordActivityHistory({
-        key: itemKey(a), kind: 'fyi', title: a.title, outcome: 'Acknowledged',
-        agentId: a.agentId, agentEnv, agentName: ownerLabel(a), agentAbbr: a.agentAbbr,
-        agentCliClass: a.agentCliClass, projectName: a.projectName,
+  const savedPayload = livePayload.filter(p => confirmed.has(p.source + '/' + p.id));
+  if (saved) {
+    if (fs.selectedTopicId && batchTopicIds.has(fs.selectedTopicId)) {
+      const liveProj = proj || projectCurrentInbox();
+      const remaining = liveProj.sections.fyi.find(t => !batchTopicIds.has(t.topicId)) || firstAvailableTopic(liveProj, 'fyi');
+      fs.selectedTopicId = remaining && !batchTopicIds.has(remaining.topicId) ? remaining.topicId : null;
+      fs.selectedKey = fs.selectedTopicId ? (cardKeyOfTopic(fs.selectedTopicId) || fs.selectedTopicId) : null;
+    }
+    if (!app.ui.obfuscate) {
+      for (const [a, agentEnv] of candidates.reverse()) {
+        if (!confirmed.has(itemKey(a))) continue;
+        recordActivityHistory({
+          key: itemKey(a), kind: 'fyi', title: a.title, outcome: 'Acknowledged',
+          agentId: a.agentId, agentEnv, agentName: ownerLabel(a), agentAbbr: a.agentAbbr,
+          agentCliClass: a.agentCliClass, projectName: a.projectName,
+        });
+      }
+      const n = savedPayload.length || livePayload.length;
+      const label = [`Acknowledged ${n}`, groupName, skipped > 0 ? `${skipped} kept` : ''].filter(Boolean).join(' · ');
+      showUndoBanner({
+        kind: 'ack-batch', text: label, undoLabel: 'Undo',
+        undo: async () => {
+          await changeAcks(savedPayload.length ? savedPayload : livePayload, true, {silent: true});
+          if (prevTopicId) selectTopic(prevTopicId, {resetDetailScroll: true, scrollRow: true});
+        },
       });
     }
-    const n = confirmed.size || livePayload.length;
-    showFocusToast(n === 1 ? 'Acknowledged' : `Acknowledged ${n} items`);
+    renderFocusStage();
   }
   return saved;
 }
 
-function nextAfterSnooze(key) {
-  const entries = visibleTabEntries(getTabData(), 'now');
-  const activeKeys = entries.active.map(itemKey);
-  const idx = activeKeys.indexOf(key);
+function nextAfterSnooze(topicId) {
+  const nowList = projectCurrentInbox().sections.now;
+  const idx = nowList.findIndex(t => t.topicId === topicId);
   if (idx >= 0) {
-    const nextActive = activeKeys[idx + 1] || activeKeys[idx - 1];
-    if (nextActive) return nextActive;
+    const next = nowList[idx + 1] || nowList[idx - 1];
+    if (next) return next.topicId;
   }
-  return entries.snoozed.map(itemKey).find(k => k !== key) || null;
+  return null;
 }
 
 /* ---------- Focus Stage: Activity Detail (In progress / History) ---------- */
@@ -4219,6 +5709,9 @@ export function syncFocusRunState() {
   syncMarks();
   for (const tag of $('popover').querySelectorAll('[data-model-agent]')) syncModelTag(tag, app.model.allById.get(tag.dataset.modelAgent));
   for (const pill of $('popover').querySelectorAll('[data-run-agent]')) syncRunPill(pill, app.model.allById.get(pill.dataset.runAgent));
+  for (const link of $('popover').querySelectorAll('.host-open-link[data-host-open-agent]')) {
+    syncOpenInHostLink(link, app.model?.allById.get(link.dataset.hostOpenAgent) || null);
+  }
 }
 
 // Takes an answer back, for the version it was given for, and tells the agent. True once the task asks again.
@@ -4233,132 +5726,40 @@ async function reopenTask(it, hash = it.content_hash) {
   return true;
 }
 
-function renderProgressDetail(it) {
-  const key = itemKey(it);
-  const agent = app.model.allById.get(it.agentId);
-  const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
-  const opt = optimisticallyResolved.get(key);
+/* ---------- Focus Stage: explicit Session deep dive with ← Back ---------- */
+function renderSessionStage(popover, proj, sessionAgent, saved) {
+  const pane = mountChat(sessionAgent);
+  const visible = visibleOrderedTopics(proj);
+  const idx = visible.findIndex(t => t.topicId === fs.selectedTopicId);
+  const head = renderWindowHead(proj, {idx, total: visible.length});
+  const rail = renderRail(proj, fs.selectedTopicId);
 
-  const detail = el('div', 'fs-detail fs-card answered');
-  detail.dataset.itemKey = key;
-  detail.tabIndex = -1;
+  const sessionBar = el('div', 'fs-session-bar');
+  const backBtn = el('button', 'fs-quiet-btn fs-session-back', '← Back');
+  backBtn.type = 'button';
+  backBtn.dataset.noGuard = 'true';
+  backBtn.dataset.fsCtrl = 'session-back';
+  backBtn.addEventListener('click', leaveSession);
+  sessionBar.appendChild(backBtn);
+  sessionBar.appendChild(renderAgentLine('fs-session-agent', {
+    name: sessionAgent.name, abbr: sessionAgent.brain ? '' : sessionAgent.abbr,
+    cliClass: sessionAgent.cliClass, project: projectsOf(sessionAgent).join(' · '), agent: sessionAgent,
+  }, true));
+  const href = !app.ui.obfuscate && !sessionAgent.closed ? agentLink(sessionAgent) : null;
+  const pop = popOutButton(sessionAgent);
+  if (pop) sessionBar.appendChild(pop);
+  if (href) sessionBar.appendChild(H.openRef(href, sessionAgent.name));
 
-  const scroll = el('div', 'fs-scroll');
-  scroll.appendChild(renderCardTop(it, {facts: [fact('Working')], tools: [roadmapTool(it), pageTool(it)]}));
-
-  const card = el('div', 'fs-thread-card');
-  const replyObj = it.reply || opt;
-  const summaryText = app.ui.obfuscate ? 'Replied' : (replyObj?.summary || 'Replied');
-  const decisionRow = el('div', 'fs-thread-decision');
-  decisionRow.appendChild(el('strong', '', summaryText));
-  if (replyObj?.replied_at && !app.ui.obfuscate) decisionRow.appendChild(H.replyTime(replyObj));
-  card.appendChild(decisionRow);
-  if (!app.ui.obfuscate && (it.summary || it.nowReason)) {
-    const p = el('div', 'fs-thread-sub');
-    appendLinkedText(p, it.summary || it.nowReason);
-    card.appendChild(p);
-  }
-  scroll.appendChild(card);
-  const talk = cardTalk(it, agent);
-  if (talk) scroll.appendChild(talk);
-  detail.appendChild(scroll);
-
-  const foot = el('div', 'fs-foot');
-  const followupKey = messageKey(it);
-  let reopen = null;
-  const message = !app.ui.obfuscate && H.sendEnabled(agent) ? renderMessageBox(it, {agent, href, tab: 'activity', change: () => {
-    if (reopen) reopen.disabled = !canEdit() || !isResolvedReply(it) || hasActiveDelivery(followupKey);
-  }}) : null;
-  if (message) foot.appendChild(message.box);
-
-  const actionsRow = el('div', 'fs-foot-actions');
-  const footLeft = el('div', 'fs-foot-left');
-  const footRight = el('div', 'fs-foot-right');
-
-  reopen = el('button', 'fs-sec-btn', 'Reopen');
-  reopen.type = 'button';
-  reopen.dataset.tierControl = 'reopen:' + key;
-  reopen.disabled = !canEdit() || !isResolvedReply(it) || hasActiveDelivery(followupKey);
-  reopen.addEventListener('click', async () => {
-    if (hasActiveDelivery(followupKey)) return;
-    const turn = H.getPopoverTurn();
-    reopen.disabled = true;
-    if (await reopenTask(it)) {
-      if (H.getPopoverTurn() !== turn || !isFocusStageOpen()) return;
-      const preferred = it.tier === 'now' ? 'now' : 'backlog';
-      const targetTab = findOwningTab(getTabData(), key, preferred) || preferred;
-      fs.project = 'All';
-      fs.tab = targetTab;
-      fs.selectedKey = key;
-      fs.historySelectedId = null;
-      setActiveTabMeta(targetTab);
-      renderFocusStage();
-    } else if (reopen.isConnected) {
-      reopen.disabled = !canEdit() || !isResolvedReply(it) || hasActiveDelivery(followupKey);
-    }
-  });
-  footLeft.appendChild(reopen);
-
-  if (href) {
-    footRight.appendChild(H.taskLink(href, 'Open ↗', 'fs-sec-btn fs-link-btn'));
-  }
-
-  message?.sync();
-  actionsRow.append(footLeft, footRight);
-  foot.appendChild(actionsRow);
-  detail.appendChild(foot);
-  return detail;
-}
-
-function renderHistoryDetail(entry) {
-  const detail = el('div', 'fs-detail fs-card fs-history-detail');
-  detail.tabIndex = -1;
-  const scroll = el('div', 'fs-scroll');
-  scroll.appendChild(renderCardTop(entry, {facts: [fact('Resolved'), ...(entry.at ? [fact(ago(entry.at / 1000))] : [])], history: true}));
-  const card = el('div', 'fs-thread-card');
-  card.appendChild(el('div', 'fs-history-outcome', '✓ ' + entry.outcome));
-  scroll.appendChild(card);
-  const agent = app.model.allById.get(entry.agentId);
-  if (agent && entry.kind === 'chat' && isHistoryOf(entry, agent)) {   // he can go on with it: that opens it again
-    return renderChatDetail(chatItem({agent: agent.id, env: t3Env(agent), thread: entry.key, closed: true}, entry.title));
-  }
-  const sameAgent = agent && isHistoryOf(entry, agent);
-  const talk = sameAgent ? mountTalk(agent, entry.key, {whole: wholeReply(agent)}) : null;
-  if (talk) scroll.appendChild(talk);
-  detail.appendChild(scroll);
-  const resolved = sameAgent && !app.ui.obfuscate && H.sendEnabled(agent) ? resolvedCardFor(entry.key, entry.title, agent.id) : null;
-  if (resolved) {
-    detail.dataset.cardKey = itemKey(resolved);
-    carryCardDraft(resolved);
-    const foot = detail.appendChild(el('div', 'fs-foot'));
-    const cardKind = entry.kind === 'fyi' ? 'FYI' : 'task';
-    const message = renderMessageBox(resolved, {agent, href: agentLink(agent), tab: 'activity', cardKind, closedCard: true});
-    foot.appendChild(message.box);
-    message.sync();
-  }
-  return detail;
-}
-
-function findNextKey(data, tab, currentKey) {
-  const entries = visibleTabEntries(data, tab);
-  // Active work, Coming and Team open items cannot be answered, so Backlog advances through its decisions only.
-  const list = tab === 'activity' ? entries.ordered.map(e => e.key)
-    : (tab === 'backlog' ? entries.active : entries.ordered).map(itemKey);
-  const idx = list.indexOf(currentKey);
-  if (idx < 0) return list[0] || null;
-  return list[idx + 1] || list[idx - 1] || null;
-}
-
-/* ---------- Focus Stage: one agent's conversation ---------- */
-function renderChatStage(popover, data, saved) {
-  const pane = mountChat(data.agent), head = renderWindowHead(data), rail = renderRail(data, visibleTabEntries(data, 'chat'), null);
   const shell = popover.querySelector(':scope > .fs-shell');
   if (shell?.contains(pane.node)) {
     shell.querySelector(':scope > .fs-window').replaceWith(head);
     shell.querySelector(':scope > .fs-rail').replaceWith(rail);
+    shell.querySelector('.fs-session-bar')?.replaceWith(sessionBar);
   } else {
+    const wrap = el('div', 'fs-session-wrap');
+    wrap.append(sessionBar, pane.node);
     const fresh = el('div', 'fs-shell fs-chatting');
-    fresh.append(head, rail, pane.node);
+    fresh.append(head, rail, wrap);
     popover.replaceChildren(fresh);
     pane.shown();
   }
@@ -4367,140 +5768,175 @@ function renderChatStage(popover, data, saved) {
   return pane;
 }
 
-// Returns the open conversation, when that is what the stage shows.
-// `refresh`: only because the map may say something new.
+function selectedNestedTopic(proj) {
+  if (!fs.selectedKey) return null;
+  for (const root of [...proj.sections.now, ...proj.sections.backlog, ...proj.sections.snoozed]) {
+    const hit = root.card && findInTree([root.card], fs.selectedKey);
+    if (hit) return {root, hit};
+  }
+  return null;
+}
+
+// Returns the open Session pane when Session deep dive is active; null otherwise.
 export function renderFocusStage(refresh = false) {
   const popover = $('popover');
   if (!isFocusStageOpen()) return null;
   syncBarHeight();
   const saved = captureFocusView(popover);
-  if (fs.agentId && !scopedAgent()) {   // the agent closed or left the View
+
+  // If scoped agent closed or left the view, keep stage alive cleanly.
+  if (fs.agentId && !scopedAgent()) {
     fs.agentId = null;
-    if (fs.whole) {
-      fs.tab = fs.chatFrom?.tab || 'now';
-      fs.chatFrom = null;
-      fs.whole = false;
+    if (fs.sessionView) {
+      fs.sessionView = false;
+      fs.sessionAgentId = null;
+      fs.sessionOrigin = null;
     }
-    setActiveTabMeta(fs.tab);
+    setActiveTabMeta(fs.section);
   }
-  if (fs.tab !== 'now') fs.next = null;
+
   popover.classList.toggle('next', !!fs.next);
   if (fs.next) {
     fs.shown = null;
+    unmountChat();
     renderNext(popover, {refresh, restore: () => restoreFocusView(popover, saved)});
     return null;
   }
-  const data = getTabData();
-  if (fs.tab === 'chat') askTitles();
-  if (fs.whole && !fs.compose) {
+
+  let proj = projectCurrentInbox();
+  askTitles();
+
+  // Explicit full-transcript Session deep dive
+  const sessionAgent = fs.sessionView ? H.agentInView(fs.sessionAgentId || fs.agentId || fs.cardAgentId) : null;
+  if (fs.sessionView && !fs.compose && canChatAgent(sessionAgent)) {
     fs.shown = null;
     unmountTalk();
-    return renderChatStage(popover, data, saved);
+    return renderSessionStage(popover, proj, sessionAgent, saved);
   }
+  fs.sessionView = false;
+  fs.sessionAgentId = null;
   unmountChat();
   startTalk();
   fs.cardAgentId = null;
 
   // Keep project filter valid
-  const projects = tabProjects(data, fs.tab);
-  if (fs.project !== 'All' && !projects.includes(fs.project)) fs.project = 'All';
+  if (fs.project !== 'All' && !proj.projects.includes(fs.project)) {
+    fs.project = 'All';
+  }
 
-  const entries = visibleTabEntries(data, fs.tab);
-  if (fs.tab === 'fyi') calmFyis(entries.active);
-
-  // Resolve selection (including recursive nested serves: descendants)
+  // Resolve independent selectedTopicId across the unified projection
   let detailNode = null;
-  let activeRootKey = fs.selectedKey;
-  let place = {};   // where the open card stands in the list
+  let activeTopicId = fs.selectedTopicId;
+  let curTopic = proj.byTopic.get(activeTopicId) || null;
+  if (!curTopic && activeTopicId) {
+    const direct = proj.allByTopic.get(activeTopicId);
+    if (direct && (fs.project === 'All' || direct.projectName === fs.project)) curTopic = direct;
+  }
+  // A standalone chat can acquire a collection prefix when its agent makes it a task.
+  const previous = rowTalks.get(popover.querySelector('.fs-row.active'))?.topic;
+  const promoted = previous?.isChat && previous.talk && proj.promotedChats.get(talkKey(previous.talk));
+  if (promoted && previous.topicId === activeTopicId && proj.byTopic.has(promoted.topicId) &&
+      !curTopic?.hasIssue && !curTopic?.isSending && !promoted.hasIssue && !promoted.isSending) {
+    const from = messageKey(chatItem(previous.talk)), to = messageKey(promoted.card);
+    const {state, image, preparing} = unsentMessage(from);
+    if (!preparing && !wrote(to) && !hasActiveDelivery(from) && !hasActiveDelivery(to)) {
+      const draft = state?.draft ?? messageDrafts.get(from) ?? '';
+      H.pendingSends.delete(to);   // An empty editor left after removing a file would hide the draft.
+      if (draft) messageDrafts.set(to, draft);
+      if (image) {
+        H.pendingSends.set(to, {keepFailed: true, draft, screenshot: image, screenshotScope: cardScope(promoted.card)});
+      }
+      messageDrafts.delete(from);
+      if (state) H.pendingSends.delete(from);
+      if (curTopic) proj = projectCurrentInbox();
+      curTopic = proj.byTopic.get(promoted.topicId);
+      fs.selectedTopicId = activeTopicId = promoted.topicId;
+      fs.selectedKey = promoted.itemKey;
+    }
+  }
+  const nested = !curTopic && selectedNestedTopic(proj);
+  const nestedHit = nested?.hit;
+  if (nested) {
+    curTopic = nested.root;
+    activeTopicId = curTopic.topicId;
+  }
+
+  // Calm newly visible FYIs when user opens an FYI topic or jumps to FYI section
+  if (curTopic?.section === 'fyi' && curTopic.card) calmFyis([curTopic.card]);
+  const visibleList = visibleOrderedTopics(proj);
+  if (!curTopic && fs.section === 'fyi') calmFyis(visibleList.filter(t => t.section === 'fyi').map(t => t.card));
+
   if (fs.compose) {
-    activeRootKey = null;
+    activeTopicId = null;
     fs.allClear = false;
     fs.cardAgentId = fs.compose.id || null;
-    detailNode = renderNewChat(data);
-  } else if (fs.tab === 'activity') {
-    const ordered = entries.ordered;
-    let cur = null;
-    if (fs.historySelectedId) {
-      cur = ordered.find(e => e.kind === 'history' && e.item.id === fs.historySelectedId) || null;
-    } else if (fs.selectedKey) {
-      cur = ordered.find(e => e.kind === 'progress' && e.key === fs.selectedKey) || null;
-    }
-    if (!cur && ordered.length) {
-      cur = ordered[0];
-      if (cur.kind === 'history') {
-        fs.historySelectedId = cur.item.id;
-        fs.selectedKey = null;
-      } else {
-        fs.selectedKey = cur.key;
-        fs.historySelectedId = null;
-      }
-    }
-    activeRootKey = cur?.kind === 'progress' ? cur.key : null;
-    const idx = cur ? ordered.indexOf(cur) : -1;
-    place = {idx, total: ordered.length};
-    fs.allClear = !cur;
-    const owner = cur && H.agentInView(cur.item.agentId);   // a past item's agent can have a namesake by now
-    fs.cardAgentId = owner && (cur.kind === 'progress' || isHistoryOf(cur.item, owner)) ? owner.id : null;
-    if (!cur) detailNode = renderAllClear(data);
-    else if (cur.kind === 'progress') detailNode = renderProgressDetail(cur.item);
-    else detailNode = renderHistoryDetail(cur.item);
+    detailNode = renderNewChat(proj);
   } else {
-    const ordered = entries.ordered;
-    const pool = fs.tab === 'fyi' ? (entries.allOrdered || entries.active) : ordered;
-    let cur = ordered.find(it => itemKey(it) === fs.selectedKey) || (fs.tab === 'fyi' ? pool.find(it => itemKey(it) === fs.selectedKey) : null) || null;
-    let ancestors = [];
-    let next = null;   // the open card, as Chat lists it once it is closed
-    if (!cur && fs.tab === 'chat') {
-      const found = followTalk(ordered);
-      if (found?.talk?.thread === fs.selectedKey) next = found;
-      else cur = found;
-    } else if (!cur && fs.selectedKey) {
-      const nested = findInTree(ordered, fs.selectedKey);
-      if (nested) {
-        cur = nested.item;
-        ancestors = nested.ancestors;
-        activeRootKey = itemKey(ancestors[0]);
+    const gone = (!curTopic || (fs.card && fs.card.topicId === activeTopicId && fs.card.agentId && curTopic.agentId !== fs.card.agentId && hasUnsentDraftOrMedia(fs.card.item)))
+      ? goneCard(proj) : null;
+    if (gone) {
+      fs.allClear = false;
+      fs.cardAgentId = gone.agentId || null;
+      detailNode = gone.role === 'acknowledgment'
+        ? renderFyiDetail({topicId: activeTopicId, card: gone, itemKey: itemKey(gone), section: 'fyi'}, proj)
+        : renderTaskDetail(gone, []);
+    } else {
+      if (!curTopic) {
+        const pick = firstUsefulTopicInSection(proj, fs.section) || firstAvailableTopic(proj, fs.section);
+        curTopic = pick;
+        activeTopicId = pick?.topicId || null;
+        fs.selectedTopicId = activeTopicId;
+        fs.selectedKey = pick ? (pick.cardKey || pick.itemKey || pick.topicId) : null;
+      }
+      fs.allClear = !curTopic;
+      fs.cardAgentId = curTopic?.agentId || null;
+
+      if (curTopic?.card && !curTopic.isQuestion && !curTopic.isBridge && !curTopic.isChat) {
+        fs.card = {
+          topicId: curTopic.topicId,
+          index: visibleList.findIndex(t => t.topicId === curTopic.topicId),
+          item: curTopic.card,
+          hash: curTopic.card.content_hash || '',
+          message: messageKey(curTopic.card),
+          fyi: cardKey('fyi', curTopic.card),
+          agentId: curTopic.agentId,
+          agentEnv: curTopic.agentEnv,
+          acked: isAckPending(curTopic.itemKey),
+        };
+      } else {
+        fs.card = null;
+      }
+
+      if (!curTopic) {
+        detailNode = renderAllClear(proj);
+      } else if (nestedHit && nestedHit.ancestors.length) {
+        detailNode = renderTaskDetail(nestedHit.item, nestedHit.ancestors);
+      } else if (curTopic.section === 'threads' || curTopic.section === 'settled') {
+        detailNode = renderThreadDetail(curTopic, proj);
+      } else if (curTopic.isQuestion && curTopic.card) {
+        detailNode = renderQuestionDetail(curTopic.card);
+      } else if (curTopic.isBridge && curTopic.card) {
+        detailNode = renderBridgeDetail(curTopic.card);
+      } else if (curTopic.section === 'fyi' && curTopic.card) {
+        detailNode = renderFyiDetail(curTopic, proj);
+      } else if (curTopic.card) {
+        detailNode = renderTaskDetail(curTopic.card, []);
+      } else {
+        detailNode = renderThreadDetail(curTopic, proj);
       }
     }
-    const gone = cur ? null : goneCard();
-    if (gone) {
-      cur = gone;
-      if (next) activeRootKey = itemKey(next);
-    } else if (next) cur = next;
-    else if (!cur && pool.length) {
-      cur = fs.tab === 'fyi' ? (ordered[0] || pool[0]) : (entries.active[0] || ordered[0]);   // Backlog opens on its first decision, below any Active work
-      fs.selectedKey = itemKey(cur);
-      activeRootKey = fs.selectedKey;
-    } else if (!pool.length) {
-      fs.selectedKey = null;
-      activeRootKey = null;
-    }
-    const rootItem = ancestors.length ? ancestors[0] : next || cur;
-    const idx = rootItem ? ordered.indexOf(rootItem) : -1;
-    if (gone) fs.card.idx = next ? idx : Math.min(fs.card.idx, ordered.length);
-    else fs.card = cur && !cur.question && !cur.talk && !cur.bridge ? {item: cur, tab: fs.tab, idx, message: messageKey(cur), fyi: cardKey('fyi', cur), acked: isAckPending(itemKey(cur))} : null;
-    const hiddenSel = fs.tab === 'fyi' && entries.grouped && !!cur && idx < 0;
-    place = gone ? {idx: fs.card.idx, total: ordered.length + !next}
-      : hiddenSel ? {idx, total: ordered.length, canPrev: !!collapsedStepTarget(entries, itemKey(cur), -1), canNext: !!collapsedStepTarget(entries, itemKey(cur), 1)}
-      : {idx, total: ordered.length};
-    fs.allClear = !cur;
-    fs.cardAgentId = cur?.agentId || null;
-    if (fs.tab === 'chat' && !gone) keepTalk(cur);
-    if (!cur) detailNode = renderAllClear(data);
-    else if (cur.question) detailNode = renderQuestionDetail(cur);
-    else if (cur.talk) detailNode = renderChatDetail(cur);
-    else if (cur.bridge) detailNode = renderBridgeDetail(cur);
-    else if (fs.tab === 'chat' && isResolvedForFocus(cur)) detailNode = renderProgressDetail(cur);
-    else if (fs.tab === 'chat' && cur.tier === 'ack') detailNode = renderFyiDetail(cur, data, [cur]);
-    else if (fs.tab === 'fyi') detailNode = renderFyiDetail(cur, data, entries.active);
-    else detailNode = renderTaskDetail(cur, ancestors);
   }
+
+  // Prepend inline stage Undo banner inside Focus Stage detail pane when active (A25, Phase 3)
+  const undoEl = renderUndoBanner();
+  if (undoEl) detailNode.prepend(undoEl);
 
   tagCardLinks(detailNode);
 
+  const idx = activeTopicId ? visibleList.findIndex(t => t.topicId === activeTopicId) : -1;
   const shell = el('div', 'fs-shell');
-  shell.append(renderWindowHead(data, place), renderRail(data, entries, activeRootKey), detailNode);
-  if (detailNode.dataset.gone) {   // the pictures of a closed card are not served any more
+  shell.append(renderWindowHead(proj, {idx, total: visibleList.length}), renderRail(proj, activeTopicId), detailNode);
+  if (detailNode.dataset.gone) {
     for (const img of detailNode.querySelectorAll('img')) {
       const old = [...popover.querySelectorAll('.fs-card img')].find(n => n.src === img.src && n.naturalWidth);
       if (!old) continue;
@@ -4511,8 +5947,8 @@ export function renderFocusStage(refresh = false) {
   popover.replaceChildren(shell);
   settleTalk();
   restoreFocusView(popover, saved);
-  const live = fs.compose ? null : currentItem(fs.selectedKey);
-  const shown = [fs.tab, fs.selectedKey, fs.historySelectedId, !!fs.compose, live?.content_hash, !!live && isResolvedForFocus(live)].join();
+  const live = fs.compose || !curTopic?.cardKey ? null : currentItem(curTopic.cardKey);
+  const shown = [fs.section, fs.selectedTopicId, !!fs.compose, live?.content_hash, !!live && isResolvedForFocus(live), !!live && isDismissedForFocus(live), curTopic?.section].join();
   if (shown !== fs.shown) cameUp();
   fs.shown = shown;
   showWait();

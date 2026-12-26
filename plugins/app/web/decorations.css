@@ -1,0 +1,315 @@
+/* The chip and its swatch share these finishes. The existing fill still carries group hue and heat. */
+.decoration[data-decoration="crown"] {
+  --accent: light-dark(#d28a08, #ffd254);
+  --rim: linear-gradient(110deg, #b56d00, #ffcf45 23%, #f8ab14 39%, #ffe479 55%, #c77905 80%, #ffda5e);
+}
+.decoration[data-decoration="flame"] {
+  --accent: light-dark(#ed4b22, #ff8340);
+  --rim: linear-gradient(165deg, #f93937 10%, #ff9c18 37%, #ff562a 60%, #f3374d 80%, #ff9c18);
+}
+.decoration[data-decoration="heart"] {
+  --accent: light-dark(#dd2369, #ff72a3);
+  --rim: linear-gradient(105deg, #e41d5a, #ff8bb3, #ef3276 60%, #fb6198);
+}
+.decoration[data-decoration="orbit"] {
+  --accent: light-dark(#7b40dc, #b593ff);
+  --rim: linear-gradient(115deg, #7845e5 10%, #f188ec 35%, #9966fa 61%, #54c8ff 83%, #9062ff);
+}
+.decoration[data-decoration="bolt"] {
+  --accent: light-dark(#137ae1, #44d9ff);
+  --rim: linear-gradient(125deg, #207aff 15%, #19dbe9 40%, #2870ff 41% 77%, #39cffa 78%);
+}
+.decoration[data-decoration="christmas"] {
+  --accent: light-dark(#078755, #49da9d);
+  --rim: repeating-linear-gradient(125deg, #ed304b 0 6px, #fffbdf 6px 9px, #0aa56c 9px 15px, #fffbdf 15px 18px);
+}
+
+/* Garden */
+.decoration[data-decoration="mushroom"] {
+  --accent: light-dark(#dc3230, #ff7666);
+  --rim: repeating-linear-gradient(115deg, #dd2539 0 12px, #fff3d0 12px 16px, #ff5340 16px 28px);
+}
+.decoration[data-decoration="sprout"] {
+  --accent: light-dark(#15854a, #5cde8c);
+  --rim: linear-gradient(135deg, #00965c, #7bdb31 25%, #b7ee5d 38%, #19ae57 38%, #13cb94 74%, #078354);
+}
+.decoration[data-decoration="blossom"] {
+  --accent: light-dark(#d73687, #ff95ca);
+  --rim: repeating-linear-gradient(115deg, #f34e99, #ffacd8 15px, #ffe3ec 22px, #ffacd8 29px, #f34e99 44px);
+}
+.decoration[data-decoration="bee"] {
+  --accent: light-dark(#c67b00, #ffce31);
+  --rim: repeating-linear-gradient(120deg, #ffca27 0 9px, #f89b0e 9px 11px, #563526 11px 16px);
+}
+.decoration[data-decoration="butterfly"] {
+  --accent: light-dark(#7843d7, #c19bff);
+  --rim: linear-gradient(115deg, #42d6f8, #8158f5 26%, #e59bff 43%, #6135cd 50%, #e59bff 57%, #8158f5 74%, #42d6f8);
+}
+.decoration[data-decoration="strawberry"] {
+  --accent: light-dark(#dd1445, #ff637e);
+  --rim: linear-gradient(115deg, #179c57 8%, #81dc47 8% 13%, #ee1646 13%, #ff6e7c 46%, #df0e4f 80%, #ff5360);
+}
+
+/* High seas */
+.decoration[data-decoration="anchor"] {
+  --accent: light-dark(#3266ac, #88b4ee);
+  --rim: linear-gradient(105deg, #245185, #93bae1 22%, #244981 39% 46%, #ffbc42 46% 50%, #244981 50% 57%, #accff5 78%, #30528d);
+}
+.decoration[data-decoration="sailboat"] {
+  --accent: light-dark(#068b94, #41dbe0);
+  --rim: repeating-linear-gradient(135deg, #04979b 0 12px, #fff4d0 12px 15px, #ff7248 15px 21px, #ffb835 21px 27px, #fff4d0 27px 30px);
+}
+.decoration[data-decoration="whale"] {
+  --accent: light-dark(#097cc3, #52c6ff);
+  --rim: repeating-linear-gradient(160deg, #1862cd, #2fb9ff 14px, #8cf5ff 22px, #2392ec 26px, #1862cd 40px);
+}
+.decoration[data-decoration="shell"] {
+  --accent: light-dark(#cc5860, #ffac91);
+  --rim: repeating-linear-gradient(105deg, #df516c, #ffa17f 7px, #ffe6c3 12px, #ffac85 15px, #df516c 21px);
+}
+.decoration[data-decoration="lighthouse"] {
+  --accent: light-dark(#d63133, #ff7568);
+  --rim: repeating-linear-gradient(155deg, #ed3440 0 10px, #fff3d3 10px 17px, #314f7a 17px 21px, #fff3d3 21px 28px);
+}
+.decoration[data-decoration="octopus"] {
+  --accent: light-dark(#a42fc4, #e097ff);
+  --rim: linear-gradient(155deg, #7922b1, #e484ff 22%, #ff8abc 44%, #a42dd7 62%, #e179ff 87%, #8427cf);
+}
+
+/* Sky */
+.decoration[data-decoration="sun"] {
+  --accent: light-dark(#d86b00, #ffbd31);
+  --rim: linear-gradient(95deg, #f26509, #ffb500 22%, #ffe532 43%, #fff690 49% 51%, #ffe532 57%, #ffb500 78%, #f26509);
+}
+.decoration[data-decoration="moon"] {
+  --accent: light-dark(#5553b4, #b6acff);
+  --rim: linear-gradient(125deg, #4e509e, #9774eb 26%, #4341aa 51%, #af8bfc 76%, #ffdf79 77%, #ffeaae);
+}
+.decoration[data-decoration="rainbow"] {
+  --accent: light-dark(#7160da, #ad9bff);
+  --rim: linear-gradient(105deg, #ff3a68 6%, #ff971e 21%, #ffde39 34%, #19d985 50%, #11caef 66%, #506bfc 80%, #c352ff 95%);
+}
+.decoration[data-decoration="snowflake"] {
+  --accent: light-dark(#188ebc, #9ef6ff);
+  --rim: repeating-linear-gradient(125deg, #269add, #8af2ff 12px, #e7fdff 18px 21px, #50dafa 22px, #269add 36px);
+}
+.decoration[data-decoration="rocket"] {
+  --accent: light-dark(#cc3542, #ff7768);
+  --rim: linear-gradient(115deg, #ff6422, #ffdd45 13%, #eb3448 13% 22%, #4383ce 22%, #e0faff 52%, #4383ce 78%, #ff404e 78%);
+}
+.decoration[data-decoration="balloon"] {
+  --accent: light-dark(#d12578, #ff82ae);
+  --rim: repeating-linear-gradient(100deg, #e52782 0 9px, #ff657c 9px 13px, #ffbb29 13px 22px, #fff195 22px 26px);
+}
+
+/* Magic */
+.decoration[data-decoration="gem"] {
+  --accent: light-dark(#008575, #46e5ba);
+  --rim: repeating-linear-gradient(125deg, #00958c, #13dcac 16px, #abffe3 25px, #00ba98 25px, #007b79 42px);
+}
+.decoration[data-decoration="potion"] {
+  --accent: light-dark(#bf138d, #ff7edd);
+  --rim: linear-gradient(145deg, #7c32cd 8%, #ec23b5 24%, #ff81db 40%, #ce1590 62%, #a34aeb 83%, #7bdeff);
+}
+.decoration[data-decoration="wizard"] {
+  --accent: light-dark(#6134be, #b695ff);
+  --rim: repeating-linear-gradient(120deg, #6433cd, #a773ff 17px, #7041e8 28px, #ffc23f 28px 31px, #6433cd 31px 38px);
+}
+.decoration[data-decoration="key"] {
+  --accent: light-dark(#ae6810, #fbc45b);
+  --rim: linear-gradient(115deg, #b05a12, #ffce52 23%, #db861a 36%, #fff097 64%, #c47110 74%, #1ab6a5 74% 87%, #ffc440 87%);
+}
+.decoration[data-decoration="ghost"] {
+  --accent: light-dark(#7365bd, #cbccff);
+  --rim: repeating-linear-gradient(160deg, #8178d9, #afb6fa 19px, #f6f8ff 32px, #afb6fa 45px, #8178d9 64px);
+}
+.decoration[data-decoration="spellbook"] {
+  --accent: light-dark(#be2541, #ff5e77);
+  --rim: repeating-linear-gradient(95deg, #a4173f 0 4px, #ffd158 4px 7px, #b61738 7px 10px, #ffd158 10px 12px, #ed3447 12px, #a4173f 46px);
+}
+
+/* Keep the rim inside the live border. As the map zooms out, strengthen the ends and
+   add a soft halo so even a small chip stands out. Leave the heat colour behind the name. */
+.agent > .decoration {
+  --weight: clamp(2px, 1.6px * var(--inv-k), 3.5px);
+  --halo: clamp(0px, 2px * var(--inv-k) - 2px, 3px);
+  --wash: color-mix(in srgb, var(--accent) clamp(26%, 18% * var(--inv-k), 50%), transparent);
+  position: absolute; inset: 0; pointer-events: none; border-radius: 8px;
+  background: linear-gradient(to right, var(--wash), transparent var(--wash-left, 50px)),
+              linear-gradient(to left, var(--wash), transparent var(--wash-right, 8px));
+  box-shadow: 0 0 0 var(--halo) color-mix(in srgb, var(--accent) 26%, transparent),
+              0 0 calc(4 * var(--halo)) var(--halo) color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.agent:is(.running, .waiting, .failed, .unlinked) > .decoration { inset: 1.5px; border-radius: 6.5px; }
+.agent > .decoration::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit;
+  padding: var(--weight); padding-left: calc(5px + var(--halo));
+  background: var(--rim, var(--accent));
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.agent.brain > .decoration { --wash-left: 8px; }
+.agent:has(> .decoration svg) { --wash-right: 36px; padding-right: 38px; }
+.agent > .decoration svg {
+  position: absolute; right: 19px; top: 50%; transform: translate(50%, -50%);
+  width: calc(26px + 2 * var(--halo)); aspect-ratio: 1;
+}
+.agent.subagent:has(> .decoration) { --wash-left: 24px; --wash-right: 3px; }
+.agent.subagent > .decoration { --weight: 1.5px; border-radius: 4px; }
+.agent.subagent > .decoration::before { padding-left: 2.5px; }
+.agent.subagent:has(> .decoration svg) { --wash-right: 21px; padding-right: 23px; }
+.agent.subagent > .decoration svg { right: 11px; width: 16px; }
+
+/* Carry agent decorations onto footer dock chips and floating chat headers. */
+.chat-chip > .decoration {
+  --wash: color-mix(in srgb, var(--accent) 16%, transparent);
+  position: absolute; inset: 0; pointer-events: none; border-radius: inherit; z-index: 0;
+  background: linear-gradient(to right, var(--wash), transparent 44px),
+              linear-gradient(to left, var(--wash), transparent 28px);
+}
+.chat-chip > .decoration::before {
+  content: ''; position: absolute; inset: 0; border-radius: inherit;
+  padding: 2px; padding-left: 4px;
+  background: var(--rim, var(--accent));
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+.chat-chip:has(> .decoration) { box-shadow: var(--chat-chip-shadow); }
+.chat-chip.pinned:has(> .decoration) { box-shadow: 0 0 0 1px var(--ack-soft-border), var(--chat-chip-shadow); }
+.chat-chip > :not(.decoration) { position: relative; z-index: 1; }
+.chat-chip .chat-deco-pin {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: calc(16px * var(--ui-scale, 1)); height: calc(16px * var(--ui-scale, 1));
+}
+.chat-chip .chat-deco-pin svg { width: 100%; height: 100%; display: block; }
+
+.chat-slot-head > .decoration {
+  --wash: color-mix(in srgb, var(--accent) 12%, transparent);
+  position: absolute; inset: 0; pointer-events: none; z-index: 0;
+  background: linear-gradient(to bottom, var(--wash), transparent 100%);
+}
+.chat-slot-head > .decoration::before {
+  content: ''; position: absolute; left: 0; right: 0; top: 0; height: 3px;
+  background: var(--rim, var(--accent));
+}
+.chat-slot-head > :not(.decoration) { position: relative; z-index: 1; }
+.chat-slot-title .chat-deco-pin {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: calc(18px * var(--ui-scale, 1)); height: calc(18px * var(--ui-scale, 1));
+}
+.chat-slot-title .chat-deco-pin svg { width: 100%; height: 100%; display: block; }
+
+/* The hovered chip's actions and a highlight pinned elsewhere would obscure the preview. */
+.agent.decorating .agent-actions { display: none; }
+#world.dim .agent.decorating { opacity: 1; }
+
+/* All rows share one selection. */
+.decoration-picker {
+  --swatch-height: clamp(23px, 6.5vh, 25px * var(--ui-scale));
+  --pin-height: clamp(25px, 7vh, 32px * var(--ui-scale));
+  padding: 2px 7px 5px;
+}
+.decoration-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; color: var(--ink-2); }
+.decoration-title { flex: none; }
+.decoration-head-end { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.decoration-name {
+  font-size: var(--text-meta); color: var(--ink); font-weight: 600;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.decoration-search-btn {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: calc(24px * var(--ui-scale, 1)); height: calc(24px * var(--ui-scale, 1));
+  padding: 0; border: 1px solid transparent; border-radius: 5px;
+  background: none; color: var(--ink-2); cursor: pointer;
+}
+.decoration-search-btn:hover { background: var(--chip); border-color: var(--border); color: var(--ink); }
+.decoration-search-btn[aria-expanded="true"] { background: var(--chip); border-color: var(--border-strong); color: var(--ink); }
+.decoration-search-btn svg {
+  width: calc(13px * var(--ui-scale, 1)); height: calc(13px * var(--ui-scale, 1));
+  display: block; pointer-events: none;
+}
+.decoration-search { position: relative; display: flex; align-items: center; margin-top: 5px; }
+.decoration-search[hidden], .decoration-rows[hidden], .decoration-row[hidden],
+.decoration-row button[hidden], .decoration-empty:empty { display: none; }
+#menu .decoration-search input {
+  width: 100%; padding: 3px calc(26px * var(--ui-scale, 1)) 3px 8px;
+  font-size: var(--text-meta); line-height: 1.4; color: var(--ink);
+  -webkit-appearance: none; appearance: none;
+}
+#menu .decoration-search input::placeholder { color: var(--muted); }
+#menu .decoration-search input:hover { border-color: var(--muted); }
+#menu .decoration-search input::-webkit-search-cancel-button,
+#menu .decoration-search input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; }
+.decoration-search-clear {
+  position: absolute; right: 1px; top: 50%; transform: translateY(-50%);
+  display: inline-flex; align-items: center; justify-content: center;
+  width: calc(24px * var(--ui-scale, 1)); height: calc(24px * var(--ui-scale, 1));
+  padding: 0; border: 0; border-radius: 4px;
+  background: none; color: var(--muted); cursor: pointer;
+}
+.decoration-search-clear:hover { color: var(--ink); }
+.decoration-search-clear svg {
+  width: calc(10px * var(--ui-scale, 1)); height: calc(10px * var(--ui-scale, 1));
+  display: block; pointer-events: none;
+}
+.decoration-rows {
+  display: flex; flex-direction: column; gap: 3px;
+  margin: 3px -3px -3px; padding: 3px;
+  max-height: min(calc(252px * var(--ui-scale, 1)), 48vh);
+  overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.decoration-empty {
+  padding: 10px 4px 6px; text-align: center;
+  font-size: var(--text-meta); color: var(--muted);
+}
+.decoration-row {
+  display: grid; grid-template-columns: repeat(var(--cols, 6), minmax(0, 1fr));
+  gap: 3px; flex: none;
+}
+.decoration-row button {
+  display: grid; place-items: center; min-width: 0; height: var(--swatch-height); padding: 2px;
+  cursor: pointer; background: none; border: 0; border-radius: 7px; scroll-margin-block: 4px;
+}
+.decoration-row button.preview { background: var(--border); }
+.decoration-row button[aria-pressed="true"] { box-shadow: inset 0 0 0 1.5px var(--ink); }
+.decoration-row .decoration {
+  display: grid; place-items: center; width: 100%; height: 100%; border: 2px solid var(--accent);
+  border-radius: 5px; background: color-mix(in srgb, var(--accent) 12%, var(--chip));
+}
+.decoration-row .decoration[data-decoration="none"] {
+  width: min(100%, 18px * var(--ui-scale), var(--swatch-height) - 4px); height: auto; aspect-ratio: 1;
+  border: 1.5px solid var(--muted); border-radius: 50%;
+  background: linear-gradient(135deg, transparent 45%, var(--muted) 46% 54%, transparent 55%) var(--chip);
+}
+.decoration-row + .decoration-row button { height: var(--pin-height); }
+.decoration-row + .decoration-row .decoration {
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  --face: color-mix(in srgb, var(--accent) 14%, var(--chip));
+  background: var(--face);
+}
+/* Show the finish here too when the menu is too close to the chip. */
+.decoration-row + .decoration-row button.preview .decoration {
+  border-color: transparent;
+  background: linear-gradient(var(--face) 0 0) padding-box, var(--rim) border-box;
+}
+.decoration-row svg {
+  width: 100%; max-width: calc(23px * var(--ui-scale)); height: min(23px * var(--ui-scale), var(--pin-height) - 6px);
+}
+
+/* On shorter screens let Details and Seen share the name line. The pin list stays
+   bounded inside .decoration-rows, and #menu scrolls if a large text setting needs more room. */
+@media (max-height: 610px) {
+  #menu:has(> .decoration-picker):not([hidden]) {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto auto;
+  }
+  #menu:has(> .decoration-picker) > .m-head { align-self: center; padding-block: 0; }
+  #menu:has(> .decoration-picker) > :is(.m-sep, .m-row, .decoration-picker, :last-child) { grid-column: 1 / -1; }
+}
+@media (max-height: 490px) {
+  #menu:has(> .decoration-picker) > .m-sep { margin-block: 2px; }
+  #menu:has(> .decoration-picker) > .m-row { padding-block: 1px; }
+  #menu:has(> .decoration-picker) > .m-item { padding-block: 2px; }
+  .decoration-picker { padding-block: 0; }
+  .decoration-picker .decoration-search { margin-top: 3px; }
+  .decoration-picker .decoration-rows { margin-top: 0; gap: 2px; }
+}

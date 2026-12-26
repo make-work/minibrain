@@ -19,9 +19,10 @@ MAX_ENTRIES = 2048
 FILE_ID_RE = re.compile(r"^[0-9a-f]{32}\Z")
 _LINE_SUFFIX = re.compile(r"(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)\Z")
 
-# Safe view-only documents and images: opened directly. Everything else is revealed in Finder.
+# Documents, images, and local HTML pages: opened directly. Everything else is revealed in Finder.
 OPEN_EXTENSIONS = frozenset({
     ".md", ".txt", ".pdf",
+    ".html", ".htm",
     ".png", ".jpg", ".jpeg", ".webp", ".gif",
     ".csv", ".json", ".rtf",
     ".docx", ".xlsx", ".pptx",
@@ -138,7 +139,7 @@ def _is_excluded_relative(rel_path):
 
 
 def action_for(path):
-    """Return 'open' for safe view-only documents and images, else 'reveal'."""
+    """Return 'open' for documents, images, and local HTML pages, else 'reveal'."""
     ext = os.path.splitext(os.path.basename(path))[1].lower()
     return "open" if ext in OPEN_EXTENSIONS else "reveal"
 

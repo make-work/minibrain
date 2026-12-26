@@ -674,6 +674,7 @@ const load = path => {
 ({attachSent} = eval(load(sentFile) + '\n({attachSent})'));
 const source = load(file);
 const ResizeObserver = class { observe() {} };
+const MutationObserver = class { observe() {} };
 const workProbe = title === 'Journeys' ? '\ndoc = {id: "fixture"}; updateWork(); return privateWork;' : '';
 const privateWork = await eval('(async () => {\n' + source + workProbe + '\n})()');
 function assertMasked(masked) {

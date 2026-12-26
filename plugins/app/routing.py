@@ -410,6 +410,46 @@ class Roster:
             route = self._search(entry, lane if link else lane or entry["lane"], says, own)
         return route if route.agent else route._replace(closed=self.closed(says))
 
+    def confirmed_override(self, entry, lane, link):
+        """An already routed item can be quiet only with independent evidence of its old place and new session."""
+        parts, name = link_parts(link), _fold(lane)
+        if not entry or entry.get("scope") or not parts or not parts[2] or not name:
+            return None
+        scheme, _, sid, ws, _ = parts
+        old = (scheme, sid)
+        if old in self._by_session or old in self._hidden:
+            return None
+        if old in self._remembered:
+            window, previous = self._remembered[old]
+            if _fold(previous) != name or (ws and scheme != T3_SCHEME and address({"ws": window})[2] != ws):
+                return None
+        else:
+            window = self._windows.get((scheme, ws))
+        # A T3 environment alone does not identify a project. An old collection link can establish its brain.
+        places = self._around(window, old)
+        if not places:
+            return None
+        route = self.route(entry, lane, link)
+        if not route.agent:
+            return None
+        matches = [a for a in (*self.open, *self._unseen) if _fold(a.get("name")) == name and places & self._home(a)]
+        if len(matches) != 1:
+            return None
+        agent = matches[0]
+        if (agent.get("id") != route.agent or agent.get("subagent_of") or agent.get("stale")
+                or not agent.get("ws") or not agent.get("tab")):
+            return None
+        app, session, env, _ = address(agent)
+        if app != scheme or not session or len(self._by_session[app, session]) != 1:
+            return None
+        if app == T3_SCHEME:
+            own = link_parts(agent.get("open_url"), (T3_SCHEME,))
+            if not ws or ws != env or not own or own[2] != session:
+                return None
+        elif not any(not tab.get("closed") and address(tab) == address(agent) for tab in self._tabs):
+            return None
+        return route.agent
+
     def _alike(self, one, other):
         """Whether two parsed links name the same session, or else the same tab or workspace."""
         if not (link_identity(one) and link_identity(other)):

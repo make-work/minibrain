@@ -457,6 +457,11 @@ class BridgeStore:
             raise ValueError("invalid mode")
         self._change(lambda doc: doc.update(mode=mode))
 
+    def pending_count(self):
+        """Number of bridge pairs currently holding a pending first-message request."""
+        doc = self._load()
+        return sum(1 for link in doc["links"] if link["pending_message_id"] is not None)
+
     def _new_link(self, a, b):
         link = {"id": "b" + uuid.uuid4().hex[:12], "a": _end(a), "b": _end(b), "created_at": self._now(), "resumed_at": None,
                 "paused": False, "paused_reason": None, "a_to_b": None, "b_to_a": None, "last_side": None,

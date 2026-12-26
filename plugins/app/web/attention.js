@@ -1,7 +1,8 @@
 // Tier routing, sorting and browser-local Seen and Snooze state.
 
-import { deliveryDay, dueWord, matchesLegacyNowSnooze, svg, store, validHttpsUrl } from './util.js';
+import { deliveryDay, dueWord, matchesLegacyNowSnooze, svg, store, t3Env, validHttpsUrl } from './util.js';
 import { groupOf } from './state.js';
+import { isUnread, talkKey, talks } from './marks.js';
 
 const KEY = 'agents-map.seen.v1';
 const ITEM = 'item:';
@@ -15,6 +16,7 @@ function load(key = KEY) {
   return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
 }
 
+export const isDismissedReply = it => Boolean(it?.reply && it.reply.kind === 'dismissal');
 export const isResolvedReply = it => Boolean(it?.reply && it.reply.kind !== 'ask');
 const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil && !isResolvedReply(it);
 const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(hasActiveNow);
@@ -29,14 +31,14 @@ const hasHighPriorityBacklog = items => (items || []).some(it =>
 // Team work whose own state says it is under way or stuck. An unmet need alone does not make a task active.
 export const isActiveWork = it => it.tier === 'team' && (it.state === 'in-progress' || it.state === 'blocked');
 export const isLateWork = it => Boolean(it.pastDelivery || it.overdue);
-// What every Backlog pill and tab counts: decisions plus active work, and the words
-// behind an amber tint ('' for none).
+const backlogCue = (high, late) => [high && 'high priority', late && late + ' late'].filter(Boolean).join(', ');
+// Fallback for consumers without the unified projector.
 export function backlogSummary(topNow, topLater, teamItems) {
-  const work = teamItems.filter(isActiveWork), late = work.filter(isLateWork).length;
+  const work = teamItems.filter(it => isActiveWork(it) && !it.followedInThreads), late = work.filter(isLateWork).length;
   const high = hasHighPriorityBacklog(topLater) || work.some(it => it.priority === 'high');
   return {
     count: activeBacklogCount(topNow, topLater) + work.length,
-    cue: [high && 'high priority', late && late + ' late'].filter(Boolean).join(', '),
+    cue: backlogCue(high, late),
   };
 }
 
@@ -107,7 +109,8 @@ function keySource(k) {
   return '';
 }
 
-const byRecordDate = (a, b) => b.recordDate.localeCompare(a.recordDate) ||
+const lexical = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const byRecordDate = (a, b) => lexical(b.recordDate || '', a.recordDate || '') ||
   (b.recordAt ?? -1) - (a.recordAt ?? -1);
 const newestFirst = (a, b) => byRecordDate(a, b) || a.id.localeCompare(b.id);
 const PRIO_RANK = { high: 0, medium: 1, '': 1, low: 2 };
@@ -165,10 +168,18 @@ export function formatRecordDate(it, now = new Date()) {
   }
   return formatRecordDay(it.recordDate, now);
 }
-const laterRank = it => it.due ? 0 : it.stale ? 2 : 1;
-const compareLater = (a, b) => Number(isResolvedReply(a)) - Number(isResolvedReply(b)) || laterRank(a) - laterRank(b) || (a.due
-  ? (a.entersNow || a.due).localeCompare(b.entersNow || b.due) || a.id.localeCompare(b.id)
-  : prioRank(a) - prioRank(b) || newestFirst(a, b));
+// Mirror tasks._later_band. Calendar days come from the snapshot, independent of the browser time zone.
+function laterBand(it) {
+  if (!it.due && it.stale) return 5;
+  const high = it.priority === 'high', days = it.days_until_due;
+  if (high && (!it.due || Number.isFinite(days) && days - it.lead <= 7)) return 1;
+  if (Number.isFinite(days) && days <= 10) return 2;
+  return high ? 3 : 4;
+}
+export const compareLater = (a, b) => Number(isResolvedReply(a)) - Number(isResolvedReply(b)) ||
+  laterBand(a) - laterBand(b) || prioRank(a) - prioRank(b) || Number(!a.due) - Number(!b.due) ||
+  (a.due ? lexical(a.entersNow || a.due, b.entersNow || b.due) : byRecordDate(a, b)) ||
+  lexical(a.id, b.id) || lexical(a.source, b.source);
 
 // Past delivery first, then overdue, then today's; within each by priority, then the nearest date.
 export function activeWork(items, now = new Date()) {
@@ -233,6 +244,23 @@ function askItem(agent, created_at, obscure, {title, summary = '', ...fields}) {
 // A question a T3 Code agent waits on (questions.js), without any of its words. No collection id can hold a colon.
 const questionItem = (agent, {ref, created_at}, obscure) =>
   askItem(agent, created_at, obscure, {id: ref, source: 't3:question', question: true, title: 'Question from T3 Code'});
+function minibrainPendingKind(agent) {
+  if (agent.pending_kind === 'approval' || agent.pending_kind === 'question') return agent.pending_kind;
+  if (agent.state === 'waitingForApproval') return 'approval';
+  if (agent.state === 'waitingForQuestion') return 'question';
+  return '';
+}
+const minibrainQuestionRef = (agent, kind = minibrainPendingKind(agent)) =>
+  agent.pending_interaction_id ? agent.id + ':' + agent.pending_interaction_id : agent.id + ':' + kind;
+const minibrainQuestionItem = (agent, obscure) => {
+  const kind = minibrainPendingKind(agent);
+  return askItem(agent, agent.state_at, obscure, {
+    id: minibrainQuestionRef(agent, kind), source: 'minibrain:question', question: true, host: 'minibrain-agent',
+    ...(agent.pending_interaction_id ? {pending_interaction_id: agent.pending_interaction_id} : {}),
+    approval: kind === 'approval',
+    title: kind === 'approval' ? 'Approval in Minibrain Agent' : 'Question from Minibrain Agent',
+  });
+};
 
 // The first message between two agents, on the card of the one that sent it.
 const bridgeItem = (from, to, raw, obscure) => askItem(from, raw.created_at, obscure, {id: raw.id, source: 'bridge:request',
@@ -242,18 +270,101 @@ const tiers = ['now', 'ack', 'later', 'coming', 'team'];
 const comparators = { now: compareNow, ack: newestFirst, later: compareLater };
 const itemField = tier => tier + 'Items';
 
-export function applyCollections(collections, agents, allById, obscure, bridges = []) {
-  return normalizeCollections(collections, agents, allById, obscure, false, bridges);
+function inboxTopics(inbox) {
+  if (!inbox) return null;
+  if (Array.isArray(inbox)) return inbox;
+  if (Array.isArray(inbox.topics)) return inbox.topics;
+  if (inbox.topics && typeof inbox.topics === 'object') {
+    const topics = Object.entries(inbox.topics).filter(([, t]) => t && typeof t === 'object');
+    return topics.length ? topics.map(([topicId, t]) => ({...t, topicId})) : null;
+  }
+  if (Array.isArray(inbox.items)) return inbox.items;
+  return null;
 }
 
-export function projectCollections(collections, agents) {
+const isSettledTopic = t => Boolean(
+  t?.settled || t?.disposition === 'settled' || t?.home === 'settled' || t?.section === 'settled' || t?.status === 'settled'
+);
+
+function topicHome(t) {
+  if (isSettledTopic(t)) return 'settled';
+  const home = t?.home || t?.section;
+  if (home === 'now' || home === 'threads' || home === 'backlog' || home === 'fyi' || home === 'snoozed') return home;
+  return 'threads';
+}
+
+function topicItemKey(t) {
+  if (typeof t?.card_key === 'string' && t.card_key) return t.card_key;
+  const id = t?.topicId || t?.topic_id;
+  if (typeof id === 'string' && id.startsWith('card:')) return id.slice(5);
+  if (typeof t?.itemKey === 'string' && t.itemKey) return t.itemKey;
+  if (typeof t?.item_key === 'string' && t.item_key) return t.item_key;
+  if (typeof t?.source === 'string' && t.source && !t.source.startsWith('talk:') && typeof t?.id === 'string' && t.id) {
+    return t.source + '/' + t.id;
+  }
+  if (typeof t?.thread === 'string' && t.thread.includes('/')) return t.thread;
+  if (typeof t?.key === 'string' && t.key.includes('/')) return t.key;
+  return '';
+}
+
+function topicAgentId(t) {
+  return t?.agentId || t?.agent_id || t?.agent || null;
+}
+
+function topicUnread(t) {
+  if (!t || isSettledTopic(t) && !t.unread && !(t.unread_count > 0)) return false;
+  if (t.unread === true || (Number.isFinite(t.unread_count) && t.unread_count > 0)) return true;
+  if (t.talk && isUnread(t.talk)) return true;
+  if (Number.isFinite(t.replied) && t.agent && t.thread) return isUnread(t);
+  return false;
+}
+
+function topicHasIssue(t) {
+  return Boolean(
+    t?.issue || t?.has_issue || t?.delivery_issue || t?.problem ||
+    t?.delivery === 'failed' || t?.delivery === 'uncertain' || t?.delivery === 'error'
+  );
+}
+
+function followedThreadKeys(inbox) {
+  const keys = new Set();
+  const list = inboxTopics(inbox);
+  if (!list) return keys;
+  for (const t of list) {
+    if (isSettledTopic(t) || topicHome(t) !== 'threads') continue;
+    const key = topicItemKey(t);
+    if (key) keys.add(key);
+  }
+  return keys;
+}
+
+function settledTopicKeys(inbox) {
+  const keys = new Set();
+  const list = inboxTopics(inbox);
+  if (!list) return keys;
+  for (const t of list) {
+    if (!isSettledTopic(t)) continue;
+    for (const k of [topicItemKey(t), t?.thread, t?.topicId, t?.topic_id, t?.id]) {
+      if (typeof k === 'string' && k) keys.add(k);
+    }
+  }
+  return keys;
+}
+
+export function applyCollections(collections, agents, allById, obscure, bridges = [], inbox = null, minibrainQuestions = false) {
+  if (typeof inbox === 'boolean') { minibrainQuestions = inbox; inbox = null; }
+  return normalizeCollections(collections, agents, allById, obscure, false, bridges, inbox, minibrainQuestions);
+}
+
+export function projectCollections(collections, agents, inbox = null) {
   const stubs = (Array.isArray(agents) ? agents : []).filter(a => a?.id).map(a => ({...a, win: a.ws ? {id: a.ws} : null}));
-  return normalizeCollections(collections, stubs, new Map(stubs.map(a => [a.id, a])), false, true);
+  return normalizeCollections(collections, stubs, new Map(stubs.map(a => [a.id, a])), false, true, [], inbox, false);
 }
 
-function normalizeCollections(collections, agents, allById, obscure, readOnly, bridges = []) {
+function normalizeCollections(collections, agents, allById, obscure, readOnly, bridges = [], inbox = null, minibrainQuestions = false) {
   const s = load(), live = new Set(), snoozes = load(SNOOZE), activeSnoozes = new Set(), now = Date.now();
   const ackSeenMap = load(ACK_SEEN_KEY), liveAck = new Set(), authoritative = new Set();
+  const followedKeys = followedThreadKeys(inbox), settledKeys = settledTopicKeys(inbox);
   let migratedSnooze = false;
   const buckets = Object.fromEntries(tiers.map(tier => [tier, []]));
 
@@ -317,7 +428,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
         metrics: obscure || !Array.isArray(metrics) ? [] : metrics.filter(m => m && m.value && m.label),
         checks: obscure || !Array.isArray(checks) ? [] : checks.filter(c => c && c.label),
         table: obscure || !table || !Array.isArray(table.headers) || !Array.isArray(table.rows) ? null : table,
-        reply: reply ? (obscure ? {kind: reply.kind, choice: '', summary: 'Replied', replied_at: reply.replied_at} : reply) : null,
+        reply: reply ? (obscure ? {kind: reply.kind, choice: '', summary: reply.kind === 'dismissal' ? 'Dismissed' : 'Replied', replied_at: reply.replied_at} : reply) : null,
         recordSource: obscure ? '' : (record_source || ''),
         sourceUrl: obscure ? '' : validHttpsUrl(source_url),
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),
@@ -338,6 +449,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
         agentEffort: target?.brain ? '' : (target?.effort ?? ''),
         groupId: target?.win ? groupOf(target.win.id)?.id ?? null : null,
         snoozedUntil: null,
+        followedInThreads: followedKeys.has(col.id + '/' + raw.id),
       };
       if (tier === 'ack') {
         const key = ackKey(col.id, raw.id, title, state_raw);
@@ -371,6 +483,10 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
   }
 
   if (!readOnly) for (const a of agents) {
+    if (a.host === 'minibrain-agent' && minibrainQuestions && !a.stale && !a.closed && a.win && minibrainPendingKind(a)) {
+      buckets.now.push(minibrainQuestionItem(a, obscure));
+      continue;
+    }
     if (a.host !== 't3code' || a.stale || !a.win || !Array.isArray(a.t3_questions)) continue;
     const refs = new Set();
     for (const q of a.t3_questions) {
@@ -391,7 +507,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
     if (!readOnly) for (const it of buckets[tier]) allById.get(it.agentId || it.closedAgentId)?.[itemField(tier)].push(it);
   }
   const all = { allNow: buckets.now, allAck: buckets.ack, allLater: buckets.later,
-    allComing: buckets.coming, allTeam: buckets.team };
+    allComing: buckets.coming, allTeam: buckets.team, followedKeys, settledKeys };
   if (readOnly) return all;
   const general = [...buckets.now, ...buckets.ack, ...buckets.later, ...buckets.coming].filter(it => !it.agentId);
   const activeGeneral = general.filter(it => isActiveNow(it) || (it.tier === 'ack' && !it.ackSeen));
@@ -457,16 +573,16 @@ export function markSeen(a) {
   a.seen = true;
 }
 
-export function markAckSeen(a) {
-  if (!a || !a.ackItems || !a.ackItems.length) return;
+export function markAckSeen(a, items = a?.ackItems) {
+  if (!a || !items?.length) return;
   const saved = load(ACK_SEEN_KEY), keys = new Set();
-  a.ackItems.forEach(function (it) {
+  items.forEach(function (it) {
     const ak = ackKeys.get(it);
     if (ak) { saved[ak] = true; keys.add(ak); }
     it.ackSeen = true;
   });
   store('local', ACK_SEEN_KEY, saved);
-  a.unseenAcks = false;
+  a.unseenAcks = a.ackItems.some(it => !it.ackSeen);
   a.needMarks = a.needMarks.filter(([key]) => !keys.has(key));
   a.needs = !!a.needMarks.length;
   const seen = load();
@@ -505,6 +621,242 @@ export function backlogIcon() {
   s.appendChild(svg('circle', { cx: 2, cy: 6, r: 0.75, fill: 'currentColor' }));
   s.appendChild(svg('circle', { cx: 2, cy: 9, r: 0.75, fill: 'currentColor' }));
   return s;
+}
+
+// Crisp speech-thread mark for Threads pill.
+export function threadsIcon() {
+  const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
+  s.appendChild(svg('path', {
+    d: 'M2 3.2A1.7 1.7 0 0 1 3.7 1.5h4.6A1.7 1.7 0 0 1 10 3.2v3.6a1.7 1.7 0 0 1-1.7 1.7H5.5L3 10.6V8.5h-.3A1.7 1.7 0 0 1 2 6.8Z',
+    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linejoin': 'round'
+  }));
+  return s;
+}
+
+/* ---------- unified inbox projection (registerInboxProjector hook + local fallback) ---------- */
+let inboxProjector = null;
+
+// Lane 2 (web/inbox.js) registers projectInbox(model, opts) here so map chips and bar counts share one projection.
+export function registerInboxProjector(fn) {
+  inboxProjector = typeof fn === 'function' ? fn : null;
+}
+
+const ZERO_COUNTS = { now: 0, threads: 0, backlog: 0, fyi: 0, unread: 0, issues: 0 };
+function normalizeCounts(raw, cue) {
+  return {
+    backlogCue: cue,
+    now: Number(raw?.now) || 0,
+    threads: Number(raw?.threads) || 0,
+    backlog: Number(raw?.backlog) || 0,
+    fyi: Number(raw?.fyi) || 0,
+    unread: Number(raw?.unread) || 0,
+    issues: Number(raw?.issues) || 0,
+  };
+}
+
+function groupedRoots(nowItems, laterItems) {
+  const owners = new Map();
+  for (const it of [...nowItems, ...laterItems]) {
+    const owner = it.agentId || it.closedAgentId || '';
+    if (!owners.has(owner)) owners.set(owner, { now: [], later: [] });
+    owners.get(owner)[it.tier].push(it);
+  }
+  const roots = new Map();
+  for (const { now, later } of owners.values()) {
+    const { topNow, topLater } = topUserItems(now, later);
+    for (const it of [...topNow, ...topLater]) roots.set(it.source + '/' + it.id, it);
+  }
+  const ranked = items => items.map(it => roots.get(it.source + '/' + it.id)).filter(Boolean);
+  return { topNow: ranked(nowItems), topLater: ranked(laterItems) };
+}
+
+function talkMatchesScope(model, t, inScope, agentId) {
+  const known = model.allById?.get(t.agent);
+  const sameEnv = known && t3Env(known) === (t.env || '');
+  const liveAgentId = sameEnv ? known.id : null;
+  if (agentId) return liveAgentId === agentId || (!liveAgentId && t.agent === agentId);
+  const probe = liveAgentId && model.byId?.has(liveAgentId)
+    ? { agentId: liveAgentId, closedAgentId: null, source: t.thread.includes('/') ? t.thread.slice(0, t.thread.lastIndexOf('/')) : '', id: t.thread.split('/').pop(), lane: '' }
+    : { agentId: null, closedAgentId: liveAgentId || t.agent || null, source: '', id: t.thread || '', lane: '' };
+  return inScope(probe);
+}
+
+function topicMatchesScope(model, t, inScope, agentId) {
+  const aid = topicAgentId(t);
+  if (agentId) return aid === agentId;
+  if (!aid) return inScope({ agentId: null, closedAgentId: null, source: t?.source || '', id: t?.id || '', lane: t?.lane || '' });
+  const inView = model.byId?.has(aid);
+  return inScope({ agentId: inView ? aid : null, closedAgentId: inView ? null : aid, source: t?.source || '', id: t?.id || '', lane: t?.lane || '' });
+}
+
+function fallbackProjectInbox(model, opts = {}) {
+  if (!model?.attention) {
+    return { counts: { ...ZERO_COUNTS }, agentCounts: () => ({ ...ZERO_COUNTS }) };
+  }
+  const inScope = typeof opts.inScope === 'function' ? opts.inScope : () => true;
+  const obscure = Boolean(opts.obscure);
+  const issueAgents = opts.issueAgents instanceof Set ? opts.issueAgents : null;
+  const topics = inboxTopics(model.inbox);
+  const settledKeys = model.attention.settledKeys || settledTopicKeys(model.inbox);
+  const liveTalks = obscure ? [] : talks();
+
+  function computeFor(filterItem, agentId = null) {
+    const nowItems = model.attention.allNow.filter(filterItem);
+    const laterItems = model.attention.allLater.filter(filterItem);
+    const ackItems = model.attention.allAck.filter(filterItem);
+    const teamItems = model.attention.allTeam.filter(filterItem);
+    const { topNow, topLater } = agentId ? topUserItems(nowItems, laterItems) : groupedRoots(nowItems, laterItems);
+
+    const nowCount = activeNowCount(topNow);
+    const backlog = backlogSummary(topNow, topLater, teamItems);
+    const fyi = ackItems.length;
+
+    const threadIds = new Set();
+    const unreadIds = new Set();
+    const issueIds = new Set();
+
+    if (topics) {
+      for (const t of topics) {
+        if (!topicMatchesScope(model, t, inScope, agentId)) continue;
+        const id = t.topicId || t.topic_id || topicItemKey(t) || t.thread || t.id;
+        if (!id) continue;
+        const settled = isSettledTopic(t);
+        if (!obscure && !settled && topicHome(t) === 'threads') threadIds.add(id);
+        if (!obscure && topicUnread(t)) unreadIds.add(id);
+        if (topicHasIssue(t)) issueIds.add(id);
+      }
+      // Cross-check live unread talks when inbox metadata did not mark unread on a topic yet.
+      if (!obscure) {
+        for (const t of liveTalks) {
+          if (!isUnread(t) || !talkMatchesScope(model, t, inScope, agentId)) continue;
+          if (settledKeys.has(t.thread)) continue;
+          const id = t.thread.includes('/') ? t.thread : talkKey(t);
+          unreadIds.add(id);
+        }
+      }
+    } else {
+      // No model.inbox yet: derive Threads without Activity/Backlog/Chat double-counting.
+      const openObligations = new Set();
+      for (const it of [...nowItems, ...laterItems, ...ackItems]) {
+        if (it.tier === 'ack' || !isResolvedReply(it)) openObligations.add(it.source + '/' + it.id);
+      }
+      if (!obscure) {
+        for (const it of [...nowItems, ...laterItems]) {
+          if (!isResolvedReply(it) || isDismissedReply(it)) continue;
+          const k = it.source + '/' + it.id;
+          if (!settledKeys.has(k)) threadIds.add(k);
+        }
+        for (const t of liveTalks) {
+          if (!talkMatchesScope(model, t, inScope, agentId)) continue;
+          if (t.settled || settledKeys.has(t.thread)) continue;
+          const unread = isUnread(t);
+          const id = t.thread.includes('/') ? t.thread : talkKey(t);
+          if (unread) unreadIds.add(id);
+          const visible = !t.closed || unread || (t.awaited && t.thread.includes('/'));
+          if (visible && !openObligations.has(t.thread)) threadIds.add(id);
+        }
+      }
+    }
+
+    if (issueAgents) {
+      if (agentId) {
+        if (issueAgents.has(agentId)) issueIds.add('pending:' + agentId);
+      } else {
+        for (const aid of issueAgents) {
+          if (inScope({ agentId: aid, closedAgentId: null, source: '', id: '', lane: '' })) issueIds.add('pending:' + aid);
+        }
+      }
+    }
+
+    return {
+      now: nowCount,
+      threads: threadIds.size,
+      backlog: backlog.count,
+      backlogCue: backlog.cue,
+      fyi,
+      unread: unreadIds.size,
+      issues: issueIds.size,
+    };
+  }
+
+  const cache = new Map();
+  return {
+    counts: computeFor(inScope, null),
+    agentCounts(id) {
+      if (!id) return { ...ZERO_COUNTS };
+      if (!cache.has(id)) cache.set(id, computeFor(it => (it.agentId || it.closedAgentId) === id, id));
+      return cache.get(id);
+    },
+  };
+}
+
+export function projectInboxCounts(model, opts = {}) {
+  if (inboxProjector && model) {
+    const res = inboxProjector(model, opts);
+    if (res && typeof res.agentCounts === 'function') {
+      // Derive the tint and late count from the same projected roots as the number on the pill.
+      const high = new Set(), late = new Map();
+      for (const topic of res.sections?.backlog || []) {
+        const card = topic.card;
+        if (!card) continue;
+        for (const key of [null, topic.agentId || topic.closedAgentId || '']) {
+          if (card.priority === 'high') high.add(key);
+          if (isActiveWork(card) && isLateWork(card)) late.set(key, (late.get(key) || 0) + 1);
+        }
+      }
+      const cue = id => backlogCue(high.has(id), late.get(id));
+      return {
+        counts: normalizeCounts(res.counts, cue(null)),
+        agentCounts: id => normalizeCounts(res.agentCounts(id), cue(id)),
+      };
+    }
+  }
+  return fallbackProjectInbox(model, opts);
+}
+
+// Choice 5 (Option A): highest-priority active section for an agent's scoped coordination view.
+export function pickAgentFocusTab(counts) {
+  if (!counts) return 'threads';
+  if (counts.now > 0) return 'now';
+  if (counts.threads > 0 || counts.unread > 0) return 'threads';
+  if (counts.backlog > 0) return 'backlog';
+  if (counts.fyi > 0) return 'fyi';
+  return 'threads';
+}
+
+// Returns the newest unread reply target in scope (or for a specific agent), or null when none exists.
+export function firstUnreadTopic(model, { agentId = null, inScope = () => true, obscure = false } = {}) {
+  if (!model || obscure) return null;
+  const candidates = [];
+  const topics = inboxTopics(model.inbox);
+  if (topics) {
+    for (const t of topics) {
+      if (!topicUnread(t) || !topicMatchesScope(model, t, inScope, agentId)) continue;
+      const itemKey = topicItemKey(t) || null;
+      const topicId = t.topicId || t.topic_id || itemKey || t.thread || t.id || null;
+      candidates.push({
+        topicId,
+        itemKey,
+        agentId: topicAgentId(t),
+        thread: t.thread || itemKey || null,
+        at: Number(t.replied || t.unread_at || t.updated_at || t.asked || 0),
+      });
+    }
+  }
+  for (const t of talks()) {
+    if (!isUnread(t) || !talkMatchesScope(model, t, inScope, agentId)) continue;
+    const itemKey = t.thread.includes('/') ? t.thread : null;
+    candidates.push({
+      topicId: itemKey || t.thread || null,
+      itemKey,
+      agentId: t.agent || null,
+      thread: t.thread || null,
+      at: Number(t.replied || t.asked || 0),
+    });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => b.at - a.at);
+  return candidates[0];
 }
 
 export function itemStateText(it) {
