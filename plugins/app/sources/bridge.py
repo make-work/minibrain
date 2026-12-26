@@ -72,12 +72,12 @@ LINE_BREAKS = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 # Characters that reorder or hide text: bidi controls, zero-width marks and the invisible tag letters.
 # The joiners U+200C and U+200D stay, as some scripts and emoji need them.
 HIDDEN = re.compile("[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
-TAG_TEXT = re.compile(r"<(/?agents_map)", re.IGNORECASE)
+TAG_TEXT = re.compile(r"<(?=/?agents_map)|\[(?=agents map: from user)", re.IGNORECASE)
 
 
 def escape_tags(text):
-    """Escape anything that looks like the map's user tag, in any letter case. Only the map writes one around the user's own words."""
-    return TAG_TEXT.sub(r"&lt;\1", text)
+    """Escape anything that looks like the map's user tag or its line for T3 Code, in any letter case. Only the map marks the user's own words."""
+    return TAG_TEXT.sub(lambda found: "&lt;" if found[0] == "<" else "&#91;", text)
 
 
 class BridgeError(Exception):

@@ -2,7 +2,8 @@
 // so the reader takes the first opening line and the last closing line and a tag typed by him survives.
 
 export const escapeAttr = value => String(value)
-  .replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  .replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+  .replaceAll('\n', '&#10;');
 
 export const isTag = text => typeof text === 'string' && text.startsWith('<agents_map ');
 

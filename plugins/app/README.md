@@ -31,7 +31,7 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 A Minibrain Agent or T3 Code session can use `--follow` to request a notice when a T3 Code agent finishes, fails, is interrupted or needs the user. The notice can also report that the agent disappeared or that 24 hours passed without a stop.
 
-Messages you send from the map carry one `<agents_map from="user" …>` tag around your words; attached files and pasted pictures are `<file path="…" />` lines inside it. T3 Code plain chat has `from="user"` alone; answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill` stay raw. The map hides the tag in Chat when it verifies a match.
+Messages you send from the map carry one `<agents_map from="user" …>` tag around your words; attached files and pasted pictures are `<file path="…" />` lines inside it. In T3 Code, one plain first line says the same: `[Agents Map: from user, reply_to …]`, or `[Agents Map: from user]` in plain chat. Answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill` stay raw. The map hides the tag or line in Chat when it verifies a match.
 
 Anyone can copy the tag, but a copied tag proves nothing by itself, so agents should run `--sent-by-user <messageId>` before taking a consequential action. Only `yes` confirms the text matches what the user sent, including attachment paths but excluding file contents.
 

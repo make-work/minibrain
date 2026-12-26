@@ -49,7 +49,7 @@ from contextlib import closing
 from functools import lru_cache
 
 import tasks
-from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, outline, own, parse_tag, split_files, tag_message
+from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, head_line, outline, own, parse_tag, split_files, tag_message
 
 from .repoprompt import SEND_TARGET_KEYS, minibrain_roots, repo_folder
 from .state_io import replace_json
@@ -671,13 +671,14 @@ def is_raw_command(text):
 
 
 def label_user_message(text, tagged=False):
-    """Wrap text the user typed in plain T3 Code chat, whatever it contains. Only the map's own tagged sends pass tagged=True."""
+    """Mark what the user sends to T3 Code with one plain first line, whatever it contains. Only the map's own tagged sends
+    pass tagged=True: their tag becomes that line."""
     if tagged:
-        return text
+        return head_line(text)
     clean = text.strip() if isinstance(text, str) else ""
     if not clean or is_raw_command(text):
         return text
-    return tag_message({"from": "user"}, text)
+    return head_line(tag_message({"from": "user"}, text))
 
 
 def _digest(text):
@@ -3088,7 +3089,7 @@ class T3Source:
             direct = item_text == wanted or (truncated and item_text and wanted.startswith(item_text))
             ref, body = own(item_text)
             body = body.strip()
-            framed = (ref is not None and (not thread_ref or ref == thread_ref or ref.rpartition("/")[2] == thread_ref.rpartition("/")[2])
+            framed = ((ref is not None or parse_tag(item_text)) and (not thread_ref or ref == thread_ref or (ref or "").rpartition("/")[2] == thread_ref.rpartition("/")[2])
                       and (body == wanted or (truncated and body and wanted.startswith(body))))
             if direct or framed:
                 matches.append(entry["queuedRunId"])

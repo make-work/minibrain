@@ -4883,7 +4883,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.path.realpath(self.server.store.dir) != os.path.realpath(STATE_DIR):
             options += ["--state-dir", self.server.store.dir]
         original = data.get("text", "")
-        if threads.parse_tag(original):
+        if threads.wrapped(original):
             text = threads.add_attribute(original, "stakes", "high")
         else:
             text = threads.tag_message({"from": "user", "reply_to": record.get("item", "")}, original)
@@ -4972,6 +4972,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 body = text + (("\n" if text else "") + "\n".join(lines) if lines else "")
                 message = threads.tag_message({"from": "user"}, body)
+            message = threads.head_line(message)
         else:
             message = threads.add_tag_files(text, lines)
         try:

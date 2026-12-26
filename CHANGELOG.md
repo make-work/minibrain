@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.32](https://github.com/make-work/minibrain/compare/v0.10.31...v0.10.32) | `AGENTS.md`: Memory rules (Agents Map). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.31](https://github.com/make-work/minibrain/compare/v0.10.30...v0.10.31) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.30](https://github.com/make-work/minibrain/compare/v0.10.29...v0.10.30) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.29](https://github.com/make-work/minibrain/compare/v0.10.28...v0.10.29) | `AGENTS.md`: Memory rules (Agents Map, and one sentence removed from Tasks). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
@@ -67,6 +68,12 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.32
+
+- In T3 Code, a message you send from the map now starts with one plain line, such as `[Agents Map: from user, reply_to ask-ad-data]`, instead of a tag above and below your words. Minibrain Agent keeps the tag, and older messages stay readable.
+- The line counts only as the first line of a message. When the map passes a message from one agent to another, it escapes any copy of the line, so that text can't pass for your words.
+- Fixed: a line break inside a field, such as a two-line note when you take back an answer, no longer makes the tag unreadable to the map.
 
 ## 0.10.31
 

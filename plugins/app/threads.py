@@ -39,6 +39,10 @@ TAG_NAME = "agents_map"
 TAG_CLOSE = "</" + TAG_NAME + ">"
 TAG_OPEN = re.compile(r'^<' + TAG_NAME + r'((?: +[a-z_]+="[^"]*")*) *>$')
 TAG_ATTR = re.compile(r' +([a-z_]+)="([^"]*)"')
+HEAD_OPEN = "[Agents Map: from user"
+HEAD_VALUE = r'(?:"(?:[^"\\]|\\.)*"|[A-Za-z0-9._/-]+)'
+HEAD_LINE = re.compile(re.escape(HEAD_OPEN) + r'((?:, [a-z_]+(?: ' + HEAD_VALUE + r')?)*)\]')
+HEAD_ATTR = re.compile(r', ([a-z_]+)(?: (' + HEAD_VALUE + r'))?')
 TAG_FILE = re.compile(r'^<file path="([^"]*)" />$')
 STORED_FILE = re.compile(
     r'[/\\](?:%s[/\\]%s|%s[/\\]%s)\Z' % (
@@ -47,11 +51,11 @@ STORED_FILE = re.compile(
 
 
 def escape_attr(value):
-    return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;").replace("\n", "&#10;")
 
 
 def unescape_attr(value):
-    return value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&amp;", "&")
+    return value.replace("&#10;", "\n").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&amp;", "&")
 
 
 def tag_message(attrs, body=""):
@@ -65,7 +69,37 @@ def tag_message(attrs, body=""):
     return opening + "\n" + (body + "\n" if body else "") + TAG_CLOSE
 
 
+def head_line(text):
+    """The same message with one plain first line in place of the tag, for T3 Code, which shows messages as they are."""
+    parsed = wrapped(text)
+    if not parsed:
+        return text
+    said = ""
+    for key, value in parsed["attrs"].items():
+        if key != "from":
+            said += ", " + key + ("" if value == "true" else " " + (
+                value if re.fullmatch(r"[A-Za-z0-9._/-]+", value) else json.dumps(value, ensure_ascii=False)))
+    return (HEAD_OPEN + said + "]\n" + parsed["body"]).rstrip()
+
+
+def _headed(text):
+    first, _, body = text.partition("\n")
+    line = HEAD_LINE.fullmatch(first)
+    if not line:
+        return None
+    try:
+        return {"attrs": {"from": "user", **{key: "true" if not value else json.loads(value) if value[0] == '"' else value
+                                             for key, value in HEAD_ATTR.findall(line[1])}}, "body": body}
+    except ValueError:
+        return None
+
+
 def parse_tag(text):
+    """{attrs, body} for a message from the map in either form, else None."""
+    return wrapped(text) or (_headed(text) if isinstance(text, str) else None)
+
+
+def wrapped(text):
     """{attrs, body} for a message wrapped on its first line and closed on its last line, else None."""
     if not isinstance(text, str):
         return None
@@ -105,7 +139,7 @@ def add_tag_files(text, lines):
     """Put <file> lines after his words, inside the tag; outside a tag append them after the words."""
     if not lines:
         return text
-    parsed = parse_tag(text)
+    parsed = wrapped(text)
     if parsed:
         base = text.rstrip("\n")
         before = base[:-len(TAG_CLOSE)]
@@ -115,7 +149,7 @@ def add_tag_files(text, lines):
 
 def add_attribute(text, name, value):
     """Add or replace one attribute on a tag's opening line."""
-    parsed = parse_tag(text)
+    parsed = wrapped(text)
     if not parsed:
         return text
     attrs = {**parsed["attrs"], name: value}
