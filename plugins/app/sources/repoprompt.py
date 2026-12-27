@@ -75,7 +75,7 @@ REPOPROMPT_CE = Product(
     "RepoPrompt CE", "repoprompt", "repoprompt-ce", "", APP_SUPPORT, APP_BINARY,
     ("/Applications/RepoPrompt CE.app/Contents/MacOS/repoprompt-mcp",), "AGENTS_MAP_RPCE_CLI")
 MINIBRAIN_AGENT = Product(
-    "Minibrain Agent", "minibrain-agent", "minibrain-agent", "minibrain-agent:",
+    "minibrain Agent", "minibrain-agent", "minibrain-agent", "minibrain-agent:",
     os.path.expanduser("~/Library/Application Support/Minibrain Agent"),
     "/Minibrain Agent.app/Contents/MacOS/MinibrainAgent",
     ("/Applications/Minibrain Agent.app/Contents/MacOS/repoprompt-mcp",
@@ -104,31 +104,43 @@ SEND_TARGET_KEYS = {
 
 
 _DIRECT_SEND_SUPPORT = {}
+_OPERATOR_PRESENCE_SUPPORT = {}
+PRESENCE_ACTIONS = ("here", "away", "announce", "announce_away")
 
 
 def supports_direct_send(cli_path):
-    """Probe once per CLI file version whether it understands --agents-map-send."""
+    return _supports_cli(cli_path, "--agents-map-send", _DIRECT_SEND_SUPPORT)
+
+
+def supports_operator_presence(cli_path):
+    return _supports_cli(cli_path, "--operator-presence", _OPERATOR_PRESENCE_SUPPORT)
+
+
+def _supports_cli(cli_path, flag, cache):
+    """Probe once per CLI file version with an empty request. Only stdout is protocol data."""
     try:
         st = os.stat(cli_path)
     except (OSError, TypeError, ValueError):
         return False
     key = (os.path.realpath(cli_path), st.st_mtime_ns, st.st_size)
-    if key in _DIRECT_SEND_SUPPORT:
-        return _DIRECT_SEND_SUPPORT[key]
+    if key in cache:
+        return cache[key]
     supported = False
     try:
-        result = subprocess.run([cli_path, "--backend", "app", "--agents-map-send"], input=b"{}",
+        result = subprocess.run([cli_path, "--backend", "app", flag], input=b"{}",
                                 capture_output=True, timeout=3, check=False)
         lines = result.stdout.splitlines()
-        if result.returncode == 0 and len(lines) == 1:
+        if len(lines) == 1:
             response = json.loads(lines[0].decode("utf-8"))
-            if isinstance(response, dict):
-                reason = response.get("reason")
-                supported = (response.get("version") == 1 and response.get("status") == "error"
-                             and isinstance(reason, dict) and reason.get("code") == "invalid_request")
+            if isinstance(response, dict) and response.get("version") == 1 and response.get("status") == "error":
+                if flag == "--operator-presence":  # Builds 84/85 exit 2 for invalid_request
+                    supported = response.get("error") == "invalid_request"
+                else:
+                    reason = response.get("reason")
+                    supported = result.returncode == 0 and isinstance(reason, dict) and reason.get("code") == "invalid_request"
     except (OSError, subprocess.SubprocessError, ValueError):
         supported = False
-    _DIRECT_SEND_SUPPORT[key] = supported
+    cache[key] = supported
     return supported
 
 
@@ -423,29 +435,57 @@ def direct_send_error(payload, unavailable=False):
     return result
 
 
-def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
-    raw = encode_direct_send(payload)
+def _run_app_cli(product, cli_path, flag, raw, timeout):
+    def run(path):
+        return subprocess.run([path, "--backend", "app", flag], input=raw,
+                              capture_output=True, timeout=timeout, check=False)
+
     cli = cli_path or find_direct_send_cli(product)
     if cli is None:
-        return direct_send_error(payload, unavailable=True)
+        return None
     try:
-        try:
-            result = subprocess.run([cli, "--backend", "app", "--agents-map-send"], input=raw,
-                                    capture_output=True, timeout=timeout, check=False)
-        except OSError:
-            # The CLI could not be started (missing, not executable, or a half-updated binary):
-            # the cached app path may be from a moved or updated app. Look once more, then try
-            # a different path once.
-            if cli_path:
-                raise
-            _clear_app_process_cache()
-            retry = find_direct_send_cli(product)
-            if retry is None:
-                return direct_send_error(payload, unavailable=True)
-            if retry == cli:
-                raise
-            result = subprocess.run([retry, "--backend", "app", "--agents-map-send"], input=raw,
-                                    capture_output=True, timeout=timeout, check=False)
+        return run(cli)
+    except OSError:
+        # Only a failure to start can be retried. A moved app may have a new CLI path.
+        if cli_path:
+            raise
+        _clear_app_process_cache()
+        retry = find_direct_send_cli(product)
+        if retry == cli:
+            raise
+        return run(retry) if retry else None
+
+
+def set_operator_presence(action, *, cli_path=None, timeout=15, product=MINIBRAIN_AGENT):
+    if action not in PRESENCE_ACTIONS:
+        raise ValueError("invalid presence action")
+    payload = {"version": 1, "request_id": str(uuid.uuid4()), "action": action,
+               "targets": [{"presence_aware": True}]}
+    try:
+        result = _run_app_cli(product, cli_path, "--operator-presence", json.dumps(payload).encode(), timeout)
+        if result is None:
+            return {"status": "error", "error": "app_unavailable"}
+        lines = result.stdout.splitlines()
+        response = json.loads(lines[0]) if len(lines) == 1 else None
+        if isinstance(response, dict) and response.get("version") == 1:
+            if response.get("status") == "error":
+                return response
+            if (result.returncode == 0 and response.get("status") == "ok"
+                    and str(response.get("request_id")).lower() == payload["request_id"]):
+                return response
+    except OSError:
+        return {"status": "error", "error": "app_unavailable"}
+    except (subprocess.SubprocessError, ValueError):
+        pass
+    return {"status": "error", "error": "invalid_response"}
+
+
+def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
+    raw = encode_direct_send(payload)
+    try:
+        result = _run_app_cli(product, cli_path, "--agents-map-send", raw, timeout)
+        if result is None:
+            return direct_send_error(payload, unavailable=True)
         lines = result.stdout.splitlines()
         if result.returncode != 0 or len(lines) != 1:
             raise ValueError("unexpected CLI output")
@@ -638,7 +678,7 @@ def _opt_str(entry, key):
     return value.strip() or None if isinstance(value, str) else None
 
 
-_ISO_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?([Zz]|[+-]\d\d:?\d\d)", re.ASCII)
+_ISO_TIME = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?([Zz]|[+-]\d\d:?\d\d)", re.ASCII)
 _PENDING_KIND_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
 _LIVE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,120}")
 MAX_LIVE_STATE_FILE = 8 << 20   # 8 MiB bound for AgentsMap/live-state.json
@@ -658,21 +698,23 @@ def _clean_live_text(value, limit=120):
     return cleaned or None
 
 
-def _iso_unix_time(value):
+def _iso_unix_time(value, *, precise=False):
     """Unix seconds from an ISO-8601 timestamp with a timezone, or None."""
     match = _ISO_TIME.fullmatch(value.strip()) if isinstance(value, str) else None
     if not match:
         return None
-    tz = match.group(2)
+    stamp, fraction, tz = match.groups()
+    if precise and fraction:
+        stamp += "." + fraction[:6].ljust(6, "0")   # Python 3.9 accepts three or six digits
     if tz in ("Z", "z"):
         tz = "+00:00"
     elif ":" not in tz:
         tz = tz[:3] + ":" + tz[3:]
     try:
-        at = datetime.datetime.fromisoformat(match.group(1) + tz).timestamp()
+        at = datetime.datetime.fromisoformat(stamp + tz).timestamp()
     except (ValueError, OverflowError):
         return None
-    return int(at) if math.isfinite(at) and at > 0 else None
+    return (at if precise else int(at)) if math.isfinite(at) and at > 0 else None
 
 
 def _safe_pending_kind(value):
@@ -740,7 +782,7 @@ def _parse_live_state(raw, mtime):
         if sid and isinstance(entry, dict):
             clean_sessions[sid] = entry
     updated = _iso_unix_time(data.get("updated_at")) or int(mtime)
-    return {
+    parsed = {
         "version": 1,
         "app_epoch": _opt_str(data, "app_epoch"),
         "pid": pid,
@@ -749,6 +791,12 @@ def _parse_live_state(raw, mtime):
         "windows": clean_windows,
         "sessions": clean_sessions,
     }
+    # Build 84 writes null after Disconnect. Earlier builds omit the field altogether.
+    if "connection_token_id" in data:
+        token_id = data["connection_token_id"]
+        if token_id is None or isinstance(token_id, str):
+            parsed["connection_token_id"] = token_id
+    return parsed
 
 
 def _load_live_state_with_proc(base, product, other_bases=(), *, proc=None):
@@ -1206,6 +1254,13 @@ def sent_times(session):
     return sent
 
 
+NOOP = "[rp:noop]"   # an agent's whole reply to an update that needs nothing; the app hides it only when no tool was used
+
+
+def _hidden(act):
+    return bool(act.get("quietCheckInWakeID")) or (isinstance(act.get("text"), str) and act["text"].strip() == NOOP)
+
+
 def reply_times(session):
     """Sorted unix seconds of completed assistant replies (up to 100 newest): numbers only, no text or names."""
     turns = (session.get("transcript") or {}).get("turns") if isinstance(session.get("transcript"), dict) else None
@@ -1224,7 +1279,7 @@ def reply_times(session):
                     continue
                 if act.get("isStreaming") is True or act.get("isSubstantiveAssistant") is False:
                     continue
-                if act.get("quietCheckInWakeID"):
+                if _hidden(act):
                     continue
                 at = unix_time(act.get("timestamp"))
                 if at and (latest is None or at > latest):
@@ -1365,7 +1420,7 @@ def turns(session):
             said = said.strip() if act.get("role") == act.get("itemKind") == "assistant" and isinstance(said, str) else ""
             if said:
                 messages.append(_marked(_chat_message(act, "assistant", said, "turn-%d-%d" % (number, step)),
-                                        quiet=act.get("quietCheckInWakeID"), partial=act.get("isStreaming") is True))
+                                        quiet=_hidden(act), partial=act.get("isStreaming") is True))
         ended = unix_time(turn.get("completedAt")) or unix_time(turn.get("lastActivityAt")) or max((m["at"] or 0 for m in messages), default=0)
         # A turn that ends in anything but whole words was cut off by the next message. One that ends in them may have been: the
         # app saves it like one that was done.
@@ -1572,7 +1627,7 @@ def turn_progress(session):
     turn_id = req_id if _send_uuid(req_id) else _safe_turn_id(turn.get("id") or req_id)
 
     def usable(act):
-        if act.get("quietCheckInWakeID"):
+        if _hidden(act):
             return False
         role = act.get("role").strip() if isinstance(act.get("role"), str) else ""
         kind = _act_kind(act)
@@ -1857,7 +1912,7 @@ def _tag(doc, product):
     return doc
 
 
-def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, product=REPOPROMPT_CE, other_bases=()):
+def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, product=REPOPROMPT_CE, other_bases=(), on_live=None):
     """One graph document. Only the fields named here leave the app's files.
 
     `known` holds window ids as the map knows them; another product's are ignored.
@@ -1876,6 +1931,8 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
     ws_brains = {}  # workspace id -> real paths of its brains
     system_ws = set()  # RepoPrompt's own workspaces (e.g. Default): hidden unless they hold a shown agent
     started, live = _live_state_snapshot(base, product, other_bases, load=True)
+    if on_live is not None:
+        on_live(live)   # share this validated read with follows without exposing the file on the graph
     live_sessions = live["sessions"] if live is not None else {}
     live_window_tabs = {}       # wid -> active_tab_id from live-state.json when present
     live_window_sessions = {}   # wid -> active_session_id from live-state.json when present
@@ -2146,7 +2203,7 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
                 else:
                     effort_raw = file_effort or effort_raw
             except (OSError, ValueError):
-                warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+                warnings.append("Session file unreadable for '%s'." % (_clean_live_text(entry.get("name")) or sid[:8]))
         else:
             with _cache_lock:
                 want_outline = path is not None and path in _outline_wanted
@@ -2169,7 +2226,7 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
                     pass
                 except (OSError, ValueError):
                     if entry:
-                        warnings.append("Session file unreadable for '%s'." % (entry.get("name") or sid[:8]))
+                        warnings.append("Session file unreadable for '%s'." % (_clean_live_text(entry.get("name")) or sid[:8]))
             elif path is not None:
                 try:
                     info = os.stat(path)
@@ -2240,7 +2297,7 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             "id": sid,
             "ws": wid,
             "tab": open_tab[sid],
-            "name": str(name or "").strip() or "Untitled",
+            "name": _clean_live_text(name) or "Untitled",
             "cli": kind,
             "model": model,
             "effort": effort,
@@ -2397,6 +2454,6 @@ def closed_sessions(base, product=REPOPROMPT_CE, other_bases=()):
         sessions.append({
             "id": prefix_product_id(sid, product), "ws": prefix_product_id(wid, product),
             "ws_name": name if isinstance(name, str) and name.strip() else None,
-            "name": str(entry.get("name") or "").strip() or "Untitled", "host": product.host,
+            "name": _clean_live_text(entry.get("name")) or "Untitled", "host": product.host,
             "cli": kind, "model": model, "effort": effort, "last": last, "closed": True})
     return sorted(sessions, key=lambda session: (-session["last"], session["id"])), []

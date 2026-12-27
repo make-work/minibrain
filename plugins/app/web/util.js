@@ -19,8 +19,13 @@ export const isMinibrainAgentId = id => typeof id === 'string' && id.startsWith(
 export const rawId = id => isMinibrainAgentId(id) ? id.slice(MINIBRAIN_AGENT.length) : id;
 // The app an id belongs to, as `host` names it, and that app's name.
 export const hostOfId = id => isMinibrainAgentId(id) ? 'minibrain-agent' : String(id).startsWith('t3code:') ? 't3code' : 'repoprompt';
-const HOST_TITLES = { t3code: 'T3 Code', 'minibrain-agent': 'Minibrain Agent' };
+const HOST_TITLES = { t3code: 'T3 Code', 'minibrain-agent': 'minibrain Agent' };
 export const hostTitle = host => HOST_TITLES[host] || 'RepoPrompt';
+// A sentence with an app's name put in for `stand`. minibrain takes a capital only where it opens the sentence.
+export function withHost(text, stand, host) {
+  const named = text?.replace(stand, hostTitle(host));
+  return named && named[0].toUpperCase() + named.slice(1);
+}
 
 // The link that opens a workspace, or one chat in it, in the app the workspace belongs to.
 export function workspaceHref(ws, tab, session) {
@@ -276,7 +281,7 @@ export function ago(sec, short) {
   if (!sec) return short ? '–' : 'unknown';
   const d = Math.max(0, Date.now() / 1000 - sec);
   const tail = short ? '' : ' ago';
-  if (d < 90) return short ? 'now' : 'just now';
+  if (d < 90) return 'just now';
   if (d < 3600) return Math.round(d / 60) + ' min' + tail;
   if (d < 172800) return Math.round(d / 3600) + ' h' + tail;
   return Math.round(d / 86400) + ' d' + tail;

@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "minibrain",
-  "short_name": "minibrain",
+  "name": "minibrain Map",
+  "short_name": "minibrain Map",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

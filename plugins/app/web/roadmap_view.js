@@ -214,7 +214,7 @@ export function mountRoadmap(container, opts = {}) {
   let sizeButtons = [];
   let popoutLink = null;
   if (st.standalone && opts.mapHref) {
-    const a = h('a', 'rm-tool-link', 'Agents Map');
+    const a = h('a', 'rm-tool-link', 'Map');
     a.href = opts.mapHref;
     toolsEl.append(a);
   } else if (!st.standalone) {

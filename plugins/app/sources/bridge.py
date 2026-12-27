@@ -38,8 +38,6 @@ MAX_MUTE_MINUTES = 366 * 24 * 60
 MINUTE, HOUR = 60, 3600
 PER_MINUTE, PER_HOUR = 2, 10        # sends from one agent to another
 ALL_PER_HOUR = 30                   # sends between all agents
-PAUSE_PER_HOUR = 12                 # sends over one link, both directions: then it pauses itself
-RATE_LIMIT = "rate_limit"
 
 MODES = ("off", "ask", "open")      # ask: the first message of a new pair waits for the user
 SIDES = ("a", "b")
@@ -63,7 +61,7 @@ CODES = frozenset({
     "transport_not_sent", "unauthorized", "unsupported_method", "unsupported_version", "window_tools_disabled",
     "workspace_not_active",
 })
-HOST_NAMES = {"repoprompt": "RepoPrompt CE", "minibrain-agent": "Minibrain Agent", "t3code": "T3 Code"}
+HOST_NAMES = {"repoprompt": "RepoPrompt CE", "minibrain-agent": "minibrain Agent", "t3code": "T3 Code"}
 NOT_PENDING = {"pending_text": None, "pending_message_id": None, "pending_from": None, "pending_reply_to": None}
 
 LINK_ID = re.compile(r"b[0-9a-f]{12}")
@@ -72,7 +70,7 @@ LINE_BREAKS = re.compile("\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
 # Characters that reorder or hide text: bidi controls, zero-width marks and the invisible tag letters.
 # The joiners U+200C and U+200D stay, as some scripts and emoji need them.
 HIDDEN = re.compile("[\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]")
-TAG_TEXT = re.compile(r"<(?=/?agents_map)|\[(?=agents map: from user)", re.IGNORECASE)
+TAG_TEXT = re.compile(r"<(?=/?agents_map)|\[(?=agents\s+map:\s*from\s)", re.IGNORECASE)
 
 
 def escape_tags(text):
@@ -293,8 +291,8 @@ def _valid_pending(link):
 def _valid_link(link):
     return (isinstance(link, dict) and isinstance(link.get("id"), str) and LINK_ID.fullmatch(link["id"]) is not None
             and all(_valid_end(link.get(side)) for side in SIDES) and _is(link.get("paused"), bool)
-            and link.get("paused_reason") in (None, RATE_LIMIT) and link.get("last_status") in (None, *STATUSES)
-            and link.get("last_side") in (None, *SIDES) and _valid_pending(link)
+            and link.get("paused_reason") in (None, "rate_limit") and link.get("last_status") in (None, *STATUSES)
+            and _is(link.get("refusal_cleared", False), bool) and link.get("last_side") in (None, *SIDES) and _valid_pending(link)
             and link.get("last_code") in (None, *CODES) and link.get("last_to_host") in (None, *HOST_NAMES)   # not in older files
             and all(_time(link.get(key)) for key in ("created_at", "resumed_at", "last_at", *TIMES.values())))
 
@@ -343,6 +341,9 @@ def _checked(doc):
             or not isinstance(doc.get("ledger"), dict)
             or not all(_valid_entry(key, entry) for key, entry in doc["ledger"].items())):
         raise ValueError("invalid bridges file")
+    for link in doc["links"]:
+        if link.get("paused_reason"):   # an older version closed it after 12 messages in an hour; now only the user pauses
+            link.update(paused=False, paused_reason=None)
     return doc
 
 
@@ -428,10 +429,14 @@ class BridgeStore:
         """What may be shown of a link. `env_id` is the T3 Code environment read last, or None when there is none to
         compare. `text`: with the start of a message that waits for the user."""
         shown = {side: _shown(link[side]) if names else link[side]["id"] for side in SIDES}
-        shown.update({key: link[key] for key in ("id", "created_at", "paused", "paused_reason", "a_to_b", "b_to_a", "last_status", "last_at")},
+        shown.update({key: link[key] for key in ("id", "created_at", "paused", "a_to_b", "b_to_a", "last_status", "last_at")},
                      last_side=link.get("last_side"), last_code=link.get("last_code"), last_to_host=link.get("last_to_host"),
                      pending_from=link["pending_from"],
                      env_mismatch=env_id is not None and any(link[side].get("env_id", env_id) != env_id for side in SIDES))
+        # Older files have only whole seconds. A new refusal can follow Resume in that same second.
+        resumed = link.get("resumed_at")
+        if link["last_status"] == "refused" and link.get("refusal_cleared", resumed is not None and resumed >= (link["last_at"] or 0)):
+            shown["refusal_cleared"] = True
         if text and link["pending_text"] is not None:
             shown["pending_preview"] = preview(link["pending_text"])
         return shown
@@ -471,6 +476,7 @@ class BridgeStore:
         return sum(1 for link in doc["links"] if link["pending_message_id"] is not None)
 
     def _new_link(self, a, b):
+        # Only versions up to 0.10.32 use resumed_at and paused_reason. They must still find them here.
         link = {"id": "b" + uuid.uuid4().hex[:12], "a": _end(a), "b": _end(b), "created_at": self._now(), "resumed_at": None,
                 "paused": False, "paused_reason": None, "a_to_b": None, "b_to_a": None, "last_side": None,
                 "last_status": None, "last_code": None, "last_to_host": None, "last_at": None, **NOT_PENDING}
@@ -503,11 +509,10 @@ class BridgeStore:
         return self._change(change)
 
     def pause(self, link_id):
-        self._edit(link_id, lambda doc, link: link.update(paused=True, paused_reason=None))
+        self._edit(link_id, lambda doc, link: link.update(paused=True))
 
     def resume(self, link_id):
-        """Also starts the count anew that makes a link pause itself. The other limits go on."""
-        self._edit(link_id, lambda doc, link: link.update(paused=False, paused_reason=None, resumed_at=self._now()))
+        self._edit(link_id, lambda doc, link: link.update(paused=False, refusal_cleared=link["last_status"] == "refused"))
 
     def remove(self, link_id):
         """Its sends stay in the ledger, where they still count."""
@@ -588,11 +593,6 @@ class BridgeStore:
 
     # ---- sends
 
-    @staticmethod
-    def _check_paused(link):
-        if link["paused"]:
-            raise Refused("rate_limited" if link["paused_reason"] == RATE_LIMIT else "paused")
-
     def _check_limits(self, doc, sender, target, now, but=None):
         """Refused when one more send would pass a limit. A time still to come, after the clock was set back, counts as recent.
         `but`: the id of a message that waited, which is the one more."""
@@ -633,7 +633,8 @@ class BridgeStore:
                 raise Refused("env_mismatch")
             if link["pending_message_id"] is not None:
                 raise Refused("bridge_pending")
-            self._check_paused(link)
+            if link["paused"]:
+                raise Refused("paused")
         if reply_to is not None:
             answered = doc["ledger"].get(reply_to)
             if answered is None or {answered["from"], answered["to"]} != set(pair):
@@ -662,11 +663,6 @@ class BridgeStore:
             if held:
                 link.update(pending_text=body, pending_message_id=message_id, pending_from="a", pending_reply_to=reply_to)
                 return link["id"], message_id, _entry_receipt(doc, message_id)
-            since = max(link["created_at"] or 0, link["resumed_at"] or 0)
-            sent = sum(1 for entry in doc["ledger"].values() if {entry["from"], entry["to"]} == {sender["id"], target["id"]}
-                       and now - entry["at"] < HOUR and entry["at"] >= since)
-            if sent >= PAUSE_PER_HOUR:   # this one still goes out
-                link.update(paused=True, paused_reason=RATE_LIMIT)
             return link["id"], message_id, None
         return self._change(change, MAX_FILE - HEADROOM)
 
@@ -685,8 +681,7 @@ class BridgeStore:
         return sender is not None and link is None and doc["mode"] == "ask"
 
     def still_open(self, link_id, sender, target):
-        """Refused when a send that was reserved must not go out any more. A link that paused itself with this very
-        send still lets it out."""
+        """Refused when a send that was reserved must not go out any more."""
         doc = self._load()
         link = _by_id(doc, link_id)
         if link is None:
@@ -695,8 +690,8 @@ class BridgeStore:
             raise Refused("bridges_off")
         if self._muted(doc, target, sender):
             raise Refused("muted")
-        if link["paused_reason"] != RATE_LIMIT:
-            self._check_paused(link)
+        if link["paused"]:
+            raise Refused("paused")
 
     def settle(self, message_id, status, code=None):
         """Write down what came of a send; returns its receipt."""
@@ -710,7 +705,7 @@ class BridgeStore:
             link = _by_id(doc, entry.get("link"))
             if link is not None:   # it may have been removed meanwhile, also with a new one made for the same two
                 side = "a" if link["a"]["id"] == entry["from"] else "b"
-                link.update(last_status=status, last_code=entry["code"] if status == "refused" else None, last_at=now,
+                link.update(last_status=status, last_code=entry["code"] if status == "refused" else None, last_at=now, refusal_cleared=False,
                             last_to_host=link[OTHER[side]]["host"])
                 if status in ACCEPTED:
                     link.update({TIMES[side]: now, "last_side": side})

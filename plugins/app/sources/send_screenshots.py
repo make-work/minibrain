@@ -1,5 +1,6 @@
 """Validate browser canvas PNGs and hold private, short-lived direct-send attachments."""
 import base64
+import hashlib
 import os
 import re
 import stat
@@ -9,6 +10,8 @@ import zlib
 from contextlib import contextmanager
 
 DIRECTORY = 'send-screenshots'
+QUESTION_DIRECTORY = 'question-files'
+QUESTION_NAME = re.compile(r'[0-9a-f]{32}\.(?:png|jpg|jpeg|gif|webp|html)')
 ATTACH_DIRECTORY = 'send-attachments'
 MAX_ITEMS = 4
 # Keep the original name for slot one and the same lock key for all slots.
@@ -298,7 +301,36 @@ def _expire_folder(state, lock_for, folder, pattern, cutoff):
         pass
 
 
+def keep_question_file(state, lock_for, suffix, raw):
+    """Share identical files, renewing the seven days on each new answer."""
+    name = hashlib.sha256(raw).hexdigest()[:32] + suffix
+    if not QUESTION_NAME.fullmatch(name) or not 0 < len(raw) <= LIMIT:
+        return None
+    with lock_for(lock_key(name)), directory(state, create=True, folder=QUESTION_DIRECTORY) as fd:
+        if not save(fd, name, raw):
+            os.utime(name, dir_fd=fd, follow_symlinks=False)
+    return name
+
+
+def question_file(state, name):
+    if not QUESTION_NAME.fullmatch(name):
+        return None
+    try:
+        with directory(state, folder=QUESTION_DIRECTORY) as fd:
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(handle, 'rb') as file:
+                info = os.fstat(handle)
+                if _artifact(info) and 0 < info.st_size <= LIMIT:
+                    raw = file.read(LIMIT + 1)
+                    if len(raw) == info.st_size and hashlib.sha256(raw).hexdigest()[:32] == name[:32]:
+                        return raw
+    except OSError:
+        pass
+    return None
+
+
 def expire(state, lock_for):
     cutoff = time.time() - MAX_AGE
     _expire_folder(state, lock_for, DIRECTORY, NAME, cutoff)
     _expire_folder(state, lock_for, ATTACH_DIRECTORY, ATTACH_NAME, cutoff)
+    _expire_folder(state, lock_for, QUESTION_DIRECTORY, QUESTION_NAME, cutoff)

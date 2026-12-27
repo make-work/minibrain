@@ -135,9 +135,6 @@ export function canSettleTopic(topic) {
   if (topic.section === 'backlog') {
     return { ok: false, reason: 'not_following' };
   }
-  if (topic.unread === true) {
-    return { ok: false, reason: 'unread' };
-  }
   if (topic.hasDraft || topic.hasAttachment || topic.hasPins || topic.preparingAttachment) {
     return { ok: false, reason: 'unsent_draft' };
   }
@@ -185,6 +182,9 @@ export function topicsForChats(projection, allById) {
     if (t.hasIssue) summary.issueTopic ??= t;
     if (t.isQuestion && t.section === 'now') summary.question ??= t;
     if (t.unread) summary.unreadTopic = true;
+    if (t.hasDraft || t.hasAttachment || t.preparingAttachment) (summary.drafts ??= []).push(t);
+    if (t.hasPins) summary.hasPins = true;
+    if (t.queued || t.isSending) summary.sending = true;
   }
   return byAgent;
 }
@@ -303,7 +303,7 @@ function computeStatusLabel(t) {
   if (t.section === 'settled') return t.dismissed ? 'Dismissed' : 'Settled';
   if (t.section === 'snoozed') return 'Snoozed';
   if (t.dismissed) return 'Dismissed';
-  if (t.resolved && t.card?.tier !== 'team') return 'Answered';
+  if (t.resolved && t.card?.tier !== 'team') return t.card?.reply?.waiting ? 'Waiting' : 'Answered';
   if (t.card?.tier === 'team') {
     if (t.card.state === 'blocked') return 'Blocked';
     if (t.card.state === 'in-progress') return 'In progress';
@@ -850,12 +850,32 @@ export function projectInbox(model, {
     }
   }
 
+  // A closed dismissal can have neither a conversation nor a local history row.
+  const savedDecisions = masked ? {} : graph?.decisions || {};
+  for (const [key, decision] of Object.entries(savedDecisions)) {
+    if (decision.kind !== 'dismissal' || allTopics.has('card:' + key)) continue;
+    const [source, id] = key.split('/');
+    const topic = upsertCardTopic({source, id, title: (decision.question || decision.asked).title || id,
+      reply: decision}, {resolved: true});
+    topic.card = null;
+    topic.sourceStatus = 'done';
+  }
+
   // Enrich every topic with delivery, draft, unread, disposition, and assign its single primary home!
   const scopedTopics = [];
   const allByTopic = new Map();
   const agentBucketCounts = new Map();
 
   for (const t of allTopics.values()) {
+    const decision = savedDecisions[t.cardKey];
+    if (decision && (!decision.agent || (!t.agentId && !t.closedAgentId) ||
+        (decision.agent === (t.agentId || t.closedAgentId) && (decision.env || '') === t.agentEnv))) {
+      t.decision = decision;
+      if (!t.card) {
+        t.dismissed = decision.kind === 'dismissal' && !(t.talk?.awaited && t.talk.asked > Date.parse(decision.replied_at) / 1000);
+        t.title = (decision.question || decision.asked).title || t.title;
+      }
+    }
     const pending = pendingByTopic?.get?.(t.topicId) || null;
     const draftInfo = draftsByTopic?.get?.(t.topicId) || null;
     if (t.isChat && !pending && !draftInfo) {
@@ -889,8 +909,9 @@ export function projectInbox(model, {
       ? { ...t.talk, seen_cursor: Math.max(Number(t.talk.seen_cursor) || 0, Number(t.inboxRecord.seen_cursor) || 0) }
       : t.talk;
     t.wokeReason = t.inboxRecord?.woke_reason || t.talk?.woke_reason || '';
+    const dismissedStamp = t.card?.reply?.replied_at || t.decision?.replied_at;
     const dismissedAt = t.dismissed
-      ? (Number(t.card?.reply?.replied_at ? Date.parse(t.card.reply.replied_at) / 1000 : 0) || t.eventAt || Math.floor(Date.now() / 1000))
+      ? (Number(dismissedStamp ? Date.parse(dismissedStamp) / 1000 : 0) || t.eventAt || Math.floor(Date.now() / 1000))
       : 0;
     const dismissedUnread = Boolean(
       t.dismissed && effectiveTalk && checkUnread(effectiveTalk, t.topicId) &&
@@ -943,7 +964,7 @@ export function projectInbox(model, {
     } else if (disposition === 'settled' && !woken) {
       section = 'settled';
     } else if (t.card?.tier === 'later' && !t.resolved) {
-      // Unanswered Later decision owns Backlog even if discussed (discussion adds unread without moving it out of Backlog).
+      // A Later decision comes back here when its discussion turn ends.
       section = 'backlog';
     } else if (isFollowed) {
       // Followed work (including answered tasks, followed in-progress/blocked/done tasks, chats, launches, question follow-ups)
@@ -970,6 +991,7 @@ export function projectInbox(model, {
       }
     }
 
+    if (section === 'settled') t.unread = false;   // settled unread is dealt with; Restore brings the mark back
     t.disposition = section === 'settled' ? 'settled' : isFollowed ? 'following' : 'unfollowed';
     t.section = section;
     t.statusLabel = computeStatusLabel(t);

@@ -1,17 +1,19 @@
-// What a send came to, in words, for Agents Map and Journeys. An accepted FYI reply in Journeys has words of its own.
-import { hostTitle } from './util.js';
+// What a send came to, in words, for the map and Journeys. An accepted FYI reply in Journeys has words of its own.
+import { hostTitle, withHost } from './util.js';
 import { messageTag } from './message.js';
+import { app } from './state.js';
 
-// Mirror t3code.label_user_message. Only the server adds the tag to the actual plain T3 Code message.
-// `tagged` is true only for the map's own card and chat sends, which already carry the tag.
+// Estimate with the XML tag as before. Only the server labels the actual message.
 export function messageTooLong(text, host, tagged = false) {
-  let wire = text;
-  if (host === 't3code') {
+  const bytes = value => new TextEncoder().encode(value).length;
+  if (!tagged && host === 't3code') {
     const clean = text.trim();
-    if (!tagged && clean && !/^(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u.test(clean)) wire = messageTag({from: 'user'}, text);
-    else wire = tagged ? text : clean;
+    if (!clean || /^(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u.test(clean)) return bytes(clean) > 8192;
+    text = messageTag({from: 'user'}, text);
+    tagged = true;
   }
-  return new TextEncoder().encode(wire).length > 8192;
+  const extra = tagged ? bytes(app.settings.your_name || 'user') - bytes('user') : 0;
+  return bytes(text) + extra > 8192;
 }
 
 export const bridgeOutcomes = {delivered: 'Delivered', queued: 'Queued', saved_not_started: 'Saved, did not start', refused: 'Refused', uncertain: 'Uncertain'};
@@ -54,7 +56,7 @@ const t3Notices = new Map([
 ]);
 // The notice for a refusal's code, naming the app it came from; undefined for an unknown code.
 export function sendNotice(code, host) {
-  return host === 't3code' && t3Notices.get(code) || notices.get(code)?.replace('RepoPrompt', hostTitle(host));
+  return host === 't3code' && t3Notices.get(code) || withHost(notices.get(code), 'RepoPrompt', host);
 }
 const launchNotices = new Map([
   ['invalid_request', 'RepoPrompt rejected the launch'],
@@ -63,7 +65,7 @@ const launchNotices = new Map([
   ['in_progress', 'Starting session...'],
 ]);
 export function launchNotice(code, host = 't3code') {
-  return launchNotices.get(code)?.replace('RepoPrompt', hostTitle(host)) || sendNotice(code, host);
+  return withHost(launchNotices.get(code), 'RepoPrompt', host) || sendNotice(code, host);
 }
 
 const stopNotices = new Map([
@@ -115,7 +117,7 @@ export function bridgeNotice(code, host) {
 
 // A notice as it is shown: while names are masked, the app in it goes unnamed too.
 export function noticeText(text, masked) {
-  return masked ? (text || '').replace(/RepoPrompt(?: CE)?|Minibrain Agent|T3 Code/g, 'the app').replace(/^the/, 'The') : text || '';
+  return masked ? (text || '').replace(/RepoPrompt(?: CE)?|[Mm]inibrain Agent|T3 Code/g, 'the app').replace(/^the/, 'The') : text || '';
 }
 
 // The message is in the agent's chat, but the agent did not start on it: neither sent on, nor to be sent again.

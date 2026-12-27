@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""minibrain app: Agents Map and Roadmap served locally on 127.0.0.1.
+"""minibrain Map: agents, tasks and roadmaps served locally on 127.0.0.1.
 
-Starts a local server on 127.0.0.1 and opens Agents Map in the browser. The page asks
+Starts a local server on 127.0.0.1 and opens the map in the browser. The page asks
 the server for fresh data (Refresh) and stores manual arrangements: positions, groups,
 link settings, View settings, undo history and named saves.
 
@@ -525,23 +525,35 @@ def _chat_ref(ref):
 def _workspace(raw):
     keys = ('chats', 'decorations')
     _fields(raw, keys, 'workspace', keys)
-    limits = {'open': 3, 'minimized': 500, 'pinned': 64}
-    chats = _fields(raw['chats'], {**limits, 'chips': 503}, 'chats', limits)
+    # Width determines how many windows are open. Keep the existing bound
+    # on the whole workspace and store only destinations, never subjects.
+    max_chats = 503
+    limits = {'open': max_chats, 'minimized': 500, 'pinned': 64}
+    chats = _fields(raw['chats'], {*limits, 'chips', 'expandedRefs'}, 'chats', limits)
     clean = {}
     for key, limit in limits.items():
         if not isinstance(chats[key], list) or len(chats[key]) > limit:
             raise Invalid('chats.' + key)
         clean[key] = [_chat_ref(ref) for ref in chats[key]]
     placed, pins = clean['open'] + clean['minimized'], clean['pinned']
-    if len(set(placed)) != len(placed) or len(set(pins)) != len(pins) or set(pins) - set(placed):
+    if len(placed) > max_chats or len(set(placed)) != len(placed) or len(set(pins)) != len(pins) or set(pins) - set(placed):
         raise Invalid('chat placement')
-    if 'chips' in chats:
-        refs = chats['chips']
-        if not isinstance(refs, list) or len(refs) > 503:
-            raise Invalid('chats.chips')
-        clean['chips'] = [_chat_ref(ref) for ref in refs]
-        if len(set(clean['chips'])) != len(clean['chips']) or set(clean['chips']) - set(placed):
+    for key, allowed in (('chips', placed), ('expandedRefs', clean['open'])):
+        if key not in chats:
+            continue
+        refs = chats[key]
+        if not isinstance(refs, list) or len(refs) > len(allowed):
+            raise Invalid('chats.' + key)
+        clean[key] = [_chat_ref(ref) for ref in refs]
+        if len(set(clean[key])) != len(clean[key]) or set(clean[key]) - set(allowed):
             raise Invalid('chat placement')
+    # Older layouts could place several subjects of the same agent. Validate
+    # the original addresses above, then keep the first place and any pin.
+    if any(ref.startswith('["thread",') for ref in placed):
+        agents = {ref: json.dumps(['session', *json.loads(ref)[1:5]], ensure_ascii=False, separators=(',', ':')) for ref in placed}
+        for key, refs in clean.items():
+            clean[key] = list(dict.fromkeys(agents[ref] for ref in refs))
+        clean['minimized'] = [ref for ref in clean['minimized'] if ref not in clean['open']]
     marks = raw['decorations']
     if not isinstance(marks, dict) or len(marks) > 5000:
         raise Invalid('decorations')
@@ -693,7 +705,9 @@ def _enabled_sources(settings):
 
 
 def _settings_patch(raw):
-    _fields(raw, ("live", "theme", "sources"), "settings")
+    _fields(raw, ("live", "theme", "sources", "your_name"), "settings")
+    if "your_name" in raw and raw["your_name"] != "" and not threads.valid_sender(raw["your_name"]):
+        raise Invalid("your_name")
     if "live" in raw:
         _bool(raw["live"], "live")
     if "theme" in raw:
@@ -846,7 +860,7 @@ def _load_v2(raw):
                 include = [key for key in _top_level(save, patch["windows"])
                            if patch["hidden"].get(key) is not True][:INCLUDE_LIMIT]
         layouts.append(dict(patch, id=lid, name=name, include=include, hidden={}, **extra))
-    prefs = _fields(_without(raw.get("settings"), RETIRED_SETTINGS), (*SETTINGS_DEFAULTS, "sources"), "settings",
+    prefs = _fields(_without(raw.get("settings"), RETIRED_SETTINGS), (*SETTINGS_DEFAULTS, "sources", "your_name"), "settings",
                     REQUIRED_SETTINGS)
     current = _id(prefs["current"], LAYOUT_ID_RE, "settings.current")
     if current not in ids:
@@ -1072,6 +1086,10 @@ class Store:
     def current(self):
         with self.lock:
             return self._state()
+
+    def sender_name(self):
+        with self.lock:
+            return self.history["settings"].get("your_name") or "user"
 
     def sources_enabled(self):
         """{host: whether the user wants that desktop app on the map}."""
@@ -1425,6 +1443,8 @@ class Sources:
         self.t3 = t3_source
         self.app_support = app_support
         self.minibrain_agent_support = minibrain_agent_support
+        self.agent_live = None
+        self.on_agent_live = None
         self.folders_file = folders_file
         self.collections_file = collections_file
 
@@ -1476,6 +1496,12 @@ class Sources:
         return repoprompt.read_messages(base, agent_id, None, limit, before, **since, product=product,
                                         other_bases=[other] if other and other != base else ())
 
+    def _agent_snapshot(self, live):
+        self.agent_live = live
+        observe = self.on_agent_live
+        if live and observe:
+            observe(live)
+
     def _collect_products(self, recent, known, shown, saved_tabs):
         """One document of RepoPrompt CE and Minibrain Agent. One that cannot be read leaves only a
         warning beside the other; with nothing else to show, its error is raised. One that is switched
@@ -1494,12 +1520,13 @@ class Sources:
             roots, tabs = {}, None if saved_tabs is None else {}
             try:
                 doc = repoprompt.collect(base, recent=recent, known=known, brain_roots=roots, saved_tabs=tabs, product=product,
+                                         on_live=self._agent_snapshot if product == repoprompt.MINIBRAIN_AGENT else None,
                                          other_bases=[b for b in (self.app_support, self.minibrain_agent_support) if b and b != base])
             except Exception as error:
                 problem = error
                 if len(present) > 1:
                     print("%s collection failed: %r" % (product.name, error), file=sys.stderr)
-                    data["warnings"].append(product.name + " data is unreadable.")
+                    data["warnings"].append(product.name[0].upper() + product.name[1:] + " data is unreadable.")
                 continue
             for key in ("windows", "agents", "links", "warnings"):
                 data[key] += doc[key]
@@ -1832,6 +1859,8 @@ def _stale_routes(data, entries, link_refs, saved, roster):
     by_id = {e["id"]: e for e in entries}
     places = {routing.address({"ws": w["id"]})[::2]: w.get("name") for w in data.get("windows", [])}
     for group in routes:
+        # The page asks for an agent only when routing by name also failed. The CLI still checks the address.
+        group["collections"] = [c for c in group["collections"] if not roster.owner(by_id[c["id"]]).agent]
         members = [by_id[c["id"]] for c in group["collections"]]
         if not members:
             continue
@@ -1842,7 +1871,7 @@ def _stale_routes(data, entries, link_refs, saved, roster):
         group["review_digest"] = _review_digest((group["old_place"], [
             (e["id"], str(e["collection"]), e["lane"], e["title"], routing.link_identity(routing.link_parts(e["lane_link"])), roster.owner(e))
             for e in members]))
-    return routes
+    return [r for r in routes if r["collections"] or r["items"]]
 
 
 def _mark_closed_owners(data, entries, link_refs, roster):
@@ -1867,23 +1896,26 @@ def _mark_closed_owners(data, entries, link_refs, roster):
 
 
 def _prune_route_items(data):
-    """Acknowledged FYIs leave the map, and with them their stale-route listings."""
+    """Keep links for open cards and pending discussions after acknowledgments and replies."""
     if not (data.get("stale_routes") or data.get("routed_overrides")):
         return
-    shown = {(block["id"], it["id"]) for block in data.get("collections", []) for it in block["items"]}
+    shown = {(block["id"], it["id"]) for block in data.get("collections", []) for it in block["items"]
+             if not it.get("reply") or it["reply"].get("waiting")}
     for field in ("stale_routes", "routed_overrides"):
         kept = []
         for route in data.pop(field, []):
             items = [it for it in route["items"] if (it["source"], it["id"]) in shown]
-            if items or route["collections"]:
-                kept.append({**route, "items": items})
+            collections = [{**c, "cards": [key for key in c["cards"] if (c["id"], key) in shown]} for c in route["collections"]]
+            count = len(items) + sum(len(c["cards"]) for c in collections)
+            if count:
+                kept.append({**route, "items": items, "collections": collections, "count": count})
         if kept:
             data[field] = kept
 
 
 def graph_document(collect, recent, known=(), collections_file=None, *, registry=None, entries_out=None,
                    include_journey=False, warning_scope=None, stale_routes=False, closed_ids=(),
-                   watched_keys=(), watched_status_out=None, update_status=None):
+                   watched_keys=(), watched_status_out=None, update_status=None, edits=None):
     """The source's graph document plus registered and discovered collections and warnings.
     With stale_routes (the page), also lane-links that name no saved tab (`stale_routes`)
     and the closed sessions that unassigned items name (`closed_agent`). `closed_ids` as in tasks.load_collections.
@@ -1927,20 +1959,29 @@ def graph_document(collect, recent, known=(), collections_file=None, *, registry
         blocks, load_notes = tasks.load_collections(entries, roster, include_journey=include_journey,
                                                     warning_ids=warning_scope(entries) if warning_scope else None,
                                                     link_refs=link_refs, closed_ids=closed_ids,
-                                                    watched_keys=watched_keys, watched_status_out=watched_status_out)
+                                                    watched_keys=watched_keys, watched_status_out=watched_status_out, edits=edits)
         col_notes.extend(load_notes)
         if blocks:
             data["collections"] = blocks
         routes = _stale_routes(data, entries, link_refs, saved, roster) if stale_routes else []
         if routes:
-            shown = {(b["id"], item["id"]): item.get("agent") for b in blocks if not b.get("incomplete") for item in b["items"]}
+            shown = {(b["id"], item["id"]): item.get("agent") for b in blocks for item in b["items"]}
+            incomplete = {b["id"] for b in blocks if b.get("incomplete")}
+            # Only cards inheriting the collection's link will follow a change to it.
+            overrides = {(ref["source"], ref["id"]) for ref in link_refs}
+            inherited = {b["id"]: [it["id"] for it in b["items"] if not it.get("agent") and
+                                    (b["id"], it["id"]) not in overrides and it["lane"].casefold() == b["lane"].casefold()]
+                         for b in blocks}
             for route in routes:
+                for collection in route["collections"]:
+                    collection["cards"] = inherited.get(collection["id"], [])
                 quiet, unresolved = [], []
                 for item in route["items"]:
                     target = item.get("routed_to")
-                    if target and shown.get((item["source"], item["id"])) == target and _exact_link(roster, target):
+                    agent = shown.get((item["source"], item["id"]))
+                    if target and agent == target and item["source"] not in incomplete and _exact_link(roster, target):
                         quiet.append(item)
-                    else:
+                    elif not agent:
                         item.pop("routed_to", None)
                         unresolved.append(item)
                 if quiet:
@@ -2064,6 +2105,10 @@ def format_collection_routes(data, alt_data=None, active_recent=True, from_state
                 )
                 continue
         lines.append(header + cur_text)
+    for col in cols:
+        for item in col.get("items", ()):
+            if item.get("map_updated") and tasks.SLUG.fullmatch(item["id"]):
+                lines.append("Map updated %s after the user's reply; the owner saves it." % item["id"])
     if cols:
         lines.append("Note: routes show target assignment (cards can still be hidden by a layout or filter).")
     for w in warnings:
@@ -2163,34 +2208,43 @@ def task_entry(entries, source):
     return next((entry for entry in entries if entry["id"] == source and not tasks._is_ack_entry(entry)), None)
 
 
-def require_current_task(entries, task):
+def require_current_task(entries, task, edits=None):
     entry = task_entry(entries, task["source"])
-    if entry is None or tasks.current_task_hash(
-            entry["collection"], task["id"], entry_id=entry["id"]) != task["hash"]:
+    edit = edits and edits.get(task["source"] + "/" + task["id"])
+    version = entry and tasks.task_version(entry["collection"], task["id"], entry_id=entry["id"], edit=edit)
+    if not version or task["hash"] not in (version["hash"], version["disk"]):
         raise StaleTask("task changed")
+    return {**version, "entry": entry}
 
 
-def dismiss_task_context(entries, task):
-    """Validate task hash and capture (owner_name, asked_dict) from the current open task file without waking any agent."""
-    entry = task_entry(entries, task["source"])
-    record = tasks._read_open_task(entry["collection"], task["id"], entry_id=entry["id"]) if entry else None
-    if record is None:
+def task_context(server, version, item_id, *, dismiss=False):
+    """Capture the question before the map or the agent edits it."""
+    entry = version["entry"]
+    title, headers, fields, body, _, _ = tasks._parse_record(version["question"])
+    item = tasks._build_item(item_id, title, headers, fields, body, tasks._collection_name(entry["collection"]))
+    if dismiss and item["state"] != "awaiting-user":
         raise StaleTask("task changed")
-    folder, normalized, image_raws = record
-    slot_digests = {}
-    if entry["id"] is None or tasks.SLUG.fullmatch(entry["id"]):
-        for slot, _ in tasks.FILE_SLOTS:
-            raw = image_raws.get(slot, "")
-            if raw:
-                image = tasks._resolve_slot(folder, slot, raw)
-                if image:
-                    slot_digests[slot] = image[3]
-    if tasks._task_content_hash(normalized, slot_digests) != task["hash"]:
+    tasks.derive({item_id: item})
+    item["content_hash"] = tasks._disk_hash(version["question"])
+
+    def keep(suffix, payload):
+        try:
+            return send_screenshots.keep_question_file(server.store.dir, server.screenshot_lock, suffix, payload)
+        except (OSError, send_screenshots.InvalidScreenshot):
+            return None  # a missing attachment must not prevent an answer
+
+    question = tasks.question_blocks(entry, item, keep)
+    if question.pop("content_hash", item["content_hash"]) != version["hash"]:
         raise StaleTask("task changed")
-    title, headers, fields, body, _, _ = tasks._parse_record(normalized.replace("\r", "\n"))
-    item = tasks._build_item(task["id"], title, headers, fields, body, tasks._collection_name(entry["collection"]))
-    if item["state"] != "awaiting-user":
-        raise StaleTask("task changed")
+    question.update(title=tasks._decision_text(title or item_id, 1000),
+                    summary=tasks._card_text(item["summary"], 8000), next=tasks._card_text(item["next"], 2000),
+                    nowReason=item["now_reason"], tier=item["tier"], priority=item["priority"])
+    if item["due_date"]:
+        question.update(due=item["due_date"], dueAt=item["due_at"], overdue=item["overdue"], entersNow=item["enters_now"])
+    if item["stale"]:
+        question.update(stale=True, recordDate=item["record_date"])
+    if not dismiss:
+        return question
     asked = {}
     clean_title = tasks._clean_text(tasks._redact_host_paths(item["title"] or item["id"]), 1000)
     if clean_title:
@@ -2208,7 +2262,7 @@ def dismiss_task_context(entries, task):
         if rec:
             asked["recommended"] = rec
     owner_name = tasks._clean_text(tasks._redact_host_paths(item["lane"] or entry.get("lane") or ""), 200) or None
-    return owner_name, asked or None
+    return owner_name, asked or None, question
 
 
 def ack_items(data):
@@ -2320,7 +2374,7 @@ REPLIED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 
 
 def reply_change(data):
-    _fields(data, ("source", "id", "hash", "undo", "if_kind", *REPLY_FIELDS), "reply request")
+    _fields(data, ("source", "id", "hash", "undo", "if_kind", "if_request", *REPLY_FIELDS), "reply request")
     source = _id(data.get("source"), tasks.SLUG, "reply source")
     item_id = _id(data.get("id"), tasks.SLUG, "reply item")
     digest = _id(data.get("hash"), ACK_HASH, "reply hash")
@@ -2332,6 +2386,10 @@ def reply_change(data):
         if not undo or data["if_kind"] != "ask":
             raise Invalid("reply undo")
         change["if_kind"] = "ask"
+    if "if_request" in data:
+        if "if_kind" not in change or not repoprompt._send_uuid(data["if_request"]):
+            raise Invalid("reply undo")
+        change["if_request"] = data["if_request"]
     if not undo:
         kind = _choice(data.get("kind"), ("choice", "ask", "none", "reply"), "reply kind")
         choices = ("A", "B", "C", "D") if kind == "choice" else ("",)
@@ -2383,6 +2441,43 @@ def open_items(entries, sources):
     return {block["id"]: {item["id"] for item in block["items"]} for block in blocks if not block.get("incomplete")}
 
 
+def graph_decisions(data, decisions):
+    """Only visible cards and conversations, plus recent dismissals that have no conversation."""
+    keys = {block["id"] + "/" + item["id"] for block in data.get("collections", ()) for item in block["items"]}
+    keys.update(row["thread"] for row in data["threads"])
+    keys.update(tid[5:] for tid in data["inbox"]["topics"] if tid.startswith("card:"))
+    dismissed = [key for key, mark in decisions.items() if mark["kind"] == "dismissal" and key not in keys]
+    keys.update(sorted(dismissed, key=lambda key: decisions[key]["replied_at"])[-threads.MAX_THREADS:])
+    result = {}
+    for key in sorted(keys & decisions.keys()):
+        mark = decisions[key]
+        if "question" in mark:
+            result[key] = mark
+        elif "asked" in mark:
+            # Earlier pages supplied these fields themselves.
+            asked = mark["asked"]
+            safe = {k: tasks._redact_host_paths(asked[k]) for k in ("title", "summary", "details", "recommended") if k in asked}
+            safe["options"] = {k: tasks._redact_host_paths(label) for k, label in asked.get("options", {}).items()}
+            result[key] = {**mark, "asked": safe}
+        else:
+            result[key] = {**mark, "asked": {}}  # a summary-only reply imported from replies.json
+    return result
+
+
+def current_reply(item, mark, edit=None):
+    """A writer who reinstates the original question has asked again, even if its old hash is identical."""
+    if not mark or (mark.get("after") and not item.get("map_updated")):
+        return None
+    digest = item.get("content_hash")
+    if edit and digest == edit["after"]:   # --check-collections reads the physical version
+        digest = edit["hash"]
+    return mark if mark["hash"] == digest else None
+
+
+def user_turn(reply):
+    return not reply or (reply["kind"] == "ask" and not reply.get("waiting"))
+
+
 def attach_replies(data, replies, obfuscate=False):
     """Attach matching replies without modifying cached blocks or items."""
     if not replies or "collections" not in data:
@@ -2394,9 +2489,13 @@ def attach_replies(data, replies, obfuscate=False):
         items = list(block["items"])
         changed = False
         for offset, item in enumerate(items):
-            reply = replies.get(block["id"] + "/" + item["id"])
-            if reply and reply["hash"] == item.get("content_hash"):
+            reply = current_reply(item, replies.get(block["id"] + "/" + item["id"]))
+            if reply:
                 attached = {field: reply.get(field, "") for field in ("replied_at", *REPLY_FIELDS)}
+                if reply.get("waiting"):
+                    attached["waiting"] = True
+                    if not obfuscate:
+                        attached["request"] = reply["request"]
                 if obfuscate:
                     attached["choice"] = ""
                     attached["summary"] = "Dismissed" if attached["kind"] == "dismissal" else "Replied"
@@ -2481,14 +2580,30 @@ def page_mark(static):
     return "%x-%x" % (sum(f.st_size for f in files), sum(f.st_mtime_ns for f in files))
 
 
+DEMO_PRESENCE_COUNTS = {"applied": 3, "requested": 0, "busy": 0, "none": 3, "unavailable": 0}
+
+
+def presence_error(code):
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{1,64}", code):
+        code = "invalid_response"
+    status, message = {
+        "app_unavailable": (503, "minibrain Agent is not running"),
+        "unsupported": (503, "Presence unavailable"),
+        "connection_denied": (403, "Connection denied"),
+        "invalid_request": (502, "Invalid presence request"),
+    }.get(code, (502, "Could not update presence"))
+    return status, {"ok": False, "error": code, "message": message}
+
+
 class MapServer(ThreadingHTTPServer):
     daemon_threads = True
+    read_only = False
     # A page load asks for all its files at once. The default backlog of 5 dropped one
     # request in about 25 loads, which left the page blank.
     request_queue_size = 128
 
     def __init__(self, port, collect, store, web_dir=WEB_DIR, collections_file=None, *,
-                 demo_mode=False, direct_send=None):
+                 demo_mode=False, direct_send=None, operator_presence=None):
         self.collect = collect
         self.collecting = Collecting()
         self.store = store
@@ -2497,6 +2612,12 @@ class MapServer(ThreadingHTTPServer):
         self.demo_mode = demo_mode or collect is demo.collect
         self.direct_send = None if self.demo_mode else (
             direct_send if self.custom_send else repoprompt.direct_send)
+        self.operator_presence = operator_presence
+        self._presence_lock = threading.Lock()
+        self._presence_writing = threading.Lock()
+        self._presence = None
+        if self.demo_mode:
+            self._presence = dict(state="here", announced=False, updated_at=time.time(), counts=DEMO_PRESENCE_COUNTS, app_epoch=None)
         self.screenshot_key = secrets.token_bytes(32)
         self.screenshot_locks = WeakValueDictionary()
         self.screenshot_locks_guard = threading.Lock()
@@ -2514,6 +2635,8 @@ class MapServer(ThreadingHTTPServer):
         self.bridges = None if self.demo_mode else bridge.BridgeStore(store.dir)
         self.follows = None
         self.minibrain_auth = None if self.demo_mode else minibrain_auth.MinibrainAuthStore(store.dir)
+        self.minibrain_confirmation = minibrain_auth.AgentConfirmation()
+        self.minibrain_changing = threading.Lock()  # serialize confirmation, pasting a code and disconnecting
         self.question_secret = secrets.token_bytes(32)
         self.collections_file = collections_file if collections_file is not None else os.path.join(store.dir, "collections.json")
         self.sources = collect if isinstance(collect, Sources) and not self.demo_mode else None   # watched folders
@@ -2566,20 +2689,27 @@ class MapServer(ThreadingHTTPServer):
                 pass  # never log screenshot filesystem paths
         if self.t3 is not None:
             self.t3.maintain(self.server_address[1])
-            if self.follows and self.follows.pending:
-                self.follows.service(now)
+        if self.follows and self.follows.pending:
+            self.follows.service(now)
 
     def server_close(self):
+        self.minibrain_confirmation.cancel(closing=True)
         if self.follows:
             self.follows.closed = True
             if self.t3 is not None:
                 self.t3.on_shell = None
+            if self.sources:
+                self.sources.on_agent_live = None
         super().server_close()
 
+    def minibrain_live(self):
+        if self.sources and self.source_enabled(repoprompt.MINIBRAIN_AGENT):
+            return repoprompt._load_live_state(self.sources.minibrain_agent_support, repoprompt.MINIBRAIN_AGENT,
+                                               [self.sources.app_support])
+
     def minibrain_follow_state(self, agent_id):
-        """An explicit Stop appears as cancelled in Minibrain Agent's live state."""
-        base = self.sources.minibrain_agent_support
-        live = repoprompt._load_live_state(base, repoprompt.MINIBRAIN_AGENT, [self.sources.app_support])
+        """An explicit Stop appears as cancelled in minibrain Agent's live state."""
+        live = self.minibrain_live()
         if live:
             entry = live["sessions"].get(repoprompt.strip_product_prefix(agent_id, repoprompt.MINIBRAIN_AGENT).upper())
             if not entry:
@@ -2622,6 +2752,12 @@ class MapServer(ThreadingHTTPServer):
             return repoprompt.outline(agent, lambda: self.sources.read_messages(agent, None, None, since=0) if self.sources
                                       else {"ok": False}), agent in at_work
         return talk
+
+    def task_edits(self):
+        try:
+            return {} if self.demo_mode else self.threads.edits()
+        except OSError:   # the graph also reports the unreadable record
+            return {}
 
     def watched_card_keys(self, inbox_topics=None):
         """All '<col>/<id>' card keys watched by inbox.json or threads.json."""
@@ -2666,10 +2802,8 @@ class MapServer(ThreadingHTTPServer):
             if block.get("role") == "acknowledgment":
                 continue
             for item in block.get("items", ()):
-                if item.get("state") == "awaiting-user":
-                    rep = item.get("reply")
-                    if not rep or rep.get("kind") == "ask":
-                        open_obligations.add(block["id"] + "/" + item["id"])
+                if item.get("state") == "awaiting-user" and user_turn(item.get("reply")):
+                    open_obligations.add(block["id"] + "/" + item["id"])
         live_questions = {}
         for agent in data.get("agents", ()):
             for q in agent.get("t3_questions") or ():
@@ -2778,6 +2912,7 @@ class MapServer(ThreadingHTTPServer):
         extra_sessions, watched_t3 = self._inbox_sessions(inbox_topics or {})
         talk = self._talk_fn(at_work)
         all_rows = self.replies.graph_all(data.get("collections", ()), talk,
+                                          agents={a["id"]: a for a in data.get("agents", ())},
                                           extra_sessions=extra_sessions, update_cards=update_cards)
         if return_all:
             return all_rows, watched_t3
@@ -2795,10 +2930,94 @@ class MapServer(ThreadingHTTPServer):
                 and (self.sources is None or self.sources.has_minibrain_agent())
                 and (self.custom_send or repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT) is not None))
 
+    def presence_supported(self):
+        if self.read_only:
+            return False
+        if self.demo_mode or self.operator_presence is not None:
+            return True
+        cli = repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT)
+        return bool(cli and repoprompt.supports_operator_presence(cli))
+
+    def _presence_epoch(self):
+        if self.demo_mode:
+            return None
+        product = repoprompt.MINIBRAIN_AGENT
+        base = self.sources.minibrain_agent_support if self.sources else product.app_support
+        others = [self.sources.app_support] if self.sources and self.sources.app_support else []
+        started, live = repoprompt._live_state_snapshot(base, product, others)
+        epoch = (live or {}).get("app_epoch")
+        return (started, epoch) if started is not None or epoch else None
+
+    def presence_status(self):
+        supported = self.presence_supported()
+        with self._presence_lock:
+            if self._presence and not self.demo_mode:
+                epoch = self._presence_epoch()
+                if epoch != self._presence["app_epoch"] or (epoch is None and self.operator_presence is None):
+                    self._presence = None
+            current = self._presence or dict(state=None, announced=False, updated_at=None, counts=None)
+            return dict(supported=supported, state=current["state"], announced=current["announced"],
+                        updated_at=current["updated_at"], counts=current["counts"])
+
+    def change_presence(self, action):
+        # Serialize writes across tabs without making graph reads wait on the CLI.
+        with self._presence_writing:
+            if not self.presence_supported():
+                return presence_error("unsupported")
+            epoch = self._presence_epoch()
+            result = {"counts": DEMO_PRESENCE_COUNTS}
+            if not self.demo_mode:
+                try:
+                    response = (self.operator_presence or repoprompt.set_operator_presence)(action)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    return presence_error("app_unavailable")
+                if not isinstance(response, dict) or response.get("status") != "ok":
+                    return presence_error(response.get("error") if isinstance(response, dict) else None)
+                results = response.get("results")
+                if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+                    return presence_error("invalid_response")
+                result = results[0]
+            state = result.get("state", "away" if "away" in action else "here")
+            counts = result.get("counts", {})
+            if state not in ("here", "away") or not isinstance(counts, dict):
+                return presence_error("invalid_response")
+            counts = {k: counts[k] for k in DEMO_PRESENCE_COUNTS if type(counts.get(k)) is int and counts[k] >= 0}
+            if epoch is None and not self.demo_mode and self.operator_presence is None:
+                # A successful write can beat the five-second cache of an absent process.
+                repoprompt._refresh_app_process(repoprompt.MINIBRAIN_AGENT)
+                epoch = self._presence_epoch()
+            current = dict(state=state, announced=action.startswith("announce"), updated_at=time.time(), counts=counts)
+            with self._presence_lock:
+                self._presence = dict(current, app_epoch=epoch)
+            return 200, {"ok": True, "operator_presence": dict(current, supported=True)}
+
     def minibrain_agent_status(self):
+        """One view for Settings and the bar. `connected` still means a saved sign-in for sends."""
         if self.demo_mode or self.minibrain_auth is None:
-            return {"connected": False, "token_id": None, "connected_at": None}
-        return self.minibrain_auth.load_status()
+            return {"connected": False, "token_id": None, "connected_at": None, "state": "disconnected", "pending": False}
+        # A confirmation clears pending only after saving. Read it first so a tab that
+        # catches the old record during a save knows to keep polling.
+        pending = self.minibrain_confirmation.pending
+        saved = self.minibrain_auth.load_status()
+        product = repoprompt.MINIBRAIN_AGENT
+        base = self.sources.minibrain_agent_support if self.sources else None
+        others = [self.sources.app_support] if self.sources and self.sources.app_support else []
+        started, live = repoprompt._live_state_snapshot(base, product, others, load=saved["connected"])
+        if started is None:
+            state = "not_running" if repoprompt.find_direct_send_cli(product) else "not_installed"
+        elif not saved["connected"]:
+            state = "disconnected"
+        elif live is None:
+            state = "unchecked"
+        else:
+            state = "connected"
+            # An older build has no ID. Even on a new build the file can predate the reply.
+            if "connection_token_id" in live and live["connection_token_id"] != saved["token_id"]:
+                updated = minibrain_auth.connection_time(live["updated_at"])
+                if updated and updated > minibrain_auth.connection_time(saved["connected_at"]):
+                    state = "needs_reconnect"
+                    saved["reconnect_reason"] = "ended" if live["connection_token_id"] is None else "replaced"
+        return {**saved, "state": state, "pending": pending}
 
     def minibrain_agent_token(self):
         if self.demo_mode or self.minibrain_auth is None:
@@ -2858,11 +3077,26 @@ class MapServer(ThreadingHTTPServer):
             return None, "target_changed"
         return address, None
 
+    def page_message(self, text, *, t3=False, tagged=False, lines=()):
+        """Build the same wire text for size checks and delivery. Only the page's own tags carry metadata."""
+        if not isinstance(text, str):
+            return text
+        name = self.store.sender_name()
+        if tagged:
+            text = threads.add_attribute(text, "from", name)
+            text = threads.add_tag_files(text, lines)
+        elif lines:
+            text += ("\n" if text else "") + "\n".join(lines)
+        return t3code.label_user_message(text, tagged=tagged, name=name) if t3 else text
+
+    def page_submit(self, payload, tagged):
+        return self.page_message(payload.get("text"), t3=self.is_t3_send(payload), tagged=tagged)
+
     def deliver_message(self, op, data, *, from_page=False, tagged=False):
         payload = {**data, "version": 1, "op": op}
+        if from_page and op == "submit":
+            payload["text"] = self.page_submit(payload, tagged)
         if self.is_t3_send(payload):
-            if from_page and op == "submit":
-                payload["text"] = t3code.label_user_message(payload.get("text"), tagged=tagged)
             try:
                 t3code.check_direct_send(payload)
             except ValueError:
@@ -2987,8 +3221,8 @@ class Handler(BaseHTTPRequestHandler):
         if status:
             if method == "POST" and path in (
                 "/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send",
-                "/api/open-file", "/api/minibrain-agent/connect", "/api/minibrain-agent/disconnect",
-                "/api/questions/answer", "/api/updates",
+                "/api/open-file", "/api/minibrain-agent/connect", "/api/minibrain-agent/connect/cancel", "/api/minibrain-agent/disconnect",
+                "/api/questions/answer", "/api/updates", "/api/operator-presence",
             ):
                 self.close_connection = True  # the guarded body was not read
             return self.reply_json(status, {"error": "refused"})
@@ -2998,6 +3232,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.server.journeys.route(self, method, url)
             if bridge_op:
                 return self.bridge_message(bridge_op)
+            if method == "POST" and path == "/api/operator-presence":
+                if not self.page_token() or self.server.read_only:
+                    self.close_connection = True
+                    return self.reply_json(403, {"ok": False, "error": "refused", "message": "Connection denied"})
+                data = self.body(strict=True)
+                if data.keys() != {"action"} or data["action"] not in repoprompt.PRESENCE_ACTIONS:
+                    return self.reply_json(400, {"ok": False, "error": "invalid_request", "message": "Invalid presence action"})
+                return self.reply_json(*self.server.change_presence(data["action"]))
             if method == "POST" and path == "/api/updates":
                 if not self.page_token():
                     self.close_connection = True
@@ -3248,13 +3490,13 @@ class Handler(BaseHTTPRequestHandler):
                                   stale_routes=False,
                                   closed_ids=self.server.replies.chat_ids(),
                                   watched_keys=watched_keys,
-                                  watched_status_out=watched_status)
+                                  watched_status_out=watched_status, edits=self.server.task_edits())
         except Exception:
             update_cards = False
             entries = self.server.entries()
             if entries:
                 blocks, _ = tasks.load_collections(entries, [], closed_ids=self.server.replies.chat_ids(),
-                                                   watched_keys=watched_keys, watched_status_out=watched_status)
+                                                   watched_keys=watched_keys, watched_status_out=watched_status, edits=self.server.task_edits())
                 data["collections"] = blocks
             else:
                 for ck in watched_keys:
@@ -3402,7 +3644,8 @@ class Handler(BaseHTTPRequestHandler):
                     entries = all_entries(raw_entries, brains)
                     if entries:
                         ws = {}
-                        blocks, _ = tasks.load_collections(entries, [], watched_keys=(card_key,), watched_status_out=ws)
+                        blocks, _ = tasks.load_collections(entries, [], watched_keys=(card_key,), watched_status_out=ws,
+                                                           edits=self.server.task_edits())
                         source_status = ws.get(card_key)
                         try:
                             marks = self.server.threads.marks()
@@ -3415,11 +3658,7 @@ class Handler(BaseHTTPRequestHandler):
                             for it in block["items"]:
                                 if it["id"] == item_id:
                                     if it.get("state") == "awaiting-user":
-                                        mark = marks.get(card_key)
-                                        answered = bool(mark and mark.get("hash") == it.get("content_hash")
-                                                        and mark.get("kind") != "ask")
-                                        if not answered:
-                                            open_obligation = True
+                                        open_obligation = user_turn(current_reply(it, marks.get(card_key)))
                                     if not tfacts["fallback_meta"].get("title") and it.get("title"):
                                         tfacts["fallback_meta"]["title"] = it["title"]
                                     if block.get("title"):
@@ -3722,21 +3961,41 @@ class Handler(BaseHTTPRequestHandler):
             if urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("obfuscate") == ["1"]:
                 return self.reply_json(403, {"error": "obfuscated"})
             return self.reply_json(200, self.server.minibrain_agent_status())
-        if method == "POST" and path == "/api/minibrain-agent/connect":
-            if not self.page_token():
+        op = path[len("/api/minibrain-agent/"):]
+        if method != "POST" or op not in ("connect", "connect/cancel", "disconnect"):
+            if method != "GET":
                 self.close_connection = True
-                return self.reply_json(403, {"error": "refused"})
-            data = self.body(strict=True)
-            if "obfuscate" in data:
-                if _bool(data.pop("obfuscate"), "obfuscate"):
-                    return self.reply_json(403, {"error": "obfuscated"})
-            if "payload" in data:
-                _fields(data, ("payload",), "connect request", required=("payload",))
-                raw_payload = data["payload"]
-            else:
-                raw_payload = data
+            return self.reply_json(404, {"error": "not found"})
+        if not self.page_token():
+            self.close_connection = True
+            return self.reply_json(403, {"error": "refused"})
+        data = self.body(strict=True)
+        if "obfuscate" in data and _bool(data.pop("obfuscate"), "obfuscate"):
+            return self.reply_json(403, {"error": "obfuscated"})
+        _fields(data, ("payload",) if op == "connect" else (), op + " request")
+        if op == "connect/cancel":
+            self.server.minibrain_confirmation.cancel()
+            outcome = "cancelled"
+        elif not self.server.minibrain_changing.acquire(blocking=False):
+            outcome = "busy"
+        else:
             try:
-                doc = minibrain_auth.parse_connect_payload(raw_payload)
+                if op == "disconnect" or "payload" in data:
+                    return self.minibrain_saved_connection(op, data)
+                outcome = self.server.minibrain_confirmation.connect(self.server.minibrain_auth)
+            finally:
+                self.server.minibrain_changing.release()
+        ok = outcome in ("connected", "cancelled")
+        return self.reply_json(500 if outcome == "not_saved" else 200, {
+            "ok": ok, "status": outcome, "error": None if ok else outcome,
+            "minibrain_agent": self.server.minibrain_agent_status(),
+        })
+
+    def minibrain_saved_connection(self, op, data):
+        """The existing code path for older builds, and removal of a saved connection."""
+        if op == "connect":
+            try:
+                doc = minibrain_auth.parse_connect_payload(data["payload"])
             except ValueError:
                 return self.reply_json(400, {
                     "ok": False, "error": "invalid_payload",
@@ -3760,43 +4019,31 @@ class Handler(BaseHTTPRequestHandler):
                         "minibrain_agent": self.server.minibrain_agent_status(),
                     })
             try:
-                status = self.server.minibrain_auth.connect_payload(doc)
+                self.server.minibrain_auth.connect_payload(doc)
             except OSError:
                 print("minibrain-agent auth write failed", file=sys.stderr)
                 return self.reply_json(500, {
                     "ok": False, "error": "not_saved",
                     "minibrain_agent": self.server.minibrain_agent_status(),
                 })
-            return self.reply_json(200, {"ok": True, "status": "connected", "minibrain_agent": status})
-        if method == "POST" and path == "/api/minibrain-agent/disconnect":
-            if not self.page_token():
-                self.close_connection = True
-                return self.reply_json(403, {"error": "refused"})
-            data = self.body(strict=True)
-            _fields(data, ("obfuscate",), "disconnect request")
-            if "obfuscate" in data and _bool(data["obfuscate"], "obfuscate"):
-                return self.reply_json(403, {"error": "obfuscated"})
+            return self.reply_json(200, {"ok": True, "status": "connected", "minibrain_agent": self.server.minibrain_agent_status()})
 
-            def revoke_fn(tok):
-                if not self.server.minibrain_agent_can_send():
-                    return None
-                return self.deliver_minibrain_op("revoke", {"bearer_token": tok}, timeout=5)
+        def revoke_fn(tok):
+            # Disconnect is available before Agent has saved its first workspace.
+            return self.deliver_minibrain_op("revoke", {"bearer_token": tok}, timeout=5)
 
-            try:
-                outcome = self.server.minibrain_auth.disconnect(revoke_fn=revoke_fn)
-            except OSError:
-                print("minibrain-agent auth delete failed", file=sys.stderr)
-                return self.reply_json(500, {
-                    "ok": False, "error": "not_deleted",
-                    "minibrain_agent": self.server.minibrain_agent_status(),
-                })
-            return self.reply_json(200, {
-                "ok": True, "status": "disconnected", "revoked": outcome["revoked"],
-                "minibrain_agent": outcome["status"],
+        try:
+            outcome = self.server.minibrain_auth.disconnect(revoke_fn=revoke_fn)
+        except OSError:
+            print("minibrain-agent auth delete failed", file=sys.stderr)
+            return self.reply_json(500, {
+                "ok": False, "error": "not_deleted",
+                "minibrain_agent": self.server.minibrain_agent_status(),
             })
-        if method != "GET":
-            self.close_connection = True
-        return self.reply_json(404, {"error": "not found"})
+        return self.reply_json(200, {
+            "ok": True, "status": "disconnected", "revoked": outcome["revoked"],
+            "minibrain_agent": self.server.minibrain_agent_status(),
+        })
 
     def _pending_to_response(self, agent_id, pending_res, connected):
         status = pending_res.get("status")
@@ -4223,10 +4470,11 @@ class Handler(BaseHTTPRequestHandler):
         def look():
             saved = {}
             data, brains = _snapshot(self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved)
-            return data, _roster(data, all_entries(tasks.read_registry(self.server.collections_file)[0], brains), saved)
+            live = self.server.sources.agent_live if self.server.sources else None
+            return data, _roster(data, all_entries(tasks.read_registry(self.server.collections_file)[0], brains), saved), live
 
         try:
-            data, roster = self.server.collecting.run(look, "bridges", first=True)
+            data, roster, live = self.server.collecting.run(look, "bridges", first=True)
         except Exception as error:
             print("collection failed: %r" % error, file=sys.stderr)
             raise bridge.BridgeError("app data unreadable") from None
@@ -4244,7 +4492,7 @@ class Handler(BaseHTTPRequestHandler):
                 if found["env_id"] is None or (agent.get("stale") and not include_stale):
                     continue
             if include_stale:
-                found["observation"] = follows.state({**agent, **found}, self.server.t3)
+                found["observation"] = follows.state({**agent, **found}, self.server.t3, live)
             agents.append(found)
         return agents, roster
 
@@ -4604,6 +4852,7 @@ class Handler(BaseHTTPRequestHandler):
         # Decode and check everything before any file is saved or the CLI is called.
         batch = send_screenshots.read_batch(data) if op == "submit" else []
         record = self.sent_record(data) if op == "submit" and "record" in data else None
+        version = None
         if "task" in data:
             if op != "submit":
                 raise Invalid("send fields")
@@ -4612,9 +4861,9 @@ class Handler(BaseHTTPRequestHandler):
             _fields(task, fields, "task", required=fields)
             for field, pattern in (("source", tasks.SLUG), ("id", tasks.SLUG), ("hash", ACK_HASH)):
                 _id(task[field], pattern, "task " + field)
-            require_current_task(self.server.entries(), task)
+            version = require_current_task(self.server.entries(), task, self.server.task_edits())
         if record is not None:
-            return self.reply_json(200, self.deliver_recorded(record, data, batch, tagged=tagged))
+            return self.reply_json(200, self.deliver_recorded(record, data, batch, tagged=tagged, version=version))
         if batch:
             return self.reply_json(200, self.deliver_attachments(data, batch, tagged=tagged))
         if op == "receipt":
@@ -4662,17 +4911,13 @@ class Handler(BaseHTTPRequestHandler):
         if not batch:
             if not text.strip():
                 raise Invalid("text")
-            if t3:
-                wire = t3code.label_user_message(text)
-            else:
-                text = text.strip()
-                wire = text
+            wire = self.server.page_message(text, t3=True) if t3 else text.strip()
             try:
                 if not 1 <= len(wire.strip().encode("utf-8")) <= 8192:
                     raise Invalid("text")
             except UnicodeError:
                 raise Invalid("text") from None
-        return batch, text, self.launch_title(data.get("title"), text, batch)
+        return batch, text if batch else wire, self.launch_title(data.get("title"), text, batch)
 
     def launch_session(self):
         """Start a fresh session in a connected T3 Code project or Minibrain Agent workspace."""
@@ -4713,9 +4958,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("env")
         batch, text, title = self.launch_content(data, t3=True)
 
-        def run_launch(message_text):
+        def run_launch(labeled):
             try:
-                labeled = t3code.label_user_message(message_text, tagged=bool(batch))
                 result = self.server.t3.launch_thread(project, title, labeled, request_id, env_id=env)
                 if result.get("ok"):
                     tid = result["thread_id"]   # the launch's first message has the thread's id
@@ -4818,12 +5062,60 @@ class Handler(BaseHTTPRequestHandler):
         record["stakes"] = stakes == "high" and record["kind"] in threads.ANSWERS
         return record
 
-    def deliver_recorded(self, record, data, batch, *, tagged=False):
+    def prepare_card(self, version, record, data, batch):
+        """Prepare a reversible edit for a checked question. Whether it can be written has no bearing on the turn."""
+        if (not version or self.server.demo_mode or record.get("fyi")
+                or record["kind"] not in threads.ANSWERS | {"discussion"}):
+            return None
+        record["hash"] = version["hash"]
+        record["question"] = task_context(self.server, version, record["item"])
+        fields = tasks._parse_record(version["question"])[2]
+        if tasks.parse_state(fields.get("state"))[0] != "awaiting-user":
+            return None
+        if fields.get("needs"):
+            # An awaiting-user task with unmet dependencies is still in Coming.
+            blocks, _ = tasks.load_collections(self.server.entries(), [], edits=self.server.task_edits())
+            if not any(it["id"] == record["item"] and it["content_hash"] == record["hash"] and it["tier"] in ("now", "later")
+                       for block in blocks if block["id"] == record["source"] for it in block["items"]):
+                return None
+        if record["kind"] == "discussion":
+            record["mark"] = {**record.get("mark", {}), "kind": "ask", "choice": "", "waiting": True}
+            record["mark"].setdefault("summary", "Asked")
+        parsed = threads.wrapped(data.get("text"))
+        if not parsed or parsed["attrs"].get("reply_to") not in (record["item"], record["source"] + "/" + record["item"]):
+            return None
+        # Registration can change without changing a single byte of the task.
+        try:
+            saved = {}
+            snapshot, brains = _snapshot(self.server.collect, True, self.server.store.known_windows(), saved_tabs=saved)
+            entries = all_entries(tasks.read_registry(self.server.collections_file)[0], brains)
+            entry = task_entry(entries, record["source"])
+            if not entry or entry["collection"] != version["entry"]["collection"]:
+                return None
+            owner = _roster(snapshot, entries, saved).route(entry, fields.get("lane", ""), fields.get("lane-link", "")).agent
+            if owner != record["agent"] or (record.get("env") and self.server.t3_env() != record["env"]):
+                return None
+        except Exception:
+            return None  # routing is best effort here, never a reason to drop a send
+        labeled = self.with_label(data, batch, threads.add_attribute(data["text"], "card", "in-progress"))
+        if labeled is data:
+            return None   # no room on the wire
+        try:
+            after, edit = tasks.reply_edit(version["text"], version["slots"], record,
+                                            self.server.threads.clock(), version["edit"])
+            record["edit"] = {**edit, "by": data["request_id"], "folder": tasks._folder_id(version["folder"])}
+        except (ValueError, KeyError, OSError):
+            return None
+        return after, labeled
+
+    def deliver_recorded(self, record, data, batch, *, tagged=False, version=None):
         """Write the message down, deliver it, and write down what came of it. An answer that can't be written down does not
         go out. Anything else does, a "Stop" above all, and the result says that it is not on record."""
         target, message_id = data.get("target"), data.get("request_id")
         if record.pop("stakes", False):
             data = self.with_check_command(record, data, batch)
+            # The server can supply the tag itself for an answer from an older page.
+            tagged = tagged or threads.wrapped(data.get("text")) is not None
         self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"}, tagged=tagged)
         record["agent"] = target["session_id"]
         record.update(attachment_marks([name for name, _ in batch]))
@@ -4840,8 +5132,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.deliver_attachments(data, batch, tagged=tagged)
             return self.deliver_message("submit", data, attach_bearer=True, tagged=tagged)
 
+        plan = self.prepare_card(version, record, data, batch)
         try:
-            new = self.server.threads.begin(message_id, record)
+            try:
+                new = self.server.threads.begin(message_id, record)
+            except OSError:
+                if not plan:
+                    raise
+                # Even the extra bytes of the undo record must never cost him his message.
+                plan = None
+                record.pop("edit")
+                new = self.server.threads.begin(message_id, record)
         except OSError as error:
             print("message not recorded: %r" % error, file=sys.stderr)
             if record["kind"] in threads.ANSWERS:
@@ -4849,14 +5150,21 @@ class Handler(BaseHTTPRequestHandler):
                         "reason": {"code": "not_recorded", "acceptance_unknown": False}}
             result = send_now()
             return {**result, "recorded": False}
+        written = None
+        if plan:
+            after, labeled = plan
+            if new:
+                written = tasks.replace_task(version["folder"], record["item"], version["text"], after, version["disk"])
+            if written or (not new and (self.server.threads.request(message_id) or {}).get("edit")):
+                data = labeled   # repeats keep the original wire without writing twice
         try:
             result = send_now()
         except (Invalid, send_screenshots.InvalidScreenshot):   # nothing reached an app
             if new:
-                self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}})
+                self.settle(message_id, {"accepted": False, "reason": {"acceptance_unknown": False}}, written=written)
             raise
         # A refused repeat need not describe the original delivery.
-        settled_result = self.settle(message_id, result) if new or result.get("accepted") is True else result
+        settled_result = self.settle(message_id, result, written=written) if new or result.get("accepted") is True else result
         if "item" in record:
             outcome_status = bridge.outcome(settled_result)[0]
             if outcome_status != "refused":
@@ -4868,10 +5176,33 @@ class Handler(BaseHTTPRequestHandler):
                     pass
         return settled_result
 
-    def settle(self, message_id, result):
-        """Write down what came of a message, whatever its card says by now. Returns the result for the page."""
+    def restore_card(self, source, item, edit, *, refusal=False):
+        if self.server.demo_mode or not edit:
+            return False
         try:
-            self.server.threads.settle(message_id, bridge.outcome(result)[0])
+            entry = task_entry(self.server.entries(), source)
+            version = entry and tasks.task_version(entry["collection"], item, entry_id=source, edit=edit)
+            if version and version["edit"]:
+                before = tasks.original_task(version["text"], edit, refusal=refusal)
+                return tasks.replace_task(version["folder"], item, version["text"], before, version["disk"])
+        except (ValueError, OSError, KeyError):
+            pass
+        return False
+
+    def settle(self, message_id, result, *, written=None):
+        """Undo a definite refusal, including a later receipt. Never undo an uncertain handoff."""
+        try:
+            outcome = bridge.outcome(result)[0]
+            if written is not False and outcome in ("refused", "saved_not_started"):
+                sent = self.server.threads.request(message_id)
+                if sent and sent["delivery"] in threads.OPEN and sent.get("edit"):
+                    # Two discussions in the same minute can write identical bytes. Only the last owns the edit.
+                    latest = self.server.threads.edits().get(sent["source"] + "/" + sent["item"])
+                    if latest and latest["by"] == message_id and self.restore_card(sent["source"], sent["item"], latest, refusal=True):
+                        written = False
+                    elif outcome == "refused":
+                        outcome = "failed"   # retain the undo and the delivery problem if the file could not go back
+            self.server.threads.settle(message_id, outcome, written=written)
         except OSError as error:   # it stays "sending": the agent may have it
             print("outcome not recorded: %r" % error, file=sys.stderr)
             return {**result, "settled": False}
@@ -4888,21 +5219,34 @@ class Handler(BaseHTTPRequestHandler):
         else:
             text = threads.tag_message({"from": "user", "reply_to": record.get("item", "")}, original)
             text = threads.add_attribute(text, "stakes", "high")
+        return self.with_label(data, batch, text)
+
+    def with_label(self, data, batch, text):
         # Reserve every attachment path before deciding whether the attribute fits.
         wire = text
         if batch:
             wire = threads.add_tag_files(text, self.attachment_lines(batch, send_screenshots.artifacts('0' * 32, batch)))
-        if self.server.is_t3_send({**data, "op": "submit"}):
-            wire = t3code.label_user_message(wire, tagged=True)
+        wire = self.server.page_message(wire, t3=self.server.is_t3_send({**data, "op": "submit"}), tagged=True)
         return {**data, "text": text} if len(wire.encode("utf-8", "replace")) <= 8192 else data
 
     def save_reply(self, change):
         """Reopen, or a dismissed question. A page from before threads.json also saves its answers here."""
         key = change["source"] + "/" + change["id"]
         if change["undo"]:
-            return self.server.threads.withdraw(change["source"], change["id"], change["hash"], asks_only="if_kind" in change)
+            edit = self.server.task_edits().get(key)
+            digest = change["hash"]
+            if edit and digest == edit["after"]:
+                digest = edit["hash"]
+            request = change.get("if_request")
+            changed = self.server.threads.withdraw(change["source"], change["id"], digest,
+                                                   asks_only="if_kind" in change, request=request)
+            if request and not changed:
+                raise StaleTask("discussion changed")
+            if changed and (request or "if_kind" not in change) and edit and digest == edit["hash"]:
+                self.restore_card(change["source"], change["id"], edit)
+            return
         if not self.server.demo_mode:
-            require_current_task(self.server.entries(), change)
+            require_current_task(self.server.entries(), change, self.server.task_edits())
         return self.server.threads.save_mark(key, change)
 
     def task_dismiss(self):
@@ -4920,11 +5264,13 @@ class Handler(BaseHTTPRequestHandler):
             if undo:
                 self.server.threads.undismiss(source, item_id, digest)
                 return self.reply_json(200, {"ok": True})
-            owner_name, asked = None, None
+            owner_name, asked, question = None, None, None
             if not self.server.demo_mode:
                 task = {"source": source, "id": item_id, "hash": digest}
-                owner_name, asked = dismiss_task_context(self.server.entries(), task)
-            self.server.threads.dismiss(source, item_id, digest, name=owner_name, asked=asked)
+                version = require_current_task(self.server.entries(), task, self.server.task_edits())
+                owner_name, asked, question = task_context(self.server, version, item_id, dismiss=True)
+                digest = version["hash"]
+            self.server.threads.dismiss(source, item_id, digest, name=owner_name, asked=asked, question=question)
         except threads.ActiveSend:
             return self.reply_json(409, {"error": "send in progress", "code": "send_in_progress"})
         except OSError as error:
@@ -4950,7 +5296,7 @@ class Handler(BaseHTTPRequestHandler):
     def screenshot_message(self, text):
         # Journeys uses a placeholder of the same byte length before resolving the recipient.
         batch = [(None, b'')]
-        return self.attachment_message(text, batch, send_screenshots.artifacts('0' * 32, batch))
+        return self.attachment_message(text, batch, send_screenshots.artifacts('0' * 32, batch), tagged=True)
 
     def attachment_lines(self, batch, files):
         lines = []
@@ -4965,16 +5311,8 @@ class Handler(BaseHTTPRequestHandler):
     def attachment_message(self, text, batch, files, *, t3=False, tagged=False):
         if not isinstance(text, str):
             raise Invalid("send text")
-        lines = self.attachment_lines(batch, files)
-        if t3:
-            if tagged or t3code.is_raw_command(text):
-                message = threads.add_tag_files(text, lines)
-            else:
-                body = text + (("\n" if text else "") + "\n".join(lines) if lines else "")
-                message = threads.tag_message({"from": "user"}, body)
-            message = threads.head_line(message)
-        else:
-            message = threads.add_tag_files(text, lines)
+        message = self.server.page_message(text, t3=t3, tagged=tagged,
+                                           lines=self.attachment_lines(batch, files))
         try:
             if len(message.encode("utf-8")) <= 8192:
                 return message
@@ -5020,9 +5358,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def check_send_payload(self, payload, *, tagged=False):
         try:
+            if payload["op"] == "submit":
+                payload = {**payload, "text": self.server.page_submit(payload, tagged)}
             if self.server.is_t3_send(payload):
-                if payload["op"] == "submit":
-                    payload = {**payload, "text": t3code.label_user_message(payload.get("text"), tagged=tagged)}
                 t3code.check_direct_send(payload)
             else:
                 repoprompt.encode_direct_send(repoprompt.strip_send(payload, repoprompt.send_product(payload)))
@@ -5084,6 +5422,11 @@ class Handler(BaseHTTPRequestHandler):
         versions = params.get("v", [])
         status = 404
         slot = "main" if len(parts) == 2 else (parts[2] if len(parts) == 3 and parts[2] in TASK_IMAGE_SLOTS else None)
+        if not self.server.demo_mode and len(parts) == 2 and parts[0] == "kept" and not query:
+            mime = tasks._IMAGE_TYPES.get(os.path.splitext(parts[1])[1])
+            payload = mime and send_screenshots.question_file(self.server.store.dir, parts[1])
+            if payload:
+                return self.image_response(payload, mime)
         if (not self.server.demo_mode and slot is not None
                 and all(tasks.SLUG.fullmatch(part) for part in parts[:2])
                 and set(params) == {"v"} and len(versions) == 1 and IMAGE_HASH.fullmatch(versions[0])):
@@ -5093,13 +5436,16 @@ class Handler(BaseHTTPRequestHandler):
             if image:
                 payload, mime, digest = image
                 if digest == versions[0]:
-                    return self.reply(200, payload, mime, headers=(
-                        ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox"),
-                        ("Cache-Control", "private, max-age=60"),
-                    ))
+                    return self.image_response(payload, mime)
                 status = 409
         return self.reply(status, content_type="text/plain; charset=utf-8",
                           headers=(("Cache-Control", "no-store"),))
+
+    def image_response(self, payload, mime):
+        return self.reply(200, payload, mime, headers=(
+            ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; sandbox"),
+            ("Cache-Control", "private, max-age=60"),
+        ))
 
     def task_preview(self, route):
         """A page that an agent wrote, opened from its card. Its scripts run, so three locks keep it from the map and
@@ -5119,7 +5465,13 @@ class Handler(BaseHTTPRequestHandler):
             return refuse(403, "Open this page in Chrome %d or newer. This browser can't keep it off the network." % PREVIEW_CHROMIUM)
         parts, page = route.split("/"), None
         framed = parts[2:] == ["page"] and self.headers.get("Sec-Fetch-Dest") == "iframe"
-        if not self.server.demo_mode and (framed or len(parts) == 2) and all(tasks.SLUG.fullmatch(part) for part in parts[:2]):
+        if self.server.demo_mode or not (framed or len(parts) == 2):
+            return refuse(404, "This page is no longer there.")
+        if parts[0] == "kept" and parts[1].endswith(".html"):
+            raw = send_screenshots.question_file(self.server.store.dir, parts[1])
+            if raw:
+                page = raw, "Open page"
+        elif all(tasks.SLUG.fullmatch(part) for part in parts[:2]):
             entry = task_entry(self.server.entries(), parts[0])
             page = tasks.task_preview_result(entry["collection"], parts[1]) if entry else None
         if not page:
@@ -5172,7 +5524,8 @@ class Handler(BaseHTTPRequestHandler):
                                   stale_routes=not self.server.demo_mode,
                                   closed_ids=self.server.replies.chat_ids(),
                                   watched_keys=watched_keys,
-                                  watched_status_out=watched_status, update_status=self.server.updates.status())
+                                  watched_status_out=watched_status, update_status=self.server.updates.status(),
+                                  edits=self.server.task_edits())
         except ValueError as error:
             print("collection failed: %r" % error, file=sys.stderr)
             return 503, {"error": "app data is being written; try again"}, None, None
@@ -5186,18 +5539,21 @@ class Handler(BaseHTTPRequestHandler):
         except OSError as error:
             print("acknowledgment read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Acknowledgments are unreadable."] + data["warnings"])
-        _prune_route_items(data)
-        if obfuscate:
-            for field in ("stale_routes", "routed_overrides", "route_targets"):
-                data.pop(field, None)
         data["threads"] = []
-        all_rows = []
+        all_rows, decisions = [], {}
         try:
             all_rows, _ = self.server.graph_threads(data, inbox_topics=inbox_doc["topics"], return_all=True)
             attach_replies(data, self.server.threads.marks(), obfuscate=obfuscate)
+            if not obfuscate:
+                decisions = self.server.threads.decisions()
         except OSError as error:
             print("reply read failed: %r" % error, file=sys.stderr)
             data["warnings"] = _cap_graph_warnings(["Replies are unreadable."] + data["warnings"])
+        if obfuscate:
+            for field in ("stale_routes", "routed_overrides", "route_targets"):
+                data.pop(field, None)
+        else:
+            _prune_route_items(data)
         inbox_doc, inbox_ok = self.server.sync_inbox(data, all_rows, inbox_doc, inbox_ok)
         if all_rows:
             data["threads"] = self.server.replies.filter_graph_rows(all_rows, inbox=inbox_doc["topics"])
@@ -5216,6 +5572,8 @@ class Handler(BaseHTTPRequestHandler):
             "topics": inbox_state.graph_topics_view(inbox_doc["topics"], active_topic_ids=active_topic_ids, obfuscate=obfuscate),
             "watched_status": watched_status,
         }
+        if decisions:
+            data["decisions"] = graph_decisions(data, decisions)
         live = not self.server.demo_mode and not data.get("demo")
         if obfuscate or not live:
             for agent in data.get("agents", ()):
@@ -5228,7 +5586,8 @@ class Handler(BaseHTTPRequestHandler):
                               "minibrain-agent": bool(live and self.server.minibrain_agent_can_send()),
                               "t3code": bool(live and self.server.t3_can_send())}
         data["can_send"] = any(data["send_hosts"].values())
-        if live and self.server.minibrain_auth is not None:
+        data["operator_presence"] = self.server.presence_status()
+        if live and not obfuscate and self.server.minibrain_auth is not None:
             mb_status = self.server.minibrain_agent_status()
             data["minibrain_agent"] = mb_status
             if mb_status["connected"] and data["send_hosts"]["minibrain-agent"]:
@@ -5463,7 +5822,7 @@ def login_item_on(
             ver = map_server_version(port)
             if ver is not None and ver != SERVER_VERSION:
                 raise SystemExit(
-                    "An older Agents Map (version %s) is running at %s. Stop it first, then rerun --login-item on."
+                    "An older minibrain Map (version %s) is running at %s. Stop it first, then rerun --login-item on."
                     % (ver, url)
                 )
             if ver == SERVER_VERSION:
@@ -5969,6 +6328,10 @@ def _shows_something(item):
                 or any(choice.get("image") for choice in item.get("choices") or ()))
 
 
+def _hint_refs(refs):
+    return ", ".join(refs[:5]) + (f" and {len(refs) - 5} more" if len(refs) > 5 else "")
+
+
 def hard_to_read(blocks):
     """One line for each collection with decisions that wait for the user in long text alone."""
     lines = []
@@ -5980,23 +6343,41 @@ def hard_to_read(blocks):
                 if item.get("tier") in ("now", "later") and tasks.SLUG.fullmatch(item["id"])
                 and _card_words(item) > HINT_WORDS and not _shows_something(item)]
         if refs:
-            lines.append("hint: long text without a picture or table: %s%s" % (
-                ", ".join(refs[:5]), " and %d more" % (len(refs) - 5) if len(refs) > 5 else ""))
+            lines.append("hint: long text without a picture or table: " + _hint_refs(refs))
+    return lines
+
+
+def long_summaries(blocks):
+    """Flag long summaries on decisions and FYIs waiting for the user."""
+    lines = []
+    for block in blocks:
+        if not tasks.SLUG.fullmatch(block["id"]):
+            continue
+        fyi = block.get("role") == "acknowledgment"
+        limit = 20 if fyi else 35
+        refs = []
+        for item in block["items"]:
+            waiting = item.get("state") == "awaiting-user" if fyi else item.get("tier") in ("now", "later")
+            if waiting and tasks.SLUG.fullmatch(item["id"]) and len((item.get("summary") or "").split()) > limit:
+                refs.append(block["id"] + "/" + item["id"])
+        if refs:
+            lines.append(f"hint: long summary (>{limit} words): {_hint_refs(refs)}")
     return lines
 
 
 def report_answers(blocks, state_dir):
     """Which open records have an answer or dismissal for the version they show now."""
     try:
-        marks = threads.ThreadLog(os.path.expanduser(state_dir)).marks()
+        log = threads.ThreadLog(os.path.expanduser(state_dir))
+        marks, edits = log.marks(), log.edits()
     except OSError:
         print('warning: could not read app answers')
         return
     for block in blocks:
         for item in block['items']:
             ref = block['id'] + '/' + item['id']
-            mark = marks.get(ref)
-            if mark and mark['kind'] != 'ask' and mark['hash'] == item.get('content_hash'):
+            mark = current_reply(item, marks.get(ref), edits.get(ref))
+            if mark and mark['kind'] != 'ask':
                 if mark['kind'] == 'dismissal':
                     print(f'notice: app dismissal for {ref}; user dismissed this without answering (no approval); read --answers {ref} and review for closure')
                 else:
@@ -6049,7 +6430,8 @@ def lanes_unlike_names(data):
 
 def print_collection_hints(data, text_hints):
     blocks = data.get("collections", [])
-    for line in (*hard_to_read(blocks), *lanes_unlike_names(data), *tasks.collection_hints(blocks, text_hints=text_hints)):
+    for line in (*hard_to_read(blocks), *long_summaries(blocks), *lanes_unlike_names(data),
+                 *tasks.collection_hints(blocks, text_hints=text_hints)):
         print(line)
 
 
@@ -6548,14 +6930,11 @@ def main(argv=None):
                 print(format_collection_routes(cur_data, alt_data=alt_data, active_recent=active_recent, from_state=from_state))
                 print_collection_hints(cur_data, args.check_text_hints)
             return
-        if args.demo:
-            previous = signal.signal(signal.SIGTERM, stop_demo)
-            try:
-                serve(args, collect, forbidden)
-            finally:
-                signal.signal(signal.SIGTERM, previous)
-        else:
+        previous = signal.signal(signal.SIGTERM, stop_server)
+        try:
             serve(args, collect, forbidden)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
 
 
 def bridge_client(op, options):
@@ -6639,8 +7018,8 @@ def manage_folders(args):
                 print("  no brains found")
 
 
-def stop_demo(signum, frame):
-    raise SystemExit(0)  # unwind the temporary state directory on termination too
+def stop_server(signum, frame):
+    raise SystemExit(0)  # close an open confirmation and unwind any temporary demo state
 
 
 def serve(args, collect, forbidden):
@@ -6658,7 +7037,7 @@ def serve(args, collect, forbidden):
                 webbrowser.open(url)
             return
         if ver is not None:
-            raise SystemExit("an older Agents Map (version %s) is already running at %s; stop it first" % (ver, url))
+            raise SystemExit("an older minibrain Map (version %s) is already running at %s; stop it first" % (ver, url))
         raise SystemExit("port %d is in use; pass --port" % args.port)
     if server.brand.status == "invalid":
         print("brand profile not applied: %s" % server.brand.reason, file=sys.stderr)

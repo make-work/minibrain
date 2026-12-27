@@ -49,7 +49,7 @@ from contextlib import closing
 from functools import lru_cache
 
 import tasks
-from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, head_line, outline, own, parse_tag, split_files, tag_message
+from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, finder, head_line, outline, own, parse_tag, split_files, strip_words, tag_message
 
 from .repoprompt import SEND_TARGET_KEYS, minibrain_roots, repo_folder
 from .state_io import replace_json
@@ -89,7 +89,7 @@ TALK_SECONDS = 2.0      # none starts later than this into the go
 TALK_PAUSE = 4.0        # the least time between two goes; slow reads make it longer
 TALK_RETRY = 60.0       # after T3 Code did not answer one, or a thread could not be read
 TALK_RETRY_MAX = 3600.0 # a thread that keeps failing waits twice as long each time, up to this
-REPLY_PAGES = 5         # of a conversation, when its replies are first looked for in the background
+REPLY_PAGES = 5         # at most this many pages of one conversation in a background go
 CARD_PAGES = 10         # the same for a page that shows them
 CARD_SECONDS = 120.0    # its words stay in memory this long after a page last asked, and up to MAINTAIN_SECONDS more
 CARDS_KEPT = 3          # conversations
@@ -670,7 +670,7 @@ def is_raw_command(text):
     return bool(clean) and (clean.startswith("/") or (unicodedata.category(clean[0]) == "Sc" and _SKILL.match(clean, 1)))
 
 
-def label_user_message(text, tagged=False):
+def label_user_message(text, tagged=False, *, name="user"):
     """Mark what the user sends to T3 Code with one plain first line, whatever it contains. Only the map's own tagged sends
     pass tagged=True: their tag becomes that line."""
     if tagged:
@@ -678,7 +678,7 @@ def label_user_message(text, tagged=False):
     clean = text.strip() if isinstance(text, str) else ""
     if not clean or is_raw_command(text):
         return text
-    return head_line(tag_message({"from": "user"}, text))
+    return head_line(tag_message({"from": name}, text))
 
 
 def _digest(text):
@@ -1120,13 +1120,96 @@ def _turns(messages, ends):
         run = message["run"]
         if message.get("inherited"):
             continue
-        if not turns or run != last or (run is None and message["role"] == "user"):
+        # A user message may have no run id until the assistant starts its run.
+        joins = turns and last is None and run is not None and message["role"] == "assistant" and turns[-1]["messages"][-1]["role"] == "user"
+        if joins:
+            turns[-1]["ended"] = ends.get(run)
+        elif not turns or run != last or (run is None and message["role"] == "user"):
             turns.append({"messages": [], "ended": ends.get(run)})
         last = run
         turns[-1]["messages"].append(message)
         if run not in ends:
             turns[-1]["ended"] = message["at"] or 0
     return turns
+
+
+def _reply_turns(parts, ends, since):
+    """Keep known replies across a gap, but only the uninterrupted newest stretch counts as read."""
+    turns = []
+    for part in reversed(parts):
+        messages = part["messages"]
+        start = _begin(messages, since)
+        stretch = _turns(messages[start:], ends)
+        if stretch and not start and part["next"] is not None:
+            stretch[0]["no_opener"] = True   # the turn may have begun on an earlier page
+        if turns and stretch:
+            stretch[0]["gap"] = True
+        turns.extend(stretch)
+    turns = outline(turns, named_replies=True)
+    head = parts[0]
+    if (not turns or len(parts) > 1) and head["next"] is not None and head["messages"]:
+        back = head["messages"][0]["at"]
+        if back:
+            turns.insert(0, {"messages": [{"role": "assistant", "text": "x", "at": back, "quiet": True}], "ended": back})
+    return turns
+
+
+def _reply_parts(parts, older, messages, before):
+    """Prepend one earlier page, or start at the newest. Keep older stretches separate until an id joins them."""
+    tail, stuck = [], False
+    if older:
+        head, *parts = parts
+        tail = head["messages"]
+        stuck = before is not None and before >= head["next"]
+    found = {m["id"]: m for m in messages + tail}
+    # A wider page can cover several stretches. Join the oldest one it reaches.
+    for n in reversed(range(len(parts))):
+        kept = parts[n]["messages"]
+        join = next((i for i, m in enumerate(kept) if m["id"] in found), None)
+        if join is not None:
+            cursor = parts[n]["next"]
+            if join == 0 and cursor is not None and (before is None or before < cursor):
+                cursor = before
+            joined = {"messages": kept[:join] + list(found.values()), "next": cursor}
+            if parts[n].get("stuck") and cursor == parts[n]["next"]:
+                joined["stuck"] = True
+            return [joined, *parts[n + 1:]]
+    newest = {"messages": list(found.values()), "next": before}
+    if stuck:
+        newest.update(stuck=True, next=head["next"])   # keep the gap, but don't request the page again
+    return [newest, *(parts if before is not None else [])]
+
+
+def _needs_earlier(known, back):
+    head = known["parts"][0]
+    return (REPLY_PAGES > 0 and back != math.inf and head["next"] is not None and not head.get("stuck")
+            and not _begin(head["messages"], back))
+
+
+def _saved_outline(value):
+    """Rebuild derived turns and leave the monotonic clock of the old process behind."""
+    if not isinstance(value, dict) or value.keys() != {"run", "since", "parts", "ends"}:
+        return None
+    run, since, parts, ends = (value[k] for k in ("run", "since", "parts", "ends"))
+    if (not isinstance(run, list) or len(run) != 2 or not all(v is None or isinstance(v, str) for v in run)
+            or type(since) is not int or not isinstance(parts, list) or not parts or not isinstance(ends, dict)
+            or not all(v is None or type(v) is int for v in ends.values())):
+        return None
+    flags = {"partial", "other", "inherited", "unread"}
+    for part in parts:
+        if (not isinstance(part, dict) or part.keys() - {"stuck"} != {"messages", "next"}
+                or part.get("stuck", True) is not True or not isinstance(part["messages"], list)
+                or part["next"] is not None and (type(part["next"]) is not int or part["next"] < 0)):
+            return None
+        for m in part["messages"]:
+            if (not isinstance(m, dict) or m.keys() - flags - {"words_hash"} != {"id", "role", "at", "run", "text"}
+                    or ("words_hash" in m and (not isinstance(m["words_hash"], str) or not re.fullmatch("[a-f0-9]{64}", m["words_hash"])))
+                    or not all(m[k] is True for k in flags & m.keys()) or not isinstance(m["id"], str)
+                    or m["role"] not in ("user", "assistant") or m["at"] is not None and type(m["at"]) is not int
+                    or m["run"] is not None and not isinstance(m["run"], str)
+                    or not isinstance(m["text"], str) or bare(m) != m["text"]):
+                return None
+    return {**value, "run": tuple(run), "turns": _reply_turns(parts, ends, since), "seen": -math.inf}
 
 
 def _senders(message):
@@ -1360,8 +1443,8 @@ class T3Source:
         self._talks_go = None                   # marks the reads under way; what an older go still finds is dropped
         self._talks_after = 0.0
         self._reading = threading.Lock()        # held during each t3_thread_read: one at a time
-        # Conversations by (environment, thread), as _read_back() gives them. The first ones have no words.
-        self._wanted = {}                       # those in which the user waits for replies -> since when
+        # Conversations by (environment, thread). Only the cards keep words, in memory.
+        self._wanted = {}                       # earliest time, priority, and earliest active question
         self._outlines = {}                     # also with "turns", the "run" of _facts() at that read, and "seen", the last look at it
         self._words = OrderedDict()             # what pages show, with when one last asked as "used"
         self._queued_runs = OrderedDict()       # request id -> {"thread", "env", "run_id"} for queued sends that can be promoted
@@ -1856,6 +1939,13 @@ class T3Source:
                 saved = doc.get("threads") if ours and isinstance(doc.get("threads"), dict) else {}
                 found = {tid: _saved_talk(talk) for tid, talk in saved.items()}
                 self._talks = {tid: talk for tid, talk in found.items() if talk}
+                replies = doc.get("replies") if ours else None
+                self._outlines = {}
+                if isinstance(replies, dict):
+                    for tid, value in replies.items():
+                        known = _saved_outline(value)
+                        if known and _raw_id(tid):
+                            self._outlines[env_id, tid] = known
                 self._talks_env, self._talks_skipped = env_id, {}
             return dict(self._talks)
 
@@ -1891,7 +1981,8 @@ class T3Source:
         what it finds is in the next collect() and outline(). With nothing new, it asks nothing of T3 Code."""
         with self._lock:
             if (self._last is None or self._talks_go or time.monotonic() < self._talks_after
-                    or (self._unread_reply(*self._last[1:]) is None and self._unread_talk(*self._last[1:]) is None)):
+                    or (self._unread_reply(*self._last[1:]) is None and self._unread_talk(*self._last[1:]) is None
+                        and self._unread_reply(*self._last[1:], older={}) is None)):
                 return
             self._talks_go = go = object()
             threading.Thread(target=self._read_talks, args=(go, *self._last[1:]), daemon=True).start()
@@ -1914,17 +2005,22 @@ class T3Source:
         began, pause, changed, generation = time.monotonic(), TALK_PAUSE, False, None
         try:
             creds, generation = self._ready_credentials()
-            left = TALK_READS
-            while left > 0 and self._talks_go is go and time.monotonic() - began <= TALK_SECONDS:
-                tid = self._unread_reply(threads, env_id)
-                if tid is not None:
-                    left -= self._read_replies(go, creds, generation, env_id, tid, threads[tid]["run"])
-                    continue
-                tid = self._unread_talk(threads, env_id)
-                if tid is None:
+            pages = {}
+            for _ in range(TALK_READS):
+                if self._talks_go is not go or time.monotonic() - began > TALK_SECONDS:
                     break
-                changed = self._read_talk(go, creds, generation, env_id, tid, threads[tid]["heard"]) or changed
-                left -= 1
+                tid = self._unread_reply(threads, env_id)
+                older = tid is None
+                if older:
+                    tid = self._unread_talk(threads, env_id)
+                    if tid is not None:
+                        changed = self._read_talk(go, creds, generation, env_id, tid, threads[tid]["heard"]) or changed
+                        continue
+                    tid = self._unread_reply(threads, env_id, older=pages)
+                    if tid is None:
+                        break
+                changed = self._read_replies(go, creds, generation, env_id, tid, threads[tid]["run"], older) or changed
+                pages[tid] = pages.get(tid, 0) + 1
         except _NotSent:
             if generation in (None, self._auth_generation):   # else only the sign-in was renewed meanwhile
                 pause = TALK_RETRY
@@ -1973,10 +2069,29 @@ class T3Source:
                 if self._talks_go is not go:
                     return
                 self._talks = talks = {tid: talk for tid, talk in self._talks.items() if tid in threads}
+                wanted = self._wanted
+                replies = {tid: {k: known[k] for k in ("run", "since", "parts", "ends")}
+                           for (env, tid), known in self._outlines.items() if env == env_id and tid in threads and (env, tid) in wanted}
             try:
+                # A heading can be ordinary prose. Only write ids the map can resolve for this agent.
+                for tid, reply in replies.items():
+                    find = finder(wanted[env_id, tid][3])
+                    reply["parts"] = [{**part, "messages": [{**m, "text": bare(m, find)} for m in part["messages"]]}
+                                      for part in reply["parts"]]
                 os.makedirs(os.path.dirname(self.talks_file), mode=0o700, exist_ok=True)
-                replace_json(self.talks_file, {"version": 1, "env": env_id, "threads": dict(talks)}, MAX_TALKS_FILE,
-                             prefix=".t3code-", too_large="too many links")
+                doc = {"version": 1, "env": env_id, "threads": talks, "replies": {}}
+                # Keep whole outlines only. A long conversation must not prevent saving all the others and the links.
+                def size(value):
+                    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+                left = MAX_TALKS_FILE - size(doc) - 1
+                for cost, tid in sorted((size({tid: reply}), tid) for tid, reply in replies.items()):
+                    if cost > left:
+                        break
+                    doc["replies"][tid] = replies[tid]
+                    left -= cost
+                replace_json(self.talks_file, doc, MAX_TALKS_FILE, indent=None,
+                             prefix=".t3code-", too_large="too many links or replies")
             except (OSError, ValueError):
                 pass   # they are read again after a restart
 
@@ -1987,6 +2102,13 @@ class T3Source:
         and settled/closed topics on open sessions (priority 1) so late replies still wake them on turn changes
         even when Chat is not open."""
         wanted = {}
+
+        def want(key, since, active, question=False):
+            first, priority, back, names = wanted.get(key, (since, 1, math.inf, set()))
+            if question and active and since:
+                back = min(back, since)
+            wanted[key] = min(first, since), min(priority, 0 if active else 1), back, names
+
         for row in rows:
             if "env" not in row:
                 continue
@@ -1995,67 +2117,71 @@ class T3Source:
                 active = bool(row.get("awaited") or row["disposition"] == "following")
             else:
                 active = bool(row.get("awaited") or not row.get("closed"))
-            prio = 0 if active else 1
-            asked = row.get("asked") or 0
-            prev = wanted.get(key)
-            if prev is None:
-                wanted[key] = (asked, prio)
-            else:
-                wanted[key] = (min(prev[0], asked), min(prev[1], prio))
+            waiting = row.get("_waiting_since")
+            want(key, waiting or row.get("asked") or 0, active or bool(waiting),
+                 question=bool(waiting) or row.get("disposition") != "settled")
+            if row.get("thread"):
+                wanted[key][3].add(row["thread"])
         for env_id, session_id, since, active in watched:
             if not env_id or not is_session_id(session_id):
                 continue
-            key = env_id, strip_agent_prefix(session_id)
-            prio = 0 if active else 1
-            since_val = since or 0
-            prev = wanted.get(key)
-            if prev is None:
-                wanted[key] = (since_val, prio)
-            else:
-                wanted[key] = (min(prev[0], since_val), min(prev[1], prio))
+            want((env_id, strip_agent_prefix(session_id)), since or 0, active)
         self._wanted = wanted
 
-    def _unread_reply(self, threads, env_id):
-        """The next thread to read for the user, or None: one in which a turn ended since the last read."""
+    def _unread_reply(self, threads, env_id, older=None):
+        """New turns first. With page counts in `older`, look only for unfinished active conversations."""
         waiting, now = [], time.monotonic()
-        for key, spec in self._wanted.items():
-            since, prio = spec if isinstance(spec, tuple) else (spec, 0)
+        for key, (since, prio, back, _) in self._wanted.items():
             facts, known = threads.get(key[1]) if key[0] == env_id else None, self._outlines.get(key)
             if not facts:
                 continue
             if known:
                 if facts["run"][0] and not known["run"][0] and now - known["seen"] < TALK_RETRY:
                     known["run"] = facts["run"]   # a turn began, and no other can have ended unseen
-                known["seen"] = now
+                if known["run"] == facts["run"]:
+                    known["seen"] = now
             failed, waits = self._skipped(key, facts["run"])
-            if not waits and (not known or known["run"] != facts["run"] or since < known["since"]):
-                waiting.append((failed, prio, key[1]))
+            if waits:
+                continue
+            if older is None:
+                if not known or known["run"] != facts["run"] or since < known["since"]:
+                    waiting.append((failed, prio, key[1]))
+            elif known and older.get(key[1], 0) < REPLY_PAGES and _needs_earlier(known, back):
+                waiting.append((failed, older.get(key[1], 0), key[1]))
         return min(waiting)[-1] if waiting else None
 
-    def _read_replies(self, go, creds, generation, env_id, tid, run):
-        """Read what a thread said since the last read, and keep it without the words. Returns the number of reads.
-        _NotSent when T3 Code did not answer."""
+    def _read_replies(self, go, creds, generation, env_id, tid, run, older):
+        """Read one page without keeping the words. _NotSent when T3 Code did not answer."""
         key = env_id, tid
+        spec, old = self._wanted.get(key), self._outlines.get(key, {})
+        if not spec or older and (not old or spec[2] == math.inf):
+            return False
         # Never later than before, so that a reply on a card that is closed by now stays known.
-        spec = self._wanted.get(key, math.inf)
-        want_since = spec[0] if isinstance(spec, tuple) else spec
-        since = min(want_since, self._outlines.get(key, {}).get("since", math.inf))
+        since = min(spec[0], old.get("since", math.inf))
+        parts = old.get("parts", [])
+        cursor = parts[0]["next"] if older else None
         try:
-            known, reads = self._read_back(creds, generation, env_id, tid, self._outlines.get(key), since, REPLY_PAGES)
+            (messages, before, ended), _ = self._read_page(creds, generation, env_id, tid, cursor)
         except _NotSent as refusal:
             refused = refusal.code in REFUSALS.values()
             if self._auth_generation == generation:
                 self._skip(go, key, run, refused)
             if not refused:
                 raise
-            return 1
-        messages = [{**message, "text": bare(message)} for message in known["messages"][_begin(known["messages"], since):]]
+            return False
+        for message in messages:
+            strip_words(message)
+            message.pop("sender", None)
+        parts = _reply_parts(parts, older, messages, before)
+        ends = old.get("ends", {})
+        ends = {**ended, **ends} if older else {**{k: v for k, v in ends.items() if v}, **ended}
+        turns = _reply_turns(parts, ends, since)
         with self._lock:
-            if self._talks_go is go:   # else a disconnect or another sign-in came first
-                self._outlines[key] = {**known, "messages": messages, "since": since, "turns": outline(_turns(messages, known["ends"])),
-                                       "run": run, "seen": time.monotonic()}
-                self._talks_skipped.pop(key, None)
-        return reads
+            if self._talks_go is not go:
+                return False
+            self._outlines[key] = {"parts": parts, "ends": ends, "since": since, "turns": turns, "run": run, "seen": time.monotonic()}
+            self._talks_skipped.pop(key, None)
+        return True
 
     def outline(self, session_id, env_id):
         """(what a thread said, without the words, as of the last turn that ended; whether it can have gone on): see threads.py."""
@@ -2063,8 +2189,13 @@ class T3Source:
         with self._lock:
             facts = self._last[1].get(key[1]) if self._last and self._last[2] == env_id else None
             known = self._outlines.get(key)
-            return known["turns"] if known else (), bool(facts and (
-                facts["run"][0] or not self._skipped(key, facts["run"])[0] and (not known or known["run"] != facts["run"])))
+            turns = known["turns"] if known else ()
+            failed = facts and self._skipped(key, facts["run"])[0]
+            spec = self._wanted.get(key)
+            refused = failed and self._talks_skipped[key][1] == math.inf
+            if turns and facts and not refused and _needs_earlier(known, spec[2] if spec else known["since"]):
+                turns = [{**turns[0], "reading_back": True}, *turns[1:]]
+            return turns, bool(facts and (facts["run"][0] or not failed and (not known or known["run"] != facts["run"])))
 
     def _read_thread(self, creds, generation, env_id, arguments):
         """The reply to one t3_thread_read, or None. One runs at a time."""
@@ -2165,24 +2296,26 @@ class T3Source:
         except _NotSent:
             return None
 
+    def _read_page(self, creds, generation, env_id, tid, before):
+        arguments = {"threadId": tid, "view": "messages", "limit": 100, "maxCharsPerItem": MAX_CHAT_TEXT,
+                     **({"runLimit": 10} if before is None else {"beforePosition": before})}
+        message = self._read_thread(creds, generation, env_id, arguments)
+        if message is None:
+            raise _NotSent("app_unavailable")
+        page = _conversation(message)
+        return self._chat_page(page, env_id, tid), _active_run_meta(page) if before is None else None
+
     def _read_back(self, creds, generation, env_id, tid, known, since, pages):
-        """(what a thread said since then: its "messages", the "ends" of its runs, that "since", and "back", how far it goes when that
-        is not the beginning; the number of reads). Reads from its end back to what is `known` from an earlier call, or to the
-        beginning of the turn at that time, but no more than so many pages."""
+        """Read a card's words back to the known messages or the turn at `since`, within its page limit.
+        `back` tells the card how far the messages reach when that is not the beginning."""
         if not known or since < known["since"]:
             known = {"messages": [], "ends": {}, "since": since, "back": None}
         kept = {message["id"]: n for n, message in enumerate(known["messages"])}
         found, ends, back, before, active = {}, {}, None, None, (None, None, False)
-        for reads in range(1, pages + 1):
-            arguments = {"threadId": tid, "view": "messages", "limit": 100, "maxCharsPerItem": MAX_CHAT_TEXT,
-                         **({"runLimit": 10} if before is None else {"beforePosition": before})}
-            message = self._read_thread(creds, generation, env_id, arguments)
-            if message is None:
-                raise _NotSent("app_unavailable")
-            page_doc = _conversation(message)
-            if before is None:
-                active = _active_run_meta(page_doc)
-            messages, before, ended = self._chat_page(page_doc, env_id, tid)
+        for _ in range(pages):
+            (messages, before, ended), meta = self._read_page(creds, generation, env_id, tid, before)
+            if meta:
+                active = meta
             found, ends = {**{message["id"]: message for message in messages}, **found}, {**ended, **ends}
             joins = next((kept[message["id"]] for message in messages if message["id"] in kept), None)
             if joins is not None:
@@ -2193,7 +2326,7 @@ class T3Source:
             if before is None or _begin(messages, since):
                 break
         ends = {**{run: end for run, end in known["ends"].items() if end}, **ends}   # one that is not listed any more has ended
-        return {"messages": list(found.values()), "ends": ends, "since": known["since"], "back": back, "active": active}, reads
+        return {"messages": list(found.values()), "ends": ends, "since": known["since"], "back": back, "active": active}
 
     # ---------------------------------------------------------------- signing in
 
@@ -2741,7 +2874,7 @@ class T3Source:
                 progress = self._read_progress(creds, generation, env_id, tid, *active) if active[0] else None
                 found = {"messages": messages, "earlier": earlier, **({"progress": progress} if progress is not None else {})}
             else:
-                words, _ = self._read_back(creds, generation, env_id, tid, self._words.get((env_id, tid)), since, CARD_PAGES)
+                words = self._read_back(creds, generation, env_id, tid, self._words.get((env_id, tid)), since, CARD_PAGES)
                 active = words.get("active") or (None, None, False)
                 progress = self._read_progress(creds, generation, env_id, tid, *active) if active[0] else None
                 found = {"turns": _turns(words["messages"], words["ends"]), "working": True, "since": words["back"],

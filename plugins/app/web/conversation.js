@@ -2,14 +2,11 @@
 // the transcript, scroll position, pending read and editor. A dock chip owns none of them.
 import { app } from './state.js';
 import { $, hostOfId, t3Env } from './util.js';
-import { talkKey } from './marks.js';
-import { topicIdFor } from './inbox.js';
 import { holdsReload, holdsWritten } from './reload.js';
 
-export function destination(agent, topic = null) {
-  const parts = [topic ? 'thread' : 'session', agent.host || hostOfId(agent.id), agent.ws, agent.id, t3Env(agent)];
-  if (topic) parts.push(topicIdFor(topic), talkKey(topic.talk));
-  return JSON.stringify(parts);
+// Window identity stays the same while the agent's subjects take turns inside it.
+export function destination(agent) {
+  return JSON.stringify(['session', agent.host || hostOfId(agent.id), agent.ws, agent.id, t3Env(agent)]);
 }
 
 // Revalidate the captured address on both sides of an async lookup. A new tab or a
@@ -113,8 +110,8 @@ function surface(node) {
   return root;
 }
 
-const selected = root => root?.classList.contains('chat-expanded') ? root.hasAttribute('data-review-active')
-  : root?.classList.contains('focus-stage') || root?.classList.contains('active');
+const selected = root => root?.id === 'popover' ? !root.classList.contains('chat-expanded') || root.hasAttribute('data-review-active')
+  : root?.classList.contains('active');
 
 // At short heights the body and the editor scroll together. The reply,
 // the read timer and the return from Session must use the same viewport.
@@ -199,7 +196,8 @@ export function readActivity(node, {load, pause, poll, candidate, seen}) {
 
 export function watchReaders() {
   const coverObserver = new MutationObserver(syncReaders);
-  for (const node of overlays) coverObserver.observe(node, {attributes: true, attributeFilter: ['hidden', 'open', 'style']});
+  // Recheck visibility of the reply under the bar popup without pausing the conversation.
+  for (const node of [...overlays, $('bar-popup')]) coverObserver.observe(node, {attributes: true, attributeFilter: ['hidden', 'open', 'style']});
   for (const type of ['focus', 'blur', 'agents-view-change', 'agents-obfuscate-change']) window.addEventListener(type, syncReaders);
   document.addEventListener('visibilitychange', syncReaders);
 }

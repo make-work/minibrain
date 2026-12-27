@@ -1,8 +1,9 @@
-// Floating map-overlay slots. Order and dock are the requested layout. Narrow screens and
-// Table only project a smaller visible subset until the user changes that layout.
+// Order and enlarged are the requested row. Dock is the independent footer order.
+// Only one window borrows the inbox rail. Other large windows own their detail directly.
+// Resizing and reading in the middle only change what is shown.
 import { app, INBOX_IN_CHAT, staleSnapshot } from './state.js';
 import { $, clamp, el, store, svg, t3Env, uiScale } from './util.js';
-import { agentLink, agentPills, canChatAgent, hostBadge, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
+import { agentLink, agentPills, canChatAgent, chatIcon, hostBadge, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
 import { decorateChipLike, decorationKey } from './decorations.js';
 import { mountChat } from './chat.js';
 import { mountTalk } from './talk.js';
@@ -12,12 +13,13 @@ import { onInboxBroadcast } from './marks.js';
 import { collapseRoadmapDrawer } from './drawer.js';
 import { keepsPlace, placeOf } from './reload.js';
 import { clearScreenshot, paperclipIcon, renderStagedAttachment } from './screenshot.js';
-import { destination, ownConversation, ownsDelivery, sameTarget, syncReaders, watchReaders } from './conversation.js';
+import { cardScroller, destination, ownConversation, ownsDelivery, sameTarget, syncReaders, watchReaders } from './conversation.js';
 
 const STORAGE = 'agents-map.chats.v1';
+const READING = 'agents-map.chat-reading.v1';
 const PIN_STORAGE = 'agents-map.chat-pins.v1';
 const FOLDED_STORAGE = 'agents-map.inbox-folded.v1';
-const MAX_PINS = 64, MAX_MARKS = 1024;
+const MAX_PINS = 64, MAX_MARKS = 1024, MAX_CHATS = 503;
 const waiting = new Map();    // destinations whose host or topic has not loaded yet
 const slots = $('chat-slots'), tray = $('chat-tray');
 const cards = new Map();
@@ -26,10 +28,11 @@ const cards = new Map();
 const hiddenUnsent = new Map();
 let hiddenLayout = null;
 let H, order = [], dock = [], shown = [], folded = [], active = null, last = null;
-let parked = false, generation = 0, tick = 0, composing = false, pointer = null, deferred = null;
+let parked = false, generation = 0, composing = false, pointer = null, deferred = null;
 let drag = null, requestLayout, pendingSync = false;
-// A presentation of an existing destination. Never put it in order, dock, pins or a named save.
-let expansion = null;
+let expansion = null, middle = null, suspendedInbox = null;
+let enlarged = new Set();   // agent addresses, including those still loading
+let reading = {};
 let pinnedRefs = new Set(), autoDismissed = new Set(), restored = false, bootPending = true, pinsLoaded = false;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const showingJourneys = () => document.documentElement.classList.contains('show-journeys');
@@ -42,56 +45,96 @@ export function chatGeometry(width, height, index, scale, count) {
   const minStage = Math.max(520, index + Math.ceil(320 * scale));
   const preferred = Math.max(minStage, index + Math.ceil(400 * scale));
   const capacity = height - trayHeight - gap * 2 < Math.ceil(400 * scale) ? 0 :
-    clamp(Math.floor((width - minStage - gap) / (minCard + gap)), 0, 3);
+    clamp(Math.floor((width - minStage - gap) / (minCard + gap)), 0, MAX_CHATS);
   const n = Math.min(capacity, count);
   const card = n ? clamp(Math.floor((width - preferred - gap * (n + 1)) / n), minCard, Math.floor(440 * scale)) : 0;
-  return {capacity, card, gap, trayHeight};
+  return {capacity, card, gap, trayHeight, minCard, minStage};
 }
 
-// The map keeps its camera and a useful strip beside the chats. Reserve the drawer first.
-export function expandedGeometry(width, height, index, scale, count, {fill, round, slim}) {
-  const normal = chatGeometry(width, height, index, scale, count);
-  const gap = normal.gap, room = width - 2 * gap;
-  const map = Math.max(520, index + Math.ceil(320 * scale));
-  const available = fill || !normal.capacity ? room : room - map;
-  const single = available < Math.ceil(718 * scale);
-  const preferred = round ? 838 : single ? 585 : 906;
-  // Return the width of the hidden list to the map without rewrapping the conversation.
-  const foldedList = slim && !round && !single;
+// Reserve the map strip, then fit the requested sizes. A press protects its own
+// window. On resize the rightmost large one is the last to yield its place.
+function expandedGeometry(width, height, index, scale, row, large, growing, review) {
+  const normal = chatGeometry(width, height, index, scale, row.length);
+  const {gap, capacity, minCard, minStage} = normal, room = width - 2 * gap;
+  const available = capacity ? room - minStage : room;
+  const min = Math.ceil(496 * scale), full = Math.ceil(718 * scale);
+  const keep = growing || (review && !review.card ? review : [...large].at(-1));
+  const round = review?.round;
+  const listWidth = review && (!review.card || review.fullList) && !review.slim ? full - min : 0;
+  // A direct inbox visit keeps the list and the normal width of adjacent chats.
+  // Enlarging a window in place can squeeze its neighbours to their minimum.
+  const compact = listWidth ? normal.card : minCard;
+  const need = n => n * min + listWidth + (row.length - n) * compact + (row.length - 1) * gap;
+  // Exhaust the smaller sizes before parking anyone in the footer.
+  while (row.length > 1 && (row.length > capacity || need(large.size) > available)) {
+    const other = row.find(w => w !== keep && large.has(w));
+    if (other) large.delete(other);
+    else row.splice(row[0] === keep ? 1 : 0, 1);
+  }
+  // Budget at the largest combination that fits so a second press doesn't
+  // resize the first detail or switch its list between one and two panes.
+  const budget = available - (row.length - 1) * gap;
+  const small = row.length - large.size;
+  const card = small ? Math.min(normal.card, Math.floor((budget - large.size * min - listWidth) / small)) : normal.card;
+  const possible = clamp(Math.floor((budget - row.length * card - listWidth) / (min - card)), large.size, row.length);
+  const hasRail = large.has(review), companions = possible - Number(hasRail);
+  const space = budget - (row.length - possible) * card;
+  const paneRoom = space - companions * min;
+  const single = paneRoom < full;
+  const foldedList = hasRail && review.slim && !round && !single;
   const fullRail = Math.ceil(288 * scale), rail = foldedList ? Math.ceil(52 * scale) : fullRail;
-  const pane = Math.max(0, Math.min(available, fill ? room : Math.ceil(preferred * scale)) - (fill ? 0 : fullRail - rail));
-  const offset = pane + gap;
-  const companions = chatGeometry(width - offset, height, index, scale, Math.min(2, count));
-  return {...companions, capacity: Math.min(2, companions.capacity), pane, offset, single, rail, foldedList,
-    coversMap: room - pane < Math.ceil(256 * scale), stack: round && pane < Math.ceil(770 * scale)};
+  const preferred = Math.ceil((round ? 838 : single && row.length === 1 ? 585 : 906) * scale);
+  const pane = hasRail ? Math.max(0, Math.min(preferred, paneRoom) - (fullRail - rail)) : 0;
+  const wide = companions ? Math.min(Math.ceil(618 * scale), Math.floor((space - pane) / companions)) : 0;
+  // A pair can keep both outer edges anchored. Leave the right-hand compact
+  // window its growth space on the inside, next to its enlarged neighbour.
+  const reserve = row.length === 2 && possible === 2 && large.has(row[0]) && !large.has(row[1]) ? wide - card : 0;
+  const offset = pane + wide * (large.size - Number(hasRail)) + large.size * gap + reserve;
+  return {...normal, card, row, large, pane, wide, reserve, offset, single, rail, foldedList,
+    coversMap: room - Math.max(pane, wide) < Math.ceil(256 * scale), stack: round && pane < Math.ceil(770 * scale)};
 }
 
-function geometry(withExpansion = false) {
+function geometry(withExpansion = false, growing = null) {
   const workspace = $('workspace'), index = $('index');
   const taken = ['roadmap-drawer', 'split-resizer', 'roadmap-tab'].reduce((sum, id) => sum + $(id).offsetWidth, 0);
   const inset = index.classList.contains('collapsed') ? 0 : index.offsetWidth + 20;
   const width = workspace.clientWidth - taken, height = workspace.clientHeight, scale = uiScale();
-  const size = withExpansion && expansion
-    ? expandedGeometry(width, height, inset, scale, order.length, expansion)
+  const row = order.filter(c => c.agent.id !== expansion?.unboundAgent).map(c => c === expansion?.card ? expansion : c);
+  if (expansion && !expansion.card) {
+    // Decide next can show any agent's exact editor and transcript.
+    if (expansion.round) row.length = 0;
+    row.push(expansion);
+  }
+  const large = new Set(row.filter(w => w === expansion || enlarged.has(w.ref)));
+  const size = withExpansion && large.size
+    ? expandedGeometry(width, height, inset, scale, row, large, growing, expansion)
     : chatGeometry(width, height, inset, scale, order.length);
-  // At phone width, return into the saved layout (up to three open chats).
-  // render() projects only this chat until there's room for its companions.
-  if (!withExpansion && expansion?.shrinking && !size.capacity) size.capacity = 3;
+  if (middle && withExpansion) {
+    const pane = Math.min(width - size.gap * 2, Math.ceil(740 * scale));
+    size.card = size.pane = size.wide = pane;
+    size.large = new Set(middle === expansion || middle.wide ? [middle] : []);
+    size.single = true;
+    size.foldedList = false;
+    size.coversMap = (width - pane) / 2 < Math.ceil(256 * scale);
+  }
   const covered = app.ui.tableOpen || (!$('roadmap-drawer').hidden && width < 24 + Math.min(440, Math.ceil(320 * scale)));
   return {...size, right: taken, covered};
 }
 
 function syncOverlay(size, visibleCount, minimizedCount) {
   const ws = $('workspace');
-  const offset = size.offset || 0;
+  const offset = middle ? 0 : size.offset || 0;
   // Do not leave the Display button or zoom path in the tab order off the left edge.
   ws.classList.toggle('review-over-map', !!size.coversMap && !size.covered);
-  const insetRight = offset || visibleCount ? offset + visibleCount * (size.card + size.gap) + size.gap : 0;
+  const insetRight = middle ? (ws.clientWidth - size.right + size.card) / 2
+    : offset || visibleCount ? offset + visibleCount * (size.card + size.gap) + size.gap : 0;
   if (expansion && size.pane !== undefined) {
     const {root} = expansion;
     root.style.setProperty('--review-width', size.pane + 'px');
     root.style.setProperty('--review-rail', size.rail + 'px');
     root.classList.toggle('review-folded', size.foldedList);
+    const toggle = root.querySelector('.review-sidebar');
+    if (toggle) syncSidebarButton(toggle);
     if (size.single && !root.classList.contains('single-pane') && root.contains(document.activeElement)) {
       const focused = document.activeElement;
       if (focused.closest('.fs-detail, .fs-session-wrap')) expansion.list = false;
@@ -99,25 +142,26 @@ function syncOverlay(size, visibleCount, minimizedCount) {
     }
     root.classList.toggle('single-pane', size.single);
     root.classList.toggle('round-stack', !!size.stack);
-    root.dataset.slot = visibleCount + 1;
     setReviewListVisible(size.single && expansion.list && !expansion.round);
-    root.classList.toggle('review-fill', expansion.fill);
     // A wide roadmap takes the space temporarily. Closing it restores the exact
     // card and unsent editor, without accruing read time under the drawer.
-    if (root.classList.toggle('review-covered', !!size.covered) !== root.inert) {
-      root.inert = !!size.covered;
+    const hidden = size.covered || !!middle && middle !== expansion;
+    if (root.classList.toggle('review-covered', hidden) !== root.inert) {
+      root.inert = hidden;
+      H.syncUndoBannerDom();
       queueMicrotask(syncReaders);
     }
   }
-  if (offset) slots.style.right = (size.right + offset) + 'px';
-  else slots.style.removeProperty('right');
+  slots.classList.toggle('chat-middle', !!middle);
   const bottom = minimizedCount ? size.trayHeight : 0;
   ws.style.setProperty('--chat-right', size.right + 'px');
   ws.style.setProperty('--chat-bottom', bottom + 'px');
   ws.style.setProperty('--chat-inset-right', insetRight + 'px');
   ws.style.setProperty('--chat-inset-bottom', bottom + 'px');
   slots.style.setProperty('--chat-width', size.card + 'px');
+  slots.style.setProperty('--review-width', (size.wide || size.card) + 'px');
   slots.style.setProperty('--chat-gap', size.gap + 'px');
+  slots.style.setProperty('--chat-reserve', (middle ? 0 : size.reserve || 0) + 'px');
   tray.style.height = size.trayHeight + 'px';
 }
 
@@ -130,21 +174,27 @@ const layout = () => {
   const seen = {}, baseline = {};
   // Put missing destinations back in their requested positions for reload, Save and Undo.
   for (const [ref, {list, index, options}] of waiting) {
-    if (list === 'open' && doc.open.length >= 3) doc.minimized.push(ref);
+    if (list === 'open' && doc.open.length >= MAX_CHATS) doc.minimized.push(ref);
     else doc[list].splice(index, 0, ref);
+    if (options.pendingSubject) (doc.subjects ??= {})[ref] = options.pendingSubject;
     if (options.auto && list !== 'open') auto.push(ref);
     if (options.seen !== null) seen[ref] = options.seen;
     else if (options.baseline) baseline[ref] = options.baseline;
   }
+  const large = doc.open.filter(ref => enlarged.has(ref));
+  const inbox = expansion?.card?.ref || suspendedInbox?.card.ref;
+  if (large.length) doc.expanded = large.includes(inbox) ? inbox : large.at(-1);
+  if (large.length > 1) doc.expandedRefs = large;
   const chipWaits = [...waiting.entries()].filter(([, item]) => Number.isInteger(item.chipIndex))
     .sort((a, b) => a[1].chipIndex - b[1].chipIndex);
   for (const [ref, {chipIndex}] of chipWaits) doc.chips.splice(Math.min(Math.max(chipIndex, 0), doc.chips.length), 0, ref);
   for (const [ref] of waiting) if (!doc.chips.includes(ref)) doc.chips.push(ref);
   if (auto.length) doc.auto = auto;
-  for (const c of [...order, ...dock]) {
-    if (c.topic) continue;
-    if (c.owner.hasCursor) seen[c.ref] = c.owner.seen;
-    else if (c.owner.seen) baseline[c.ref] = c.owner.seen;
+  for (const {ref, topic, session, pendingSubject} of dock) {
+    const subject = topic?.topicId || pendingSubject;
+    if (subject) (doc.subjects ??= {})[ref] = subject;
+    if (session.hasCursor) seen[ref] = session.seen;
+    else if (session.seen) baseline[ref] = session.seen;
   }
   if (Object.keys(seen).length) doc.seen = seen;
   if (Object.keys(baseline).length) doc.baseline = baseline;
@@ -160,7 +210,7 @@ function keepMarks(prior, updates, combine) {
   const marks = new Map();
   for (const source of [prior, updates]) {
     for (const [ref, at] of Object.entries(source || {})) {
-      if (!ref.startsWith('["session",') || !Number.isFinite(at) || at < 0 || !validPinRef(ref)) continue;
+      if (!ref.startsWith('["session",') || !Number.isFinite(at) || at < 0 || !sessionRef(ref)) continue;
       const value = combine(at, marks.get(ref) ?? at);
       marks.delete(ref);
       marks.set(ref, value);
@@ -204,7 +254,7 @@ function receiveMarks(marks) {
   let changed = false;
   for (const [ref, at] of Object.entries(marks || {})) {
     if (!ref.startsWith('["session",') || !Number.isFinite(at) || at < 0) continue;
-    const card = cards.get(ref), target = card?.owner || waiting.get(ref)?.options;
+    const card = cards.get(ref), target = card?.session || waiting.get(ref)?.options;
     if (!target) continue;
     const prior = card && !target.hasCursor && !target.seen ? null : target.seen;
     if (at <= (prior ?? -1)) continue;
@@ -221,24 +271,32 @@ function receiveMarks(marks) {
 
 keepsPlace('chats', () => restored && hasSaved() && !app.ui.obfuscate ? layout() : null);
 
-function validPinRef(ref) {
-  if (typeof ref !== 'string' || !ref || ref.length > 4096) return false;
+// A v1 thread pin or placement becomes its agent's session address. Older
+// browsers can still read these rows, without knowing the selected subject.
+function sessionRef(ref) {
+  if (typeof ref !== 'string' || !ref || ref.length > 4096) return null;
   let parts;
-  try { parts = JSON.parse(ref); } catch { return false; }
-  if (!Array.isArray(parts) || !parts.every(p => typeof p === 'string')) return false;
-  if (parts[0] === 'session') return parts.length === 5 && !!parts[2] && !!parts[3];
-  if (parts[0] === 'thread') return parts.length === 7 && !!parts[2] && !!parts[3] && !!parts[5] && !!parts[6];
-  return false;
+  try { parts = JSON.parse(ref); } catch { return null; }
+  if (!Array.isArray(parts) || !parts.every(p => typeof p === 'string') || !parts[2] || !parts[3]) return null;
+  if (parts[0] === 'session' && parts.length === 5) return ref;
+  if (parts[0] === 'thread' && parts.length === 7 && parts[5] && parts[6]) return JSON.stringify(['session', ...parts.slice(1, 5)]);
+  return null;
+}
+
+function agentLayout(doc) {
+  if (!doc) return doc;
+  const refs = list => [...new Set(Array.isArray(list) ? list.map(sessionRef).filter(Boolean) : [])];
+  const open = refs(doc.open), minimized = refs(doc.minimized).filter(ref => !open.includes(ref));
+  return {...doc, open, minimized, chips: refs(doc.chips), pinned: refs(doc.pinned),
+    active: sessionRef(doc.active), expanded: sessionRef(doc.expanded),
+    expandedRefs: refs(doc.expandedRefs || [doc.expanded]).filter(ref => open.includes(ref))};
 }
 
 function readPins() {
   const raw = store('local', PIN_STORAGE);
   if (!Array.isArray(raw)) return new Set();
-  const next = new Set();
-  for (const ref of raw) {
-    if (validPinRef(ref)) next.add(ref);
-    if (next.size >= MAX_PINS) break;
-  }
+  const next = new Set(raw.slice(0, MAX_PINS).map(sessionRef).filter(Boolean));
+  if (raw.length !== next.size || raw.some(ref => !next.has(ref))) savePins(next);
   return next;
 }
 
@@ -247,25 +305,26 @@ function savePins(refs = pinnedRefs) {
   store('local', PIN_STORAGE, list.length ? list : null);
 }
 
+const conversation = topic => ['threads', 'settled'].includes(topic.section) || topic.snoozedConversation;
+
 function verified(agent, topic) {
   if (app.ui.obfuscate || app.graph?.demo || !canChatAgent(agent)) return false;
   if (!topic) return true;
   const talk = topic.talk;
-  const conversation = ['threads', 'settled'].includes(topic.section) || topic.snoozedConversation === true;
-  return !!talk?.thread && conversation && !topic.isQuestion && !topic.isBridge &&
-    !['launch', 'question-follow'].includes(topic.kind) && topic.agentId === agent.id && talk.agent === agent.id &&
-    (talk.env || '') === t3Env(agent) && (topic.agentEnv || '') === t3Env(agent) &&
-    (topic.isChat || topic.cardKey === talk.thread) && (!topic.card || topic.card.agentId === agent.id);
+  if (topic.isQuestion || topic.isBridge || ['launch', 'question-follow'].includes(topic.kind) ||
+      topic.agentId !== agent.id || (topic.agentEnv || '') !== t3Env(agent) ||
+      (topic.card && topic.card.agentId !== agent.id)) return false;
+  if (talk && (!talk.thread || talk.agent !== agent.id || (talk.env || '') !== t3Env(agent) ||
+      (!topic.isChat && topic.cardKey !== talk.thread))) return false;
+  return !!(talk && conversation(topic) || INBOX_IN_CHAT && topic.card && topic.cardKey);
 }
 
 const projection = () => H.projectCurrentInbox({agentId: null, project: 'All', query: ''});
-function resolve(ref, proj) {
-  let parts;
-  try { parts = JSON.parse(ref); } catch { return null; }
-  if (!Array.isArray(parts)) return null;
-  const agent = app.model?.allById.get(parts[3]);
-  const topic = parts[0] === 'thread' ? proj.allByTopic.get(parts[5]) : null;
-  if (!verified(agent, topic) || destination(agent, topic) !== ref) return null;
+function resolve(ref, proj, subject = null) {
+  if (!sessionRef(ref)) return null;
+  const agent = app.model?.allById.get(JSON.parse(ref)[3]);
+  const topic = subject && proj.allByTopic.get(subject);
+  if ((subject && !topic) || !verified(agent, topic) || destination(agent) !== ref) return null;
   const item = topic && H.threadItem(topic, agent);
   const key = item ? H.messageKey(item) : H.composerKey(agent);
   return {ref, agent, topic, item, key};
@@ -288,52 +347,35 @@ function marksFor(ref, shared, doc) {
 function placeChats(doc, proj) {
   const shared = store('local', STORAGE);
   waiting.clear();
-  const auto = new Set(Array.isArray(doc.auto) ? doc.auto : []), placed = new Set();
-  const openList = [], minList = [];
-  const take = (list, out) => {
-    if (!Array.isArray(doc[list])) return;
-    for (const ref of doc[list]) {
-      if (placed.has(ref) || !validPinRef(ref)) continue;
-      placed.add(ref);
-      out.push(ref);
-    }
-  };
-  take('open', openList);
-  take('minimized', minList);
-  const chipList = [], inChips = new Set();
-  const addChip = ref => { if (placed.has(ref) && !inChips.has(ref)) { inChips.add(ref); chipList.push(ref); } };
-  if (Array.isArray(doc.chips)) for (const ref of doc.chips) if (validPinRef(ref)) addChip(ref);
-  for (const ref of minList) addChip(ref);
-  for (const ref of openList) addChip(ref);
-  for (const ref of openList) auto.delete(ref);
-  const openIndex = new Map(openList.map((ref, index) => [ref, index]));
-  const minIndex = new Map(minList.map((ref, index) => [ref, index]));
-  const chipIndex = new Map(chipList.map((ref, index) => [ref, index]));
-  function ensure(ref) {
+  const placed = new Set([...doc.open, ...doc.minimized]);
+  const chips = [...new Set([...doc.chips, ...doc.minimized, ...doc.open])].filter(ref => placed.has(ref));
+  const positions = new Map(chips.map((ref, i) => [ref, i]));
+  for (const ref of placed) {
     let c = cards.get(ref);
     const {seen, baseline} = marksFor(ref, shared, doc);
-    const isOpen = openIndex.has(ref);
+    const list = doc.open.includes(ref) ? 'open' : 'minimized';
+    const auto = list === 'minimized' && Array.isArray(doc.auto) && doc.auto.includes(ref);
     if (!c) {
       const match = hiddenUnsent.get(ref) || resolve(ref, proj);
-      const options = {auto: !isOpen && auto.has(ref), seen, baseline, dockBaseline: true};
+      const subject = doc.subjects?.[ref];
+      const options = {auto, seen, baseline, dockBaseline: true, pendingSubject: typeof subject === 'string' ? subject : null};
       if (!match || ownsDelivery(match.key)) {
-        waiting.set(ref, {list: isOpen ? 'open' : 'minimized', index: isOpen ? openIndex.get(ref) : minIndex.get(ref),
-          chipIndex: chipIndex.get(ref), options});
-        return null;
+        waiting.set(ref, {list, index: doc[list].indexOf(ref), chipIndex: positions.get(ref), options});
+        continue;
       }
       c = createCard(match, options);
-    } else if (!c.topic && seen !== null && (!c.owner.hasCursor || seen > c.owner.seen)) {
-      c.owner.seen = seen;
-      c.owner.hasCursor = true;
-      c.owner.needsBaseline = false;
+    } else if (seen !== null && (!c.session.hasCursor || seen > c.session.seen)) {
+      c.session.seen = seen;
+      c.session.hasCursor = true;
+      c.session.needsBaseline = false;
     }
-    c.auto = !isOpen && auto.has(ref);
-    return c;
+    c.auto = auto;
   }
-  order = [];
-  for (const ref of openList) { const c = ensure(ref); if (c) order.push(c); }
-  dock = [];
-  for (const ref of chipList) { const c = ensure(ref); if (c) dock.push(c); }
+  const ready = refs => refs.map(ref => cards.get(ref)).filter(Boolean);
+  order = ready(doc.open);
+  enlarged = new Set(INBOX_IN_CHAT ? doc.expandedRefs : []);
+  if (!enlarged.has(suspendedInbox?.card.ref)) suspendedInbox = null;
+  dock = ready(chips);
 }
 
 function restoreDestinations(proj) {
@@ -343,9 +385,18 @@ function restoreDestinations(proj) {
   for (const ref of waiting.keys()) {
     const match = resolve(ref, proj);
     if (!match || ownsDelivery(match.key)) continue;
-    placeChats(layout(), proj);
+    placeChats(agentLayout(layout()), proj);
     changed = true;
     break;
+  }
+  // The agent and its saved subject can arrive in different graph updates.
+  for (const c of cards.values()) {
+    if (!c.pendingSubject) continue;
+    const target = resolve(c.ref, proj, c.pendingSubject);
+    if (!target) continue;
+    if (expansion?.card === c) H.selectTopic(c.pendingSubject);
+    else if (!selectSubject(c, target)) continue;
+    changed = true;
   }
   let shared;
   for (const ref of pinnedRefs) {
@@ -364,13 +415,14 @@ export function savedChats(forUndo = false) {
   if (app.graph?.demo) return {open: [], minimized: [], pinned: []};
   const session = restored ? layout() : remembered();
   const pending = validLayout(session?.pending);
-  const doc = pending ? session.pending : session;
-  const refs = list => Array.isArray(list) ? list.filter(validPinRef) : [];
+  const doc = agentLayout(pending ? session.pending : session);
+  const refs = list => Array.isArray(list) ? list.filter(sessionRef) : [];
   const open = refs(doc?.open), minimized = refs(doc?.minimized);
   const placed = new Set([...open, ...minimized]);
   const pinned = [...readPins()];
   for (const ref of pinned) if (!placed.has(ref)) minimized.push(ref);
   const snapshot = {open, minimized, pinned};
+  if (doc?.expandedRefs.length) snapshot.expandedRefs = doc.expandedRefs;
   const chips = refs(doc?.chips).filter(ref => placed.has(ref));
   if (chips.length) snapshot.chips = chips;
   if (forUndo && (!pending || doc?.seen)) {
@@ -383,30 +435,35 @@ export function savedChats(forUndo = false) {
 }
 
 function hasUnsent(c) {
-  return c.owner.words || c.owner.locked || c.owner.state?.failed || c.topic?.queued || c.topic?.isSending;
+  return c.otherWords || c.otherFiles || c.pillCounts?.hasPins || c.pillCounts?.sending ||
+    [...c.owners.values()].some(owner => owner.words || owner.locked || owner.state?.failed || owner.state?.uncertain);
 }
 
 // Pending restores and undo snapshots can come from session storage after a reload.
 function validLayout(snapshot) {
-  return ['open', 'minimized', 'pinned'].every(k => Array.isArray(snapshot?.[k]) && snapshot[k].every(validPinRef)) &&
+  return ['open', 'minimized', 'pinned'].every(k => Array.isArray(snapshot?.[k]) && snapshot[k].every(sessionRef)) &&
     ['auto', 'dismissed'].every(k => snapshot[k] === undefined || Array.isArray(snapshot[k])) &&
-    (snapshot.chips === undefined || (Array.isArray(snapshot.chips) && snapshot.chips.every(validPinRef))) &&
+    (snapshot.chips === undefined || (Array.isArray(snapshot.chips) && snapshot.chips.every(sessionRef))) &&
+    (snapshot.expandedRefs === undefined || (Array.isArray(snapshot.expandedRefs) && snapshot.expandedRefs.every(ref => snapshot.open.includes(ref)))) &&
     new Set([...snapshot.open, ...snapshot.minimized]).size === snapshot.open.length + snapshot.minimized.length;
 }
 
 export function restoreSavedChats(snapshot) {
   if (app.graph?.demo || !validLayout(snapshot)) return;
+  snapshot = agentLayout(snapshot);
   if (!restored || app.ui.obfuscate) {
     // Pins are shared immediately. Only this tab's placement waits for names to return.
     savePins(snapshot.pinned);
     hiddenLayout = {...remembered(), pending: {...snapshot, pinned: []}};
     store('session', STORAGE, hiddenLayout);
-    const {open, minimized} = snapshot;
-    const chips = Array.isArray(snapshot.chips) ? snapshot.chips.filter(validPinRef) : null;
-    publishLayout({version: 1, open, minimized, ...(chips ? {chips} : {})});
+    const {open, minimized, expandedRefs} = snapshot;
+    const chips = Array.isArray(snapshot.chips) ? snapshot.chips.filter(sessionRef) : null;
+    publishLayout({version: 1, open, minimized, expandedRefs, ...(chips ? {chips} : {})});
     return;
   }
-  changeLayout(() => {
+  const restore = () => {
+    middle = null;
+    if (expansion) H.closePopover(false);
     const proj = projection();
     const wanted = new Set([...snapshot.open, ...snapshot.minimized]);
     const keep = [];
@@ -431,16 +488,30 @@ export function restoreSavedChats(snapshot) {
         if (!cards.has(ref)) autoDismissed.add(ref);
       }
     }
+    restoreLarge();
     syncChatWorkspace(proj);
     save();
-  });
+  };
+  if (!deferChatChange(restore)) restore();
 }
 
 export function bootChatSettled() {
   bootPending = false;
 }
 
+function restoreLarge(preferred) {
+  if (app.ui.tableOpen || !enlarged.size) return;
+  const visible = [...(geometry(true).large || [])];
+  const c = visible.find(c => c.ref === preferred) || visible.at(-1);
+  if (c) expandCard(c, c.topic, c.restore, {restoring: true});
+}
+
 export function restoreChats() {
+  if (bootPending) {
+    const saved = store('session', READING);
+    store('session', READING, null);
+    if (saved && performance.getEntriesByType('navigation')[0]?.type === 'reload') reading = saved;
+  }
   bootPending = false;
   if (!app.model) return;
   if (app.ui.obfuscate || app.graph?.demo) return;
@@ -448,10 +519,10 @@ export function restoreChats() {
   pinnedRefs = readPins();
   pinsLoaded = true;
   const proj = projection();
-  const session = remembered(), saved = placeOf('chats') || session;
+  const session = remembered(), place = placeOf('chats'), saved = agentLayout(place || session);
   hiddenLayout = null;
   if (Array.isArray(saved?.dismissed)) {
-    for (const ref of saved.dismissed) if (validPinRef(ref) && ref.startsWith('["session",')) autoDismissed.add(ref);
+    for (const ref of saved.dismissed) if (sessionRef(ref) && ref.startsWith('["session",')) autoDismissed.add(ref);
   }
   if (saved?.version === 1) {
     placeChats(saved, proj);
@@ -464,9 +535,21 @@ export function restoreChats() {
   }
   restoreDestinations(proj);
   dock = orderDock(dock);
-  // Restoring a position is not an activation. No field gets focus or a read mark.
+  // On an update restoreFocusStage will restore the full inbox, including its own
+  // selection. On an ordinary reload only the size and position were saved.
+  if (!place) restoreLarge(saved?.expanded);
   syncChatWorkspace(proj);
-  save(!store('local', STORAGE));   // migrate an existing tab once
+  const focused = reading.focus && shown.find(w => (w.card || w).key === reading.focus);
+  if (focused && document.activeElement === document.body) {
+    if (focused === expansion) focusReview();
+    else focusCard(focused);
+  }
+  delete reading.focus;
+  const shared = store('local', STORAGE);
+  if (shared && [shared.open, shared.minimized].some(list => Array.isArray(list) && list.some(ref => sessionRef(ref) !== ref))) {
+    publishLayout(agentLayout(shared));
+  }
+  save(!shared);
 }
 
 function wipe() {
@@ -475,6 +558,7 @@ function wipe() {
     store('session', STORAGE, hiddenLayout);
   }
   generation++;
+  stopMoves();
   deferred = pointer = null;
   composing = pendingSync = pinsLoaded = restored = false;
   pinnedRefs = new Set();
@@ -482,16 +566,18 @@ function wipe() {
   clearDrag();
   for (const c of cards.values()) {
     if (hasUnsent(c)) {
-      const {ref, agent, topic, item, key} = c;
-      hiddenUnsent.set(ref, {ref, agent, topic, item, key});
+      const {ref, agent, session} = c;
+      hiddenUnsent.set(ref, {ref, agent, key: session.key});
     }
     dispose(c);
   }
   cards.clear();
   waiting.clear();
-  active = last = null;
+  enlarged.clear();
+  middle = suspendedInbox = active = last = null;
   order = []; dock = []; shown = []; folded = [];
-  slots.replaceChildren(); tray.replaceChildren();
+  if (expansion) expansion.card = null;
+  tray.replaceChildren();
   slots.hidden = tray.hidden = true;
   syncOverlay(geometry(), 0, 0);
 }
@@ -514,10 +600,10 @@ function pinButton(run) {
 function label(parent, agent) {
   const badge = hostBadge(agent) || el('span', 'cli-tag ' + agent.cliClass, agent.abbr);
   badge.removeAttribute('title');
-  const name = el('span', 'chat-name'), topic = el('span', 'chat-topic'), dot = el('span', 'chat-state-dot running');
+  const name = el('span', 'chat-name'), dot = el('span', 'chat-state-dot running');
   dot.setAttribute('aria-label', 'Running');
-  parent.append(badge, dot, name, topic);
-  return {name, topic, dot};
+  parent.append(badge, dot, name);
+  return {name, dot};
 }
 
 function syncDecoration(c) {
@@ -528,24 +614,23 @@ function syncDecoration(c) {
   decorateChipLike(c.header, c.agent.id, {pinSlot: c.titleEl, pinBefore: c.title.topic});
 }
 
-function createCard(match, {auto = false, dockBaseline = false, seen = null, baseline = null} = {}) {
-  const {ref, agent, topic, key} = match;
+function createCard(match, {auto = false, dockBaseline = false, seen = null, baseline = null, pendingSubject = null} = {}) {
+  const {ref, agent, key} = match;
   const root = el('article', 'chat-slot'), header = root.appendChild(el('div', 'chat-slot-head'));
   root.tabIndex = -1;
   root.dataset.agentId = agent.id;
-  if (topic) root.dataset.topicId = topic.topicId;
   guard(root);
   const grip = header.appendChild(button('chat-grip', '⠿', 'Move chat'));
   grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
   const titleEl = header.appendChild(el('div', 'chat-slot-title'));
   const title = label(titleEl, agent);
+  title.topic = titleEl.appendChild(el('span', 'chat-topic'));
   const identity = el('span', 'chat-identity');
   title.model = el('span', 'chat-model');
   title.name.replaceWith(identity);
   identity.append(title.name, title.model);
-  const chip = el('div', 'chat-chip'), restore = chip.appendChild(button('chat-restore', '', '', () => toggleChip(c)));
+  const chip = el('div', 'chat-chip'), restore = chip.appendChild(button('chat-restore', '', '', () => open(c.ref, restore)));
   chip.dataset.agentId = agent.id;
-  if (topic) chip.dataset.topicId = topic.topicId;
   const small = label(restore, agent), pencil = restore.appendChild(el('span', 'chat-pencil', '✎'));
   pencil.setAttribute('aria-label', 'Draft');
   const file = restore.appendChild(el('span', 'chat-paperclip'));
@@ -553,43 +638,32 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   file.appendChild(paperclipIcon());
   const alert = chip.appendChild(button('chat-alert', '!', '', () => showIssue(c)));
   const chipPin = chip.appendChild(pinButton(() => togglePin(c, chipPin)));
-  const chipClose = chip.appendChild(button('chat-close chat-chip-close', '×', 'Close', () => changeLayout(() => {
-    if (cards.get(ref) !== c) return;
-    if (inReview(c)) dismissReview(c, true);
-    else remove(c, true);
-  })));
+  const chipClose = chip.appendChild(button('chat-close chat-chip-close', '×', 'Close', () => remove(c, true, {fromChip: true})));
+  const whole = header.appendChild(button('fs-chat-btn', '', '', () => open(ref, whole, null)));
+  whole.append(chatIcon(), 'Session');
   const issue = header.appendChild(button('chat-alert', '!', '', () => showIssue(c)));
   const hostOpen = header.appendChild(openInHostLink(agent, {compact: true}));
   const pinBtn = header.appendChild(pinButton(() => togglePin(c, pinBtn)));
   const minimize = header.appendChild(button('chat-minimize', '–', 'Minimize', () => remove(c, false)));
-  const expand = header.appendChild(button('chat-expand', '□', 'Enlarge', () => expandCard(c)));
+  const expand = header.appendChild(button('chat-expand', '', 'Enlarge', () => resizeCard(c)));
+  expand.append(windowIcon());
   const close = header.appendChild(button('chat-close', '×', 'Close', () => remove(c, true)));
-  const owner = ownConversation(ref, key, topic ? H.messageDrafts : H.composerDrafts, H.pendingSends, read => {
+  const owner = ownConversation(ref, key, H.composerDrafts, H.pendingSends, read => {
     updateStatus(c);
     if (read) saveRead(ref, owner.seen);
   });
-  if (!topic) {
-    owner.seen = seen ?? (dockBaseline ? (baseline ?? agent.replies?.at(-1) ?? 0) : 0);
-    // A known empty session starts at zero. A stale or transcript-only host may still
-    // have history we have not received. Unresolved destinations stay in waiting.
-    const empty = !owner.seen && !agent.stale && agent.host !== 't3code';
-    owner.hasCursor = seen !== null || !dockBaseline || empty || (auto && !owner.seen);
-    owner.needsBaseline = !owner.hasCursor && !owner.seen;
-  }
-  const c = {...match, owner, root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipPin,
+  owner.seen = seen ?? (dockBaseline ? (baseline ?? agent.replies?.at(-1) ?? 0) : 0);
+  const empty = !owner.seen && !agent.stale && agent.host !== 't3code';
+  owner.hasCursor = seen !== null || !dockBaseline || empty || (auto && !owner.seen);
+  owner.needsBaseline = !owner.hasCursor && !owner.seen;
+  const c = {...match, owner, session: owner, owners: new Map([[key, owner]]), whole, pendingSubject,
+    root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipPin,
     issue, hostOpen, pinBtn, minimize, expand, close, chipClose, auto, decoKey: undefined, unread: false, unreadTopic: false,
-    touched: 0, available: true, previous: null, undoTimer: 0, undoAction: null};
+    available: true, previous: null};
   c.fits = () => {
     if (cards.get(ref) !== c || !sameTarget(c.agent)) return false;
-    const live = resolve(ref, projection());
-    return live?.key === key && live.item?.content_hash === c.item?.content_hash;
-  };
-  c.undo = action => {
-    if (cards.get(ref) !== c) return;
-    clearTimeout(c.undoTimer);
-    c.undoAction = action;
-    if (action) c.undoTimer = setTimeout(() => c.undo(null), 15000);
-    syncChatWorkspace();
+    const live = resolve(ref, projection(), c.topic?.topicId);
+    return live?.key === c.key && live.item?.content_hash === c.item?.content_hash;
   };
   header.addEventListener('click', event => {
     const pill = event.target.closest('.tier-slot button');
@@ -641,7 +715,7 @@ function updateActivity(c, running) {
 }
 
 function inReview(c) {
-  return expansion?.currentRef === c.ref && !expansion.root.classList.contains('review-list');
+  return expansion?.card === c && shown.includes(expansion) && !expansion.root.classList.contains('review-list');
 }
 
 function syncChipOpen(c) {
@@ -651,15 +725,16 @@ function syncChipOpen(c) {
 }
 
 function updateStatus(c) {
-  const {owner, agent, topic} = c;
+  const {owner, agent, topic, session} = c, owners = [...c.owners.values()];
   const running = c.available && agent.run === 'running';
-  if (owner.needsBaseline && agent.replies?.length) {
-    owner.seen = agent.replies.at(-1);
-    owner.needsBaseline = false;
+  if (session.needsBaseline && agent.replies?.length) {
+    session.seen = agent.replies.at(-1);
+    session.needsBaseline = false;
   }
-  const unread = topic ? topic.unread : Math.max(owner.latest, agent.replies?.at(-1) || 0) > owner.seen;
-  const chipUnread = !!unread && !(shown.includes(c) && c === active);
-  const issue = owner.state?.uncertain || owner.state?.failed || topic?.hasIssue || c.issueTopic;
+  const chatUnread = Math.max(session.latest, agent.replies?.at(-1) || 0) > session.seen;
+  const unread = topic ? topic.unread : chatUnread;
+  const chipUnread = chatUnread || c.unreadTopic;
+  const issue = owners.some(o => o.state?.uncertain || o.state?.failed) || c.issueTopic;
   const attention = !!(issue || c.question);
   const pinned = isPinned(c);
   const targetLabel = [agent.name, topic?.title].filter(Boolean).join(' · ');
@@ -668,10 +743,11 @@ function updateStatus(c) {
   syncDecoration(c);
   for (const part of [c.title, c.small]) {
     part.name.textContent = agent.name;
-    part.topic.textContent = topic?.title || '';
-    part.topic.hidden = !topic;
     part.dot.hidden = !running;
   }
+  c.title.topic.textContent = topic?.title || '';
+  c.title.topic.hidden = c.whole.hidden = !topic;
+  c.whole.setAttribute('aria-label', 'Session · ' + agent.name);
   const model = c.available && !app.ui.obfuscate && !agent.stale && !agent.closed && agent.model !== 'default'
     ? H.modelLabel(agent.model, agent.effort) : '';
   c.title.model.textContent = model;
@@ -683,25 +759,25 @@ function updateStatus(c) {
   syncChipOpen(c);
   for (const b of [c.pinBtn, c.chipPin]) {
     b.setAttribute('aria-pressed', String(pinned));
-    b.setAttribute('aria-label', (pinned ? 'Unpin ' : 'Pin ') + targetLabel);
+    b.setAttribute('aria-label', (pinned ? 'Unpin ' : 'Pin ') + agent.name);
   }
   for (const b of [c.alert, c.issue]) {
     b.hidden = !attention;
     b.setAttribute('aria-label', (issue ? 'Delivery issue for ' : 'Question from ') + agent.name);
   }
-  c.close.disabled = owner.locked || !!topic?.queued || !!topic?.isSending;
+  c.close.disabled = owners.some(o => o.locked) || !!c.pillCounts?.sending;
   c.chipClose.disabled = c.close.disabled;
-  c.expand.disabled = !c.available;
+  c.expand.disabled = !c.available && !c.wide;
   syncOpenInHostLink(c.hostOpen, c.available ? agent : null);
-  c.pencil.hidden = !owner.words;
-  c.file.hidden = !owner.media;
-  c.priority = attention || owner.words || c.close.disabled ? 3 : unread ? 2 : running || topic?.awaited ? 1 : 0;
+  c.pencil.hidden = !owners.some(o => o.words) && !c.otherWords && !c.pillCounts?.hasPins;
+  c.file.hidden = !owners.some(o => o.media) && !c.otherFiles;
+  c.priority = attention || !c.pencil.hidden || c.close.disabled ? 3 : chipUnread ? 2 : running || topic?.awaited ? 1 : 0;
   if (c.settle) {
     const settled = topic.section === 'settled' || !!topic.dismissed;
-    const allowed = c.available && (settled || canSettleTopic({...topic, hasDraft: !!owner.words, hasAttachment: owner.media,
+    const allowed = c.available && conversation(topic) && (settled || canSettleTopic({...topic, hasDraft: !!owner.words, hasAttachment: owner.media,
       preparingAttachment: owner.pending, hasIssue: !!(topic.hasIssue || owner.state?.failed || owner.state?.uncertain)}).ok);
     c.settle.hidden = c.settle.disabled = !allowed;
-    c.settle.textContent = settled ? (c.undoAction ? 'Undo' : 'Restore') : '✓ Settle';
+    c.settle.textContent = settled ? (owner.undoAction ? 'Undo' : 'Restore') : '✓ Settle';
     c.settle.dataset.tierControl = (settled ? 'restore:' : 'settle:') + topic.topicId;
   }
 }
@@ -713,9 +789,56 @@ function showIssue(c) {
   expandCard(c, target, c.chip.isConnected ? c.alert : c.issue);
 }
 
-function expandCard(c, topic = c.topic, trigger = c.expand) {
+function resizeCard(c) {
+  changeLayout(() => {
+    if (!shown.includes(c)) return;
+    if (c.wide) return shrinkCard(c, true);
+    if (!expansion || !expansion.card || middle) return expandCard(c);
+    if (!c.fits()) return syncChatWorkspace();
+    // The inbox keeps its selection, rail, and live editor when another window grows.
+    adoptRow();
+    expansion.fullList = false;
+    enlarged.add(c.ref);
+    const size = fitOpened(c);
+    if (!size.large.has(expansion)) return expandCard(c);
+    render(size);
+    save();
+    focusCard(c);
+  });
+}
+
+function expandCard(c, topic = c.topic, trigger = c.expand, options = {}) {
   if (!c.fits()) { syncChatWorkspace(); return false; }
-  H.openFocusStage(topic ? topic.section : 'session', {agentId: c.agent.id, topicId: topic?.topicId, trigger, sessionView: !topic});
+  H.openFocusStage(topic ? topic.section : 'session', {agentId: c.agent.id, topicId: topic?.topicId, trigger, sessionView: !topic, enlarge: true, ...options});
+  return true;
+}
+
+// The window and its pin belong to the agent. Each editor, transcript and
+// reading position belongs to one exact delivery address, even while hidden.
+function selectSubject(c, target) {
+  if (!target || target.ref !== c.ref) return false;
+  const {topic, key} = target;
+  if (c.key === key && c.topic?.topicId === topic?.topicId) return true;
+  if (!c.owners.has(key)) {
+    if (ownsDelivery(key)) return false;
+    const owner = ownConversation(c.ref, key, H.messageDrafts, H.pendingSends, () => updateStatus(c));
+    owner.undo = action => {
+      if (cards.get(c.ref) !== c) return;
+      clearTimeout(owner.undoTimer);
+      owner.undoAction = action;
+      if (action) owner.undoTimer = setTimeout(() => owner.undo(null), 15000);
+      syncChatWorkspace();
+    };
+    c.owners.set(key, owner);
+  }
+  if (suspendedInbox?.card === c) suspendedInbox = null;
+  remember(c, expansion?.card === c ? expansion.root : c.root);
+  clearEditor(c);
+  c.root.querySelector('.fs-chat, .fs-detail')?.remove();
+  c.detail = c.settle = c.version = null;
+  Object.assign(c, target, {owner: c.owners.get(key), available: true, pendingSubject: null});
+  if (topic) c.root.dataset.topicId = topic.topicId;
+  else delete c.root.dataset.topicId;
   return true;
 }
 
@@ -725,9 +848,76 @@ function clearEditor(c) {
   c.message = null;
 }
 
+function setWide(c, wide) {
+  c.wide = wide;
+  c.root.classList.toggle('chat-slot', !wide);
+  c.root.classList.toggle('chat-expanded', wide);
+  c.root.classList.toggle('focus-stage', wide);
+  c.expand.className = wide ? 'review-compact' : 'chat-expand';
+  c.expand.setAttribute('aria-label', wide ? 'Return to floating chat' : 'Enlarge');
+  c.expand.replaceChildren(windowIcon(wide));
+  c.minimize.classList.toggle('review-minimize', wide);
+  c.close.classList.toggle('fs-close-btn', wide);
+  // Session keeps the very same pane. A subject changes presentation but
+  // keeps its owner, transcript, draft, attachments and pending delivery.
+  if (!c.topic) return;
+  clearEditor(c);
+  c.detail?.remove();
+  c.detail = c.settle = c.version = null;
+}
+
+function calmActiveFyi(c) {
+  if (!c.wide || !c.available || c !== active || !c.root.classList.contains('active') || c.root.inert || app.ui.obfuscate ||
+      c.topic?.section !== 'fyi' || !c.topic.card) return;
+  H.calmFyis([c.topic.card]);
+  if (!c.agent.unseenAcks) c.header.querySelector('.ack-pill')?.classList.remove('unseen');
+}
+
+function showWideSubject(c, force = false) {
+  const {root, owner, topic, item, agent} = c;
+  calmActiveFyi(c);
+  const version = JSON.stringify([agent.name, agent.tab, H.sendEnabled(agent), item.content_hash, item.title,
+    topic.section, topic.statusLabel, topic.dismissed, topic.decision?.replied_at, topic.hasIssue, !!owner.undoAction,
+    topic.talk?.replied, topic.talk?.asked, topic.talk?.thread, topic.snoozedUntil]);
+  if (!force && c.version === version && c.detail) {
+    owner.mount.current?.sync(agent);
+    c.message?.sync();
+    return;
+  }
+  const previous = c.detail;
+  // Return focus before capturing the view so it follows the rebuilt Snooze button.
+  const snooze = H.getSnoozePicker();
+  if (snooze && previous?.contains(snooze.trigger)) H.closeSnoozePicker(snooze.picker.contains(document.activeElement));
+  if (previous) remember(c);
+  const view = previous && H.captureFocusView(root);
+  clearEditor(c);
+  owner.mount.start();
+  const slot = {root, mount: owner.mount, undo: owner.undo, undoAction: owner.undoAction,
+    fits: () => cards.get(c.ref) === c && resolve(c.ref, projection(), topic.topicId)?.key === owner.key,
+    whole: id => {
+      if (c.owner !== owner || !c.fits()) return;
+      open(c.ref, c.whole, null);
+      c.session.mount.current?.reveal(id);
+    },
+    redraw: () => {
+      if (c.owner === owner && c.wide && shown.includes(c) && c.available) showWideSubject(c, true);
+    }};
+  const detail = H.renderTopicDetail(topic, null, slot);
+  if (previous) previous.replaceWith(detail);
+  else root.appendChild(detail);
+  c.detail = detail;
+  c.message = slot.message;
+  if (c.version !== version) cameUp(root);
+  c.version = version;
+  owner.mount.settle();
+  if (view) H.restoreFocusView(root, view);
+  restoreAnchor(c);
+  showWait(root);
+}
+
 function claimThread(c) {
   const {agent, topic, owner} = c;
-  return mountTalk(agent, topic.talk.thread, {topicId: topic.topicId, whole: id => {
+  return mountTalk(agent, topic.talk?.thread || topic.cardKey, {topicId: topic.topicId, whole: id => {
     if (expandCard(c)) H.openChat(agent.id, id);
   }}, owner.mount);
 }
@@ -743,39 +933,77 @@ function showThread(c) {
     c.settle = c.foot.appendChild(button('fs-quiet-btn fs-settle-btn', '✓ Settle', '', () => {
       if (!c.fits() || parked || !shown.includes(c)) return;
       if (c.topic.dismissed && c.topic.card) void H.restoreDismissedTask(c.topic.card, {reselect: false});
-      else if (c.topic.section !== 'settled') void H.settleSelectedTopic(c.topic, c);
-      else if (c.undoAction) c.undoAction();
+      else if (c.topic.section !== 'settled') void H.settleSelectedTopic(c.topic, {fits: c.fits, undo: owner.undo});
+      else if (owner.undoAction) owner.undoAction();
       else void H.restoreSelectedTopic(c.topic.topicId, {reselect: false});
     }));
   }
+  const task = !conversation(topic);
   const talk = claimThread(c);
   if (talk && talk.parentNode !== c.log) c.log.appendChild(talk);
   owner.mount.current?.shown();
   const version = JSON.stringify([agent.name, agent.tab, item.content_hash, item.title, topic.section, !!topic.dismissed, H.sendEnabled(agent)]);
+  const editing = version !== c.version && c.message?.box.contains(document.activeElement);
   if (version !== c.version) {
+    if (editing) remember(c);
     clearEditor(c);
     c.version = version;
+    c.detail.dataset.topicId = topic.topicId;
+    c.detail.dataset.itemKey = topic.itemKey;
+    c.detail.dataset.stakes = item.stakes || '';
+    c.summaryVersion = null;
     cameUp(c.root);
+  }
+  const summary = JSON.stringify([topic.statusLabel, topic.decision?.hash, topic.decision?.replied_at, topic.decision?.choice]);
+  if (summary !== c.summaryVersion) {
+    c.summaryVersion = summary;
+    c.summary?.remove();
+    c.summary = H.compactTask(topic);
+    if (c.summary) c.log.prepend(c.summary);
   }
   if (!c.message && !topic.dismissed && H.sendEnabled(agent)) {
     c.message = H.renderMessageBox(item, {
-      agent, href: agentLink(agent), tab: topic.isChat ? 'chat' : 'activity',
-      closedCard: !topic.isChat && !topic.card, cardKind: topic.kind === 'fyi' ? 'FYI' : 'task', compact: c,
-      change: () => updateStatus(c), accepted: () => H.followedThread(c.topic),
+      agent, href: agentLink(agent), tab: task ? topic.section : topic.isChat ? 'chat' : 'activity',
+      closedCard: !topic.isChat && !topic.card, cardKind: topic.kind === 'fyi' ? 'FYI' : 'task',
+      compact: {taskDetail: topic.isOpenDecision ? c.detail : null,
+        fits: () => cards.get(c.ref) === c && resolve(c.ref, projection(), topic.topicId)?.key === owner.key},
+      held: () => task && H.taskDiscussionHeld({topic, item, key: owner.key}), change: () => updateStatus(c),
+      accepted: () => { if (!task) H.followedThread(topic); },
     });
     c.foot.appendChild(c.message.box);
   }
   c.message?.sync();
+  if (editing && document.activeElement === document.body) focusCard(c);
   showWait(c.root);
 }
 
+function saveReading(event) {
+  if (event.persisted || !restored || app.ui.obfuscate || !cards.size) return;
+  const positions = {...reading.positions};
+  let focus;
+  for (const w of shown) {
+    const c = w.card || w;
+    if (!c.owner) continue;
+    remember(c, w.root);
+    if (w.root.contains(document.activeElement) && document.activeElement.matches('.chat-in, .fs-followup-in')) focus = c.key;
+  }
+  for (const c of cards.values()) for (const {key, anchor} of c.owners.values()) {
+    if (anchor) positions[key] = anchor;
+  }
+  store('session', READING, {positions, focus});
+}
+
 function remember(c, root = c.root) {
-  const log = root.querySelector('.chat-log, .fs-scroll');
+  const log = cardScroller(root.querySelector('.chat-log, .fs-scroll'));
   if (!log?.clientHeight) return;
   const top = log.getBoundingClientRect().top;
   const first = [...log.querySelectorAll('.chat-msg')].find(row => row.getBoundingClientRect().bottom > top);
-  c.anchor = {top: log.scrollTop, end: log.scrollHeight - log.scrollTop - log.clientHeight < 60,
-    first, offset: first && first.getBoundingClientRect().top - top};
+  const field = root.querySelector('.fs-followup-in, .chat-in');
+  const caret = field && [field.selectionStart, field.selectionEnd, field.selectionDirection];
+  const owner = c.owner || c;
+  if (!first && owner.anchor?.first) return;
+  owner.anchor = {caret, top: log.scrollTop, end: !!log.scrollTop && log.scrollHeight - log.scrollTop - log.clientHeight < 60,
+    first: first?.dataset.messageId, offset: first && first.getBoundingClientRect().top - top};
 }
 
 function showCard(c) {
@@ -788,7 +1016,7 @@ function showCard(c) {
     clearEditor(c);
     owner.mount.release();
     c.detail?.remove();
-    c.detail = c.settle = null;
+    c.detail = c.settle = c.version = null;
     root.querySelector('.fs-chat')?.remove();
     c.unavailable = root.appendChild(el('div', 'chat-unavailable', 'Conversation unavailable'));
     if (owner.words) {
@@ -815,7 +1043,8 @@ function showCard(c) {
   c.unavailable?.remove();
   c.unavailable = null;
   c.unavailableFiles = null;
-  if (c.topic) showThread(c);
+  if (c.topic && c.wide) showWideSubject(c);
+  else if (c.topic) showThread(c);
   else {
     const pane = mountChat(agent, owner.mount);
     if (pane.node.parentNode !== root) {
@@ -826,30 +1055,54 @@ function showCard(c) {
   restoreAnchor(c);
 }
 
-function restoreAnchor(c) {
-  if (!c.anchor) return;
-  const log = c.root.querySelector('.chat-log, .fs-scroll');
-  if (!log) return;   // Keep the anchor until the conversation is available again.
-  const {end, first, offset, top} = c.anchor;
+function restoreAnchor(c, root = c.root) {
+  const owner = c.owner || c;
+  if (!owner.anchor && reading.positions?.[owner.key]) {
+    owner.anchor = reading.positions[owner.key];
+    delete reading.positions[owner.key];
+  }
+  if (!owner.anchor) return;
+  const log = cardScroller(root.querySelector('.chat-log, .fs-scroll'));
+  if (!log?.clientHeight) return;   // Keep the anchor until the conversation is available again.
+  const {caret, end, first, offset, top} = owner.anchor;
+  if (caret) root.querySelector('.fs-followup-in, .chat-in')?.setSelectionRange(...caret);
+  owner.waitForLog?.disconnect();
+  owner.waitForLog = null;
+  if (first && !log.querySelector('.chat-msg')) {
+    // After a reload the editor is ready before its messages arrive.
+    const observer = owner.waitForLog = new MutationObserver(() => {
+      if (!log.querySelector('.chat-msg')) return;
+      observer.disconnect();
+      if (owner === c.owner && root.contains(log)) restoreAnchor(c, root);
+    });
+    observer.observe(log, {childList: true, subtree: true});
+    return;
+  }
+  if (first) owner.mount?.current?.unfoldTo?.(first);
+  const row = first && log.querySelector(`[data-message-id="${CSS.escape(first)}"]`);
   if (end) log.scrollTop = log.scrollHeight;
-  else if (first && log.contains(first)) log.scrollTop += first.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
+  else if (row && offset < log.clientHeight) log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
+  else if (first && !row && log.querySelector('.chat-older:not([hidden])')) void owner.mount.current.reveal(first, offset);
   else log.scrollTop = top;
-  c.anchor = null;
+  owner.anchor = null;
 }
 
 function dispose(c) {
   stopPulse(c);
-  clearTimeout(c.undoTimer);
   clearEditor(c);
-  c.owner.dispose();
+  for (const owner of c.owners.values()) {
+    clearTimeout(owner.undoTimer);
+    owner.waitForLog?.disconnect();
+    owner.dispose();
+  }
   c.root.remove();
   c.chip.remove();
   cards.delete(c.ref);
 }
 
+// Only automatic folding gives priority to a problem or a pin. Ties go left first.
 function displaced(list) {
-  const pool = list.length > 1 ? list.filter(c => c !== last) : list;
-  return pool.slice().sort((a, b) => a.priority - b.priority || (isPinned(a) ? 1 : 0) - (isPinned(b) ? 1 : 0) || a.touched - b.touched)[0];
+  return list.slice().sort((a, b) => a.priority - b.priority || Number(isPinned(a)) - Number(isPinned(b)))[0];
 }
 
 // Reconcile in place. A Live tick must not detach a textarea or a selected message.
@@ -864,20 +1117,38 @@ function arrange(parent, nodes) {
   parent.hidden = !nodes.length;
 }
 
-function represented(c) {
-  return expansion && (c.topic ? c.topic.topicId === expansion.topicId : c.ref === expansion.session);
+function projectedRow(size) {
+  if (size.covered) return [];
+  if (middle) return [middle];
+  if (size.row) return size.row;
+  const row = order.slice();
+  while (row.length > size.capacity) {
+    const hidden = row.filter(c => !shown.includes(c));
+    row.splice(row.indexOf(displaced(hidden.length ? hidden : row)), 1);
+  }
+  return row;
 }
 
-function projectedLayout(limit, reviewing = false, prior = reviewing ? shown : expansion?.prior || shown) {
-  // The set visible before expansion still wins if a folded chat gains a pin
-  // or a delivery issue while reading. Explicit moves still change order.
-  const visible = reviewing ? order.filter(c => c !== expansion.origin && !represented(c)) : order.slice();
-  while (visible.length > limit) {
-    const hidden = visible.filter(c => !prior.includes(c));
-    const old = displaced(hidden.length ? hidden : visible);
-    visible.splice(visible.indexOf(old), 1);
+function adoptRow() {
+  suspendedInbox = null;
+  order = shown.map(w => w === expansion ? w.card : w).filter(Boolean);
+  for (const c of cards.values()) if (!order.includes(c) || (c !== expansion?.card && !c.wide)) enlarged.delete(c.ref);
+}
+
+// Only an explicit enlargement commits the other windows' smaller sizes.
+function fitOpened(w) {
+  const size = geometry(true, w);
+  if (!size.large) return size;
+  for (const other of order) {
+    if (!size.large.has(other === expansion?.card ? expansion : other)) enlarged.delete(other.ref);
   }
-  return {visible, chips: orderDock(dock)};
+  return size;
+}
+
+function placeRight(c, limit) {
+  const next = [...order.filter(other => other !== c), c];
+  order = next.slice(-limit);
+  for (const other of next) if (!order.includes(other)) enlarged.delete(other.ref);
 }
 
 function autoDockEligible(a) {
@@ -897,6 +1168,11 @@ function keepAutoCard(c) {
 function syncCardTopics(c, topics) {
   const summary = c.available && topics.get(c.agent.id);
   c.pillCounts = summary || {};
+  // A restored draft may belong to a subject not visited yet. For a live
+  // editor the controller has newer information than the last inbox snapshot.
+  const others = summary?.drafts?.filter(t => verified(c.agent, t) && !c.owners.has(H.messageKey(H.threadItem(t, c.agent))));
+  c.otherWords = others?.some(t => t.hasDraft);
+  c.otherFiles = others?.some(t => t.hasAttachment || t.preparingAttachment);
   c.issueTopic = summary?.issueTopic;
   c.question = summary?.question;
   c.unreadTopic = !!summary?.unreadTopic;
@@ -981,32 +1257,65 @@ function syncPills(c) {
 }
 
 function arrangeSlots() {
-  arrange(slots, shown.map(c => c.root));
-  shown.forEach((c, index) => {
-    c.root.dataset.slot = index + 1;
-    c.root.classList.toggle('active', c === active && !expansion?.root.hasAttribute('data-review-active'));
+  const nodes = shown.map(w => w.root);
+  // Keep the singleton inbox available to Live even under Table or behind a centered chat.
+  if (expansion && !shown.includes(expansion)) nodes.push(expansion.root);
+  arrange(slots, nodes);
+  shown.forEach((w, index) => {
+    w.root.dataset.slot = index + 1;
+    w.root.classList.toggle('active', w === active && !expansion?.root.hasAttribute('data-review-active'));
   });
 }
 
-function render(size = geometry(true), {sync = false, transferring = false, prior} = {}) {
+function render(size = geometry(true), {sync = false, transferring = false} = {}) {
   if (parked || !app.model || showingJourneys() || (app.ui.obfuscate && !expansion)) return;
   const {capacity} = size;
   // A local draft or an explicitly contracted chat can stand alone on a narrow screen.
   if (!expansion && capacity) for (const c of order) c.compact = false;
-  const local = !expansion && !capacity && !app.ui.tableOpen && active && (!active.available || active.compact) && order.includes(active);
+  const local = !middle && !expansion && !capacity && !app.ui.tableOpen && active && (!active.available || active.compact) && order.includes(active);
   if (local) {
     const room = $('workspace').clientWidth - size.right - size.gap * 2;
     size.card = Math.min(Math.ceil(440 * uiScale()), room);
     size.coversMap = room - size.card < Math.ceil(256 * uiScale());
   }
-  const placement = local ? {visible: [active], chips: orderDock(dock)}
-    : projectedLayout(app.ui.tableOpen ? 0 : capacity, !!expansion, prior);
-  const {visible, chips} = placement;
+  if (expansion?.card && !middle && !size.covered && !size.large?.has(expansion)) {
+    // A Live redraw can get here before the resize frame. Let Focus finish
+    // installing its controls before returning the host to the map.
+    if (transferring) { requestLayout(); return; }
+    // The rail's agent is the leftmost to step down. Release its host before
+    // remounting the same conversation in the row. Preserve the requested size.
+    const c = expansion.card, editing = expansion.root.contains(document.activeElement);
+    remember(c, expansion.root);
+    suspendedInbox = {card: c, slim: expansion.slim, origin: H.suspendInbox()};
+    expansion.card = null;
+    H.closePopover(false);
+    if (editing && shown.includes(c)) focusCard(c);
+    return;
+  }
+  if (suspendedInbox && !middle && !size.covered && size.large?.has(suspendedInbox.card) &&
+      $('bar-popup').hidden && !$('task-lightbox').open && suspendedInbox.card.available) {
+    const {card: c, slim, origin} = suspendedInbox, focus = c.root.contains(document.activeElement);
+    suspendedInbox = null;
+    const opened = expandCard(c, c.topic, c.restore, {restoring: true, resume: {...origin, slim, focus}});
+    if (opened && focus && !expansion.root.contains(document.activeElement)) focusReview();
+    return;
+  }
+  const visible = local ? [active] : projectedRow(size), chips = orderDock(dock);
   const before = shown;
-  for (const c of before) if (!visible.includes(c)) remember(c);
-  syncOverlay(size, visible.length, chips.length);
+  // Adding a neighbour can rewrap a chat that never left the row.
+  const isWide = c => !!size.large?.has(c);
+  const resized = visible.filter(c => c !== expansion && !!c.wide !== isWide(c));
+  const reflow = before.filter(w => visible.includes(w) && (w === expansion
+    ? !transferring && w.card && w.root.offsetWidth !== size.pane
+    : resized.includes(w) || w.root.offsetWidth !== (isWide(w) ? size.wide : size.card)));
+  for (const c of before) if (c.owner && c !== expansion?.card && !visible.includes(c)) remember(c);
+  for (const w of reflow) remember(w.card || w, w.root);
+  const editing = resized.find(c => c.root.contains(document.activeElement));
+  for (const c of resized) setWide(c, isWide(c));
+  syncOverlay(size, visible.filter(w => !isWide(w)).length, chips.length);
+  for (const w of reflow) if (!resized.includes(w)) restoreAnchor(w.card || w, w.root);
   // Continuous splitter motion usually changes only the card width and right offset.
-  if (!sync && visible.length === before.length && visible.every((c, i) => c === before[i]) &&
+  if (!sync && !resized.length && visible.length === before.length && visible.every((c, i) => c === before[i]) &&
       chips.length === folded.length && chips.every((c, i) => c === folded[i])) return;
   shown = visible;
   folded = chips;
@@ -1014,16 +1323,16 @@ function render(size = geometry(true), {sync = false, transferring = false, prio
   arrange(tray, folded.map(c => c.chip));
   for (const c of folded) syncChipOpen(c);
   for (const c of shown) {
-    if (!sync && before.includes(c)) continue;
+    if (c === expansion || (!sync && before.includes(c) && !resized.includes(c))) continue;
     syncPills(c);
     showCard(c);
     updateStatus(c);
   }
-  for (const c of shown) syncChipOpen(c);
+  if (editing && document.activeElement === document.body) focusCard(editing);
   if (!transferring) syncReaders();
 }
 
-export function syncChatWorkspace(proj = null, prior) {
+export function syncChatWorkspace(proj = null) {
   if (!H || !app.model || app.ui.obfuscate) return;
   const busy = composing || pointer !== null;
   if (!restored && !bootPending && pinsAllowed()) {
@@ -1044,11 +1353,15 @@ export function syncChatWorkspace(proj = null, prior) {
     layoutChanged = true;
   }
   for (const c of cards.values()) {
-    const target = resolve(c.ref, proj);
+    const target = resolve(c.ref, proj, c.topic?.topicId);
     c.available = target?.key === c.key;
     if (c.available) Object.assign(c, target);
+    else if (c.wide && c !== expansion?.card && c.topic && !hasUnsent(c) && !proj.allByTopic.has(c.topic.topicId)) {
+      // An acknowledged FYI can disappear without leaving a thread.
+      selectSubject(c, resolve(c.ref, proj));
+    }
     syncCardTopics(c, topics);
-    if (c.topic?.section !== 'settled') c.undoAction = null;
+    if (c.topic?.section !== 'settled') c.owner.undoAction = null;
     updateStatus(c);
   }
   let refocus = -1;
@@ -1059,7 +1372,7 @@ export function syncChatWorkspace(proj = null, prior) {
   }
   pendingSync = busy;
   if (!pendingSync) {
-    render(geometry(true), {sync: true, prior});
+    render(geometry(true), {sync: true});
     restorePrunedFocus(refocus);
   }
   if (layoutChanged) save();
@@ -1067,19 +1380,27 @@ export function syncChatWorkspace(proj = null, prior) {
 
 function activate(c) {
   if (parked || !shown.includes(c)) return;
-  c.touched = ++tick;
   if (active === c && last === c && !expansion?.root.hasAttribute('data-review-active')) return;
   expansion?.root.removeAttribute('data-review-active');
   active = last = c;
   for (const other of shown) other.root.classList.toggle('active', other === c);
+  calmActiveFyi(c);
   syncReaders();
   save();
 }
 
+function visibleIn(root, selector) {
+  return [...root.querySelectorAll(selector)].find(node => node.getClientRects().length);
+}
+
+function visibleComposer(root) {
+  return visibleIn(root, 'textarea:not([disabled], [readonly])') ||
+    visibleIn(root, ':is(.chat-in, .fs-followup-in:not(.fs-kept)):not([disabled])');
+}
+
 function focusCard(c) {
   activate(c);
-  const field = c.root.querySelector('textarea');
-  const target = field?.getClientRects().length ? field : c.root.querySelector('.chat-log, .fs-scroll') || c.root;
+  const target = visibleComposer(c.root) || c.root.querySelector('.chat-log, .fs-card[tabindex], .fs-scroll') || c.root;
   target.focus({preventScroll: true});
 }
 
@@ -1089,22 +1410,63 @@ export function deferChatChange(run) {
   return true;
 }
 
+// Move the window frame while its contents fade in at their destination. The map and
+// the real controls stay clickable throughout, including on the first animation frame.
+let moving = false;
+const moves = new Set();
+export function stopMoves() {
+  for (const finish of moves) finish();
+}
+
+export function moveWindows(run) {
+  if (moving || drag || expansion?.round || !restored || document.hidden || !$('bar-popup').hidden ||
+      reducedMotion.matches || !Element.prototype.animate || $('split-resizer').classList.contains('dragging')) return run();
+  stopMoves();
+  const before = new Map(shown.map(w => [w.card || w, w.root.getBoundingClientRect()]));
+  const chips = folded;
+  moving = true;
+  try { run(); } finally { moving = false; }
+  if (expansion?.round) return;
+  function move(node, from) {
+    const to = node.getBoundingClientRect();
+    if (!to.width || !to.height || (from && from.x === to.x && from.y === to.y && from.width === to.width)) return;
+    const frame = document.body.appendChild(el('div', 'chat-motion'));
+    frame.style.width = to.width + 'px';
+    frame.style.height = to.height + 'px';
+    const start = from ? `translate(${from.x}px, ${from.y}px) scale(${from.width / to.width}, ${from.height / to.height})`
+      : `translate(${to.x + 24}px, ${to.y}px)`;
+    const timing = {duration: 160, easing: 'ease-out'};
+    const fade = node.animate({opacity: [0.35, 1]}, timing);
+    const slide = frame.animate({transform: [start, `translate(${to.x}px, ${to.y}px)`], opacity: [0.8, 0]}, timing);
+    const finish = () => {
+      moves.delete(finish);
+      frame.remove();
+      slide.cancel();
+      fade.cancel();
+    };
+    moves.add(finish);
+    slide.onfinish = finish;
+  }
+  for (const w of shown) {
+    const c = w.card || w;
+    move(w.root, before.get(c) || (chips.includes(c) && c.chip.getBoundingClientRect()));
+    before.delete(c);
+  }
+  for (const [c, from] of before) if (c.chip?.isConnected) move(c.chip, from);
+}
+
 function changeLayout(run) {
-  if (!deferChatChange(run)) run();
+  if (!deferChatChange(() => moveWindows(run))) moveWindows(run);
 }
 
 function swap(c, other) {
   if (!other || other === c || parked || app.ui.tableOpen || !shown.includes(c) || !shown.includes(other)) return;
+  if (other === expansion && !expansion.card) return;
   const i = shown.indexOf(c), j = shown.indexOf(other);
   const focused = document.activeElement === c.grip;
   [shown[i], shown[j]] = [other, c];
   // A manual edit adopts the narrow layout, including any temporary chips.
-  if (expansion) {
-    const a = order.indexOf(c), b = order.indexOf(other);
-    [order[a], order[b]] = [other, c];
-  } else {
-    order = shown.slice();
-  }
+  adoptRow();
   // Swapping the outer cards with insertBefore detaches the middle card too.
   if (!slots.moveBefore) for (const card of shown) remember(card);
   arrangeSlots();
@@ -1123,7 +1485,7 @@ function togglePin(c, trigger) {
     if (pinnedRefs.has(c.ref)) {
       pinnedRefs.delete(c.ref);
     } else {
-      if (!validPinRef(c.ref)) return;
+      if (!sessionRef(c.ref)) return;
       if (pinnedRefs.size >= MAX_PINS) pinnedRefs.delete(pinnedRefs.values().next().value);
       pinnedRefs.add(c.ref);
     }
@@ -1138,102 +1500,142 @@ function togglePin(c, trigger) {
   });
 }
 
-function toggleChip(c) {
-  if (inReview(c)) expansion.minimize();
-  else if (shown.includes(c)) remove(c, false);
-  else open(c.ref);
-}
-
-function remove(c, close) {
+function remove(c, close, {focus = true, fromChip = false} = {}) {
   changeLayout(() => {
-    const isShown = shown.includes(c);
-    if (parked || (!isShown && !dock.includes(c))) return;
-    if (close && (c.owner.locked || c.close.disabled)) return;
-    // Closing a pinned chat minimizes it and keeps the pin.
-    if (close && isPinned(c)) close = false;
-    if (INBOX_IN_CHAT && close && hasUnsent(c)) close = false;
-    const index = shown.indexOf(c);
-    // A compact chat at phone width temporarily covers every other open chat.
-    if (isShown && !expansion && !c.compact) order = shown.filter(other => other !== c);
-    else order = order.filter(other => other !== c);
+    if (parked || cards.get(c.ref) !== c) return;
+    const large = expansion?.card === c;
+    if (close && c.close.disabled) {
+      if (!large) return;
+      close = false;
+    }
+    if ((!fromChip && isPinned(c)) || (INBOX_IN_CHAT && hasUnsent(c))) close = false;
+    const index = shown.indexOf(large ? expansion : c);
+    if (large) remember(c, expansion.root);
+    // Explicitly removing a visible chat also commits any automatic folding.
+    if (!middle && index >= 0 && !large && !c.compact) adoptRow();
+    if (middle === (large ? expansion : c)) middle = null;
+    order = order.filter(other => other !== c);
+    enlarged.delete(c.ref);
+    if (suspendedInbox?.card === c) suspendedInbox = null;
     if (last === c) last = null;
     if (active === c) active = null;
-    let disposed = close;
     if (close) {
       pinnedRefs = readPins();
       pinsLoaded = true;
       if (pinnedRefs.delete(c.ref)) savePins();
-      if (!c.topic && app.ui.autoDock && c.agent?.run === 'running') autoDismissed.add(c.ref);
+      if (app.ui.autoDock && c.agent?.run === 'running') autoDismissed.add(c.ref);
       dock = dock.filter(other => other !== c);
       dispose(c);
-    } else if (!dock.includes(c)) {
-      dock.push(c);
     }
-    render();
+    if (large) {
+      expansion.card = null;
+      H.closePopover(close && focus);
+    } else render();
     save();
-    if (!disposed) c.restore.focus({preventScroll: true});
-    else ((shown[index] || shown.at(-1))?.root || dock[0]?.restore)?.focus({preventScroll: true});
+    if (!focus) return;
+    if (!close) c.restore.focus({preventScroll: true});
+    else if (!large) ((shown[index] || shown.at(-1))?.root || dock[0]?.restore)?.focus({preventScroll: true});
   });
 }
 
-// Every open chat goes to the footer, with its draft and files. Those a narrow window holds back go too.
-function minimizeChats() {
-  changeLayout(() => {
-    const focused = shown.find(c => c.root.contains(document.activeElement));
-    for (const c of [...order, ...shown]) if (!dock.includes(c)) dock.push(c);
-    order = [];
-    active = last = null;
-    render();
-    save();
-    focused?.restore.focus({preventScroll: true});
-  });
+function shrinkCard(c, focus) {
+  const review = c === expansion?.card;
+  if (review) remember(c, expansion.root);
+  enlarged.delete(c.ref);
+  middle = null;
+  c.compact = true;
+  const {capacity} = geometry();
+  if (capacity && order.length > capacity) {
+    const row = order.slice();
+    while (row.length > capacity) row.splice(row[0] === c ? 1 : 0, 1);
+    order = row;
+  }
+  if (focus || !capacity) active = last = c;
+  if (review) H.closePopover(false);
+  else render();
+  if (focus) focusCard(c);
+  save();
 }
 
-function open(ref, trigger = null) {
+// Escape works by place. Don't focus a different editor when the one in use survives.
+export function stepChatsDown() {
+  const first = shown[0];
+  if (!first || (first === expansion && !expansion.card)) return false;
   changeLayout(() => {
-    const proj = projection(), existing = cards.get(ref), target = resolve(ref, proj);
-    if (!target && !existing) return;
-    autoDismissed.delete(ref);
-    // Once he opens a chat it is his: only closing removes it.
-    if (existing) existing.auto = false;
+    if (first !== shown[0]) return;
+    const focus = first.root.contains(document.activeElement);
+    if (first === expansion || first.wide) {
+      adoptRow();
+      shrinkCard(first === expansion ? first.card : first, focus);
+    } else remove(first, false, {focus});
+  });
+  return true;
+}
+
+function takeCard(target) {
+  const {ref, agent} = target;
+  const key = H.composerKey(agent);
+  const c = cards.get(ref) || (!ownsDelivery(key) && createCard({ref, agent, key}));
+  if (!c || !selectSubject(c, target)) return null;
+  autoDismissed.delete(c.ref);
+  c.auto = false;
+  if (!dock.includes(c)) dock = orderDock([...dock, c]);
+  return c;
+}
+
+function chooseSession(c) {
+  if (!c?.pendingSubject) return;
+  c.pendingSubject = null;
+  save();
+}
+
+// No subject argument means resume the footer's last view. Null means Session.
+function open(ref, trigger = null, subject) {
+  changeLayout(() => {
+    const proj = projection(), existing = cards.get(ref);
+    const target = resolve(ref, proj, subject === undefined ? existing?.topic?.topicId : subject);
+    if (!target && (!existing || subject)) return;
+    if (subject === null) chooseSession(existing);
+    const reading = !!middle;
+    middle = null;
     if (app.ui.tableOpen) H.toggleTable(false);
     H.hideTip();
     H.closeSearchResults();
     const {agent, topic} = target || existing;
-    const capacity = geometry().capacity || (target ? 0 : 1);
-    if (!capacity) {
-      if (existing) save();
-      H.openFocusStage(topic ? topic.section : 'session', {agentId: agent.id, topicId: topic?.topicId, sessionView: !topic, trigger});
+    if (reading) render();
+    if (existing && existing === expansion?.card) {
+      showReviewList(false);
+      if (subject === null && existing.topic) H.openChat(agent.id);
+      else focusReview();
       return;
     }
-    // Register first, so Focus exit can distinguish this attachment from its own.
-    if (!existing && ownsDelivery(target.key)) return;
-    const c = existing || createCard(target);
-    c.auto = false;
-    if (!dock.includes(c)) dock.push(c);
-    const {visible} = projectedLayout(capacity);
-    if (!visible.includes(c)) {
-      const next = visible.filter(other => other !== c);
-      if (next.length >= capacity) {
-        const old = displaced(next);
-        next[next.indexOf(old)] = c;
-        order = next;
-      } else {
-        order = [...next, c];
-      }
-      dock = orderDock(dock);
+    const capacity = geometry().capacity || (target ? 0 : 1);
+    if (!capacity && !shown.includes(existing)) {
+      H.openFocusStage(topic ? topic.section : 'session', {agentId: agent.id, topicId: topic?.topicId, sessionView: !topic, trigger, enlarge: true});
+      return;
+    }
+    const c = takeCard(target || existing);
+    if (!c) return;
+    const large = expansion?.card;
+    if (!shown.includes(c)) {
+      adoptRow();
+      placeRight(c, capacity);
+      if (expansion) expansion.fullList = false;
+      fitOpened(c);
     }
     active = last = c;
-    // Keep the focused controller alive across release. Unpark only the final slots,
-    // so a displaced transcript never starts a read on the way to the dock.
-    if ((parked || expansion) && target) {
-      Object.assign(c, target);
+    if (parked && target) {
       if (topic) claimThread(c);
       else mountChat(agent, c.owner.mount);
       if ($('popover').contains(c.owner.mount.current?.node)) remember(c, $('popover'));
     }
-    if (!$('popover').hidden) H.closePopover(false);
+    if (!$('popover').hidden && !(large && order.includes(large) && enlarged.has(large.ref))) {
+      if (large) remember(large, expansion.root);
+      H.closePopover(false);
+    }
     syncChatWorkspace(proj);
+    // A link can open its neighbour while keyboard focus is still on the rail.
+    if (trigger?.closest('#popover .fs-detail, #popover .fs-session-wrap')) showReviewList(false);
     save();
     focusCard(c);
   });
@@ -1243,59 +1645,45 @@ export function openSession(id, trigger = null) {
   const agent = app.model?.allById.get(id);
   if (!verified(agent) || !H.sendEnabled(agent)) return false;
   if (H.keepsFocus()) H.openChat(id);
-  else open(destination(agent), trigger);
+  else open(destination(agent), trigger, null);
   return true;
 }
 
-// Remove while the expanded window still protects the other slots. A locked
-// chat (files or pending delivery) can only be minimized, never discarded.
-function dismissReview(c, close) {
-  remove(c, close && !c.owner.locked && !c.close.disabled);
-  H.closePopover(false);
-  (c.restore.isConnected ? c.restore : shown.at(-1)?.root || dock[0]?.restore)?.focus({preventScroll: true});
+// Map targets reuse an agent's visible window, whatever its size. An agent
+// without a current topic can still have an open Session with a draft.
+export function openExistingSubject(topic, trigger, agentId) {
+  const agent = app.model.allById.get(topic?.agentId || agentId);
+  if (!verified(agent, topic)) return false;
+  const c = cards.get(destination(agent));
+  if (!c || !(shown.includes(c) || (!topic && inReview(c)))) return false;
+  open(c.ref, trigger, topic?.topicId);
+  return true;
 }
 
 export function reviewWindowButtons(head, tools, {session, topic, round = false} = {}) {
   const agent = session || (topic && app.model.allById.get(topic.agentId));
-  const allowed = !round && (!topic?.dismissed || (topic.section !== 'settled' && topic.talk)) && verified(agent, topic);
-  const ref = allowed && destination(agent, topic);
+  const ref = expansion ? expansion.card?.ref : !topic?.dismissed && verified(agent, topic) && destination(agent);
   const close = button('fs-close-btn', '✕', 'Close', () => changeLayout(() => {
     if (!head.isConnected) return;
-    // The origin determines layout only. All three controls address the displayed conversation.
-    const c = expansion && cards.get(ref);
-    if (c) dismissReview(c, true);
+    if (expansion?.card && !round) remove(expansion.card, true);
     else H.closePopover(true);
   }));
   close.dataset.fsCtrl = 'close';
-  if (expansion) {
-    // The subject can change without moving a single slot or chip.
-    const previous = cards.get(expansion.currentRef);
-    expansion.currentRef = ref;
-    expansion.minimize = () => transfer(true);
-    if (previous && previous.ref !== ref) syncChipOpen(previous);
-    if (cards.has(ref)) syncChipOpen(cards.get(ref));
-  }
   if (round) { tools.append(close); return; }
   function transfer(minimize) {
     changeLayout(() => {
       if (!head.isConnected || !ref || !sameTarget(agent) || app.ui.obfuscate) return;
-      const target = resolve(ref, projection()), current = cards.get(ref);
-      if (!target || (current ? current.key !== target.key : ownsDelivery(target.key))) return;
-      if (!minimize) {
-        if (expansion) expansion.shrinking = true;
-        return open(ref);
-      }
-      const c = current || createCard(target);
-      if (!current) dock.push(c);
-      c.auto = false;
-      autoDismissed.delete(ref);
-      dismissReview(c, false);
+      if (!expansion) return open(ref, head, topic?.topicId || null);
+      if (expansion.card?.ref !== ref || !expansion.card.fits()) return;
+      if (minimize) remove(expansion.card, false);
+      else shrinkCard(expansion.card, true);
     });
   }
   const minimize = button('review-minimize', '–', 'Minimize', () => transfer(true));
   minimize.dataset.fsCtrl = 'minimize';
   minimize.disabled = !ref;
-  const compact = button('review-compact', '□', 'Return to floating chat', () => transfer(false));
+  const compact = button('review-compact', '', 'Return to floating chat', () => transfer(false));
+  compact.append(windowIcon(true));
   compact.dataset.fsCtrl = 'pop-out';
   compact.classList.toggle('chat-pop-out', !!ref);
   compact.disabled = !ref || (!INBOX_IN_CHAT && !geometry().capacity);
@@ -1305,23 +1693,27 @@ export function reviewWindowButtons(head, tools, {session, topic, round = false}
 
 // The same mounted panel serves all inbox routes. Borrow it for the workspace while expanded,
 // then return the empty host to the map menus. Never persist a projection of the reduced space.
-export function beginReview(root, trigger, preferList = false) {
+export function beginReview(root, trigger, preferList = false, restoring = false, enlarge = false, slim) {
   if (!INBOX_IN_CHAT) { parkChats(true); return; }
+  suspendedInbox = null;
   if (geometry().covered) collapseRoadmapDrawer();
   cancelChatDrag();
-  // Following a link in a transcript opens a different subject. Closing that
-  // subject must never close the chat containing the link.
-  const origin = trigger instanceof Element && [...cards.values()].find(c => c.header.contains(trigger) || c.chip.contains(trigger));
+  if (middle) { middle = null; render(); }
+  if (!restoring && !expansion && shown.length && geometry().capacity) adoptRow();
   if (!expansion) {
-    expansion = {root, home: root.nextElementSibling, origin, prior: shown.slice(), fill: false, round: false,
-      list: false, slim: store('local', FOLDED_STORAGE) === true};
-    tray.before(root);
+    expansion = {root, home: root.nextElementSibling, card: null, round: false, slim: slim ?? store('local', FOLDED_STORAGE) === true};
     root.classList.add('chat-expanded');
-  } else if (origin) expansion.origin = origin;
+  }
+  expansion.opening = restoring ? 'restore' : !trigger || !root.contains(trigger);
   // A map counter opens the whole list for this visit, without changing the chat preference.
   if (trigger?.closest?.('#bar-tiers')) expansion.slim = false;
+  // Direct inbox visits make room for their rail. A size change or a new
+  // neighbour can use the single-pane list without disturbing another detail.
+  expansion.fullList = !enlarge && !restoring && (!enlarged.size ||
+    (preferList && enlarged.size === 1 && enlarged.has(expansion.card?.ref)));
+  expansion.preferList = preferList;
   expansion.list = preferList && geometry(true).single;
-  activateReview();
+  if (!restoring) activateReview();
 }
 
 function activateReview() {
@@ -1331,25 +1723,74 @@ function activateReview() {
   syncReaders();
 }
 
-export function presentReview({session, topicId, round = false} = {}) {
+export function presentReview({session, topic, round = false, unboundAgent} = {}) {
   if (!expansion) return;
-  expansion.session = session && destination(session);
-  expansion.topicId = topicId;
+  if (round) stopMoves();
+  const {card: previous, opening, root} = expansion, owner = previous?.owner;
+  const startingRound = round && !expansion.round;
+  const agent = session || (topic && app.model.allById.get(topic.agentId));
+  const allowed = !topic?.dismissed || (topic.section !== 'settled' && topic.talk);
+  const target = !round && (!expansion.list || previous) && allowed && verified(agent, topic) &&
+    resolve(destination(agent), projection(), topic?.topicId);
+  const c = target ? takeCard(target) : null;
+  expansion.opening = false;
+  expansion.unboundAgent = c ? null : agent?.id || unboundAgent;
   expansion.round = round;
-  // There can be only one form for a subject. Its draft, attachments and pending operation
-  // belong to the controller and survive removing a compact thread's field.
-  for (const c of cards.values()) if (c.message && represented(c)) clearEditor(c);
-  // Let the destination claim the existing mount before readers see a detached transcript.
-  render(geometry(true), {transferring: true});
-  queueMicrotask(syncReaders);
+  const changed = opening || c !== previous || owner !== c?.owner;
+  if (changed) {
+    if (previous && previous !== c) remember(previous, root);
+    if (!opening && c && previous && c !== previous && order.includes(previous) && !enlarged.has(c.ref)) {
+      // The inbox list changes the owner of this place. The old agent stays
+      // in the footer and the incoming agent gives up its other place, if any.
+      order = order.filter(other => other !== c);
+      enlarged.delete(previous.ref);
+      order[order.indexOf(previous)] = c;
+    } else if (c && (!order.includes(c) || (opening === true && c !== previous && !shown.includes(c)))) {
+      placeRight(c, Math.max(3, geometry().capacity));
+    }
+    expansion.card = c;
+    if (c) {
+      enlarged.add(c.ref);
+      root.dataset.agentId = c.agent.id;
+      if (shown.includes(c)) remember(c);
+      clearEditor(c);
+      c.version = null;
+      c.summaryVersion = null;   // The inbox may change the selected option before the card shrinks again.
+      // Keep a claim on the shared transcript when Focus releases it for another subject.
+      if (c.topic) claimThread(c);
+      else mountChat(c.agent, c.owner.mount);
+      updateStatus(c);
+    } else {
+      delete root.dataset.agentId;
+      if (previous) enlarged.delete(previous.ref);
+    }
+    if (previous && previous !== c) syncChipOpen(previous);
+  }
+  const size = c && changed && opening !== 'restore' ? fitOpened(expansion) : geometry(true);
+  if (opening && expansion.preferList && size.single) expansion.list = true;
+  if (changed) save();
+  render(size, {transferring: true, sync: changed});
+  // A round may borrow any card's transcript and delivery. Reconnect its
+  // original editor to the current state when the row is shown again.
+  if (startingRound) for (const other of order) {
+    if (!other.topic) continue;
+    clearEditor(other);
+    other.version = null;
+  }
+  queueMicrotask(() => {
+    if (c && expansion?.card === c) restoreAnchor(c, root);
+    syncReaders();
+  });
 }
 
 function syncSidebarButton(toggle) {
-  toggle.setAttribute('aria-expanded', String(!expansion.slim));
-  toggle.setAttribute('aria-label', expansion.slim ? 'Expand list' : 'Collapse list');
+  const folded = expansion.root.classList.contains('review-folded');
+  toggle.setAttribute('aria-expanded', String(!folded));
+  toggle.setAttribute('aria-label', folded ? 'Expand list' : 'Collapse list');
 }
 
 function foldReviewList(slim) {
+  stopMoves();
   expansion.slim = slim;
   store('local', FOLDED_STORAGE, slim || null);
   syncSidebarButton(expansion.root.querySelector('.review-sidebar'));
@@ -1363,24 +1804,32 @@ export function unfoldReviewList() {
   return true;
 }
 
+function windowIcon(compact = false) {
+  const icon = svg('svg', {viewBox: '0 0 18 18', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'aria-hidden': 'true'});
+  const width = compact ? 8.5 : 14.5;
+  icon.append(svg('rect', {x: 9 - width / 2, y: 2.75, width, height: 12.5, rx: 2.4}));
+  if (!compact) icon.append(svg('path', {d: 'M6.5 3v12'}));
+  return icon;
+}
+
 export function reviewSidebarButton() {
-  const toggle = button('review-sidebar', '', '', () => changeLayout(() => {
-    if (expansion && toggle.isConnected) foldReviewList(!expansion.slim);
-  }));
+  const toggle = button('review-sidebar', '', '', () => {
+    const resize = () => { if (expansion && toggle.isConnected) foldReviewList(!expansion.root.classList.contains('review-folded')); };
+    if (!deferChatChange(resize)) resize();
+  });
   toggle.dataset.fsCtrl = 'sidebar';
   toggle.setAttribute('aria-controls', 'review-list');
-  const icon = svg('svg', {viewBox: '0 0 18 18', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.5, 'aria-hidden': 'true'});
-  icon.append(svg('rect', {x: 1.75, y: 2.75, width: 14.5, height: 12.5, rx: 2.4}), svg('path', {d: 'M6.5 3v12'}));
-  toggle.append(icon);
+  toggle.append(windowIcon());
   syncSidebarButton(toggle);
   return toggle;
 }
 
 function setReviewListVisible(show) {
-  const {root, currentRef} = expansion;
+  const {root, card} = expansion;
   if (root.classList.contains('review-list') === show) return;
   root.classList.toggle('review-list', show);
-  if (cards.has(currentRef)) syncChipOpen(cards.get(currentRef));
+  H.syncUndoBannerDom();
+  if (card) syncChipOpen(card);
 }
 
 export function showReviewList(show) {
@@ -1394,18 +1843,25 @@ export function showReviewList(show) {
 
 export function endReview() {
   if (!expansion) { parkChats(false); return; }
-  const {root, home, prior} = expansion;
-  if (active && expansion.shrinking) active.compact = true;
+  const {root, home} = expansion;
+  if (expansion.card) enlarged.delete(expansion.card.ref);
+  if (middle === expansion) middle = null;
   expansion = null;
-  root.classList.remove('chat-expanded', 'single-pane', 'review-list', 'review-folded', 'review-fill', 'review-covered', 'round-stack');
+  root.classList.remove('chat-expanded', 'single-pane', 'review-list', 'review-folded', 'review-covered', 'round-stack');
   delete root.dataset.slot;
+  delete root.dataset.agentId;
   root.inert = false;
   root.removeAttribute('data-review-active');
   root.style.removeProperty('--review-width');
   root.style.removeProperty('--review-rail');
   home.before(root);
-  if (cards.size && !app.ui.obfuscate) syncChatWorkspace(null, prior);
-  else syncOverlay(geometry(), 0, 0);
+  if (!app.ui.obfuscate) syncChatWorkspace();
+  if (!cards.size) {
+    shown = [];
+    slots.hidden = true;
+    syncOverlay(geometry(), 0, 0);
+  }
+  save();
   syncReaders();
 }
 
@@ -1424,29 +1880,53 @@ function parkChats(park) {
   syncReaders();
 }
 
+function focusReview() {
+  const {root} = expansion;
+  const target = visibleComposer(root) || visibleIn(root, '.fs-card, .fs-row.active, .chat-log') || visibleIn(root, '.fs-close-btn');
+  activateReview();
+  target?.focus({preventScroll: true});
+}
+
+function toggleMiddle(w) {
+  changeLayout(() => {
+    if (!shown.includes(w)) return;
+    const c = w === expansion ? w.card : w;
+    if (c) remember(c, w.root);
+    middle = middle ? null : w;
+    render();
+    if (c) restoreAnchor(c, w.root);
+    if (document.activeElement === w.root || !w.root.contains(document.activeElement)) {
+      if (w === expansion) focusReview();
+      else focusCard(w);
+    }
+    syncReaders();
+  });
+}
+
+export function leaveMiddle() {
+  if (!middle) return false;
+  toggleMiddle(middle);
+  return true;
+}
+
 export function handleChatKeydown(e) {
   if (parked || e.isComposing || e.keyCode === 229 || app.ui.obfuscate || (!expansion && !$('popover').hidden)) return false;
-  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && /^Digit[123]$/.test(e.code)) {
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
     const index = Number(e.code.at(-1)) - 1;
-    if (expansion && !expansion.root.inert && index === shown.length) {
-      const {root} = expansion;
-      const focus = selector => [...root.querySelectorAll(selector)].find(node => node.getClientRects().length);
-      const target = focus('textarea:not([disabled], [readonly])') || focus('.fs-card, .fs-row.active, .chat-log') || focus('.fs-close-btn');
-      if (!e.repeat) { activateReview(); target?.focus({preventScroll: true}); }
-      return true;
-    }
     const c = shown[index];
-    if (!c) return false;
-    if (!e.repeat) focusCard(c);
+    if (!c || c.root.inert) return false;
+    if (!e.repeat) {
+      if (c === expansion) focusReview();
+      else focusCard(c);
+    }
     return true;
   }
   if (e.key === 'Escape') {
     if (!shown.length || app.ui.tableOpen) return false;
-    if (!e.repeat) minimizeChats();
-    return true;
+    return e.repeat || stepChatsDown();
   }
   const c = shown.find(card => card.root.contains(e.target));
-  if (!c) return false;
+  if (!c || c === expansion) return false;
   if (e.target === c.grip && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     if (!e.shiftKey && pointer === null && !composing) swap(c, shown[shown.indexOf(c) + (e.key === 'ArrowLeft' ? -1 : 1)]);
@@ -1481,7 +1961,7 @@ export function resizeChats() {
 function dragTarget(e) {
   if (!drag.started && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) <= 6) return null;
   drag.started = true;
-  const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest('.chat-slot');
+  const hit = document.elementFromPoint(e.clientX, e.clientY)?.closest('.chat-slot, .chat-expanded');
   return shown.find(c => c !== drag.card && c.root === hit);
 }
 
@@ -1536,19 +2016,20 @@ export function configureChatWorkspace(host) { H = host; }
 
 export function initChatWorkspace(schedule) {
   requestLayout = schedule;
+  window.addEventListener('pagehide', saveReading);
   watchReaders();
   if (INBOX_IN_CHAT) {
     const root = $('popover');
     for (const type of ['pointerdown', 'focusin']) root.addEventListener(type, activateReview);
-    root.addEventListener('dblclick', e => {
-      if (!expansion || !e.target.closest('.fs-window') || e.target.closest('button, a, input, select, textarea')) return;
-      expansion.fill = !expansion.fill;
-      render();
-      syncReaders();
+    slots.addEventListener('dblclick', e => {
+      if (e.target.closest('button, a, input, select, textarea, .tier-slot')) return;
+      const head = e.target.closest('.chat-slot-head, .fs-window');
+      const w = head && shown.find(w => w.root.contains(head));
+      if (w) toggleMiddle(w);
     });
     // A press on the uncovered map gives it the keyboard and ends the active read dwell.
     function outside(e) {
-      if (!expansion || root.contains(e.target) || slots.contains(e.target) || tray.contains(e.target)) return;
+      if ((!expansion && !active?.wide) || root.contains(e.target) || slots.contains(e.target) || tray.contains(e.target)) return;
       if (e.target.closest?.('#task-lightbox')) return;
       root.removeAttribute('data-review-active');
       active?.root.classList.remove('active');
@@ -1556,15 +2037,15 @@ export function initChatWorkspace(schedule) {
       syncReaders();
     }
     for (const type of ['pointerdown', 'focusin']) document.addEventListener(type, outside, true);
-    root.addEventListener('compositionstart', () => { if (expansion) composing = true; });
-    root.addEventListener('compositionend', () => { if (expansion) { composing = false; resume(); } });
-    root.addEventListener('pointerdown', e => {
-      if (expansion && e.button === 0 && pointer === null) pointer = e.pointerId;
-    }, true);
   }
   tray.addEventListener('focusin', e => {
     e.target.closest('.chat-chip')?.scrollIntoView({block: 'nearest', inline: 'nearest',
       behavior: reducedMotion.matches ? 'instant' : 'smooth'});
+  });
+  slots.addEventListener('input', e => {
+    if (!e.target.matches('.chat-in')) return;
+    const w = shown.find(w => w.root.contains(e.target));
+    chooseSession(w?.card || w);
   });
   slots.addEventListener('compositionstart', () => { composing = true; });
   slots.addEventListener('compositionend', () => { composing = false; resume(); });
@@ -1586,7 +2067,8 @@ export function initChatWorkspace(schedule) {
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { cancelChatDrag(); resetChatActivity(); }
   });
-  reducedMotion.addEventListener('change', resetChatActivity);
+  for (const type of ['resize', 'keydown', 'beforeinput', 'pointerdown']) window.addEventListener(type, stopMoves, true);
+  reducedMotion.addEventListener('change', () => { stopMoves(); resetChatActivity(); });
   window.addEventListener('agents-obfuscate-change', () => {
     if (app.ui.obfuscate) wipe();
     else pinsLoaded = false;

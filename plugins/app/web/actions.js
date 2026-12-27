@@ -784,7 +784,7 @@ function computeGraphKey(graph) {
     const { a_to_b, b_to_a, ...bridge } = raw;
     return Object.assign(bridge, { activity: bridgeActivity(raw, { heat: heat.get(raw.b) }, graph) });
   });
-  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links, bridges, threads: undefined, inbox: undefined }));   // threads & inbox update panels and chips in place
+  return JSON.stringify(Object.assign({}, graph, { generated: 0, agents, links, bridges, threads: undefined, inbox: undefined, operator_presence: undefined }));   // updated in place
 }
 
 // Whether moving the snapshot time alone changes an agent's heat or a link's activity.
@@ -833,7 +833,7 @@ export function refreshAfterChange() {
   return refresh();
 }
 
-let lastRecent, lastEtag = null, refreshSeq = 0, againManual = false;
+let lastRecent, lastPresence, lastEtag = null, refreshSeq = 0, againManual = false;
 let loading = null;   // the load under way, which ends after the one that follows it
 // Resolves false when the server could not be reached or answered with an error, else true
 // (also for a skipped or aborted load). Live polls pass live: no busy blink, conditional GET.
@@ -856,12 +856,14 @@ async function load(live, signal) {
   const recent = app.ui.recent, first = !app.model, layoutId = currentLayout().id, turn = layoutTurn;
   const ackVersion = ackTurn, seq = ++refreshSeq;
   // Only a Live poll of the very document drawn now may be answered "unchanged".
-  const etag = live && !first && app.graph && recent === lastRecent && appliedAckTurn === ackVersion ? lastEtag : null;
+  const presence = app.graph?.operator_presence;
+  const etag = live && !first && app.graph && recent === lastRecent && appliedAckTurn === ackVersion && presence === lastPresence ? lastEtag : null;
   let ok = true, settled = false;
   try {
     const res = await fetchGraph(recent, { etag, signal });
     if (seq !== refreshSeq) { /* a newer load answers */ }
-    else if (ackVersion !== ackTurn) again = true;
+    // A presence write replaces the object. A poll already in flight may still carry the old state.
+    else if (ackVersion !== ackTurn || presence !== app.graph?.operator_presence) again = true;
     else if (transition || recovering || turn !== layoutTurn || layoutId !== currentLayout().id || recent !== app.ui.recent) {
       if (lastRecent !== app.ui.recent) again = true;
     }
@@ -879,6 +881,7 @@ async function load(live, signal) {
       lastRecent = recent;
       appliedAckTurn = ackVersion;
       lastEtag = res.etag || null;
+      lastPresence = graph.operator_presence;
       app.ui.refreshError = null;
       const key = computeGraphKey(graph), talked = JSON.stringify(graph.threads) !== JSON.stringify(app.graph?.threads);
       const inboxChanged = JSON.stringify(graph.inbox ?? null) !== JSON.stringify(app.graph?.inbox ?? null);

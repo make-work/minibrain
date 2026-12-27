@@ -11,8 +11,8 @@ import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.j
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
 import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
-import { applyFilter, hasFilterQuery, dismissMapPopover, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
-import { openSession } from './chat_workspace.js';
+import { applyFilter, hasFilterQuery, closePopover, closeStage, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
+import { leaveMiddle, openSession, stepChatsDown } from './chat_workspace.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 import { holdsReload } from './reload.js';
 
@@ -118,7 +118,7 @@ function endDrag(d, apply) {
 
 stage.addEventListener('pointerdown', function (e) {
   if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
-  closeMenu(); dismissMapPopover();
+  closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
   if (title && groupById(title.dataset.gid)) {
@@ -250,6 +250,7 @@ stage.addEventListener('wheel', function (e) {
 // Resolve the latest viewport scope before the top bar opens a scoped popover.
 $('bar-live').addEventListener('click', finishWheelZoom, true);
 let tablePressOutside = null, tableReleaseOutside = null, tablePressTimer = 0;
+let emptyMapPress = false;
 function resetTablePress() {
   clearTimeout(tablePressTimer);
   tablePressTimer = 0;
@@ -259,6 +260,10 @@ document.addEventListener('pointerdown', function (e) {
   if (e.button !== 0) return;
   resetTablePress();
   tablePressOutside = app.ui.tableOpen && !e.target.closest(TABLE_KEEP);
+  // Remember what this press will dismiss before the outside-click handlers run.
+  emptyMapPress = stage.contains(e.target) && !e.target.closest(CHROME + ', .agent, .frame-title, .win-title, button, a') &&
+    !app.ui.tableOpen && menu.hidden && $('tip').hidden && $('search-results').hidden && $('view-panel').hidden &&
+    $('bar-popup').hidden && !document.querySelector('.snooze-picker');
 }, true);
 document.addEventListener('pointerup', function (e) {
   if (e.button !== 0 || tablePressOutside === null) return;
@@ -341,7 +346,10 @@ stage.addEventListener('click', function (e) {
     } else if (!sgid) zoomToGroup(gid);
     else if (title.closest(LIVE_SUBFRAME)) zoomToSubgroup(gid, sgid);
   }
-  else setPin(null);
+  else if (emptyMapPress && e.detail && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (app.ui.pin) setPin(null);
+    else if (!leaveMiddle()) stepChatsDown();
+  }
   syncTableSelection();
 }, true);
 
@@ -492,7 +500,7 @@ function populateMenu(st, target) {
 }
 
 function openMenu(kind, id, x, y, gid) {
-  dismissMapPopover(); setHover(null);
+  closePopover(); setHover(null);
   menuHovered = false;
   menuState = { kind, id, gid, x, y, sig: '', obfuscate: app.ui.obfuscate };
   const target = resolveMenuTarget(menuState);
@@ -872,6 +880,7 @@ document.addEventListener('focusin', leaveSearch, true);
 document.addEventListener('pointerdown', function (e) {
   if (e.target.closest('.view-switch')) return;
   if (!menu.hidden && !menu.contains(e.target)) closeMenu();
-  const popover = $('popover');
-  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('#btn-save, #btn-saves, #btn-settings, #btn-add-folder, #btn-stale-routes, #btn-t3-alert, #bar-backlog, #bar-fyi, #bar-now, #bar-threads, #bar-replies, #bar-decide, #btn-layouts, #view, #task-lightbox, #status')) dismissMapPopover(e.target?.id === 'focus-backdrop');
+  if (e.target.id === 'focus-backdrop') closeStage(true);
+  const popover = $('bar-popup');
+  if (!popover.hidden && !popover.contains(e.target) && !e.target.closest('[aria-controls="bar-popup"], #view, #task-lightbox, #status')) closePopover();
 }, true);

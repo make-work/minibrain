@@ -214,7 +214,7 @@ function createView(agent, thread, key, local, options) {
   // A card with something new opens at it, unless he scrolls, types or presses something first.
   let openAt = isUnread(entry(), options.topicId || ''), observedNode = null;
   let knownIncoming = null, hasUnseenBelow = false;
-  const touched = e => { if (node.closest('.chat-slot, #popover')?.contains(e.target)) openAt = false; };
+  const touched = e => { if (node.closest('.chat-slot, .focus-stage')?.contains(e.target)) openAt = false; };
   for (const type of ['wheel', 'pointerdown', 'keydown']) document.addEventListener(type, touched, {capture: true, passive: true});
   // In Decide next it scrolls by itself, under the options. Until he scrolls it or presses something in it, its last message
   // stays in view, or the beginning of one that is too long.
@@ -432,15 +432,16 @@ function createView(agent, thread, key, local, options) {
     folded = new Set(all.filter(message => !shown.has(message)).map(message => message.id));
   }
 
+  function showEarlier() {
+    folded = new Set();
+    draw();
+    if (own()) node.scrollTop = 0;
+  }
   function earlier(count) {
     const button = el('button', 'fs-earlier', `Earlier (${count}${talk.cut ? '+' : ''})`);
     button.type = 'button';
     button.dataset.tierControl = 'talk-earlier';
-    button.addEventListener('click', () => {
-      folded = new Set();
-      draw();
-      if (own()) node.scrollTop = 0;
-    });
+    button.addEventListener('click', showEarlier);
     return button;
   }
 
@@ -583,6 +584,10 @@ function createView(agent, thread, key, local, options) {
 
   return {
     kind: 'thread', key, local, node, tools,
+    unfoldTo(id) {
+      openAt = false;
+      if (folded?.has(id)) showEarlier();
+    },
     pending: () => items().some(m => m.role === 'user' && ['sending', 'queued', 'uncertain'].includes(m.status)),
     sync(next = sameTarget(cur) ? app.model.allById.get(cur.id) : cur, given = options) {
       const first = facts === null;

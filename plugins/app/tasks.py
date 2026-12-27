@@ -6,7 +6,7 @@ Reads a minibrain collection folder (collection.<name>/*.md) and produces:
   - a dependency graph document (needs/serves) for the Roadmap view;
   - CLI commands: check, summary, json and standalone serve on 127.0.0.1.
 
-Read-only on every collection file. Bound to 127.0.0.1 only. Errors, warnings and
+Only Map's reply and Reopen actions can edit a task. Bound to 127.0.0.1 only. Errors, warnings and
 metadata never expose host filesystem paths; configured record fields and body prose
 are served only to the local viewer. Python 3.9 standard library only.
 
@@ -17,6 +17,8 @@ Usage:
   python3 tasks.py --collection PATH json
 """
 import argparse
+import contextlib
+import ctypes
 import datetime
 import hashlib
 import difflib
@@ -27,6 +29,7 @@ import stat
 import sys
 import threading
 import urllib.parse
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,13 +46,13 @@ MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_COLLECTIONS = 500
 
 RESERVED_STATES = ("done", "in-progress", "blocked", "awaiting-user")
-# "reply" is retired: older cards still carry it, and it does nothing.
+USER_REPLY = "user-reply"   # separate from the older, unrelated reply field
 SEMANTIC_FIELDS = frozenset({
     "state", "needs", "serves", "due", "lane", "lane-link", "now", "lead", "priority",
     "choice-a", "choice-b", "choice-c", "choice-d",
     "choice-a-note", "choice-b-note", "choice-c-note", "choice-d-note",
     "choice-a-image", "choice-b-image", "choice-c-image", "choice-d-image",
-    "recommend", "impact", "reply", "image", "prev-image", "preview",
+    "recommend", "impact", "reply", USER_REPLY, "image", "prev-image", "preview",
     "layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing", "delivery",
 })
 IMAGE_SLOTS = (
@@ -149,14 +152,16 @@ RESPONSE_HEADERS = (
 
 # ---------------------------------------------------------------- parsing & validation
 
+def _record_lines(text):
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", text)
+    return lines, 2 if len(lines) > 1 and not lines[1].strip() else 1
+
+
 def _parse_record(text):
     """(title, headers, fields, body, seen_keys, parse_errors) matching minibrain header rules."""
-    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", text)
+    lines, at = _record_lines(text)
     first = lines[0].rstrip("\r\n") if lines else ""
     title = first[2:].strip() if first.startswith("# ") else ""
-    at = 1
-    if at < len(lines) and not lines[at].strip():
-        at += 1
     headers, fields, seen_keys, errors = [], {}, set(), []
     while at < len(lines):
         raw = lines[at].rstrip("\r\n")
@@ -768,6 +773,7 @@ def _build_item(label, title, headers, fields, body, cname, archived=False):
         "priority": priority or "",
         "now_flag": now_flag,
         "now_reason": now_reason,
+        "_map_updated": state == "in-progress" and fields.get(USER_REPLY, "").endswith(", via minibrain Map"),
         "lane": fields.get("lane", "").strip(),
         "lane_link": fields.get("lane-link", "").strip(),
         "kind": fields.get("kind", "").strip(),
@@ -846,17 +852,28 @@ _IMAGE_MAGIC = {"image/png": (b"\x89PNG\r\n\x1a\n",), "image/jpeg": (b"\xff\xd8\
                 "image/gif": (b"GIF87a", b"GIF89a"), "text/html": (b"",)}   # a page can begin with anything
 
 
-def _open_regular(path):
-    """Open an absolute canonical path without following symlinks during the open."""
+@contextlib.contextmanager
+def _directory(path):
+    """Pin a canonical directory without following links in any component."""
     fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in path.parts[1:-1]:
+        for part in path.parts[1:]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
-        file_fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        yield fd
     finally:
         os.close(fd)
+
+
+def _open_regular(path):
+    """Open an absolute canonical path without following symlinks during the open."""
+    with _directory(path.parent) as fd:
+        return _open_regular_at(fd, path.name)
+
+
+def _open_regular_at(fd, name):
+    file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         if not stat.S_ISREG(os.fstat(file_fd).st_mode):
             raise OSError("not a regular file")
@@ -866,14 +883,14 @@ def _open_regular(path):
         raise
 
 
-def _image_sig(st):
+def _file_sig(st):
     return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_ctime_ns
 
 
 def _read_image(path, mime, sig):
     with _open_regular(path) as handle:
         before = os.fstat(handle.fileno())
-        if _image_sig(before) != sig or not 1 <= before.st_size <= _IMAGE_LIMIT:
+        if _file_sig(before) != sig or not 1 <= before.st_size <= _IMAGE_LIMIT:
             return None
         header = handle.read(12)
         if mime == "image/webp":
@@ -883,7 +900,7 @@ def _read_image(path, mime, sig):
         if not valid:
             return None
         payload = header + handle.read(max(0, before.st_size + 1 - len(header)))
-        if len(payload) != before.st_size or _image_sig(os.fstat(handle.fileno())) != sig:
+        if len(payload) != before.st_size or _file_sig(os.fstat(handle.fileno())) != sig:
             return None
         return payload
 
@@ -954,7 +971,7 @@ def _brain_file(collection_dir, raw, types, *, need_payload=False):
             raise ValueError("it must be a regular file, not a folder or a link")
         if not 1 <= st.st_size <= _IMAGE_LIMIT:
             raise ValueError("the file is empty or larger than 10 MB")
-        sig = _image_sig(st)
+        sig = _file_sig(st)
         cached = _cache_get(_IMAGE_CACHE, path, sig)
         payload = None
         if cached is None:
@@ -993,6 +1010,15 @@ def _task_content_hash(normalized_text, image_digests=None, *, text_hash=None):
     return hashlib.sha256((text_hash + "\0images:" + joined).encode("ascii")).hexdigest()
 
 
+def _slot_digests(folder, image_raws):
+    digests = {}
+    for slot, raw in image_raws.items():
+        image = raw and _resolve_slot(folder, slot, raw)
+        if image:
+            digests[slot] = image[3]
+    return digests
+
+
 def _read_open_task(collection_dir, item_id, *, entry_id=None):
     if (not isinstance(item_id, str) or not SLUG.fullmatch(item_id)
             or _is_ack_entry({"id": entry_id or "", "collection": str(collection_dir)})):
@@ -1009,11 +1035,11 @@ def _read_open_task(collection_dir, item_id, *, entry_id=None):
             raw = handle.read(_MAX_RECORD_BYTES + 1)
         if len(raw) > _MAX_RECORD_BYTES:
             return None
-        normalized = raw.decode("utf-8").replace("\r\n", "\n")
-        _, _, fields, _, _, _ = _parse_record(normalized.replace("\r", "\n"))
+        text = raw.decode("utf-8")
+        _, _, fields, _, _, _ = _parse_record(text)
         if parse_state(fields.get("state", ""))[0] == "done":
             return None
-        return folder, normalized, {slot: fields.get(field, "").strip() for slot, field in FILE_SLOTS}
+        return folder, text, {slot: fields.get(field, "").strip() for slot, field in FILE_SLOTS}
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -1032,20 +1058,202 @@ def record_link(collection_dir, item_id):
     return fields.get("lane-link", "").strip()
 
 
-def current_task_hash(collection_dir, item_id, *, entry_id=None):
+def _folder_id(folder):
+    st = folder.lstat()
+    return [st.st_dev, st.st_ino]   # registry IDs can be repointed; do not store a host path
+
+
+def _disk_hash(text, slots=None):
+    return _task_content_hash(text.replace("\r\n", "\n"), slots)
+
+
+def task_version(collection_dir, item_id, *, entry_id=None, edit=None):
+    """The checked disk text and the version the user saw. A change to any referenced file ends the match too."""
     record = _read_open_task(collection_dir, item_id, entry_id=entry_id)
     if record is None:
         return None
-    folder, normalized, image_raws = record
-    slot_digests = {}
-    if entry_id is None or SLUG.fullmatch(entry_id):
-        for slot, _ in FILE_SLOTS:
-            raw = image_raws.get(slot, "")
-            if raw:
-                image = _resolve_slot(folder, slot, raw)
-                if image:
-                    slot_digests[slot] = image[3]
-    return _task_content_hash(normalized, slot_digests)
+    folder, text, image_raws = record
+    slots = _slot_digests(folder, image_raws) if entry_id is None or SLUG.fullmatch(entry_id) else {}
+    digest = _disk_hash(text, slots)
+    question = text
+    try:
+        # abspath collapses ".." before resolving links. Never substitute a different collection.
+        if not os.path.samefile(collection_dir, folder):
+            return None
+        if edit and digest == edit["after"] and _exact(text) == edit["exact"] and _folder_id(folder) == edit["folder"]:
+            question = original_task(text, edit)
+            if _disk_hash(question, slots) != edit["hash"]:
+                return None
+        else:
+            edit = None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    # The reader canonicalizes parents for asset matching. The writer must check the registered chain itself.
+    return {"folder": Path(os.path.abspath(collection_dir)), "text": text, "slots": slots, "disk": digest,
+            "question": question, "hash": edit["hash"] if edit else digest, "edit": edit}
+
+
+def current_task_hash(collection_dir, item_id, *, entry_id=None):
+    version = task_version(collection_dir, item_id, entry_id=entry_id)
+    return version and version["hash"]
+
+
+# ---------------------------------------------------------------- replies on open tasks
+
+def _reply_headers(text):
+    """Take only the lines Map owns out of a well-formed header. Positions count original lines, including the title."""
+    title, headers, fields, _, _, errors = _parse_record(text)
+    if not title or errors or "state" not in fields:
+        raise ValueError("ambiguous task header")
+    lines, start = _record_lines(text)
+    removed = [[i, lines[i]] for i, (key, _) in enumerate(headers, start) if key in ("state", "now", USER_REPLY)]
+    for i, _ in reversed(removed):
+        del lines[i]
+    return lines, removed, fields
+
+
+def _insert_headers(lines, removed):
+    for i, line in removed:
+        lines.insert(i, line)
+    return "".join(lines)
+
+
+def _exact(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def original_task(text, edit, *, refusal=False):
+    """Undo only our exact edit. A failed second send goes back one step, Reopen goes back to the question."""
+    if _exact(text) != edit["exact"]:
+        raise ValueError("task changed")
+    lines, _, _ = _reply_headers(text)
+    return _insert_headers(lines, edit.get("previous", edit["original"]) if refusal else edit["original"])
+
+
+def reply_edit(text, slots, message, at, previous=None):
+    """The new text and the small, reversible change kept with a send. Never copy his words into Git."""
+    lines, removed, fields = _reply_headers(text)
+    state = parse_state(fields["state"])[0]
+    if state != ("in-progress" if previous else "awaiting-user"):
+        raise ValueError("not a question")
+    kind = message["kind"]
+    if kind == "choice" and message.get("choice") in {"A", "B", "C", "D"}:
+        action = "choice " + message["choice"]
+    elif kind == "action" and message.get("action") in _parse_actions(fields.get("actions", "")):
+        action = message["action"]
+    else:
+        action = {"discussion": "message", "answer": "answer", "none-of-these": "none of these"}[kind]
+    stamp = datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    reply = f"- {USER_REPLY}: {stamp} @ {action}, via minibrain Map"
+    for offset, (i, line) in enumerate(removed):
+        if FIELD.fullmatch(line.rstrip("\r\n"))[1].lower() == "state":
+            ending = line[len(line.rstrip("\r\n")):]
+            newline = ending or re.search(r"\r\n|\r|\n", lines[0])[0]
+            # A removed header can put a bare CR right next to the LF separating the body.
+            if ending == "\r" and lines[i - offset:i - offset + 1] == ["\n"]:
+                ending = "\n"
+            changed = "- state: in-progress" + newline + reply + ending
+            lines.insert(i - offset, changed)
+            break
+    after = "".join(lines)
+    edit = {"hash": message["hash"], "after": _disk_hash(after, slots),
+            "exact": _exact(after), "original": removed}
+    if previous:
+        edit.update(original=previous["original"], previous=removed)
+    if len(after.encode("utf-8")) > _MAX_RECORD_BYTES or original_task(after, edit, refusal=True) != text:
+        raise ValueError("cannot undo task edit exactly")
+    return after, edit
+
+
+def _writer_busy(folder):
+    """Whether a writer of this brain holds its lock. The map only looks and never takes it: minibrain's helper keeps a
+    folder at that path and refuses every save while anything else is there."""
+    for parent in folder.parents:
+        git = parent / ".git"
+        if os.path.lexists(git):   # the nearest repository; a link to one elsewhere, as in a worktree, counts as busy
+            return git.is_symlink() or not git.is_dir() or os.path.lexists(git / "kb-writer.lock")
+    return False
+
+
+def _exchange(fd, a, b):
+    """Atomic replace that keeps the displaced file available for a final comparison. No blind rename fallback."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    swap = libc.renameatx_np if sys.platform == "darwin" else libc.renameat2
+    if swap(fd, os.fsencode(a), fd, os.fsencode(b), 2):   # RENAME_SWAP on macOS, RENAME_EXCHANGE on Linux
+        raise OSError(ctypes.get_errno(), "cannot exchange task files")
+
+
+def _replace_task(folder, item_id, before, after, digest):
+    """Exchange in the same directory, checking the old inode and bytes on both sides of the swap."""
+    name, tmp = item_id + ".md", ".map-" + uuid.uuid4().hex
+    if _writer_busy(folder):
+        return False
+    with _directory(folder) as fd:
+        def info(file):
+            return os.stat(file, dir_fd=fd, follow_symlinks=False)
+
+        def unchanged(file, expected, text):
+            if not os.path.samestat(info(file), expected):
+                return False
+            with _open_regular_at(fd, file) as handle:
+                return (os.path.samestat(os.fstat(handle.fileno()), expected)
+                        and handle.read(_MAX_RECORD_BYTES + 1) == text.encode("utf-8"))
+
+        old = info(name)
+        if (not stat.S_ISREG(old.st_mode) or old.st_nlink != 1 or not old.st_mode & 0o222
+                or not os.access(name, os.W_OK, dir_fd=fd, follow_symlinks=False)):
+            return False
+        handle = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        cleanup = os.fstat(handle)
+        try:
+            with os.fdopen(handle, "wb") as out:
+                out.write(after.encode("utf-8"))
+                out.flush()
+                os.fchmod(handle, stat.S_IMODE(old.st_mode))
+                if sys.platform == "darwin":
+                    # Copy metadata only. The staged data and mode already belong to the new version.
+                    with _open_regular_at(fd, name) as source:
+                        if not os.path.samestat(os.fstat(source.fileno()), old):
+                            return False
+                        copyfile_acl, copyfile_xattr = 1, 4
+                        ctypes.CDLL(None).fcopyfile(source.fileno(), handle, None, copyfile_acl | copyfile_xattr)
+                staged = os.fstat(handle)
+            # Re-read after staging, including the images and preview that contributed to the version he saw.
+            current = task_version(folder, item_id)
+            if not current or current["text"] != before or current["disk"] != digest:
+                return False
+            if _writer_busy(folder) or _file_sig(info(name)) != _file_sig(old) or _file_sig(info(tmp)) != _file_sig(staged):
+                return False
+            _exchange(fd, tmp, name)
+            cleanup = None
+            if unchanged(tmp, old, before):
+                cleanup = old
+                return True
+            # A writer landed between the read and the exchange. Give its version back only over our own.
+            racing = info(tmp)
+            if unchanged(name, staged, after):
+                _exchange(fd, tmp, name)
+                if unchanged(tmp, staged, after):
+                    cleanup = staged
+                elif _file_sig(info(name))[:-1] == _file_sig(racing)[:-1]:
+                    # Another save during rollback. Put the newest one back. Neither copy is ours to delete.
+                    _exchange(fd, tmp, name)
+            return False
+        finally:
+            # Never unlink an unverified file, including on a second racing exchange.
+            with contextlib.suppress(OSError):
+                if cleanup and os.path.samestat(info(tmp), cleanup):
+                    os.unlink(tmp, dir_fd=fd)
+
+
+def replace_task(folder, item_id, before, after, digest):
+    """Best effort only. A card that cannot be edited never holds up the message."""
+    if not SLUG.fullmatch(item_id) or _is_ack_entry({"id": "", "collection": str(folder)}):
+        return False
+    try:
+        return _replace_task(folder, item_id, before, after, digest)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        return False
 
 
 def task_image_result(collection_dir, item_id, slot="main"):
@@ -1725,6 +1933,55 @@ def _watched_statuses(by_id, watched_keys):
     return out
 
 
+def question_blocks(entry, it, keep=None):
+    """The public decision fields, with either live links or copies of these exact bytes."""
+    out = {field: it[field] for field in ("impact", "layout", "effort", "gate", "stakes", "actions",
+                                         "metrics", "checks", "continuing") if it[field]}
+    if it["choices"]:
+        out["choices"] = [dict(c) for c in it["choices"]]
+    if it["delivery"]:
+        out.update({field: it[field] for field in _DELIVERY_FIELDS if field in it})
+    table = _parse_markdown_table(it["body"])
+    if table:
+        out["table"] = table
+    source, item = entry["id"], it["id"]
+    if not all(SLUG.fullmatch(part) for part in (source, item)):
+        return out
+    digests = {}
+    choices = {c["key"]: c for c in out.get("choices", ())}
+    for slot, _ in FILE_SLOTS:
+        raw = it["_file_raws"].get(slot)
+        if not raw:
+            continue
+        preview = slot == "preview"
+        try:
+            (path, _, name, digest), payload = _brain_file(
+                entry["collection"], raw, _PREVIEW_TYPES if preview else _IMAGE_TYPES, need_payload=keep is not None)
+        except ValueError:
+            continue
+        digests[slot] = digest
+        if keep:
+            saved = keep(path.suffix, payload)
+            if not saved:
+                continue
+            route = "kept/" + saved
+        else:
+            route = source + "/" + item
+            if not preview:
+                route += ("" if slot == "main" else "/" + slot) + "?v=" + digest
+        if preview:
+            out.update(preview="/api/task-preview/" + route, preview_name=name)
+            continue
+        image = {"url": "/api/task-image/" + route, "name": name, "hash": digest}
+        if slot in ("main", "prev"):
+            out["image" if slot == "main" else "prev_image"] = image
+        elif slot.upper() in choices:
+            choices[slot.upper()]["image"] = image
+    if digests:
+        out["content_hash"] = _task_content_hash(None, digests, text_hash=it["content_hash"])
+    return out
+
+
 def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, external_items=None, has_incoming=False,
                       include_journey=False):
     """Build one unified Agents Map collection block from already-loaded items. `agent_why` and `owner_why`: why nobody
@@ -1771,6 +2028,7 @@ def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, exte
             "kind": _redact_host_paths(it["kind"]),
             "agent": agent_id,
             "content_hash": it["content_hash"],
+            **({"map_updated": True} if not is_ack and it.get("_map_updated") else {}),
         })
         if why:
             out[-1]["agent_why"] = why
@@ -1782,56 +2040,7 @@ def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, exte
                 "source_url": _https_url(it["source"]),
             })
         else:
-            if it["choices"]:
-                out[-1]["choices"] = [dict(c) for c in it["choices"]]
-            if it["impact"]:
-                out[-1]["impact"] = it["impact"]
-            for field in ("layout", "effort", "gate", "stakes", "actions", "metrics", "checks", "continuing"):
-                if it[field]:
-                    out[-1][field] = it[field]
-            if it["delivery"]:
-                out[-1].update({field: it[field] for field in _DELIVERY_FIELDS})
-            table = _parse_markdown_table(it["body"])
-            if table:
-                out[-1]["table"] = table
-            if all(SLUG.fullmatch(part) for part in (entry["id"], it["id"])):
-                source, item_id = (urllib.parse.quote(part, safe="") for part in (entry["id"], it["id"]))
-                slot_digests = {}
-                choices_by_key = {c["key"]: c for c in out[-1].get("choices", ())}
-                for slot, _ in IMAGE_SLOTS:
-                    raw = it["_file_raws"].get(slot, "")
-                    if not raw:
-                        continue
-                    image = resolve_task_image(entry["collection"], raw)
-                    if not image:
-                        continue
-                    _, _, name, digest = image
-                    slot_digests[slot] = digest
-                    if slot == "main":
-                        out[-1]["image"] = {
-                            "url": "/api/task-image/%s/%s?v=%s" % (source, item_id, digest),
-                            "name": name, "hash": digest,
-                        }
-                    elif slot == "prev":
-                        out[-1]["prev_image"] = {
-                            "url": "/api/task-image/%s/%s/prev?v=%s" % (source, item_id, digest),
-                            "name": name, "hash": digest,
-                        }
-                    else:
-                        choice = choices_by_key.get(slot.upper())
-                        if choice is not None:
-                            choice["image"] = {
-                                "url": "/api/task-image/%s/%s/%s?v=%s" % (source, item_id, slot, digest),
-                                "name": name, "hash": digest,
-                            }
-                page = resolve_task_preview(entry["collection"], it["_file_raws"]["preview"])
-                if page:
-                    slot_digests["preview"] = page[3]
-                    out[-1]["preview"] = "/api/task-preview/%s/%s" % (source, item_id)
-                    out[-1]["preview_name"] = page[2]
-                if slot_digests:
-                    out[-1]["content_hash"] = _task_content_hash(
-                        None, slot_digests, text_hash=it["content_hash"])
+            out[-1].update(question_blocks(entry, it))
     block = {
         "id": entry["id"],
         "title": _redact_host_paths(entry["title"]),
@@ -2226,7 +2435,7 @@ def _collection_sigs(collection_dir, *, include_images=False):
 
 
 def load_collections(entries, agents, now=None, *, include_journey=False, warning_ids=None, link_refs=None,
-                     closed_ids=(), watched_keys=(), watched_status_out=None):
+                     closed_ids=(), watched_keys=(), watched_status_out=None, edits=None):
     """Load all registered collections in a single pass, resolving cross-collection needs and serves.
 
     `agents`: a Roster of these entries, or the agents for one. Returns (blocks, warnings). Zero host paths returned.
@@ -2258,6 +2467,7 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
         include_journey,
         closed_ids,
         watched_keys,
+        tuple((k, edit["hash"], edit["exact"]) for k, edit in (edits or {}).items()),
         sigs,
     )
     with _CACHE_LOCK:
@@ -2267,7 +2477,7 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
         hit = None
     if hit is None:
         hit = _load_collections(entries, roster, now, include_journey=include_journey,
-                                closed_ids=closed_ids, watched_keys=watched_keys)
+                                closed_ids=closed_ids, watched_keys=watched_keys, edits=edits)
         cacheable = hit[2]
         if cacheable and cold:
             warm_sigs = collection_sigs()
@@ -2298,6 +2508,9 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
                         expected_slots = warm_digests.get(pair, {}) if SLUG.fullmatch(item["id"]) else {}
                         expected_hash = (_task_content_hash(None, expected_slots, text_hash=base_hash)
                                          if base_hash is not None else None)
+                        edit = edits and edits.get("/".join(pair))
+                        if edit and expected_hash == edit["after"]:
+                            expected_hash = edit["hash"]
                         if item.get("content_hash") != expected_hash:
                             cacheable = False
                             break
@@ -2316,7 +2529,7 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
     return [dict(b) for b in blocks], notes
 
 
-def _load_collections(entries, roster, now, *, include_journey=False, closed_ids=(), watched_keys=()):
+def _load_collections(entries, roster, now, *, include_journey=False, closed_ids=(), watched_keys=(), edits=None):
     """(blocks, warnings as (collection ID, note) pairs, cacheable, next_flip, link_refs, watched_status).
 
     Not cacheable when any collection was partly unreadable. next_flip is the next time
@@ -2331,6 +2544,20 @@ def _load_collections(entries, roster, now, *, include_journey=False, closed_ids
         if rec["items"] is None:
             warnings.extend((rec["entry"]["id"], note) for note in rec["load_errors"])
             continue
+        # Reconstruct the question before deriving tiers, resolving images and sorting. Leave the disk cache alone.
+        entry = rec["entry"]
+        if edits and not _is_ack_entry(entry):
+            for rid, item in rec["items"].items():
+                edit = edits.get(entry["id"] + "/" + rid)
+                if edit and item["state"] == "in-progress":
+                    version = task_version(entry["collection"], rid, entry_id=entry["id"], edit=edit)
+                    if version and version["edit"] and item["content_hash"] == _disk_hash(version["text"]):
+                        question = version["question"]
+                        fields = _parse_record(question)[2]
+                        item["state_raw"] = fields["state"]
+                        item["state"], item["state_detail"] = parse_state(fields["state"])
+                        item["now_flag"], item["now_reason"] = _parse_now(fields.get("now", ""))
+                        item["content_hash"] = _disk_hash(question)
         block, notes = _summarize_loaded(
             rec["entry"], rec["items"], rec["archived"], rec["incomplete"], roster,
             now=now, external_items=external_items, has_incoming=bool(incoming.get(rec["entry"]["id"])),

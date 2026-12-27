@@ -241,9 +241,8 @@
 }
 .chat-slot-title .chat-deco-pin svg { width: 100%; height: 100%; display: block; }
 
-/* The hovered chip's actions and a highlight pinned elsewhere would obscure the preview. */
+/* The hovered chip's actions would obscure the preview. */
 .agent.decorating .agent-actions { display: none; }
-#world.dim .agent.decorating { opacity: 1; }
 
 /* All rows share one selection. */
 .decoration-picker {

@@ -9,12 +9,14 @@ This module sends nothing itself: agents_map.py does, between begin() and settle
 
 Replies are never written down. They are read from the agent's app, and place() says which thread each one belongs to.
 """
+import hashlib
 import json
 import os
 import re
 import stat
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 
@@ -39,15 +41,21 @@ TAG_NAME = "agents_map"
 TAG_CLOSE = "</" + TAG_NAME + ">"
 TAG_OPEN = re.compile(r'^<' + TAG_NAME + r'((?: +[a-z_]+="[^"]*")*) *>$')
 TAG_ATTR = re.compile(r' +([a-z_]+)="([^"]*)"')
-HEAD_OPEN = "[Agents Map: from user"
+HEAD_OPEN = "[Agents Map: from "
 HEAD_VALUE = r'(?:"(?:[^"\\]|\\.)*"|[A-Za-z0-9._/-]+)'
-HEAD_LINE = re.compile(re.escape(HEAD_OPEN) + r'((?:, [a-z_]+(?: ' + HEAD_VALUE + r')?)*)\]')
+HEAD_LINE = re.compile(re.escape(HEAD_OPEN) + r'([^,\]]{1,40})((?:, [a-z_]+(?: ' + HEAD_VALUE + r')?)*)\]')
 HEAD_ATTR = re.compile(r', ([a-z_]+)(?: (' + HEAD_VALUE + r'))?')
 TAG_FILE = re.compile(r'^<file path="([^"]*)" />$')
 STORED_FILE = re.compile(
     r'[/\\](?:%s[/\\]%s|%s[/\\]%s)\Z' % (
         re.escape(send_screenshots.DIRECTORY), send_screenshots.NAME.pattern,
         re.escape(send_screenshots.ATTACH_DIRECTORY), send_screenshots.ATTACH_NAME.pattern))
+
+
+def valid_sender(name):
+    return (isinstance(name, str) and 1 <= len(name) <= 40 and name == name.strip() and "  " not in name
+            and all(c.isalpha() or c.isdecimal() or c in " .'-" or (i > 0 and unicodedata.category(c).startswith("M"))
+                    for i, c in enumerate(name)))
 
 
 def escape_attr(value):
@@ -79,17 +87,18 @@ def head_line(text):
         if key != "from":
             said += ", " + key + ("" if value == "true" else " " + (
                 value if re.fullmatch(r"[A-Za-z0-9._/-]+", value) else json.dumps(value, ensure_ascii=False)))
-    return (HEAD_OPEN + said + "]\n" + parsed["body"]).rstrip()
+    return (HEAD_OPEN + parsed["attrs"]["from"] + said + "]\n" + parsed["body"]).rstrip()
 
 
 def _headed(text):
     first, _, body = text.partition("\n")
     line = HEAD_LINE.fullmatch(first)
-    if not line:
+    if not line or not valid_sender(line[1]):
         return None
     try:
-        return {"attrs": {"from": "user", **{key: "true" if not value else json.loads(value) if value[0] == '"' else value
-                                             for key, value in HEAD_ATTR.findall(line[1])}}, "body": body}
+        attrs = {key: "true" if not value else json.loads(value) if value[0] == '"' else value
+                 for key, value in HEAD_ATTR.findall(line[2])}
+        return {"attrs": {**attrs, "from": line[1]}, "body": body}
     except ValueError:
         return None
 
@@ -110,7 +119,7 @@ def wrapped(text):
     if not opening:
         return None
     attrs = {key: unescape_attr(value) for key, value in TAG_ATTR.findall(opening.group(1))}
-    if attrs.get("from") != "user":
+    if not valid_sender(attrs.get("from")):
         return None
     return {"attrs": attrs, "body": "\n".join(lines[1:-1])}
 
@@ -258,7 +267,7 @@ def _stamp(at):
     return datetime.fromtimestamp(at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _marks(entries):
+def _marks(entries, *, questions=False):
     """{"<collection>/<id>": the mark on its card} from the last answer, dismissal, or question about each card."""
     marks = {}
     for entry in entries:
@@ -266,25 +275,63 @@ def _marks(entries):
             continue
         key = entry["source"] + "/" + entry["item"]
         if "withdrawn" in entry:
-            marks.pop(key, None)
-        elif entry.get("kind") == "dismissal":
-            if "retracted" not in entry and "mark" in entry and entry["delivery"] == "local":
-                marks[key] = {"hash": entry["hash"], "replied_at": _stamp(entry["at"]), **entry["mark"]}
-        elif "mark" in entry and entry["delivery"] in ARRIVED:
+            if not questions:
+                marks.pop(key, None)
+            continue
+        if "mark" not in entry:
+            continue
+        if entry.get("kind") == "dismissal":
+            if "retracted" in entry or entry["delivery"] != "local":
+                continue
+        elif entry["delivery"] not in ARRIVED:
+            continue
+        if entry["mark"]["kind"] == "ask":
             last = marks.get(key)
-            if entry["mark"]["kind"] == "ask" and last and last["hash"] == entry["hash"] and last["kind"] != "ask":
-                continue   # a question does not take back an answer or dismissal
-            marks[key] = {"hash": entry["hash"], "replied_at": _stamp(entry["at"]), **entry["mark"]}
+            if (questions and not entry["mark"].get("waiting")) or (last and last["hash"] == entry["hash"] and last["kind"] != "ask"):
+                continue
+        mark = {"hash": entry["hash"], "replied_at": _stamp(entry["at"]), **entry["mark"]}
+        if questions:
+            if entry.get("fyi"):
+                continue
+            mark.update({k: entry[k] for k in ("agent", "env", "question", "choice") if k in entry})
+            if "question" not in mark and entry.get("asked"):
+                mark["asked"] = entry["asked"]
+        marks[key] = mark
+        if entry.get("edit"):
+            mark["after"] = entry["edit"]["after"]
+        if entry["mark"].get("waiting"):
+            mark["request"] = entry["id"]
     return marks
 
 
 def _sent(entries):
     """{(agent, its T3 Code environment or None): his messages to it about a card or in a chat, oldest first}."""
-    sent = {}
-    for entry in entries:
+    sent, reached = {}, set()
+    for entry in reversed(entries):
         if "item" in entry and "agent" in entry:
-            sent.setdefault((entry["agent"], entry.get("env")), []).append(entry)
+            target = entry["agent"], entry.get("env")
+            card = target, entry.get("source"), entry["item"]
+            if entry["delivery"] == "failed" and card in reached:
+                continue   # the next successful send clears the delivery warning
+            if entry["delivery"] in ARRIVED:
+                reached.add(card)
+            sent.setdefault(target, []).append(entry)
+    for messages in sent.values():
+        messages.reverse()
     return sent
+
+
+def _question_copies(entries, *, reading=False):
+    """Store a revision once across discussion and answer. Rebuild references after pruning or refusal."""
+    seen = {}
+    for entry in entries:
+        if "question" in entry:
+            key = entry["source"], entry["item"], entry["hash"]
+            if key in seen:
+                entry = {**entry, "question": seen[key] if reading else None}
+            else:
+                seen[key] = entry["question"]
+        yield entry
 
 
 class ThreadLog:
@@ -298,7 +345,7 @@ class ThreadLog:
         self.clock = clock
         self._lock = threading.RLock()
         self._memory = {"version": 1, "entries": []}
-        self._cache = None   # (identity of the file, document, marks, messages by agent)
+        self._cache = None   # (identity of the file, document, marks, messages by agent, decisions)
 
     def read(self):
         """The document, shared: do not change it. None when there is no file."""
@@ -324,10 +371,11 @@ class ThreadLog:
                 if (not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("entries"), list)
                         or not all(map(_valid, doc["entries"]))):
                     raise ValueError
+                doc["entries"] = list(_question_copies(doc["entries"], reading=True))
                 marks, sent = _marks(doc["entries"]), _sent(doc["entries"])
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
                 raise OSError("invalid record") from error
-            self._cache = identity, doc, marks, sent
+            self._cache = identity, doc, marks, sent, _marks(doc["entries"], questions=True)
             return doc
 
     def marks(self):
@@ -335,10 +383,24 @@ class ThreadLog:
             doc = self.read()
             return {} if doc is None else _marks(doc["entries"]) if self.path is None else self._cache[2]
 
+    def decisions(self):
+        with self._lock:
+            doc = self.read()
+            return {} if doc is None or self.path is None else self._cache[4]
+
     def sent(self):
         with self._lock:
             doc = self.read()
             return {} if doc is None else _sent(doc["entries"]) if self.path is None else self._cache[3]
+
+    def edits(self):
+        """Last reversible task edit per card. Independent of delivery, withdrawal and whose turn it is."""
+        entries = (self.read() or {}).get("entries", ())
+        return {e["source"] + "/" + e["item"]: e["edit"] for e in entries if e.get("edit")}
+
+    def request(self, message_id):
+        entries = (self.read() or {}).get("entries", ())
+        return next((e for e in reversed(entries) if e["id"] == message_id), None)
 
     def _change(self, change, **flags):
         """Save what `change` returns for the list of entries; None leaves the file as it was. True when it was saved."""
@@ -358,7 +420,7 @@ class ThreadLog:
                 if self._cache and self._cache[0][2] > LIMIT:
                     entries = self._pruned(entries)
                 try:
-                    replace_json(self.path, {**doc, **flags, "entries": entries}, MAX_FILE, prefix=".threads-",
+                    replace_json(self.path, {**doc, **flags, "entries": list(_question_copies(entries))}, MAX_FILE, prefix=".threads-",
                                  too_large="record too large", indent=None)
                 except ValueError as error:
                     raise OSError(str(error)) from None
@@ -422,24 +484,26 @@ class ThreadLog:
             return entries + [{"id": message_id, "at": int(self.clock()), **entry, "delivery": "sending"}]
         return self._change(add)
 
-    def settle(self, message_id, outcome):
+    def settle(self, message_id, outcome, *, written=None):
         """What came of it: an outcome of sources/bridge.py. A refused message is taken out; one that is settled stays."""
         def write(entries):
             for index, entry in enumerate(entries):
                 if entry["id"] == message_id and entry["delivery"] in OPEN and entry["delivery"] != outcome:
+                    if written is False and "edit" in entry:
+                        entry = {k: v for k, v in entry.items() if k != "edit"}
                     entries[index:index + 1] = [] if outcome == "refused" else [{**entry, "delivery": outcome}]
                     return entries
         self._change(write)
 
     def settle_seen(self, request_ids, agent, env=None):
-        """Settle uncertain sends for `(agent, env)` whose external requestId appeared in the agent's saved transcript."""
+        """Reconcile delivery and completed discussions. Once a turn ends, losing sight of it cannot hide the card again."""
         seen = {rid.lower() for rid in request_ids if isinstance(rid, str) and rid}
         if not seen or not agent:
             return False
 
         def matches(entry):
-            return (entry["delivery"] == "uncertain" and entry["id"].lower() in seen
-                    and entry.get("agent") == agent and entry.get("env") == env)
+            return (entry.get("agent") == agent and entry.get("env") == env
+                    and entry["delivery"] in ("uncertain", "queued") and entry["id"].lower() in seen)
 
         with self._lock:
             doc = self.read()
@@ -455,6 +519,37 @@ class ThreadLog:
             return entries if changed else None
         return self._change(write)
 
+    def finish_discussions(self, finished):
+        """One update for all the turns observed in this graph, leaving delivery alone."""
+        def write(entries):
+            changed = False
+            for i, entry in enumerate(entries):
+                if entry["id"] in finished and entry["delivery"] in ARRIVED and entry.get("mark", {}).get("waiting"):
+                    entries[i] = {**entry, "mark": {k: v for k, v in entry["mark"].items() if k != "waiting"}}
+                    changed = True
+            return entries if changed else None
+        if finished:
+            self._change(write)
+
+    def settle_queue(self, changes, agent, env):
+        """An idle agent suggests delivery. Only that guess can be undone by a later read."""
+        def write(entries):
+            changed = False
+            for index, entry in enumerate(entries):
+                state = changes.get(entry["id"])
+                if not state or entry.get("agent") != agent or entry.get("env") != env:
+                    continue
+                if entry["delivery"] != "queued" and not entry.get("assumed"):
+                    continue
+                entry = entries[index] = {**entry, "delivery": "queued" if state == "queued" else "delivered"}
+                if state == "idle":
+                    entry["assumed"] = True
+                else:
+                    entry.pop("assumed", None)
+                changed = True
+            return entries if changed else None
+        return self._change(write)
+
     def promote(self, message_id):
         """Mark a queued message as delivered once promoted into an active turn."""
         def write(entries):
@@ -464,9 +559,11 @@ class ThreadLog:
                     return entries
         return self._change(write)
 
-    def withdraw(self, source, item, digest, asks_only=False):
+    def withdraw(self, source, item, digest, asks_only=False, request=None):
         """He reopens the card: his answers to this version of it are withdrawn. Its Asked mark goes in either case."""
         def write(entries):
+            if request and _marks(entries).get(source + "/" + item, {}).get("request") != request:
+                return None   # the discussion ended or another tab already answered it
             changed = False
             for index, entry in enumerate(entries):
                 if (entry.get("source"), entry.get("item"), entry.get("hash")) != (source, item, digest):
@@ -479,9 +576,9 @@ class ThreadLog:
                     continue
                 changed = True
             return entries if changed else None
-        self._change(write)
+        return self._change(write)
 
-    def dismiss(self, source, item, digest, *, name=None, asked=None):
+    def dismiss(self, source, item, digest, *, name=None, asked=None, question=None):
         """Record a local hash-scoped dismissal without sending any agent message. Idempotent when effective mark matches."""
         def write(entries):
             if any(entry.get("source") == source and entry.get("item") == item
@@ -501,6 +598,7 @@ class ThreadLog:
                 "delivery": "local",
                 **({"name": name} if name else {}),
                 **({"asked": asked} if asked else {}),
+                **({"question": question} if question else {}),
                 "mark": {"kind": "dismissal", "summary": "Dismissed without answering"},
             }
             return entries + [row]
@@ -578,6 +676,8 @@ def answers(entries, item, sources, sessions=()):
     """Everything he sent about one card, oldest first. After the first answer that stands also his other messages to
     its agents, which can limit it: to every session that got a message about the card, and to `sessions`. Never by an
     agent's name, which others can have too. ValueError when `sources` has two cards with this id."""
+    # A definite failure kept for the page's delivery warning never counts as something he told the agent.
+    entries = [entry for entry in entries if entry["delivery"] != "failed"]
     mine = [entry for entry in entries if entry.get("item") == item and entry.get("source") in (None, *sources)]
     found = sorted({entry["source"] for entry in mine if "source" in entry})
     if len(found) > 1:
@@ -607,6 +707,7 @@ def printed(item, messages):
 #   cut       True when the next message came before the agent was done, so its work goes on in the next turn; "maybe" when it
 #             came so soon after the agent's last words that it may have had more to say
 #   short     True when the app has kept only the turn's last message
+#   gap       True when unread pages separate this turn from the previous one
 #   messages  each with "id", "role" ("user" or "assistant"), "text" and "at", and with True under
 #             "unread" (the agent does not have it yet), "other" (another agent wrote it; "sender" is its id or name, when known), "quiet" (the app hides it
 #             as well) or "partial" (it is still being written)
@@ -708,30 +809,50 @@ def parts(text, find):
     return out
 
 
-def bare(message):
+def bare(message, find=None):
     """The text of a message without what it says: only lines that can name a thread are left."""
     if other_text(message.get("text")):
         return ""
     ref = own(message["text"])[0] if message["role"] == "user" else None
     if ref or message.get("other"):
+        if ref and find:
+            ref = find(ref)
+            if not ref:
+                return "x"
         return "Re: chat %s" % ref if ref else ""
     lines = []
     for line, outside in _lines(message["text"]):
         found = REPLY.match(line.rstrip()) if outside else None
-        if found:
-            lines += ["Re: " + found["ids"]] + ["x"] * bool(found["rest"])
+        ids = found["ids"] if found else None
+        if ids and find:
+            named = _named(line, find)
+            ids = ", ".join(named[0]) if named else None
+        if ids:
+            lines += ["Re: " + ids] + ["x"] * bool(found["rest"])
         elif line.strip() and lines[-1:] != ["x"]:
             lines.append("x")
     return "\n".join(lines)
 
 
-def outline(turns):
-    """The same turns with times, but without what they say. From the first one that he wrote about a card or in a chat;
-    empty when there is none."""
+def _words_hash(words):
+    return hashlib.sha256(words.strip().encode("utf-8", "replace")).hexdigest()
+
+
+def strip_words(message):
+    """Keep enough to distinguish same-second sends in apps without request IDs, without retaining their text."""
+    if message["role"] == "user" and not message.get("request") and not message.get("other"):
+        parsed = parse_tag(message["text"])
+        if parsed and parsed["attrs"].get("reply_to"):
+            message["words_hash"] = _words_hash(split_files(parsed["body"])[0])
+    message["text"] = bare(message)
+
+
+def outline(turns, *, named_replies=False):
+    """Keep times from his first question, or an explicit reply when the question may be on an earlier page."""
     out, before = [], {}
     for turn in turns:
         if not out and not any(
-            message["role"] == "user" and (message.get("request") or bare(message) not in ("", "x"))
+            (message["role"] == "user" or named_replies) and (message.get("request") or bare(message) not in ("", "x"))
             for message in turn["messages"]
         ):
             before = turn
@@ -743,7 +864,7 @@ def outline(turns):
             if message.get("partial"):
                 continue
             small = {key: value for key, value in message.items() if key != "id"}
-            small["text"] = bare(message)
+            strip_words(small)
             if (messages and small["text"] == messages[-1]["text"] == "x" and small["role"] == messages[-1]["role"]
                     and not (small.get("quiet") or messages[-1].get("quiet"))
                     and not (small.get("request") or messages[-1].get("request"))):
@@ -771,6 +892,7 @@ def place(turns, names, working=True):
     said, waiting, end = {}, {}, 0   # waiting: thread -> [his last message there, the end of the first turn without a reply to it]
     before = ()   # the threads that a turn which was cut off can still be about; None among them stands for other work
     still = set()   # those with a reply that the next message may have cut off
+    in_turn = []   # his messages that the agent has taken, including across an interrupted turn
 
     def split(message):
         if other_text(message.get("text")):
@@ -794,11 +916,16 @@ def place(turns, names, working=True):
                          placed="line" if "line" in (placed, piece["placed"]) else placed)
 
     for turn in turns:
+        if turn.get("gap"):   # only a named reply can be placed across missing pages
+            waiting.clear()
+            in_turn.clear()
+            still.clear()
+            before = ()
         end = turn["ended"]
         if end is None and not working:
             end = max((message["at"] or 0 for message in turn["messages"]), default=0)
         rows = [(message, split(message)) for message in turn["messages"]]
-        first = rows[0][1][0][0][0] if rows and rows[0][0]["role"] == "user" and rows[0][1] else None
+        first = rows[0][1][0][0][0] if rows and rows[0][0]["role"] == "user" and rows[0][1] and not turn.get("no_opener") else None
         about, cut = {first, *before}, turn.get("cut")
         named = {thread for message, found in rows if message["role"] != "user" for to, _ in found for thread in to}
         # What came before a turn that may have been cut off stays in doubt until a line names the thread of this one.
@@ -832,6 +959,13 @@ def place(turns, names, working=True):
                     got |= ready
                 for thread in to:
                     add(thread, message, words, len(found), placed, new)
+                    if not placed and not message.get("unread"):
+                        in_turn.append(said[thread][-1])
+        # A named reply may already be visible while the turn that took his message is still running.
+        if turn["ended"] is not None and cut is not True and not (working and turn is turns[-1]):
+            for piece in in_turn:
+                piece["finished"] = True
+            in_turn.clear()
         if end is not None and cut is not True:
             still = got & waiting.keys() if cut else set()
             for thread, (message, since) in list(waiting.items()):
@@ -864,6 +998,43 @@ def _renamed(entries, names):
     chats = {entry["item"] for entry in entries if "source" not in entry}
     cards = {*names, *(_thread(entry, {}) for entry in entries if "source" in entry)}
     return {name.rpartition("/")[2]: name for name in cards if "/" in name and name.rpartition("/")[2] in chats}
+
+
+def _taken_up(entries, placed, renamed, idle_since=0, *, by_id=False, finished=None, missing=None):
+    """Queue changes by send id. Match by time only where the conversation carries no request ids.
+    A missing old send on an idle T3 agent is provisionally delivered until the conversation says otherwise."""
+    his = {thread: [piece for piece in found["said"] if piece["message"] and piece["message"]["role"] == "user"]
+           for thread, found in placed.items()}
+    by_id = by_id or any(p["message"].get("request") for pieces in his.values() for p in pieces)
+    def matches(entry, message):
+        if by_id:
+            return (message.get("request") or "").lower() == entry["id"].lower()
+        if (message["at"] or 0) + 1 < entry["at"]:
+            return False
+        if message.get("words_hash") and entry.get("mark", {}).get("waiting"):
+            return message["words_hash"] == _words_hash(entry["words"])
+        return True
+
+    taken = {}
+    for entry in reversed(entries):
+        left = his.get(_thread(entry, renamed), [])
+        hit = next((n for n in range(len(left) - 1, -1, -1) if matches(entry, left[n]["message"])), None)
+        if (finished is not None and hit is not None and left[hit].get("finished")
+                and entry.get("mark", {}).get("waiting")):
+            finished.add(entry["id"])
+        if hit is None:
+            if missing is not None and entry.get("mark", {}).get("waiting"):
+                missing.add(entry["id"])
+            if entry["delivery"] == "queued" and not by_id and entry["at"] < idle_since:
+                taken[entry["id"]] = "idle"
+        elif left[hit]["message"].get("unread"):
+            if entry.get("assumed"):
+                taken[entry["id"]] = "queued"
+        elif entry["delivery"] == "queued" or entry.get("assumed"):
+            taken[entry["id"]] = "delivered"
+        if hit is not None:
+            del left[hit:]
+    return taken
 
 
 def _same(entry, row):
@@ -963,7 +1134,7 @@ class Replies:
         except OSError:   # graph() says so
             return set()
 
-    def graph_all(self, blocks, talk, *, extra_sessions=(), update_cards=True):
+    def graph_all(self, blocks, talk, *, extra_sessions=(), update_cards=True, agents=None):
         """Every thread he wrote in (uncapped), with internal reply attribution & delivery state for auto-wake
         and B13 filtering. `blocks`: collections. `talk(agent, env)`: (outline(), working)."""
         cards, shown, rows, now = {}, set(), [], self.clock()
@@ -986,19 +1157,43 @@ class Replies:
             if entry.get("delivery") == "uncertain" and "agent" in entry:
                 sessions.setdefault((entry["agent"], entry.get("env")), ())
         sessions.update(self.log.sent())
+        finished = set()
         for (agent, env), entries in sessions.items():
             turns, working = talk(agent, env)
+            owner = (agents or {}).get(agent)   # None also while its app cannot be read
             if not turns and not entries:
                 continue
             seen_reqs = [
                 message["request"] for turn in turns for message in turn["messages"]
-                if message.get("role") == "user" and not message.get("other") and not other_text(message.get("text")) and message.get("request")
+                if message.get("role") == "user" and not message.get("other") and not message.get("unread")
+                and not other_text(message.get("text")) and message.get("request")
             ]
             if seen_reqs and self.log.settle_seen(seen_reqs, agent, env):
                 entries = self.log.sent().get((agent, env), ())
             if not entries and agent not in cards:
                 continue
             last, fyi, unresolved, placed = self._placed(agent, env, entries, turns, working)
+            pending = [e for e in entries if e.get("mark", {}).get("waiting") and e["delivery"] in ARRIVED]
+            back = {}
+            if pending or "queued" in unresolved.values() or any(entry.get("assumed") for entry in entries):
+                missing = set()
+                idle = env and turns and not working and not turns[0].get("reading_back")
+                renamed = _renamed(entries, self.cards.get(agent, frozenset()))
+                taken = _taken_up(entries, placed, renamed,
+                                  now - SOON if idle else 0, by_id=bool(seen_reqs), finished=finished, missing=missing)
+                for entry in pending:
+                    thread = _thread(entry, renamed)
+                    at = last[thread]["at"]
+                    # Without an end in sight, an agent that has been quiet for a while is done with it. A message that is
+                    # not in the conversation, or an agent that is not in this graph, gets longer: both may only be out of view.
+                    if (owner and not working and now - max(at, owner.get("last") or 0) >= SOON
+                            or (not owner or entry["id"] in missing) and now - at >= LATER):
+                        finished.add(entry["id"])
+                    if entry["id"] not in finished:
+                        back.setdefault(thread, entry["at"])
+                if taken and self.log.settle_queue(taken, agent, env):
+                    entries = self.log.sent().get((agent, env), ())
+                    last, fyi, unresolved, placed = self._placed(agent, env, entries, turns, working)
             for thread in {*last, *(name for name in placed if name in shown)}:   # also his words that are never on record
                 entry, found = last.get(thread), placed.get(thread, {"asked": None, "news": None, "attributable_reply": None})
                 asked, sent_at = found["asked"] or 0, entry["at"] if entry else 0   # the apps' clock is ours
@@ -1015,12 +1210,14 @@ class Replies:
                 legacy_closed_at = entry["closed"] if (entry and "/" not in thread and "closed" in entry) else None
                 rows.append({"agent": agent, **({"env": env} if env else {}), "thread": thread,
                              "topic_id": inbox_state.canonical_topic_id(thread),
+                             **({"_waiting_since": back[thread]} if thread in back else {}),
                              "asked": max(asked, sent_at), "replied": found["news"], "awaited": awaited,
                              **({"reply_at": reply_at} if reply_at is not None else {}),
                              **({"delivery": delivery} if delivery else {}),
                              **({"fyi": True} if thread in fyi else {}),
                              **({"closed": True} if is_closed else {}),
                              **({"_legacy_closed_at": legacy_closed_at} if legacy_closed_at is not None else {})})
+        self.log.finish_discussions(finished)
         return rows
 
     @staticmethod

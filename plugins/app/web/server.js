@@ -62,6 +62,8 @@ async function refreshSendToken() {
 
 // Requests that act beyond the layout files carry the page's token.
 async function guarded(path, body, method = 'POST', signal) {
+  // A send just after leaving Your name must not overtake its settings write.
+  if ((path === '/api/send' || path === '/api/launch') && dirtySettings.has('your_name')) await queue;
   try { return await api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal); }
   catch (err) {
     if (err.status !== 403 || !await refreshSendToken().catch(() => false)) throw err;
@@ -113,6 +115,8 @@ export function queryInboxTopics({disposition = '', q = '', cursor = '', limit =
   return guarded('/api/inbox/topics' + (qs ? '?' + qs : ''), null, 'GET');
 }
 
+export function setOperatorPresence(action) { return guarded('/api/operator-presence', {action}); }
+
 export function changeUpdates(body) { return guarded('/api/updates', body); }
 
 // Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
@@ -125,12 +129,15 @@ export function t3Connect() { return guarded('/api/t3/connect', {}); }
 export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback', {}); }
 export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
 export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
-// Minibrain Agent bearer-token auth (Settings -> Sources).
+// Minibrain Agent. Only the fallback for older builds sends a pasted code.
 export function minibrainStatus() {
   return guarded('/api/minibrain-agent/status' + (app.ui.obfuscate ? '?obfuscate=1' : ''), null, 'GET');
 }
 export function minibrainConnect(payload) {
   return guarded('/api/minibrain-agent/connect', {payload, ...(app.ui.obfuscate ? {obfuscate: true} : {})});
+}
+export function minibrainCancel() {
+  return guarded('/api/minibrain-agent/connect/cancel', app.ui.obfuscate ? {obfuscate: true} : {});
 }
 export function minibrainDisconnect() {
   return guarded('/api/minibrain-agent/disconnect', app.ui.obfuscate ? {obfuscate: true} : {});

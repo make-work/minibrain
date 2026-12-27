@@ -1097,7 +1097,7 @@ function createPane(agent, key) {
       return;
     }
     state.request = {id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: to.name, text: words,
-      context: 'Agents Map', allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
+      context: 'Map', allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
     await H.submitDelivery(key, state, words, accept, undefined, image);
     H.dropMovedScreenshot(key, state, to.id);
     if (state.sent === sent) {   // not taken, or nobody knows
@@ -1132,13 +1132,16 @@ function createPane(agent, key) {
       load();
     },
     // A message to read, with older pages read until it is there. Without it the end of the conversation stays in view.
-    async reveal(id) {
-      node.focus({preventScroll: true});
+    async reveal(id, offset = null) {
+      // A reload can resume on an older page. Only an explicit jump takes focus.
+      if (offset === null) node.focus({preventScroll: true});
       for (let pages = 0; !disposed && pages < 12; pages++) {
+        if (offset !== null && !activity.visible()) return;
         const wanted = list.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
         if (wanted) {
           atEnd = false;
-          wanted.scrollIntoView({block: 'start'});
+          if (offset === null) wanted.scrollIntoView({block: 'start'});
+          else log.scrollTop += wanted.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
           return;
         }
         if (readAt && earlier === null) return;

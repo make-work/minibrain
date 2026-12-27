@@ -383,7 +383,7 @@ class ServerTests(unittest.TestCase):
         version = server.brand.fingerprint
         small, large = "/static/brand/icon-192.png?v=" + version, "/static/brand/icon-512.png?v=" + version
         page = self.get(server, "/")[2].decode("utf-8")
-        self.assertIn("<title>Agents Map</title>", page)
+        self.assertIn("<title>minibrain Map</title>", page)
         self.assertIn('<link rel="icon" href="%s" type="image/png" sizes="192x192">' % small, page)
         self.assertIn('<link rel="apple-touch-icon" href="%s">' % small, page)
         self.assertNotIn("/static/icon.svg", page)
@@ -397,7 +397,7 @@ class ServerTests(unittest.TestCase):
         self.assertIn('<link rel="manifest" href="/static/app.webmanifest">', page)
         # Functional labels and the rest of the page stay as shipped.
         stock = self.stock_page(server, "index.html").decode("utf-8")
-        self.assertEqual(page.count("Agents Map"), stock.count("Agents Map"))
+        self.assertEqual(page.count("minibrain Map"), stock.count("minibrain Map"))
         self.assertEqual(page.count("Roadmap"), stock.count("Roadmap"))
         roadmap = self.get(server, "/roadmap/anything")[2].decode("utf-8")
         self.assertIn("<title>Roadmap</title>", roadmap)
@@ -474,7 +474,7 @@ class ServerTests(unittest.TestCase):
         server = self.start()
         self.assertIsNotNone(server.journeys)
         page = self.get(server, "/journeys")[2].decode("utf-8")
-        self.assertIn("<title>Agents Map</title>", page)
+        self.assertIn("<title>minibrain Map</title>", page)
         self.assertIn('<span id="bar-brand" hidden>', page)
         self.assertIn('src="/journeys/switcher.js"', page)
 
@@ -521,7 +521,7 @@ const node = () => ({children: [], dataset: {}, style: {}, classList: {toggle() 
                        if (event.type === 'journeys-obfuscate-change') frameMasks.push(event.detail.obfuscate);
                      }, focus() {}});
 const elements = {};
-globalThis.document = {title: 'Agents Map', querySelector: () => brand ? {content: brand} : null,
+globalThis.document = {title: 'minibrain Map', querySelector: () => brand ? {content: brand} : null,
                        createElement: node, getElementById: id => (elements[id] ??= node()),
                        body: {children: [], append() {}}, documentElement: {classList: {toggle() {}},
                          hasAttribute: name => attributes.has(name),
@@ -577,22 +577,22 @@ class JourneysTitleTests(unittest.TestCase):
         return self.run_switcher(brand, start)["titles"]
 
     def test_stock_titles_are_unchanged(self):
-        self.assertEqual(self.titles("", "/"), ["Agents Map", "Journeys", "Agents Map"])
-        self.assertEqual(self.titles("", "/journeys"), ["Journeys", "Agents Map", "Journeys"])
+        self.assertEqual(self.titles("", "/"), ["minibrain Map", "Journeys", "minibrain Map"])
+        self.assertEqual(self.titles("", "/journeys"), ["Journeys", "minibrain Map", "Journeys"])
 
     def test_obfuscation_stays_on_until_explicit_local_opt_out(self):
         for brand in ("", "Example"):
             with self.subTest(brand=brand):
                 restored = "Journeys · Example" if brand else "Journeys"
                 self.assertEqual(self.run_switcher(brand, "/journeys", "true"), {
-                    "titles": ["Journeys", "Agents Map", "Journeys", "Journeys", "Journeys", restored, "Journeys"],
+                    "titles": ["Journeys", "minibrain Map", "Journeys", "Journeys", "Journeys", restored, "Journeys"],
                     "masks": [True, True, True, True, True, False, True],
                     "frameMasks": [False],
                 })
 
     def test_brand_suffix_survives_load_and_every_switch(self):
         brand = 'Tom & "Jerry\'s"'
-        agents, journeys = "Agents Map · " + brand, "Journeys · " + brand
+        agents, journeys = "minibrain Map · " + brand, "Journeys · " + brand
         self.assertEqual(self.titles(brand, "/"), [agents, journeys, agents])
         self.assertEqual(self.titles(brand, "/journeys"), [journeys, agents, journeys])
 
@@ -619,7 +619,7 @@ const $ = id => {
   return nodes.get(id);
 };
 const attributes = new Set();
-if (inherited && title === 'Agents Map') attributes.add(attribute);
+if (inherited && title === 'minibrain Map') attributes.add(attribute);
 const root = Object.assign(node(), {
   hasAttribute: name => attributes.has(name),
   toggleAttribute: (name, enabled) => enabled ? attributes.add(name) : attributes.delete(name),
@@ -682,10 +682,10 @@ function assertMasked(masked) {
   assert.equal(document.title, !masked && brand ? title + ' · ' + brand : title);
   if (title === 'Roadmap') assert.equal(roadmapMasked, masked);
   else {
-    if (title !== 'Agents Map') assert.equal($('btn-sent').hidden, masked);
+    if (title !== 'minibrain Map') assert.equal($('btn-sent').hidden, masked);
     if (brand) assert.equal($('bar-brand').hidden, masked);
   }
-  if (title === 'Agents Map') {
+  if (title === 'minibrain Map') {
     assert.equal(app.ui.obfuscate, masked);
     if (brand) assert.equal($('first-run-brand').hidden, masked);
   }
@@ -701,7 +701,7 @@ for (const [value, eventKey] of [['true', key], ['false', key], [null, null]]) {
   for (const listener of listeners) listener({key: eventKey});
   assertMasked(true);
 }
-if (title === 'Agents Map') {
+if (title === 'minibrain Map') {
   const option = $('opt-obfuscate');
   option.checked = false;
   option.listeners.change();
@@ -719,7 +719,7 @@ if (frameElement) {
 @unittest.skipUnless(shutil.which("node"), "Node.js runs the view scripts")
 class ViewPrivacyTests(unittest.TestCase):
     def test_storage_can_mask_each_view_but_cannot_unmask_it(self):
-        for script, title in (("web/main.js", "Agents Map"), ("web/roadmap_page.js", "Roadmap"),
+        for script, title in (("web/main.js", "minibrain Map"), ("web/roadmap_page.js", "Roadmap"),
                               ("journeys/web/journeys.js", "Journeys")):
             starts = [("false", False), ("true", False)]
             if title != "Roadmap":

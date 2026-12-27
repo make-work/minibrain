@@ -480,7 +480,7 @@ export function openInHostLink(agent, opts = {}) {
 export function placeFollowUp(link, agent, node, before = null) {
   const href = hostHref(agent), meta = href && node?.querySelector('.chat-meta');
   if (!meta) { link.remove(); return; }
-  const label = 'Follow up in ' + hostName(agent).replace(/ (Code|Agent|CE)$/, '');
+  const label = 'Follow up in ' + hostName(agent).replace(/^minibrain | Code$/, '');
   if (link.textContent !== label) link.textContent = label;
   link.className = 'chat-follow-up';
   link.href = href;

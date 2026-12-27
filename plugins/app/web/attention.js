@@ -18,7 +18,8 @@ function load(key = KEY) {
 }
 
 export const isDismissedReply = it => Boolean(it?.reply && it.reply.kind === 'dismissal');
-export const isResolvedReply = it => Boolean(it?.reply && it.reply.kind !== 'ask');
+// The card leaves the user's queue for an answer, a dismissal, or just the turn taking a discussion.
+export const isResolvedReply = it => Boolean(it?.reply && (it.reply.kind !== 'ask' || it.reply.waiting));
 const isActiveNow = it => it.tier === 'now' && !it.snoozedUntil && !isResolvedReply(it);
 const hasActiveNow = it => isActiveNow(it) || (it.nestedChildren || []).some(hasActiveNow);
 export const activeNowCount = items => items.filter(hasActiveNow).length;
@@ -368,7 +369,7 @@ const minibrainQuestionItem = (agent, obscure) => {
     id: minibrainQuestionRef(agent, kind), source: 'minibrain:question', question: true, host: 'minibrain-agent',
     ...(agent.pending_interaction_id ? {pending_interaction_id: agent.pending_interaction_id} : {}),
     approval: kind === 'approval',
-    title: kind === 'approval' ? 'Approval in Minibrain Agent' : 'Question from Minibrain Agent',
+    title: kind === 'approval' ? 'Approval in minibrain Agent' : 'Question from minibrain Agent',
   });
 };
 
@@ -538,7 +539,7 @@ function normalizeCollections(collections, agents, allById, obscure, readOnly, b
         metrics: obscure || !Array.isArray(metrics) ? [] : metrics.filter(m => m && m.value && m.label),
         checks: obscure || !Array.isArray(checks) ? [] : checks.filter(c => c && c.label),
         table: obscure || !table || !Array.isArray(table.headers) || !Array.isArray(table.rows) ? null : table,
-        reply: reply ? (obscure ? {kind: reply.kind, choice: '', summary: reply.kind === 'dismissal' ? 'Dismissed' : 'Replied', replied_at: reply.replied_at} : reply) : null,
+        reply: reply ? (obscure ? {kind: reply.kind, waiting: reply.waiting, choice: '', summary: reply.kind === 'dismissal' ? 'Dismissed' : 'Replied', replied_at: reply.replied_at} : reply) : null,
         recordSource: obscure ? '' : (record_source || ''),
         sourceUrl: obscure ? '' : validHttpsUrl(source_url),
         waitingOn: obscure ? (waiting_on?.length ? ['•••'] : []) : (waiting_on || []),

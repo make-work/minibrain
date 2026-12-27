@@ -2,7 +2,7 @@
 // the user opens one, and text and drafts stay in this page's memory until the question is gone. Masking keeps only one he is answering.
 
 import { app } from './state.js';
-import { el, hostTitle } from './util.js';
+import { el, withHost } from './util.js';
 import { readMinibrainQuestion, readQuestion, respondMinibrainQuestion, respondQuestion } from './server.js';
 import { refresh } from './actions.js';
 import { holdsReload, holdsWritten } from './reload.js';
@@ -31,7 +31,7 @@ const ANSWER_NOTICES = {
   unavailable: 'T3 Code is unavailable; answer not recorded',
 };
 
-const hostNotice = (table, code, host) => table[code]?.replace('T3 Code', hostTitle(host || 't3code')) || '';
+const hostNotice = (table, code, host) => withHost(table[code], 'T3 Code', host || 't3code') || '';
 
 function questionRequestId() {
   if (crypto.randomUUID) return crypto.randomUUID();

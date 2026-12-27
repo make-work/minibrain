@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/minibrain-logo-dark.svg">
-    <img alt="Minibrain" src="assets/minibrain-logo.svg" width="128">
+    <img alt="minibrain" src="assets/minibrain-logo.svg" width="128">
   </picture>
 </p>
 
@@ -32,20 +32,20 @@ You set the purpose of a brain and decide what its agents can do without asking.
 - **Local files, Git history.** Uses a local Git repository to track changes, inspect history and recover earlier saved versions. GitHub is not required.
 - **Portable across tools and models.** Identity, rules and memory stay in the folder rather than inside one provider or harness.
 - **Built-in memory rituals.** Session resume keeps startup context lean, checkpoint verifies structure and commits durable changes, and reflect stores new rules and corrections where they apply.
-- **Collections by default.** Each brain uses plain Markdown for tasks and priorities in `collection.tasks/` and notable updates in `collection.fyi/`. Agents Map discovers both automatically and still recognises the legacy `collection.awaiting-acknowledgment/` folder. You can also register custom collections and cross-brain roadmaps.
+- **Collections by default.** Each brain uses plain Markdown for tasks and priorities in `collection.tasks/` and notable updates in `collection.fyi/`. Minibrain Map discovers both automatically and still recognises the legacy `collection.awaiting-acknowledgment/` folder. You can also register custom collections and cross-brain roadmaps.
 - **Human judgment where it matters.** Tracks decisions waiting on you and notable outcomes awaiting your acknowledgment.
-- **[Minibrain Agent](https://github.com/make-work/agent) and [RepoPrompt CE](https://github.com/repoprompt/repoprompt-ce) support.** Optional overseer guidance helps coordinate multiple agent lanes while preserving responsibilities, progress and pending decisions across sessions. On Apple Silicon macOS, install Minibrain Agent from the [latest DMG](https://github.com/make-work/agent/releases/latest) or with `brew install --cask make-work/tap/minibrain-agent`.
+- **[minibrain Agent](https://github.com/make-work/agent) and [RepoPrompt CE](https://github.com/repoprompt/repoprompt-ce) support.** Optional overseer guidance helps coordinate multiple agent lanes while preserving responsibilities, progress and pending decisions across sessions. On Apple Silicon macOS, install minibrain Agent from the [latest DMG](https://github.com/make-work/agent/releases/latest) or with `brew install --cask make-work/tap/minibrain-agent`.
 
-## Minibrain app (alpha)
+## minibrain Map (alpha)
 
-The optional [minibrain app](plugins/app/SETUP.md) adds a local, read-only view over your brains and their collections: **Agents Map** for open tasks and what needs you across brains in folders you add, with live activity and links for Minibrain Agent, RepoPrompt CE and local T3 Code sessions (plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
+The optional [minibrain Map](plugins/app/SETUP.md) adds a local view over your brains and their collections. It shows open tasks and what needs you across brains in folders you add, with live activity and links for minibrain Agent, RepoPrompt CE and local T3 Code sessions (plus a built-in sample-data demo that runs anywhere), **Roadmap** for visual dependency graphs across one or many brains (any OS), and plain-Markdown **Tasks**.
 
 https://github.com/user-attachments/assets/42073b5a-2d26-4132-b1a1-eb0f6cae51bb
 
-To install the app, prompt your coding agent:
+To install Map, prompt your coding agent:
 
 ```text
-Set up the minibrain app from https://github.com/make-work/minibrain.
+Set up minibrain Map from https://github.com/make-work/minibrain.
 ```
 
 See [plugins](plugins/README.md) and [plugins/app/README.md](plugins/app/README.md) for details and `--demo` commands.

@@ -1,18 +1,20 @@
-# Set up the minibrain app (alpha)
+# Set up minibrain Map (alpha)
 
-Python 3.9+. Agents Map supports watched folders on macOS and Linux, RepoPrompt CE and Minibrain Agent sessions on macOS, and optional local sessions from T3 Code. Standalone Roadmap runs on any OS.
+Earlier names: the minibrain app, Agents Map.
 
-## Full setup (macOS, RepoPrompt CE or Minibrain Agent)
+Python 3.9+. The map supports watched folders on macOS and Linux, RepoPrompt CE and minibrain Agent sessions on macOS, and optional local sessions from T3 Code. Standalone Roadmap runs on any OS.
 
-If the user wants Minibrain Agent (Apple Silicon macOS, auto-updates) and does not have it installed yet, direct them to the latest DMG at https://github.com/make-work/agent/releases/latest or Homebrew (`brew install --cask make-work/tap/minibrain-agent`).
+## Full setup (macOS, RepoPrompt CE or minibrain Agent)
+
+If the user wants minibrain Agent (Apple Silicon macOS, auto-updates) and does not have it installed yet, direct them to the latest DMG at https://github.com/make-work/agent/releases/latest or Homebrew (`brew install --cask make-work/tap/minibrain-agent`).
 
 If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find the installed app folder, follow `TASKS.md` in that folder (not a pinned release copy) and skip to step 6. If the app folder or recorded paths are missing or stale, report the mismatch to the user instead of reinstalling.
 
 1. If a requirement is missing, tell the user which and stop.
 2. Copy `plugins/app/` whole and unchanged to `~/Library/Application Support/minibrain/app/`, or to a folder the user names outside every brain. Copy from a temporary checkout; never clone into the destination.
-3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py --no-open` (runs until the process ends; say so). Optional data-folder flags include `--app-support DIR` for RepoPrompt CE, `--minibrain-agent-support DIR` for Minibrain Agent, and `--t3-home DIR` for local T3 Code (defaulting to `T3CODE_HOME` or `~/.t3`). Run `--help` for all options. Use the upper-right **Settings** cog for **Sources**, **Bridges**, **Folders**, **Hidden**, **Sent history** and **Updates** when available. To connect Minibrain Agent, have the user click **Connect Agents Map** in Minibrain Agent's Settings (Cmd+,), which copies the connection, and paste it into **Settings -> Sources -> Minibrain Agent -> Connect** in the map. Never ask for it in chat. If startup fails, report the output and stop.
+3. Ask whether the app should start at login, unless the user already said; recommend yes. From the app folder run `python3 -B agents_map.py --login-item on`, or `python3 -B agents_map.py --no-open` (runs until the process ends; say so). Optional data-folder flags include `--app-support DIR` for RepoPrompt CE, `--minibrain-agent-support DIR` for minibrain Agent, and `--t3-home DIR` for local T3 Code (defaulting to `T3CODE_HOME` or `~/.t3`). Run `--help` for all options. Use the upper-right **Settings** cog for **Sources**, **Bridges**, **Folders**, **Hidden**, **Sent history** and **Updates** when available. To connect minibrain Agent, have the user click **Settings -> Sources -> Connect minibrain Agent** in the map and confirm in minibrain Agent. Builds before 84 need **Connect an older minibrain Agent…** and the connection code copied from that app's Settings. Never ask for the code in chat. If startup fails, report the output and stop.
 4. Write `~/Library/Application Support/minibrain/INSTALL.md`, at that path even with another `--state-dir`. Open it with, verbatim:
-   "The minibrain app is the user's view of their agents' tasks and priorities. Point them to its address when useful; in Chrome, the install icon in the address bar adds it as an app. Open it yourself only when the user asks."
+   "Minibrain Map is the user's view of their agents' tasks and priorities. Point them to its address when useful; in Chrome, the install icon in the address bar adds it as an app. Open it yourself only when the user asks."
    Include:
    - Address, source commit, app folder, exact start command and registry path (`--collections` if set, otherwise `<state-dir>/collections.json`).
    - Stop, update and removal instructions, including cleanup commands printed by `--login-item on`.
@@ -25,7 +27,7 @@ If `~/Library/Application Support/minibrain/INSTALL.md` exists, read it to find 
 
 ## Without RepoPrompt (watched folders)
 
-Agents Map automatically discovers `collection.tasks/` and `collection.fyi/`. It still recognises the legacy `collection.awaiting-acknowledgment/` name. Keep only one FYI folder per brain. Other collections, including a separate roadmap, require user approval and registration.
+The map automatically discovers `collection.tasks/` and `collection.fyi/`. It still recognises the legacy `collection.awaiting-acknowledgment/` name. Keep only one FYI folder per brain. Other collections, including a separate roadmap, require user approval and registration.
 
 1. Install the app: steps 1 to 5 of the full setup. `--login-item on` is macOS only; elsewhere start it with `python3 -B agents_map.py --no-open`.
 2. Add the brain folder being set up (or the folder the user asked to set up in) by default, within local permissions and without asking again: `python3 -B agents_map.py --add-folder <folder>` (pass any `--state-dir` from `INSTALL.md`). Ask before adding unrelated parent folders containing other projects, or let the user add them in **Settings** (or click **Add folder** on an empty map). Repeating the command is harmless, and a running app sees the change at its next refresh. `--list-folders` prints the watched folders and the brains found. `--remove-folder <folder>` stops watching one.
@@ -50,7 +52,7 @@ An organization can show its own name and icon without changing the app folder. 
 3. Check it: `python3 -B agents_map.py --brand-status` (pass any `--state-dir` and `--app-support` from `INSTALL.md`). It only reads, and prints JSON: `active` (true or false), `status` (`active`, `absent` or `invalid`), the `name` and `short_name` the app will show (the stock ones unless active), a `reason` without paths, and a `fingerprint` of the profile's bytes.
 4. Restart the app as in [Update](#update) step 4, with the saved options. The app reads the profile once when it starts and keeps that copy while it runs. `http://127.0.0.1:<port>/api/brand` reports what the running app applied, in the same format.
 
-With a valid profile the served manifest carries the new name, short name and icons, the favicon and page titles follow the brand (`Agents Map · Example`, `Roadmap · Example`), the toolbar starts with the mark and short name, and the first-run offer shows the name and asks for the folder where the user's agents work. Functional labels, minibrain version labels, the address and port, the manifest `id`, start URL and scope, layouts, saves, acknowledgments, replies, watched folders, the registry, the login item and browser storage stay as they are. An invalid or incomplete profile is ignored as a whole: the app keeps the stock look and prints the reason when it starts.
+With a valid profile the served manifest carries the new name, short name and icons, the favicon and page titles follow the brand (`minibrain Map · Example`, `Roadmap · Example`), the toolbar starts with the mark and short name, and the first-run offer shows the name and asks for the folder where the user's agents work. Functional labels, minibrain version labels, the address and port, the manifest `id`, start URL and scope, layouts, saves, acknowledgments, replies, watched folders, the registry, the login item and browser storage stay as they are. An invalid or incomplete profile is ignored as a whole: the app keeps the stock look and prints the reason when it starts.
 
 **Installed browser apps.** After the restart the page and its manifest change at once. A browser app installed earlier can keep its old name or Dock icon until the browser checks the manifest again, and Chrome may ask the user to confirm a new name or icon. Never delete an installed browser app or reset browser data without the user's consent. If the old icon stays, explain the browser's own steps to reinstall the app and let the user choose.
 
@@ -66,7 +68,7 @@ At Resume, run `--check-collections --brain <brain-dir> --offer-update` as in [T
 
 ### Update
 
-1. **Before stopping.** Check the login item and running process against the latest startup choice and `INSTALL.md`. The recorded command may be stale after `--login-item off` and never authorizes startup. Record the startup mode and running state. Save the exact command, interpreter and any custom `--port`, `--state-dir`, `--collections`, `--app-support`, `--minibrain-agent-support` and `--t3-home` values.
+1. **Before stopping.** Check the login item and running process against the latest startup choice and `INSTALL.md`. The recorded command may be stale after `--login-item off` and never authorizes startup. Record the startup mode and running state. Save the exact command, interpreter and any custom `--port`, `--state-dir`, `--collections`, `--app-support`, `--minibrain-agent-support` and `--t3-home` values. Keep a backup copy of `state.v2.json` from `<state-dir>` if you may need to roll back to `v0.10.32` or earlier (older versions reject newer settings and multi-window layout keys).
    - **Unclear or conflicting intent or settings.** Ask before proceeding.
    - **Login enabled, app stopped.** Restoring login startup launches the app immediately. Ask whether to launch now or defer the upgrade. Wait for an answer before changing anything.
 2. Check the replacement app's `VERSION` against the intended release and verify the whole bundle against that release's `MANIFEST.sha256`. Halt on any mismatch.
@@ -79,7 +81,7 @@ At Resume, run `--check-collections --brain <brain-dir> --offer-update` as in [T
 
 ### Stop and remove
 
-- Before stopping, use **Settings -> Sources** to disconnect Minibrain Agent or T3 Code if requested. Keep T3 Code open to disconnect it. Report any unconfirmed revocation.
+- Before stopping, use **Settings -> Sources** to disconnect minibrain Agent or T3 Code if requested. Keep T3 Code open to disconnect it. Report any unconfirmed revocation.
 - Cancel individual follows under **Settings -> Bridges -> Open follows**. **Saves -> Delete** removes a named save. Current pins, decorations and layout history remain.
 - To clear sent history, open the non-demo map with obfuscation off and choose **Settings -> Sent history -> Clear history** in each browser profile used. Only on request, close the map tabs and clear site data for the map's address to erase [other browser data](README.md#message-privacy), including chat positions and read marks.
 - Stop a manual run by ending the process. To disable login startup, run `python3 -B agents_map.py --login-item off`, verify removal and record the choice in `INSTALL.md`.

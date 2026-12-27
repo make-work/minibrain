@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "starter": {
-    "version": "0.10.32",
-    "summary": "Explains the plain first line that marks what you send from Agents Map to agents in T3 Code."
+    "version": "0.10.33",
+    "summary": "Cards for you lead with a picture and few words, and agents know what to do when you answer a card on minibrain Map."
   },
   "app": {
-    "version": "0.10.32",
-    "summary": "In T3 Code, messages you send from the map start with one plain line instead of a tag around your words."
+    "version": "0.10.33",
+    "summary": "Agents Map is now minibrain Map. Several chats stay open side by side, and answering a card updates its task file."
   }
 }

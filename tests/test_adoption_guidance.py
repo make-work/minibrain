@@ -48,7 +48,8 @@ class AdoptionGuidanceTests(unittest.TestCase):
             with self.subTest(path=path):
                 text = (ROOT / path).read_text(encoding="utf-8")
                 self.assertIn("`collection.fyi/`", text)
-                self.assertIn(legacy, text)
+                if path != "README.md":  # the old folder name is upgrade detail
+                    self.assertIn(legacy, text)
         setup = (ROOT / "SETUP.md").read_text(encoding="utf-8")
         self.assertIn("#rename-the-fyi-collection", section(setup, "## Upgrading"))
         migration = section(section(setup, "## Legacy migrations"), "### Rename the FYI collection")

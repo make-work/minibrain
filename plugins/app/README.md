@@ -1,6 +1,6 @@
-# minibrain app (alpha)
+# minibrain Map (alpha)
 
-**Agents Map** shows open tasks and FYIs from watched folders on macOS and Linux, live RepoPrompt CE and Minibrain Agent sessions and oversight links on macOS, and optional local sessions from T3 Code. **Roadmap** shows cross-collection dependencies and runs standalone on any OS. Tasks are Markdown files in each agent's brain.
+**Minibrain Map** shows open tasks and FYIs from watched folders on macOS and Linux, live RepoPrompt CE and minibrain Agent sessions and oversight links on macOS, and optional local sessions from T3 Code. **Roadmap** shows cross-collection dependencies and runs standalone on any OS. Tasks are Markdown files in each agent's brain.
 
 To install, ask your agent to follow [`SETUP.md`](SETUP.md).
 
@@ -21,7 +21,7 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 - Point at a row in the list to snooze it, or to settle, dismiss or acknowledge it. A snoozed conversation returns at the time you chose or when a new reply arrives.
 - Click an app name in the map's footer to show only that app's agents.
 - Click a counter in a small chat's header to open that agent's **Now**, **Backlog**, **FYI** or **Threads**. Threads takes you to the first unread reply if there is one. The header shows the model and effort when known.
-- Click a Minibrain Agent, RepoPrompt CE or T3 Code link in chat to open the session here when available. A map card link opens that card.
+- Click a minibrain Agent, RepoPrompt CE or T3 Code link in chat to open the session here when available. A map card link opens that card.
 - Attach, drop or paste up to four items per message, up to 8 MiB each. Check the list before sending. Extra items and oversized files are left out. Use **×** to remove one item.
 - Agents can act on clear instructions you send in a card discussion. A question alone leaves the task open. **Dismiss** closes a card without answering or waking the agent. **Restore** retracts the dismissal.
 - **Save** names an arrangement and includes open and minimized chats, their order, pins and agent decorations. **Saves -> Restore** brings chats back as their agents become available. It replaces pins and decorations across the browser profile.
@@ -29,9 +29,9 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 ## Agent commands
 
-A Minibrain Agent or T3 Code session can use `--follow` to request a notice when a T3 Code agent finishes, fails, is interrupted or needs the user. The notice can also report that the agent disappeared or that 24 hours passed without a stop.
+Agents in minibrain Agent and T3 Code can use `--follow` to get a notice when a peer in either app finishes, fails, is interrupted or needs the user. The notice can also report a missing peer or 24 hours without a stop.
 
-Messages you send from the map carry one `<agents_map from="user" …>` tag around your words; attached files and pasted pictures are `<file path="…" />` lines inside it. In T3 Code, one plain first line says the same: `[Agents Map: from user, reply_to …]`, or `[Agents Map: from user]` in plain chat. Answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill` stay raw. The map hides the tag or line in Chat when it verifies a match.
+Map wraps card and topic replies in `<agents_map from="name" …>`. Plain chat and new sessions in minibrain Agent need no Map tag. Files and pasted pictures follow your words as `<file path="…" />` lines. T3 Code uses a first line of `[Agents Map: from name, reply_to …]` or `[Agents Map: from name]` in plain chat. `from` is the name you set in Map or `user` if unset. Answers to T3 Code questions and messages starting with `/` or a skill prefix such as `$skill` stay raw. The map hides the tag or line in Chat when it verifies a match.
 
 Anyone can copy the tag, but a copied tag proves nothing by itself, so agents should run `--sent-by-user <messageId>` before taking a consequential action. Only `yes` confirms the text matches what the user sent, including attachment paths but excluding file contents.
 
@@ -67,6 +67,6 @@ These are the main files under `--state-dir`, by default `~/Library/Application 
   - **Reopen** marks an answer as withdrawn. **Restore** marks a dismissal as retracted. Neither erases the record, nor do **Clear history** or Obfuscation.
   - Delete `threads.json` and any older `replies.json` to erase current and migrated answers. Open cards can reappear as unanswered. Agents lose the record of answers and dismissals.
 - `send-screenshots/` holds pasted PNG and JPEG pictures converted to PNG. The 8 MiB limit applies after conversion. Pasted pictures must fit within 8,192 pixels per side and 24 megapixels. `send-attachments/` holds other files, including selected or dropped pictures with their original metadata. The local paths go into the message and count toward its 8,192-byte limit. The app removes new copies on definite refusal and deletes copies older than seven days while running. Delete the copies to erase them sooner. Brain-local task images and preview pages are served only over `127.0.0.1`.
-- `minibrain-agent.json` holds the Minibrain Agent token. **Disconnect** tries to revoke it and removes the local copy. Local T3 Code sign-in uses `t3code.json` for credentials and `t3code-old-access.json` while expiry of an older sign-in is unconfirmed. `t3code-links.json` tracks who wrote to which thread and when, without the words.
+- `minibrain-agent.json` holds the minibrain Agent token. **Disconnect** tries to revoke it and removes the local copy. Local T3 Code sign-in uses `t3code.json` for credentials and `t3code-old-access.json` while expiry of an older sign-in is unconfirmed. `t3code-links.json` tracks who wrote to which thread and when, without the words.
 
 For the task format, registry and CLI commands, see [TASKS.md](TASKS.md). To support another agent tool, add a module under `sources/` that returns the same graph document as `sources/repoprompt.py`.

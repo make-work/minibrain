@@ -7,9 +7,10 @@ import { $ } from './util.js';
 
 const WAIT = 800, WAIT_HIGH = 2000;   // milliseconds; the second for what answers a card with high stakes
 const WAITS = '.fs-foot :is(button, .fs-link-btn), .fs-clear-actions button, .fs-settle-btn, [data-tier-control^="talk-answer:"]';
-const TALKING = '.fs-start-chat, .fs-one-chat, .fs-thread-detail';   // sending there is only talk, to whom he picked: it goes at once
+// A compact task can answer on Enter. Its Discuss button still sends a message immediately.
+const TALKING = '.fs-start-chat, .fs-one-chat, .fs-thread-detail';
 const waiting = node => !node.hasAttribute('data-no-guard') &&
-  (!node.closest(TALKING) || !node.matches('form, [data-tier-control^="message-send:"]'));
+  (!node.closest(TALKING) || !node.matches('form:not([data-answers]), [data-tier-control^="message-send:"]'));
 const NO_ANSWER = '.fs-foot-left, .fs-snooze-slot, .nx-quiet, .nx-own';   // what only puts the card off, or shows what changed
 
 const since = root => +root.dataset.since || 0;

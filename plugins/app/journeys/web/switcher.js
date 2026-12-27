@@ -26,7 +26,7 @@ let showingJourneys, viewSwitchTurn = 0;
 const obfuscationKey = 'agents-map.obfuscate.v1';
 const root = document.documentElement;
 function syncTitle() {
-  document.title = (showingJourneys ? 'Journeys' : 'Agents Map') +
+  document.title = (showingJourneys ? 'Journeys' : 'minibrain Map') +
     (!root.hasAttribute('data-obfuscate') && brandName ? ' · ' + brandName : '');
 }
 function readObfuscate() {
@@ -117,7 +117,7 @@ function showView(moveFocus = false) {
     }).catch(error => {
       const note = document.createElement('div');
       note.id = 'empty';
-      note.textContent = 'Agents Map did not load. Try reloading the page.';
+      note.textContent = 'The map did not load. Try reloading the page.';
       document.getElementById('stage').append(note);
       console.error(error);
     });

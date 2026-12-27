@@ -14,7 +14,7 @@ import { attachmentMarks, clearScreenshot, keepScreenshotFor, moveFilesTo, rende
 import { arrived, cameBack, configureDecide, decided, decideKeydown, dismissed as decidedDismissed, leaveDeciding, pausedQueueCount, pendingDecision, questionMoved, renderNext, resumeDeciding, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
 import { cameUp, showWait } from './guard.js';
 import { cardScroller, deliveryChanged, sameTarget } from './conversation.js';
-import { beginReview, configureChatWorkspace, deferChatChange, endReview, presentReview, reviewSidebarButton, reviewWindowButtons, showReviewList, syncChatWorkspace, unfoldReviewList } from './chat_workspace.js';
+import { beginReview, configureChatWorkspace, deferChatChange, endReview, moveWindows, openExistingSubject, presentReview, reviewSidebarButton, reviewWindowButtons, showReviewList, stepChatsDown, syncChatWorkspace, unfoldReviewList } from './chat_workspace.js';
 import { clearChats, composerPlaceholder, configureChat, mountChat, unmountChat } from './chat.js';
 import { activeTalkStatuses, clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
 import { keepsField, keptMap } from './drafts.js';
@@ -71,8 +71,10 @@ export function configureFocus(host) {
   host.sawTalk = sawTalk;
   configureTalk(host);
   configureChatWorkspace({
-    ...host, openFocusStage, openChat, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
-    followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask,
+    ...host, openFocusStage, openChat, selectTopic, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
+    followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask, compactTask, taskDiscussionHeld,
+    renderTopicDetail, captureFocusView, restoreFocusView, calmFyis, syncUndoBannerDom,
+    suspendInbox: () => ({...captureInbox(), linkOrigin: fs.linkOrigin, fresh: [...freshAcks]}),
   });
   // Migrate any legacy fyi: drafts into unified messageDrafts keyed by item+session when opened.
   onInboxBroadcast(handleInboxBroadcast);
@@ -321,6 +323,19 @@ function hasUnsentDraftOrMedia(it) {
     if (words || state?.attachments || state?.screenshotPending || state?.failed || state?.uncertain) return true;
   }
   return hasPins(messageKey(it));
+}
+
+// Discuss and Reply & ack can lose their editor while the destination is being checked.
+function showUnsentMessage(state, agent, tab, key, href) {
+  if (state.render) state.render();
+  else if (state.failed && !state.obfuscated && !app.ui.obfuscate) {
+    const text = failedText(state, agent.name);
+    showFocusToast(text);
+    flash(text, href ? {label: 'Open ' + agent.name + ' ↗', href} : null, 15000, {sensitive: true});
+    H.syncRepliesPill();
+    syncChatWorkspace();
+  }
+  showStopped(state, agent, tab, key, href, true);
 }
 
 // A press that found the thread stopped sent nothing: its card comes back with the warning, even when a
@@ -585,52 +600,39 @@ export function clearAllFocusEphemeral() {
 }
 
 function clearUndoBanner() {
-  if (fs.undoBanner?.timer) clearTimeout(fs.undoBanner.timer);
+  if (!fs.undoBanner) return;
+  clearTimeout(fs.undoBanner.timer);
+  fs.undoBanner.bar.remove();
   fs.undoBanner = null;
-  if (INBOX_IN_CHAT) $('workspace').querySelector(':scope > .chat-receipt')?.remove();
 }
 
 function showUndoBanner({ kind, text, subject = '', undoLabel = 'Undo', undo = null, duration = 15000, opId = null, key = '' }) {
   clearUndoBanner();
   if (app.ui.obfuscate) return;
-  const banner = {kind, text, subject, undoLabel, undo, opId, key, timer: 0, navigation};
+  const banner = {kind, text, subject, undoLabel, undo, opId, key, navigation};
+  banner.bar = renderUndoBanner(banner);
   banner.timer = setTimeout(() => {
-    if (fs.undoBanner === banner) {
-      fs.undoBanner = null;
-      syncUndoBannerDom();
-    }
+    if (fs.undoBanner === banner) clearUndoBanner();
   }, duration);
   fs.undoBanner = banner;
   syncUndoBannerDom();
 }
 
 function syncUndoBannerDom() {
-  if (INBOX_IN_CHAT) {
-    const workspace = $('workspace');
-    workspace.querySelector(':scope > .chat-receipt')?.remove();
-    if (!isFocusStageOpen() && fs.undoBanner) {
-      const bar = renderUndoBanner();
-      if (bar) {
-        bar.classList.add('chat-receipt');
-        workspace.appendChild(bar);
-      }
-    }
-  }
-  if (!isFocusStageOpen()) return;
-  const existing = $('popover').querySelector('.fs-stage-banner');
-  if (!fs.undoBanner) {
-    existing?.remove();
-    return;
-  }
-  const built = renderUndoBanner();
-  if (!built) existing?.remove();
-  else if (existing) existing.replaceWith(built);
-  else $('popover').querySelector('.fs-detail, .fs-session-wrap')?.prepend(built);
+  const bar = fs.undoBanner?.bar;
+  if (!bar) return;
+  const popover = $('popover'), visible = isFocusStageOpen() && !popover.inert;
+  const pane = popover.classList.contains('review-list') ? '.fs-rail' : '.fs-detail, .fs-session-wrap';
+  const host = visible ? popover.querySelector(pane) : INBOX_IN_CHAT && $('workspace');
+  if (!host || app.ui.obfuscate) { bar.remove(); return; }
+  if (bar.parentNode === host) return;
+  bar.classList.toggle('chat-receipt', !visible);
+  if (!visible) host.append(bar);
+  else if (bar.isConnected && host.moveBefore) host.moveBefore(bar, host.firstChild);
+  else host.prepend(bar);
 }
 
-function renderUndoBanner() {
-  const b = fs.undoBanner;
-  if (!b || app.ui.obfuscate) return null;
+function renderUndoBanner(b) {
   const bar = el('div', 'fs-stage-banner');
   bar.setAttribute('role', 'status');
   bar.appendChild(el('span', 'fs-stage-banner-text', INBOX_IN_CHAT && b.subject ? b.text + ' · ' + b.subject : b.text));
@@ -643,7 +645,6 @@ function renderUndoBanner() {
       if (fs.undoBanner !== b) return;
       const reselect = !INBOX_IN_CHAT || (navigation === b.navigation && !fs.sessionView && !fs.compose && !fs.next);
       clearUndoBanner();
-      syncUndoBannerDom();
       b.undo(reselect);
     });
     bar.appendChild(btn);
@@ -652,7 +653,7 @@ function renderUndoBanner() {
   dismiss.type = 'button';
   dismiss.dataset.noGuard = 'true';
   dismiss.setAttribute('aria-label', 'Dismiss');
-  dismiss.addEventListener('click', () => { clearUndoBanner(); syncUndoBannerDom(); });
+  dismiss.addEventListener('click', clearUndoBanner);
   bar.appendChild(dismiss);
   return bar;
 }
@@ -778,7 +779,7 @@ function renderVersionSwitch(it, key, onChange) {
     btn.addEventListener('click', () => {
       if (getHeroVersion(key) === ver) return;
       setHeroVersion(key, ver);
-      if (INBOX_IN_CHAT) cameUp($('popover'));
+      if (INBOX_IN_CHAT) cameUp(btn.closest('.chat-expanded') || $('popover'));
       onChange?.(ver);
     });
     box.appendChild(btn);
@@ -897,7 +898,7 @@ function cardLightboxItems(it, fallbackImg = null) {
   return items;
 }
 
-function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, locked = false, onSelect} = {}) {
+function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, locked = false, previous = false, onSelect} = {}) {
   if (app.ui.obfuscate || !it.choices?.length) return null;
   const wrap = el('div', 'rc-vis-wrap');
   const grid = el('div', 'rc-vis-grid');
@@ -906,7 +907,7 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
     const isSel = selectedKey === choice.key;
     if (isSel) selectedChoice = choice;
     const card = el('div', 'rc-vis-opt' + (isSel ? ' selected' : '') + (locked || !editable ? ' disabled' : ''));
-    card.dataset.choice = choice.key;
+    if (!previous) card.dataset.choice = choice.key;
     card.dataset.tierControl = 'choice:' + key + ':' + choice.key;
     if (editable) {   // otherwise only its zoom button is a control
       card.setAttribute('role', 'button');
@@ -956,6 +957,7 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
     name.append(el('span', 'rc-opt-key', choice.key), el('span', 'rc-opt-lbl', choice.label));
     foot.appendChild(name);
     if (choice.recommended) foot.appendChild(el('span', 'rc-rec-tag', 'Recommended'));
+    if (!editable && choice.note) foot.appendChild(el('span', 'rc-choice-desc', choice.note));
     card.append(thumb, foot);
     grid.appendChild(card);
   }
@@ -963,7 +965,7 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
 
   // The picked option's note, or on a card that is only there to read the recommended one's.
   const told = selectedChoice || (editable ? null : it.choices.find(c => c.recommended));
-  if (told?.note) {
+  if (editable && told?.note) {
     const bar = el('div', 'rc-rationale');
     bar.append(el('strong', '', `${told.key} · ${told.label}`), document.createTextNode(' '));
     appendLinkedText(bar, told.note);
@@ -972,14 +974,14 @@ function renderVisualChoiceGrid(it, key, {editable = true, selectedKey = null, l
   return wrap;
 }
 
-function renderChoiceRows(it, key, {editable = true, selectedKey = null, locked = false, onSelect} = {}) {
+function renderChoiceRows(it, key, {editable = true, selectedKey = null, locked = false, previous = false, onSelect} = {}) {
   if (app.ui.obfuscate || !it.choices?.length) return null;
   const list = el('div', 'rc-choice-list');
   for (const choice of it.choices) {
     const isSel = selectedKey === choice.key;
     const btn = el('button', 'rc-choice-row' + (isSel ? ' selected' : ''));
     btn.type = 'button';
-    btn.dataset.choice = choice.key;
+    if (!previous) btn.dataset.choice = choice.key;
     btn.dataset.tierControl = 'choice:' + key + ':' + choice.key;
     btn.setAttribute('aria-pressed', String(isSel));
     btn.disabled = locked || !editable;
@@ -1183,7 +1185,7 @@ function pruneOptimisticMaps(allItems) {
   walk(allItems);
   for (const [k, opt] of [...optimisticallyResolved.entries()]) {
     const it = byKey.get(k);
-    if (!it || isResolvedReply(it) || it.content_hash !== opt.hash) {
+    if (!it || isResolvedReply(it) || it.content_hash !== opt.hash || (opt.waiting && opt.graph !== app.graph)) {
       optimisticallyResolved.delete(k);
     }
   }
@@ -1629,18 +1631,32 @@ export function linkNotice(notice) {
   else flash(notice);
 }
 
+function captureInbox() {
+  const {section, tab, project, expanded, snoozedOpen, selectedTopicId, selectedKey,
+    agentId, card, sessionView, sessionAgentId, sessionOrigin, sessionMessageId, trigger, revealed, pausedNext, next} = fs;
+  return {view: captureFocusView($('popover')), list: $('popover').classList.contains('review-list'),
+    search: captureSearch(),
+    place: {section, tab, project, expanded, snoozedOpen, selectedTopicId, selectedKey,
+      agentId, card, sessionView, sessionAgentId, sessionOrigin, sessionMessageId, trigger, revealed, pausedNext, next}};
+}
+
+function restoreInbox(origin, focus = true) {
+  Object.assign(fs, origin.place);
+  restoreSearch(origin.search);
+  fs.shown = null;
+  setActiveTabMeta(fs.section);
+  // Bind the selected card before switching a single-pane window back to its list.
+  renderFocusStage();
+  showReviewList(origin.list);
+  restoreScroll(origin.view, focus);
+}
+
 function linkReturn() {
   const origin = fs.linkOrigin;
   if (!origin) return false;
   navigation++;
   fs.linkOrigin = null;
-  Object.assign(fs, origin.place);
-  restoreSearch(origin.search);
-  fs.shown = null;
-  setActiveTabMeta(fs.section);
-  showReviewList(origin.list);
-  renderFocusStage();
-  restoreScroll(origin.view);
+  restoreInbox(origin);
   return true;
 }
 
@@ -1680,15 +1696,7 @@ export async function openLinkedCard(key, trigger, current) {
   }
   if (cancelled()) return;
   if (!target) return linkNotice('Card not found');
-  let linkOrigin = null;
-  if (INBOX_IN_CHAT && isFocusStageOpen() && trigger && $('popover').contains(trigger)) {
-    const {section, tab, project, expanded, snoozedOpen, selectedTopicId, selectedKey,
-      agentId, card, sessionView, sessionAgentId, sessionOrigin, sessionMessageId, trigger: from, revealed, pausedNext, next} = fs;
-    linkOrigin = {view: captureFocusView($('popover')), list: $('popover').classList.contains('review-list'),
-      search: captureSearch(),
-      place: {section, tab, project, expanded, snoozedOpen, selectedTopicId, selectedKey,
-        agentId, card, sessionView, sessionAgentId, sessionOrigin, sessionMessageId, trigger: from, revealed, pausedNext, next}};
-  }
+  const linkOrigin = INBOX_IN_CHAT && isFocusStageOpen() && $('popover').contains(trigger) ? captureInbox() : null;
   const agent = target.agentId && app.model.allById.get(target.agentId);
   const owner = INBOX_IN_CHAT && agent && t3Env(agent) === target.agentEnv ? agentRef(agent) : null;
   openFocusStage(target.section, {itemKey: key, trigger, linkOrigin, reveal: target.topicId, owner});
@@ -1706,7 +1714,17 @@ export function openFocusStage(tab, options = {}) {
       openFocusStage(tab, options);
     })) return;
   }
-  showFocusStage(tab, options);
+  if (INBOX_IN_CHAT && !options.enlarge && !options.restoring && !options.sessionView && !options.linkOrigin &&
+      (options.agentId || options.itemKey || options.topicId)) {
+    const proj = projectCurrentInbox({agentId: options.agentId || null, project: 'All', query: ''});
+    const id = options.topicId || (options.itemKey && topicIdFor(options.itemKey));
+    const section = tab === 'agent' ? pickAgentFocusTab(proj.counts) : normalizeSection(options.section || tab);
+    const issue = options.trigger?.matches?.('.delivery-issue') && [...proj.byTopic.values()].find(t => t.hasIssue);
+    const topic = id ? proj.allByTopic.get(id) : issue || firstUsefulTopicInSection(proj, section) || firstAvailableTopic(proj, section);
+    if (openExistingSubject(topic, options.trigger, tab === 'agent' ? options.agentId : null)) return;
+  }
+  if (INBOX_IN_CHAT && !options.restoring) moveWindows(() => showFocusStage(tab, options));
+  else showFocusStage(tab, options);
 }
 
 function showFocusStage(tab, {
@@ -1722,10 +1740,12 @@ function showFocusStage(tab, {
   reveal = null,
   list = null,
   owner = null,
+  restoring = false,
+  enlarge = false,
+  resume = null,
 } = {}) {
   if (!app.model) return;
   const popover = $('popover');
-  const backdrop = $('focus-backdrop');
   navigation++;
   fs.next = fs.pausedNext = fs.shown = null;
   if (!INBOX_IN_CHAT) clearUndoBanner();
@@ -1738,7 +1758,7 @@ function showFocusStage(tab, {
   fs.linkOrigin = linkOrigin;
   fs.revealed = reveal;
   const general = !agentId && !sessionView && !wantedKey && !wantedTopicId && !unreadOnly && tab !== 'session';
-  beginReview(popover, trigger, list ?? general);
+  beginReview(popover, trigger, list ?? general, restoring, enlarge, resume?.slim);
   fs.sessionAgentId = null;
   fs.agentId = agentId && focusAgent(agentId) ? agentId : null;
   fs.cardAgentId = fs.compose = fs.sessionOrigin = null;
@@ -1751,6 +1771,14 @@ function showFocusStage(tab, {
   fs.project = 'All';
   fs.card = null;
   freshAcks.clear();
+  fs.open = true;
+  if (resume) {
+    fs.linkOrigin = resume.linkOrigin;
+    for (const key of resume.fresh) freshAcks.add(key);
+    mountFocusStage(popover);
+    restoreInbox(resume, resume.focus);
+    return;
+  }
 
   const wantsSession = tab === 'session' || sessionView === true;
   const wantsUnread = tab === 'unread' || unreadOnly === true;
@@ -1763,7 +1791,6 @@ function showFocusStage(tab, {
     fs.sessionOrigin = {topicId: resolvedTopicId, section: targetSection, agentId: fs.agentId, project: 'All', railScroll: 0, detailScroll: 0};
   }
 
-  fs.open = true;
   fs.section = targetSection;
   fs.tab = targetSection;
 
@@ -1811,6 +1838,20 @@ function showFocusStage(tab, {
   fs.trigger.pill = trigger?.matches?.('.threads-chip') ? '.threads-chip'
     : MAP_PILLS[POPOVER_KIND[targetSection] || 'now'];
 
+  mountFocusStage(popover);
+  setActiveTabMeta(targetSection);
+  const chat = renderFocusStage();
+  if (restoring && INBOX_IN_CHAT) return;
+  if (chat) chat.focus();
+  else if (INBOX_IN_CHAT && trigger?.matches?.('.chat-expand') && focusMessage()) return;
+  else {
+    scrollRailToSection(targetSection, {instant: true});
+    if (INBOX_IN_CHAT && (wantedKey || wantedTopicId)) popover.querySelector('.fs-row.active')?.scrollIntoView({block: 'nearest'});
+    focusActiveJump();
+  }
+}
+
+function mountFocusStage(popover) {
   unmountTalk();   // the conversation on show opens anew, at what came in
   if (!INBOX_IN_CHAT) hideDisplay(true);
   syncBarHeight();
@@ -1820,17 +1861,9 @@ function showFocusStage(tab, {
   popover.style.top = '';
   popover.setAttribute('role', 'dialog');
   if (!INBOX_IN_CHAT) popover.setAttribute('aria-modal', 'true');
-  setActiveTabMeta(targetSection);
-
+  const backdrop = $('focus-backdrop');
   if (backdrop) backdrop.hidden = INBOX_IN_CHAT;
   document.body.classList.add(INBOX_IN_CHAT ? 'chat-review-open' : 'focus-stage-open');
-  const chat = renderFocusStage();
-  if (chat) chat.focus();
-  else {
-    scrollRailToSection(targetSection, {instant: true});
-    if (INBOX_IN_CHAT && (wantedKey || wantedTopicId)) popover.querySelector('.fs-row.active')?.scrollIntoView({block: 'nearest'});
-    focusActiveJump();
-  }
 }
 
 function ensureTopicMaterialized(proj, section, topicId) {
@@ -1906,7 +1939,7 @@ export function restoreFocusStage() {
     agentId: place.agentId,
     sessionView: !!place.sessionView,
     sessionAgentId: place.sessionAgentId || null,
-    list: place.list, reveal: place.reveal, owner: place.owner,
+    list: place.list, reveal: place.reveal, owner: place.owner, restoring: true,
   });
   if (!isFocusStageOpen()) return;
   for (const key of place.fresh || []) freshAcks.add(key);
@@ -1927,9 +1960,9 @@ function detailReader(root) {
   return cardScroller(root.querySelector('.fs-scroll'));
 }
 
-function restoreScroll(view) {
+function restoreScroll(view, focus = true) {
   const popover = $('popover');
-  restoreFocusView(popover, view);
+  restoreFocusView(popover, view, focus);
   const detail = detailReader(popover), at = detail?.scrollTop;
   const pictures = [...detail?.querySelectorAll('img') || []].filter(img => !img.complete);
   if (pictures.length) {
@@ -2251,28 +2284,39 @@ function captureFocusView(popover) {
     ackKey: inPop ? active.dataset.ackKey || null : null,
     searchSel: inPop && active.matches('.fs-search-in') ? [active.selectionStart, active.selectionEnd] : null,
     caret: INBOX_IN_CHAT && inPop ? fieldSelection(active) : null,
+    // An editor keeps its selection while another window has the keyboard.
+    editor: INBOX_IN_CHAT ? fieldSelection(popover.querySelector('.fs-card .fs-followup-in')) : null,
     inside: inPop,
   };
 }
 
-function restoreFocusView(popover, view) {
+function restoreFocusView(popover, view, focus = true) {
   if (!view) return;
   const shell = popover.querySelector('.fs-shell');
   const projects = popover.querySelector('.fs-projects');
   const rail = popover.querySelector('.fs-rail-list');
   const detail = detailReader(popover);
-  const sameTopic = !view.topicId || view.topicId === fs.selectedTopicId;
+  const inbox = popover === $('popover');
+  const sameTopic = !view.topicId || view.topicId === (inbox ? fs.selectedTopicId : popover.querySelector('.fs-card')?.dataset.topicId);
+  const newHeading = inbox && focusHeadingOnNextRender;
   if (shell && view.shellScroll) shell.scrollTop = view.shellScroll;
   if (projects && view.projectScroll) projects.scrollLeft = view.projectScroll;
   if (rail && view.railScroll) rail.scrollTop = view.railScroll;
-  // Never inherit mid-page detail scroll onto a DIFFERENT subject (A04).
-  if (detail && sameTopic && view.detailScroll) detail.scrollTop = view.detailScroll;
-  if (focusHeadingOnNextRender || (sameTopic && view.heading)) {
-    focusHeadingOnNextRender = false;
+  // A new heading gets the top of the card. Ordinary refreshes keep the reader's place.
+  if (detail && newHeading) detail.scrollTop = 0;
+  else if (detail && sameTopic && view.detailScroll) detail.scrollTop = view.detailScroll;
+  if (sameTopic && view.editor) {
+    const editor = popover.querySelector('.fs-card .fs-followup-in');
+    if (editor?.dataset.tierControl === view.editor.control) editor.setSelectionRange(...view.editor.range);
+  }
+  if (!focus) return;
+  if (newHeading || (sameTopic && view.heading)) {
+    if (inbox) focusHeadingOnNextRender = false;
     const h = popover.querySelector('.fs-detail h2.fs-title');
     if (h) {
       h.tabIndex = -1;
-      h.focus({preventScroll: true});
+      // Delivery can finish after the reader has started work in another window.
+      if (view.inside || document.activeElement === document.body) h.focus({preventScroll: true});
       return;
     }
   }
@@ -2290,16 +2334,17 @@ function restoreFocusView(popover, view) {
     if (view.searchSel && target.setSelectionRange) target.setSelectionRange(...view.searchSel);
     else if (sameTopic && view.caret && target.dataset.tierControl === view.caret.control) target.setSelectionRange?.(...view.caret.range);
   }
-  if (view.inside) recoverFocus();
+  if (view.inside) recoverFocus(popover);
 }
 
-function recoverFocus() {
+function recoverFocus(root = $('popover')) {
   const active = document.activeElement;
   if (active && active !== document.body) return;
-  $('popover').querySelector('.fs-card h2.fs-title, .fs-card, .fs-all-clear .fs-pri-btn')?.focus({preventScroll: true});
+  root.querySelector('.fs-card h2.fs-title, .fs-card, .fs-all-clear .fs-pri-btn')?.focus({preventScroll: true});
 }
 
 function refreshAfterReply() {
+  if (INBOX_IN_CHAT) syncChatWorkspace();
   if (!isFocusStageOpen()) return;
   H.refreshFocusStage();
   recoverFocus();
@@ -2433,8 +2478,7 @@ export function handleFocusKeydown(e, anywhere = false) {
     if (INBOX_IN_CHAT && !list) {
       if (fs.query) { searchInbox(''); return true; }
       if (linkReturn()) return true;
-      const shrink = shrinkButton();
-      if (shrink) { shrink.click(); return true; }
+      if (stepChatsDown()) return true;
     }
     if (fs.sessionView && !list) {
       leaveSession();
@@ -2548,7 +2592,10 @@ export function handleFocusKeydown(e, anywhere = false) {
 }
 
 /* ---------- syncPendingAcks inside Focus Stage ---------- */
-let syncOpenFyi = null;   // the controls of the FYI card on show
+const fyiControls = new WeakMap();
+function syncOpenFyi() {
+  for (const detail of document.querySelectorAll('.fs-card.ack')) fyiControls.get(detail)?.();
+}
 function isFyiTopicEligibleForBatchAck(topic) {
   const it = topic?.card;
   if (!it || it.role !== 'acknowledgment' || !it.content_hash) return false;
@@ -2574,8 +2621,8 @@ function displayedBatch(btn, group) {
 
 export function syncFocusPendingAcks() {
   const popover = $('popover');
+  syncOpenFyi();
   if (!isFocusStageOpen()) return;
-  syncOpenFyi?.();
   for (const node of popover.querySelectorAll('.fs-row[data-item-key], .ack[data-item-key]')) {
     node.classList.toggle('acking', isAckPending(node.dataset.itemKey));
   }
@@ -3108,7 +3155,7 @@ function arrangeReviewHead(head, rail, sessionBar = null) {
 
 const fact = (text, cls = '') => el('span', 'fs-meta-pill' + (cls && ' ' + cls), text);
 
-function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = null, history = false} = {}) {
+function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = null, history = false, slot = null} = {}) {
   const top = el('div', 'fs-top'), row = top.appendChild(el('div', 'fs-title-row'));
   const h = el('h2', 't-reason fs-title', title);
   h.tabIndex = -1;
@@ -3118,7 +3165,7 @@ function renderCardTop(it, {title = it.title, facts = [], tools = [], beside = n
   if (tools.length) row.appendChild(renderTools('fs-item-tools', tools));
   if (saidByHeader(it, history)) {
     if (otherProject(it)) facts = [...facts, fact(otherProject(it))];
-  } else if (ownerLabel(it) && !(INBOX_IN_CHAT && !fs.next && !history && it.agentId && fs.cardAgentId === it.agentId && focusAgent(it.agentId))) {
+  } else if (!slot && ownerLabel(it) && !(INBOX_IN_CHAT && !fs.next && !history && it.agentId && fs.cardAgentId === it.agentId && focusAgent(it.agentId))) {
     const line = top.appendChild(el('div', 'fs-agent-line'));
     line.appendChild(renderAgentLine('fs-agent-facts', {name: ownerLabel(it), abbr: it.agentAbbr, cliClass: it.agentCliClass,
       project: projectOf(it), agent: history ? null : ownerOf(it), why: it.agent_why}, true));
@@ -3603,7 +3650,7 @@ function renderAllClear(proj) {
   return detail;
 }
 
-function renderNestedTree(children, depth = 0) {
+function renderNestedTree(children, depth = 0, slot = null) {
   const list = el('ul', 'fs-nested-list' + (depth > 0 ? ' deep' : ''));
   for (const child of children) {
     const childKey = itemKey(child);
@@ -3618,11 +3665,11 @@ function renderNestedTree(children, depth = 0) {
     if (!app.ui.obfuscate && (child.summary || child.next)) {
       btn.appendChild(el('div', 'fs-nested-sub', child.summary || child.next));
     }
-    btn.addEventListener('click', () => selectEntry(childKey, {resetDetailScroll: true}));
+    btn.addEventListener('click', () => slot ? openLinkedCard(childKey, btn, slot.fits) : selectEntry(childKey, {resetDetailScroll: true}));
     li.appendChild(btn);
     const grandKids = activeChildrenOf(child);
     if (grandKids.length) {
-      li.appendChild(renderNestedTree(grandKids, depth + 1));
+      li.appendChild(renderNestedTree(grandKids, depth + 1, slot));
     }
     list.appendChild(li);
   }
@@ -3694,9 +3741,9 @@ function carryCardDraft(card) {
 const wholeReply = agent => agent && canChatAgent(focusAgent(agent.id)) ? id => openChat(agent.id, id) : null;
 
 // What he and this agent said about the item, as the last part of its card; null where there can be nothing.
-const cardTalk = (it, agent, options = {}) => mountTalk(agent || wroteWith(it), threadOf(it), {
-  whole: wholeReply(agent), topicId: options.topicId || topicIdFor(it), ...options,
-});
+const cardTalk = (it, agent, options = {}, slot = null) => mountTalk(agent || wroteWith(it), threadOf(it), {
+  whole: slot?.whole || wholeReply(agent), topicId: options.topicId || topicIdFor(it), ...options,
+}, slot?.mount);
 // Whom he last wrote to about it, where its agent has closed: the app still has what was said.
 function wroteWith(it) {
   const talk = it.talk || talks().filter(t => t.thread === threadOf(it)).sort((a, b) => lastWord(b) - lastWord(a))[0];
@@ -3718,23 +3765,68 @@ function noteTalk(it, req, result, kind, hash) {
 
 const wrote = key => { const {words, image, preparing} = unsentMessage(key); return !!words || !!image || preparing; };
 
+// Keep the same conversation selected as it moves to Threads. A discussion may be back by the first refresh.
+function handedToAgent(it, req, result, originalCard) {
+  const tid = topicIdFor(it), key = itemKey(it), {to, task, record} = req;
+  const waiting = record.mark.kind === 'ask';
+  recordSyncErrors.delete(tid);
+  optimisticallyResolved.set(key, {
+    ...record.mark, choice: record.choice || record.mark.choice, hash: task.hash, replied_at: new Date().toISOString(),
+    ...(waiting ? {waiting, request: req.id, graph: app.graph} : {}),
+  });
+  localSettled.delete(tid);
+  localFollowed.set(tid, {
+    followedAt: Math.floor(Date.now() / 1000), answerSummary: record.mark.summary, originalCard,
+    agentId: to.id, agentEnv: to.env || '', status: sentStatus(result),
+  });
+  if (!fs.next && viewingTopic(tid)) {
+    fs.section = fs.tab = 'threads';
+    setActiveTabMeta('threads');
+    focusHeadingOnNextRender = true;
+  }
+  followTopic({topic_id: tid, card_key: key, title: req.subject, agent: to.id, env: to.env,
+    project: to.projectName || it.projectName, kind: 'task'}).catch(() => {});
+  broadcastInbox({type: 'follow', topicId: tid});
+  replyRecorded();
+}
+
+function pickedOption(it) {
+  const key = cardKey('task', it), pick = H.cardChoices.get(key);
+  if (!pick || H.cardHashes.get(key) !== it.content_hash) return null;
+  return it.choices?.find(c => c.key === pick) || null;
+}
+
+// Enter answers a plain task or an explicit pick. It never accepts a recommendation by itself.
+const answersOnEnter = it => !it.actions?.length && (!it.choices?.length || !!pickedOption(it));
+
 // The field of a card and what leaves it as a message: the discussion of an open item, or the follow-up on an answered one.
 // `tab` is the list the item belongs to; `change` runs whenever the delivery state may have moved. `pins` are the pinnedNotes
 // that go along. The caller calls sync() once its own controls exist, and edited() when a pin changes.
 // A task card answers with the same words. Its buttons are the `row` below the field, where it places `send`. `onEnter`: Enter
-// answers there. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
+// answers there, and `send` only talks. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
 // arrived with one, so only an edit, told to `edit`, makes them new.
-function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null}) {
+function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null, slot = null}) {
   const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity' && !closedCard;
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
   state.keepFailed = true;
+  // In a compact task one field shows both the answer's and the discussion's delivery status.
+  const taskKey = compact?.taskDetail && cardKey('task', it);
+  const answerState = taskKey && (H.pendingSends.get(taskKey) || {keepFailed: true});
+  let reply, picked;
+  if (answerState) {
+    H.syncCardRevision(it, taskKey, answerState, wrote(deliveryKey) || hasPins(deliveryKey));
+    picked = pickedOption(it);
+    if (answersOnEnter(it)) onEnter = () => {
+      if (held() || hasActiveDelivery(deliveryKey) || !compact.fits() || pickedOption(it) !== picked) return;
+      reply.answerOnEnter();
+    };
+    edit = () => H.forgetOutcome(taskKey, answerState);
+  }
   // A new chat gets its id from his words as it goes out. Until then the field counts one of the same length.
   const replyTarget = it.fresh ? null : it.talk ? threadOf(it) : it.bridge ? itemKey(it) : replyTo(it);
   const wireFor = (words, chat) => messageTag({from: 'user', reply_to: it.fresh ? (chat || chatId(words)) : replyTarget,
     ...(it.fresh ? {new: 'true'} : {})}, words + (pins?.text() || ''));
-  // On a decision card a question leaves its Asked mark.
-  const marksAsked = open && tab !== 'fyi' && !isReadOnlyItem(it) && !!it.content_hash &&
-    !!(it.choices?.length || it.actions?.length);
+  const marksAsked = open && !isReadOnlyItem(it) && !!it.content_hash && (it.tier === 'now' || it.tier === 'later');
   // A message about a bridge has no card that an agent could look up.
   function recordOf(words, chat) {
     if (chat) return {kind: 'thread', name: agent.name, words, thread: chat};
@@ -3751,7 +3843,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   } else if (INBOX_IN_CHAT && !compact) {
     const action = onEnter ? 'Answer' : !open || chatting ? 'Follow-up' : 'Discuss';
     box.appendChild(el('div', 'fs-message-label', `${action} · ${it.title || it.id}`));
-  } else if (open && !chatting && !row) box.appendChild(el('div', 'fs-message-label', 'Discussion'));
+  } else if (open && !chatting && !row) box.appendChild(el('div', 'fs-message-label', onEnter ? 'Answer' : 'Discussion'));
 
   const form = el('form', 'fs-note-row fs-followup-row');
   const input = el('textarea', 'card-note-in fs-followup-in'), label = open && !chatting ? (onEnter ? 'Discuss' : 'Discuss ↵') : 'Send ↵';
@@ -3768,6 +3860,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   send.type = onEnter ? 'button' : 'submit';
   send.dataset.tierControl = 'message-send:' + key;
   form.classList.toggle('with-row', !!row);
+  form.toggleAttribute('data-answers', !!onEnter);
 
   const imageScope = cardScope(it);
   if (!inFlight(state)) keepDraftFiles(deliveryKey, state, imageScope);
@@ -3821,22 +3914,24 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
 
   function sync({resetDraft = false} = {}) {
     if (resetDraft) input.value = '';
-    const over = tooLong(), busy = !!state.busy;
+    const over = tooLong();
+    const outcome = answerState && (answerState.busy || answerState.uncertain || answerState.failed || answerState.stopped) ? answerState : state;
     syncLock();
     if (hostOpen) syncOpenInHostLink(hostOpen, app.model ? app.model.allById.get(agent.id) || null : agent);
-    send.textContent = H.syncStopped(stopped, state, agent) ? resumeLabel(label) : label;
-    send.hidden = !!state.uncertain;
+    send.textContent = H.syncStopped(stopped, outcome, agent) ? resumeLabel(label) : label;
+    send.hidden = !!outcome.uncertain;
     attachment?.draw();
-    checkBtn.hidden = !H.canCheck(state);
-    checkBtn.disabled = busy;
-    if (failOpen) failOpen.hidden = !state.failed && !state.uncertain;
-    notice.textContent = over ? 'Over 8192 bytes' : noticeText(state.notice, app.ui.obfuscate);
+    checkBtn.hidden = !H.canCheck(outcome);
+    checkBtn.disabled = !!outcome.busy;
+    if (failOpen) failOpen.hidden = !outcome.failed && !outcome.uncertain;
+    notice.textContent = over ? 'Over 8192 bytes' : noticeText(outcome.notice, app.ui.obfuscate);
     status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
+    if (!compact) deliveryChanged(deliveryKey);
     change();
   }
 
-  const detach = compact ? H.attachDeliveryView(deliveryKey, state, sync) : null;
-  if (!compact) state.render = opts => {
+  const detach = compact || slot ? H.attachDeliveryView(deliveryKey, state, sync) : null;
+  if (!detach) state.render = opts => {
     deliveryChanged(deliveryKey);
     const revised = dropRevisedScreenshots();
     syncFocusPendingAcks();
@@ -3874,17 +3969,22 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       else tellAccepted(result, agent.name, agent.host, href);
     }
     state.busy = false;
+    if (req?.record?.mark && !notStarted && result.settled !== false && result.recorded !== false && !state.obfuscated && !app.ui.obfuscate) {
+      const live = currentItem(key);
+      if (live?.content_hash === req.task.hash && !reassigned(live, req.to)) {
+        handedToAgent(it, req, result, it);
+        if (fs.next?.key === key) arrived(key, said, {checkedRound: fs.next});
+      }
+    }
     state.render?.({resetDraft: true});
     refreshAfterReply();
-    if (req && marksAsked && !notStarted) {
-      if (result.settled !== false) replyRecorded();
-    }
     setTimeout(refresh, 400);
   }
 
   // The item may have been revised, closed or handed to another agent while typing held back the redraw.
   function itemChanged() {
     if (compact && !compact.fits()) return true;
+    if (slot && !slot.fits()) return true;
     if (chatting || closedCard) return false;
     const live = currentItem(key);
     return !live || messageKey(live) !== deliveryKey || live.content_hash !== it.content_hash ||
@@ -3892,7 +3992,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   }
   function reviewAgain() {
     if (state.obfuscated || app.ui.obfuscate) return;
-    if (!isFocusStageOpen()) {
+    if (compact || slot || !isFocusStageOpen()) {
       flash('Item changed');
       syncChatWorkspace();
       return;
@@ -3924,7 +4024,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       if (!e.repeat) form.requestSubmit();   // a held Enter that came to this field must not send the saved draft
     }
   });
-  if (!compact && !it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
+  if (!compact && !slot && !it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
   form.addEventListener('submit', e => {
     e.preventDefault();
     (onEnter || sendMessage)();
@@ -3949,8 +4049,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       state.busy = false;
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
       if (changed) { reviewAgain(); return; }
-      state.render?.();
-      showStopped(state, agent, tab, key, href, true);
+      showUnsentMessage(state, agent, tab, key, href);
       return;
     }
     const chat = it.fresh ? chatId(words) : it.talk ? threadOf(it) : null;
@@ -3958,7 +4057,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target, chat,
       name: agent.name, text, dropPins, subject: it.fresh ? chatTitle(words, chat) : it.title || it.id || '', tagged: true,
       record: recordOf(text, chat),
-      context: chatting ? 'Agents Map · Chat' : tab === 'fyi' ? 'Agents Map · FYI discussion' : open ? 'Agents Map · Task discussion' : cardKind === 'FYI' ? 'Agents Map · FYI follow-up' : 'Agents Map · Task reply',
+      context: chatting ? 'Map · Chat' : tab === 'fyi' ? 'Map · FYI discussion' : open ? 'Map · Task discussion' : cardKind === 'FYI' ? 'Map · FYI follow-up' : 'Map · Task reply',
       ...attachmentMarks(image), allowResume: warned, to,
       when: it.fresh && agent.host === 'minibrain-agent' && app.graph?.minibrain_agent?.connected === true ? 'after_turn' : null,
       // The server refuses a revision that is no longer current. It keeps none of this, and does not look up FYIs.
@@ -3970,9 +4069,17 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     syncFocusPendingAcks();
   }
   checkBtn.addEventListener('click', () => {
+    if (answerState && H.canCheck(answerState)) return reply.checkAnswer();
     if (H.sendEnabled(agent)) H.checkDelivery(deliveryKey, state, state.request?.onAccepted || accept, lockedNotice(agent));
   });
-  return {box, send, state, sync, syncLock, edited, detach, locked: () => H.deliveryLocked(state)};
+  const message = {box, send, state, sync, syncLock, edited, detach, locked: () => H.deliveryLocked(state)};
+  if (slot) slot.message = message;
+  if (answerState) {
+    const notes = pinnedNotes(it, activeHeroImage(it, key, picked));
+    reply = taskAnswers(it, {detail: compact.taskDetail, message, state: answerState, status, stopped, sel: picked, notes, syncFooterState: sync});
+    message.detach = () => { detach(); reply.detach(); };
+  }
+  return message;
 }
 
 // Tells the agent that an answer no longer counts. It is withdrawn already, so nothing depends on this line arriving, and
@@ -3994,7 +4101,7 @@ async function tellReopened(it, agent, href, ownKey, state) {
       (!INBOX_IN_CHAT || (sameTarget(agent) && H.targetFits(state, agent)))) {
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: agent.name, text: words, subject: it.title || it.id || '', tagged: true,
-      context: 'Agents Map · Task reply', attached: false, allowResume: false, to, task: null, record: cardRecord(it, agent, 'withdrawal', ''),
+      context: 'Map · Task reply', attached: false, allowResume: false, to, task: null, record: cardRecord(it, agent, 'withdrawal', ''),
     };
     let taken = false;
     await H.submitDelivery(ownKey, state, wire, result => {
@@ -4052,7 +4159,7 @@ async function askTitles() {
   for (const t of missing) untitled.add(talkKey(t));
   let chats;
   try { ({chats} = await listChats()); } catch { return; }
-  if (app.ui.obfuscate || !Array.isArray(chats)) return;
+  if (app.ui.obfuscate || !Array.isArray(chats) || !chats.some(chat => chat.title)) return;
   for (const chat of chats) if (chat.title) chatTitles.set(talkKey(chat), chatTitle(chat.title));
   if (isFocusStageOpen()) H.refreshFocusStage();
 }
@@ -4180,16 +4287,6 @@ function syncMarks() {
     }
   } else {
     unreadPill?.remove();
-  }
-  // Refresh ✓ Settle availability in place if unread just cleared on the currently open topic!
-  const settleBtn = $('popover').querySelector('[data-tier-control^="settle:"]');
-  if (settleBtn && fs.selectedTopicId) {
-    const curTopic = proj.byTopic.get(fs.selectedTopicId);
-    if (curTopic) {
-      const gate = canSettleTopic(curTopic);
-      settleBtn.hidden = !gate.ok;
-      settleBtn.disabled = !gate.ok;
-    }
   }
 }
 
@@ -4536,6 +4633,30 @@ function nextNowButton(proj) {
   return btn;
 }
 
+// The compact card shows the exact option picked in the inbox.
+function compactTask(topic) {
+  if (!topic.cardKey || topic.isChat) return null;
+  const {replyObj, srcCard} = threadDecision(topic);
+  const card = topic.isOpenDecision ? topic.card : srcCard;
+  if (!card) return null;
+  const body = el('div', 'chat-task');
+  body.appendChild(el('h2', 'fs-title', card.title || topic.title));
+  // An earlier turn may still be waiting when the agent asks the question again.
+  if (!topic.isOpenDecision && topic.statusLabel) body.appendChild(fact(topic.statusLabel));
+  if (replyObj && !topic.isOpenDecision) body.appendChild(renderDecision(replyObj, card));
+  else {
+    const picked = pickedOption(card);
+    renderQuestionBody(body, card, itemKey(card), picked || card.choices?.find(c => c.recommended),
+      {editable: false, locked: true, selectedKey: picked?.key});
+  }
+  return body;
+}
+
+function taskDiscussionHeld({topic, item, key}) {
+  return hasPins(key) || hasActiveDelivery(cardKey('task', item)) || needsReviewMap.has(topic.topicId) ||
+    (wrote(key) && wordsFor.has(key) && wordsFor.get(key) !== item.content_hash);
+}
+
 function threadItem(topic, agent) {
   if (topic.isChat) return chatItem(topic.talk || {agent: agent.id, env: topic.agentEnv, thread: topic.topicId.slice(5)}, topic.title);
   return topic.card || resolvedCardFor(topic.cardKey, topic.title, agent.id);
@@ -4548,7 +4669,116 @@ function followedThread(topic) {
   }
 }
 
-function renderThreadDetail(topic, proj) {
+function renderQuestionBody(scroll, it, key, shown, options, pins = {}) {
+  // Full un-clamped summary/next/nowReason
+  const parts = cardProse(it);
+  if (parts.length) {
+    const bodyBox = el('div', 'tier-body fs-body');
+    parts.forEach((part, i) => {
+      const para = el('p', i === 0 ? 'fs-lead' : 'fs-sub');
+      appendLinkedText(para, part);
+      bodyBox.appendChild(para);
+    });
+    scroll.appendChild(bodyBox);
+  }
+  const continuing = renderContinuing(it);
+  if (continuing) scroll.appendChild(continuing);
+  const banner = renderImpactBanner(it);
+  if (banner) scroll.appendChild(banner);
+
+  renderCardEvidence(scroll, it, key, shown, options, pins);
+}
+
+function renderCardEvidence(scroll, it, key, shown, options, pins = {}) {
+  const {editable} = options;
+  if (!app.ui.obfuscate) {
+    const kpis = renderMetricsGrid(it.metrics);
+    if (kpis) scroll.appendChild(kpis);
+    let hero = null;
+    if (isVisualGrid(it)) {
+      const grid = renderVisualChoiceGrid(it, key, options);
+      if (grid) scroll.appendChild(grid);
+    }
+    if (hasHeroPreview(it) || (INBOX_IN_CHAT && isVisualGrid(it) && shown?.image?.url)) {
+      hero = renderHeroPreview(it, key, {
+        editable: editable || !!it.gone,
+        selectedChoice: shown,
+        // Pins are part of the message, so they are locked with it.
+        ...pins,
+      });
+      if (hero) scroll.appendChild(hero);
+    }
+
+    const checks = renderChecksList(it.checks);
+    if (checks) scroll.appendChild(checks);
+    const table = renderComparisonTable(it.table);
+    if (table) scroll.appendChild(table);
+
+    if (it.choices?.length && !isVisualGrid(it)) {
+      const rows = renderChoiceRows(it, key, options);
+      if (hero) {   // seen at once: side by side, and a wide picture above its choices
+        const pair = el('div', 'fs-decide'), img = hero.querySelector('.rc-hero-img');
+        const place = () => {
+          pair.classList.toggle('loading', !img.naturalWidth);
+          pair.classList.toggle('wide', img.naturalWidth > 2.2 * img.naturalHeight);
+        };
+        img.addEventListener('load', place);
+        place();
+        hero.replaceWith(pair);
+        pair.append(hero, rows);
+      } else scroll.appendChild(rows);
+    }
+  }
+}
+
+// Older records have only the words. Borrow the rest only from the very same revision.
+function savedQuestion(key, decision, live = null) {
+  const [source, id] = key.split('/');
+  const q = decision.question;
+  const same = live?.content_hash === decision.hash ? live : null;
+  if (q) return {...q, source, id, content_hash: decision.hash, waitingOn: [],
+    image: q.image || same?.image, prevImage: q.prev_image || same?.prevImage,
+    preview: q.preview || same?.preview, previewName: q.preview_name || same?.previewName,
+    choices: q.choices?.map(c => ({...c, image: c.image || same?.choices?.find(o => o.key === c.key)?.image})),
+    deliveryDate: q.delivery_date, deliveryAt: q.delivery_at, pastDelivery: q.past_delivery};
+  if (same) return same;
+  const asked = decision.asked || {};
+  return {source, id, title: asked.title, summary: asked.summary, next: asked.details,
+    choices: Object.entries(asked.options || {}).map(([key, label]) => ({key, label, recommended: key === asked.recommended}))};
+}
+
+function renderDecision(reply, card, previous = false, slot = null) {
+  const sum = el('details', 'fs-decision-summary');
+  sum.open = true;
+  const head = sum.appendChild(el('summary', 'fs-decision-summary-head'));
+  head.appendChild(el('strong', '', reply.kind === 'dismissal' ? 'Dismissed' : (reply.summary || 'Answered')));
+  if (reply.replied_at) head.appendChild(H.replyTime(reply));
+  if (card) {
+    const body = sum.appendChild(el('div', 'fs-thread-sub'));
+    const key = 'decision:' + itemKey(card);
+    if (previous && card.title) body.appendChild(renderCardTop(card, {
+      facts: card.tier ? taskFacts(card) : [], tools: [pageTool(card)],
+      slot, beside: renderVersionSwitch(card, key, () => slot ? slot.redraw() : renderFocusStage()),
+    }));
+    const selected = card.choices?.find(c => c.key === reply.choice);
+    renderQuestionBody(body, card, key, selected || card.choices?.find(c => c.recommended),
+      {editable: false, selectedKey: selected?.key, locked: true, previous});
+  }
+  return sum;
+}
+
+function threadDecision({card: liveCard, cardKey, decision, topicId}) {
+  const key = liveCard && itemKey(liveCard);
+  const dismissed = key && optimisticallyDismissed.get(key);
+  const opt = key && (optimisticallyResolved.get(key) || (dismissed && {kind: 'dismissal', summary: 'Dismissed without answering', replied_at: dismissed.replied_at}));
+  const followed = !app.ui.obfuscate && localFollowed.get(topicId);
+  const replyObj = opt || decision || liveCard?.reply || (followed?.answerSummary ? {summary: followed.answerSummary} : null);
+  const srcCard = decision && !opt ? savedQuestion(cardKey, decision, liveCard) : liveCard || followed?.originalCard;
+  const revised = !!(liveCard && decision && !opt && decision.hash !== liveCard.content_hash);
+  return {replyObj, srcCard, revised};
+}
+
+function renderThreadDetail(topic, proj, slot = null) {
   const tid = topic.topicId;
   const liveCard = topic.card || null;
   const isSettled = topic.section === 'settled';
@@ -4568,6 +4798,8 @@ function renderThreadDetail(topic, proj) {
     facts.push(fact(topic.statusLabel, topic.hasIssue ? 'over' : topic.statusLabel === 'Done' ? 'done' : ''));
   }
   if (isSettled && topic.settledAt) facts.push(fact(ago(topic.settledAt)));
+  const {replyObj, srcCard, revised} = threadDecision(topic);
+  const top = revised ? liveCard : srcCard;
   const cardForTop = liveCard || {
     id: topic.cardKey?.split('/').pop() || tid,
     source: topic.cardKey?.includes('/') ? topic.cardKey.slice(0, topic.cardKey.lastIndexOf('/')) : '',
@@ -4580,10 +4812,14 @@ function renderThreadDetail(topic, proj) {
     projectName: topic.projectName,
   };
   scroll.appendChild(renderCardTop(cardForTop, {
-    title: topic.title || 'Conversation',
-    facts,
-    tools: liveCard ? [roadmapTool(liveCard), pageTool(liveCard)] : [],
+    slot, title: top?.title || topic.title || 'Conversation',
+    facts: replyObj && top?.tier && !app.ui.obfuscate ? [...facts, ...taskFacts(top)] : facts,
+    tools: [liveCard && roadmapTool(liveCard), pageTool(top)],
+    beside: top && renderVersionSwitch(top, (revised ? '' : 'decision:') + itemKey(top), () => slot ? slot.redraw() : renderFocusStage()),
   }));
+  if (revised && !app.ui.obfuscate) {
+    renderQuestionBody(scroll, {...liveCard, choices: []}, itemKey(liveCard), null, {editable: false});
+  }
 
   // Record sync warning if accepted by host but server outcome write failed (A09).
   const syncErr = recordSyncErrors.get(tid);
@@ -4641,44 +4877,8 @@ function renderThreadDetail(topic, proj) {
   }
 
   // Expandable original question & decision summary for answered or dismissed tasks
-  const optDismissed = liveCard ? optimisticallyDismissed.get(itemKey(liveCard)) : null;
-  const opt = liveCard ? (optimisticallyResolved.get(itemKey(liveCard)) || (optDismissed ? {kind: 'dismissal', summary: 'Dismissed without answering', replied_at: optDismissed.replied_at} : null)) : null;
-  const followedMeta = localFollowed.get(tid) || null;
-  const replyObj = liveCard?.reply || opt || (followedMeta?.answerSummary ? {summary: followedMeta.answerSummary} : null);
-  const srcCard = liveCard || followedMeta?.originalCard || null;
   if (replyObj && !app.ui.obfuscate) {
-    const sum = el('details', 'fs-decision-summary');
-    sum.open = true;
-    const summaryRow = sum.appendChild(el('summary', 'fs-decision-summary-head'));
-    summaryRow.appendChild(el('strong', '', topic.dismissed ? 'Dismissed' : (replyObj.summary || 'Answered')));
-    if (replyObj.replied_at) summaryRow.appendChild(H.replyTime(replyObj));
-    const prose = srcCard ? cardProse(srcCard) : [];
-    const hasChoices = !!(srcCard?.choices && srcCard.choices.length);
-    if (prose.length || srcCard?.impact || hasChoices) {
-      const body = el('div', 'fs-thread-sub');
-      for (const p of prose) {
-        const para = el('p', 'fs-decision-prose');
-        appendLinkedText(para, p);
-        body.appendChild(para);
-      }
-      if (srcCard?.impact) {
-        const imp = el('p', 'fs-decision-impact');
-        appendLinkedText(imp, 'Impact: ' + srcCard.impact);
-        body.appendChild(imp);
-      }
-      if (hasChoices) {
-        const list = el('ul', 'fs-decision-choices');
-        for (const c of srcCard.choices) {
-          const li = el('li');
-          li.append(el('strong', '', c.key + ': '), document.createTextNode(c.label || ''));
-          if (c.note) li.append(el('span', 'fs-decision-choice-note', ' · ' + c.note));
-          list.appendChild(li);
-        }
-        body.appendChild(list);
-      }
-      sum.appendChild(body);
-    }
-    scroll.appendChild(sum);
+    scroll.appendChild(renderDecision(replyObj, srcCard, revised, slot));
   } else if (topic.historyEntry && !app.ui.obfuscate) {
     const card = el('div', 'fs-thread-card');
     card.appendChild(el('div', 'fs-history-outcome', '✓ ' + topic.historyEntry.outcome));
@@ -4693,7 +4893,7 @@ function renderThreadDetail(topic, proj) {
   const threadKey = topic.talk?.thread || topic.cardKey || (topic.isChat ? tid.slice(5) : '');
   const talkAgent = validAgent || (topic.talk ? {id: topic.talk.agent, env: topic.talk.env || '', host: hostOfId(topic.talk.agent), name: topic.agentName || 'The agent'} : null);
   if (talkAgent && threadKey && topic.kind !== 'launch' && topic.kind !== 'question-follow' && (!topic.dismissed || topic.talk)) {
-    const said = mountTalk(talkAgent, threadKey, {whole: wholeReply(validAgent), topicId: tid});
+    const said = mountTalk(talkAgent, threadKey, {whole: slot?.whole || wholeReply(validAgent), topicId: tid}, slot?.mount);
     if (said) scroll.appendChild(said);
   }
 
@@ -4719,6 +4919,7 @@ function renderThreadDetail(topic, proj) {
       reopenBtn.disabled = true;
       if (await reopenTask(liveCard)) {
         localFollowed.delete(tid);
+        if (slot) { refreshAfterReply(); return; }
         if (navigationTurn() !== turn || !isFocusStageOpen()) return;
         const targetSec = liveCard.tier === 'now' ? 'now' : 'backlog';
         fs.section = targetSec;
@@ -4742,14 +4943,15 @@ function renderThreadDetail(topic, proj) {
   // Restore button on Settled or dismissed topics (no automatic send; hidden under Obfuscate!)
   if (isSettled || topic.dismissed) {
     if (!app.ui.obfuscate) {
-      const restoreBtn = el('button', 'fs-sec-btn', 'Restore');
+      const restoreBtn = el('button', 'fs-sec-btn', slot?.undoAction ? 'Undo' : 'Restore');
       restoreBtn.type = 'button';
       restoreBtn.dataset.noGuard = 'true';
       restoreBtn.dataset.tierControl = 'restore:' + tid;
       restoreBtn.disabled = !canEdit() || Boolean(topic.dismissed && liveCard && isOptimisticallyUndismissed(liveCard));
       restoreBtn.addEventListener('click', () => {
-        if (topic.dismissed && liveCard) void restoreDismissedTask(liveCard, {reselect: true});
-        else void restoreSelectedTopic(tid, {reselect: true});
+        if (topic.dismissed && liveCard) void restoreDismissedTask(liveCard, {reselect: !slot});
+        else if (slot?.undoAction) slot.undoAction();
+        else void restoreSelectedTopic(tid, {reselect: !slot});
       });
       footLeft.appendChild(restoreBtn);
     }
@@ -4761,7 +4963,7 @@ function renderThreadDetail(topic, proj) {
     settleBtn.dataset.tierControl = 'settle:' + tid;
     settleBtn.hidden = !gate.ok;
     settleBtn.disabled = !gate.ok;
-    settleBtn.addEventListener('click', () => void settleSelectedTopic(topic));
+    settleBtn.addEventListener('click', () => void settleSelectedTopic(topic, slot));
     footLeft.appendChild(settleBtn);
   }
 
@@ -4797,18 +4999,14 @@ function renderThreadDetail(topic, proj) {
     if (targetItem) {
       const fKey = messageKey(targetItem);
       message = renderMessageBox(targetItem, {
-        agent: validAgent, href, tab: tabArg, cardKind, closedCard, row: actionsRow,
+        agent: validAgent, href, tab: tabArg, cardKind, closedCard, row: actionsRow, slot,
         change: () => {
-          const busy = hasActiveDelivery(fKey) || wrote(fKey);
-          if (reopenBtn) reopenBtn.disabled = !canEdit() || !isResolvedForFocus(liveCard) || hasActiveDelivery(fKey);
-          if (settleBtn) {
-            const liveGate = canSettleTopic({...topic, hasDraft: wrote(fKey), isSending: hasActiveDelivery(fKey)});
-            settleBtn.hidden = !liveGate.ok;
-            settleBtn.disabled = !liveGate.ok || busy;
-          }
           const draft = unsentMessage(fKey);
-          refreshRowActions(tid, {...topic, hasDraft: !!draft.words, hasAttachment: !!draft.image,
-            preparingAttachment: !!draft.preparing, hasPins: hasPins(fKey), isSending: hasActiveDelivery(fKey)});
+          const live = {...topic, hasDraft: !!draft.words, hasAttachment: !!draft.image,
+            preparingAttachment: draft.preparing, hasPins: hasPins(fKey), isSending: hasActiveDelivery(fKey)};
+          if (reopenBtn) reopenBtn.disabled = !canEdit() || !isResolvedForFocus(liveCard) || live.isSending;
+          if (settleBtn) settleBtn.hidden = settleBtn.disabled = !canSettleTopic(live).ok;
+          refreshRowActions(tid, live);
         },
         accepted: () => followedThread(topic),
       });
@@ -5411,258 +5609,35 @@ function taskFacts(it) {
   return facts;
 }
 
-function renderTaskDetail(it, ancestors = []) {
-  if (it.tier === 'team') it = {...it, choices: []};   // left over from a decision that is now being carried out
-  const popover = $('popover');
-  const key = itemKey(it);
-  const agent = app.model.allById.get(it.agentId);
-  const readOnly = isReadOnlyItem(it) || !!it.gone;
-  const editable = !readOnly && H.sendEnabled(agent);
-  const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
-  const deliveryKey = cardKey('task', it);
-  const state = H.pendingSends.get(deliveryKey) || {keepFailed: true};
-  state.panel = popover;
-  // An unsent answer waits for the task to ask again. What he has written or pinned is part of it.
-  const pinsKey = it.gone?.message || messageKey(it);
-  const syncRevision = () => H.syncCardRevision(it, deliveryKey, state, hasPins(pinsKey) || (!hasActiveDelivery(pinsKey) && wrote(pinsKey)));
-  if (!readOnly) syncRevision();
-
-  const detail = el('div', 'fs-detail fs-card' + (it.snoozedUntil ? ' snoozed' : ''));
-  detail.dataset.topicId = topicIdFor(it);
-  detail.dataset.itemKey = key;
-  detail.dataset.stakes = it.stakes || '';
-  detail.tabIndex = -1;
-  const imminent = it.now_bucket === 1 && Number.isFinite(it.dueAt);
-  const urgent = it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high' || imminent);
-  detail.classList.toggle('urgent', urgent);
-
-  // Scroll body
-  const scroll = el('div', 'fs-scroll');
-  if (ancestors.length) {
-    const parent = ancestors[ancestors.length - 1];
-    const backBtn = el('button', 'fs-parent-back', '↑ Back to ' + parent.title);
-    backBtn.type = 'button';
-    backBtn.dataset.fsCtrl = 'back-parent';
-    backBtn.addEventListener('click', () => selectEntry(itemKey(parent), {resetDetailScroll: true}));
-    scroll.appendChild(backBtn);
-  }
-
-  scroll.appendChild(renderCardTop(it, {facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : taskFacts(it), tools: [copyTool(it), roadmapTool(it), pageTool(it)],
-    beside: renderVersionSwitch(it, key, () => renderFocusStage())}));
-
-  // Full un-clamped summary/next/nowReason
-  const parts = cardProse(it);
-  if (parts.length) {
-    const bodyBox = el('div', 'tier-body fs-body');
-    parts.forEach((part, i) => {
-      const para = el('p', i === 0 ? 'fs-lead' : 'fs-sub');
-      appendLinkedText(para, part);
-      bodyBox.appendChild(para);
-    });
-    scroll.appendChild(bodyBox);
-  }
-  const continuing = renderContinuing(it);
-  if (continuing) scroll.appendChild(continuing);
-  const banner = renderImpactBanner(it);
-  if (banner) scroll.appendChild(banner);
-
-  const choices = it.choices || [];
-  const actions = it.actions || [];
-  // Once he has written about this version of the card, the recommended option is no longer picked for him.
-  const written = () => wrote(pinsKey) || it.reply?.kind === 'ask' || answeredInWords.get(pinsKey) === it.content_hash ||
-    wroteAbout(agent, key, it.content_hash);
-  const recommended = choices.find(c => c.recommended) || null;
-  const selectedChoice = () => H.cardChoices.has(deliveryKey) ? choices.find(c => c.key === H.cardChoices.get(deliveryKey)) || null
-    : written() || fs.next?.touched.has(key) ? null : recommended;
-  // An option that he picked himself is the answer, and what he wrote goes along with it.
-  const ownPick = () => H.cardChoices.has(deliveryKey) && !!selectedChoice();
-  // The card changed under an unsent answer, and no option has been picked since.
-  const changed = () => H.cardChoices.get(deliveryKey) === '';
-  const locked = inFlight(state);
-  const renderedLocked = locked;
-  const pinsLocked = () => inFlight(state) || !!message?.locked() || !!it.gone;
-  function syncPins() {
-    const held = pinsLocked();
-    for (const field of detail.querySelectorAll('.rc-pin-in')) field.readOnly = held;
-    for (const button of detail.querySelectorAll('.rc-pin-btn, .rc-pin-del')) button.disabled = held;
-  }
-
-  const tidTask = topicIdFor(it);
-  const needsCardReview = () => !readOnly && (needsReviewMap.has(tidTask) || (wrote(pinsKey) && wordsFor.get(pinsKey) && wordsFor.get(pinsKey) !== it.content_hash));
-
-  function clearFailed() {
-    H.forgetOutcome(deliveryKey, state);
-    syncRevision();
-    if (!choices.length) H.cardChoices.delete(deliveryKey);   // with nothing to pick, an edit is the review
-  }
-  function pick(choiceKey) {
-    clearFailed();
-    needsReviewMap.delete(tidTask);
-    if (it.content_hash) wordsFor.set(pinsKey, it.content_hash);
-    H.cardChoices.set(deliveryKey, choiceKey);
-    renderFocusStage();
-  }
-
-  // Whose picture is in view. It stays, with the notes pinned to it, when writing takes the pick away.
-  const shown = selectedChoice() || (changed() ? null : recommended);
-  // Where no option can be picked none looks picked, except in an answer that was sent, or perhaps sent.
-  const choiceActive = editable || locked || state.uncertain;
-
-  // Rich declarative blocks (masked when obfuscated)
-  if (!app.ui.obfuscate) {
-    const kpis = renderMetricsGrid(it.metrics);
-    if (kpis) scroll.appendChild(kpis);
-    let hero = null;
-    if (isVisualGrid(it)) {
-      const grid = renderVisualChoiceGrid(it, key, {
-        editable,
-        selectedKey: choiceActive ? selectedChoice()?.key : null,
-        locked,
-        onSelect: pick,
-      });
-      if (grid) scroll.appendChild(grid);
-    }
-    if (hasHeroPreview(it) || (INBOX_IN_CHAT && isVisualGrid(it) && shown?.image?.url)) {
-      hero = renderHeroPreview(it, key, {
-        editable: editable || !!it.gone,
-        selectedChoice: shown,
-        // Pins are part of the message, so they are locked with it.
-        locked: pinsLocked,
-        onPinEdit: () => {
-          if (!inFlight(state)) clearFailed();
-          syncFooterState();
-          message?.edited();
-        },
-        onPinChange: opts => {
-          renderFocusStage();
-          if (opts?.reveal) popover.querySelector('.rc-hero-box')?.scrollIntoView({block: 'nearest'});
-          if (opts?.focusPin != null) {
-            const pin = popover.querySelector(`.rc-pin-in[data-pin-index="${opts.focusPin}"]`);
-            pin?.focus({preventScroll: true});
-            if (INBOX_IN_CHAT) pin?.scrollIntoView({block: 'nearest'});
-          }
-        },
-      });
-      if (hero) scroll.appendChild(hero);
-    }
-
-    const checks = renderChecksList(it.checks);
-    if (checks) scroll.appendChild(checks);
-    const table = renderComparisonTable(it.table);
-    if (table) scroll.appendChild(table);
-
-    if (choices.length && !isVisualGrid(it)) {
-      const rows = renderChoiceRows(it, key, {
-        editable,
-        selectedKey: choiceActive ? selectedChoice()?.key : null,
-        locked,
-        onSelect: pick,
-      });
-      if (hero) {   // seen at once: side by side, and a wide picture above its choices
-        const pair = el('div', 'fs-decide'), img = hero.querySelector('.rc-hero-img');
-        const place = () => {
-          pair.classList.toggle('loading', !img.naturalWidth);
-          pair.classList.toggle('wide', img.naturalWidth > 2.2 * img.naturalHeight);
-        };
-        img.addEventListener('load', place);
-        place();
-        hero.replaceWith(pair);
-        pair.append(hero, rows);
-      } else scroll.appendChild(rows);
-    }
-  }
-
-  // Recursive nested serves: sub-tasks
-  const activeNested = activeChildrenOf(it);
-  if (activeNested.length) {
-    const nestWrap = el('div', 'fs-nested');
-    nestWrap.appendChild(el('div', 'fs-nested-head', `Serves (${activeNested.length})`));
-    nestWrap.appendChild(renderNestedTree(activeNested));
-    scroll.appendChild(nestWrap);
-  }
-
-  detail.appendChild(scroll);
-
-  // Sticky Footer
-  const foot = el('div', 'fs-foot');
-  const snoozeSlot = el('div', 'fs-snooze-slot');
-
+// Both window sizes submit and check the same task answer, independently of a discussion.
+function taskAnswers(it, {detail, message, state, status, stopped, sel, notes, syncFooterState, render = syncFooterState, redraw = renderFocusStage}) {
+  const agent = app.model.allById.get(it.agentId), href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
+  const key = itemKey(it), deliveryKey = cardKey('task', it), pinsKey = it.gone?.message || messageKey(it);
+  const choices = it.choices || [], isPlain = !choices.length && !it.actions?.length;
+  const origTab = it.tier === 'now' ? 'now' : 'backlog';
+  const ownPick = () => !!sel && pickedOption(it) === sel;
   const wireFor = (body, attrs = {}) => cardMessage(it, it.stakes === 'high' ? {...attrs, stakes: 'high'} : attrs, body);
   const tooLong = (body, attrs = {}) => messageTooLong(wireFor(body, attrs), agent?.host, true);
 
-  const sel = selectedChoice();
-  // The message field can hold the first words or no more: then another option is picked, or none. A redraw replaces the
-  // field, so it waits for the end of an accent or a character that is still being composed.
-  let composing = false;
-  function messageChanged() {
-    syncFooterState();
-    if (detail.isConnected && !composing && selectedChoice() !== sel) renderFocusStage();
+  // A send or receipt check can outlive several editors. Only the latest one draws inline.
+  state.render = render;
+  state.answerStatus = status;
+  function detach() {
+    if (state.answerStatus !== status) return;
+    state.render = state.answerStatus = null;
   }
 
-  // Delivery status row (error, uncertain, check status, open link)
-  const status = el('div', 'card-send-status');
-  const notice = el('span');
-  notice.setAttribute('role', 'status');
-  const checkBtn = el('button', '', 'Check status');
-  checkBtn.type = 'button';
-  checkBtn.dataset.tierControl = 'check:' + key;
-  const failOpen = href ? H.taskLink(href, 'Open ' + agent.name + ' ↗') : null;
-  status.append(notice, checkBtn);
-  if (failOpen) status.appendChild(failOpen);
-  const stopped = H.stoppedNote();
-  const origTab = it.tier === 'now' ? 'now' : 'backlog';
-  // One field, and below it one row: what files the card away on the left, what is sent on the right.
-  const actionsRow = el('div', 'fs-foot-actions'), footLeft = el('div', 'fs-foot-left'), footRight = el('div', 'fs-foot-right');
-  actionsRow.append(footLeft, footRight);
-  const answers = editable && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
-  const notes = pinnedNotes(it, activeHeroImage(it, key, shown));
-  const message = H.sendEnabled(agent) && !it.gone ? renderMessageBox(it, {
-    agent, href, tab: origTab, pins: notes,
-    change: messageChanged, held: () => (!!state.taken && inFlight(state)) || needsCardReview(), spent: () => !!state.taken && !!state.uncertain,
-    // An uncertain answer without words of his stays: these are not part of it.
-    edit: () => { if (!state.uncertain || state.taken) clearFailed(); },
-    row: actionsRow,
-    onEnter: answers && isPlain ? () => { if (!primaryBtn.disabled) runSend(buildAnswer()); } : null,
-  }) : null;
-  if (message) footRight.appendChild(message.send);
-  message?.box.addEventListener('compositionstart', () => { composing = true; });
-  message?.box.addEventListener('compositionend', () => { composing = false; messageChanged(); });
-  if (!readOnly) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
-
-  let dismissBtn = null;
-  if (!app.ui.obfuscate) {
-    const canDismiss = !readOnly && (it.tier === 'now' || it.tier === 'later') && it.role !== 'acknowledgment' && !it.question && !it.bridge && !!it.content_hash && canEdit();
-    if (canDismiss) {
-      dismissBtn = el('button', 'fs-quiet-btn fs-dismiss-btn', 'Dismiss');
-      dismissBtn.type = 'button';
-      dismissBtn.dataset.tierControl = 'dismiss:' + key;
-      dismissBtn.addEventListener('click', () => void dismissTask(it));
-      footLeft.prepend(dismissBtn);
+  function reportFailure() {
+    // A saved message that did not start the agent already went through warnNotStarted.
+    if (state.busy || state.obfuscated || app.ui.obfuscate || (state.failed !== true && !state.uncertain)) return;
+    if (!isReadOnlyKey(key) && (!isFocusStageOpen() || viewingTopic(topicIdFor(key))) &&
+        state.answerStatus?.getClientRects().length) {
+      // A receipt inspected on the card must still finish its paused round.
+      if (pendingDecision(key)) cameBack(key, {unsure: state.uncertain});
+      return;
     }
-    if (it.attention && canEdit()) {
-      if (it.snoozedUntil) {
-        footLeft.prepend(H.snoozeBadge(it));
-      } else {
-        const snBtn = el('button', 'fs-quiet-btn snooze-btn', 'Snooze ▾');
-        snBtn.type = 'button';
-        snBtn.setAttribute('aria-label', 'Snooze');
-        snBtn.setAttribute('aria-expanded', 'false');
-        snBtn.dataset.tierControl = 'snooze:' + key;
-        snBtn.addEventListener('click', () => {
-          const open = H.getSnoozePicker()?.trigger === snBtn;
-          H.closeSnoozePicker(false);
-          if (!open && canEdit()) {
-            const curTid = topicIdFor(it);
-            const nextKey = !fs.next && fs.selectedTopicId === curTid ? nextAfterSnooze(curTid) : null;
-            const wasOpen = viewingTopic(curTid);
-            H.openSnoozePicker(snBtn, it, snoozeSlot, () => snoozeFinished({
-              topicId: curTid, title: it.title, section: 'now', key,
-            }, {wasOpen, nextKey}));
-          }
-        });
-        footLeft.prepend(snBtn, snoozeSlot);
-      }
-    }
+    const to = contactOf(state, agent, href);
+    focusFailedItem(origTab, key, failedText(state, to.name), to.href, to.name, {unsure: state.uncertain});
   }
 
   // `asking`: the card still asks, so what was picked stays picked. Only drop pins that were actually sent (C24).
@@ -5684,7 +5659,7 @@ function renderTaskDetail(it, ancestors = []) {
     if (H.sentAvailable()) {
       void recordSent({
         id: req.id, name: to.name, target: sentTarget(req.target, to), text: req.text,
-        status: sentStatus(result), context: 'Agents Map · Task reply', subject: req.subject, attached: req.attached,
+        status: sentStatus(result), context: 'Map · Task reply', subject: req.subject, attached: req.attached,
         attachments: req.attachments,
       });
     }
@@ -5704,10 +5679,7 @@ function renderTaskDetail(it, ancestors = []) {
     state.request = null;
     state.marking = true;
     state.notice = app.ui.obfuscate ? '' : msg;
-    const origCardSnap = {
-      tier: it.tier, summary: it.summary, nowReason: it.nowReason, next: it.next,
-      impact: it.impact, choices: it.choices,
-    };
+    const origCardSnap = it;
     const failed = result.settled === false;
     const live = currentItem(key);
     const moved = live && reassigned(live, to);
@@ -5716,33 +5688,7 @@ function renderTaskDetail(it, ancestors = []) {
       recordSyncErrors.set(tid, {key, message: msg + '; not marked answered', to});
       localFollowed.set(tid, {followedAt: Math.floor(Date.now() / 1000), answerSummary: req.record.mark.summary, originalCard: origCardSnap});
     } else if (!moved) {
-      recordSyncErrors.delete(tid);
-      optimisticallyResolved.set(key, {
-        hash: req.task.hash,
-        summary: req.record.mark.summary,
-        replied_at: new Date().toISOString(),
-      });
-      localSettled.delete(tid);
-      localFollowed.set(tid, {
-        followedAt: Math.floor(Date.now() / 1000),
-        answerSummary: req.record.mark.summary,
-        originalCard: origCardSnap,
-        agentId: to.id, agentEnv: to.env || '', status: sentStatus(result),
-      });
-      // Phase 1 Stay-on-Conversation (Choice 1 Option A):
-      // Keep THAT conversation on screen in Threads (Now -1, Threads +1); never auto-jump.
-      if (!fs.next && viewingTopic(tid)) {
-        fs.section = 'threads';
-        fs.tab = 'threads';
-        setActiveTabMeta('threads');
-        focusHeadingOnNextRender = true;
-      }
-      followTopic({
-        topic_id: tid, card_key: key, title: req.subject, agent: to.id, env: to.env,
-        project: to.projectName, kind: 'task',
-      }).catch(() => {});
-      broadcastInbox({type: 'follow', topicId: tid});
-      replyRecorded();
+      handedToAgent(it, req, result, origCardSnap);
     }
     clearAnswer(failed, req.dropPins);
     needsReviewMap.delete(tid);
@@ -5780,7 +5726,8 @@ function renderTaskDetail(it, ancestors = []) {
       if (!detail.isConnected || !detail.getClientRects().length) return;
       if (!stillAddressed()) {
         showFocusToast('Item changed');
-        renderFocusStage();
+        if (message?.box.contains(document.activeElement)) detail.focus({preventScroll: true});   // as a message does
+        redraw();
         return;
       }
     }
@@ -5789,7 +5736,7 @@ function renderTaskDetail(it, ancestors = []) {
     // Draft & revision safety (C19/C20): if the card changed under a draft, show Review change instead of sending blindly.
     if (box?.words && wordsFor.get(pinsKey) && wordsFor.get(pinsKey) !== it.content_hash && !(said.kind !== 'answer' && said.choice && ownPick())) {
       needsReviewMap.set(tid, {hash: it.content_hash});
-      renderFocusStage();
+      redraw();
       return;
     }
     const dropPins = notes.take();
@@ -5820,9 +5767,8 @@ function renderTaskDetail(it, ancestors = []) {
     if (!state.target || !H.sendEnabled(agent) || (image && box.state.attachments !== image)) {
       state.busy = false;
       if (!(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
-      if (detail.isConnected) syncFooterState();
-      else if (state.failed || !H.isStopped(state, agent)) focusFailedItem(origTab, key, failedText(state, agent.name), href, agent.name);
-      else state.render?.();
+      state.render?.();
+      reportFailure();
       showStopped(state, agent, origTab, key, href);
       return;
     }
@@ -5837,7 +5783,7 @@ function renderTaskDetail(it, ancestors = []) {
 
     if (await H.submitDelivery(deliveryKey, state, wireFor(body !== undefined ? body : text, attrs), res => finalizeAcceptedTask(state.request, res), key, image)) {
       showStopped(state, agent, origTab, key, href);
-    }
+    } else reportFailure();
   }
 
   // What the message field holds goes along with an answer, unless it was sent, or perhaps sent, as a message.
@@ -5848,7 +5794,7 @@ function renderTaskDetail(it, ancestors = []) {
   // option he had picked himself.
   function buildAnswer() {
     const box = messageAlong(), said = box?.words || '', pins = notes.text();
-    const picked = ownPick() ? selectedChoice() : null;
+    const picked = ownPick() ? sel : null;
     const multiple = box?.image?.length > 1, filename = box?.image?.[0].name;
     const beside = picked ? `\n\nOption selected on the card: ${picked.key} - ${picked.label}. ${said ? 'The words above are' : multiple ? 'The attachments are' : filename ? 'The attached file is' : 'The screenshot is'} the answer.` : '';
     const attrs = {};
@@ -5890,6 +5836,220 @@ function renderTaskDetail(it, ancestors = []) {
     };
   }
 
+  async function checkAnswer() {
+    if (!H.sendEnabled(agent) || state.busy || !H.canCheck(state) || !state.request) return;
+    const checkedRound = detail.isConnected && fs.next?.key === key ? fs.next : null;
+    await H.checkDelivery(deliveryKey, state,
+      res => finalizeAcceptedTask(state.request, res, checkedRound), 'Delivery uncertain');
+    reportFailure();
+  }
+  const answerOnEnter = () => runSend(isPlain ? buildAnswer() : buildPayload());
+  return {runSend, buildAnswer, buildPayload, answerOnEnter, checkAnswer, messageAlong, messageBusy, tooLong, detach};
+}
+
+function renderTaskDetail(it, ancestors = [], previous = null, slot = null) {
+  if (it.tier === 'team') it = {...it, choices: []};   // left over from a decision that is now being carried out
+  const popover = slot?.root || $('popover'), redraw = slot?.redraw || renderFocusStage;
+  const key = itemKey(it);
+  const agent = app.model.allById.get(it.agentId);
+  const readOnly = isReadOnlyItem(it) || !!it.gone;
+  const editable = !readOnly && H.sendEnabled(agent);
+  const href = !app.ui.obfuscate && agent ? agentLink(agent) : null;
+  const deliveryKey = cardKey('task', it);
+  const state = H.pendingSends.get(deliveryKey) || {keepFailed: true};
+  // An unsent answer waits for the task to ask again. What he has written or pinned is part of it.
+  const pinsKey = it.gone?.message || messageKey(it);
+  const syncRevision = () => H.syncCardRevision(it, deliveryKey, state, hasPins(pinsKey) || (!hasActiveDelivery(pinsKey) && wrote(pinsKey)));
+  if (!readOnly) syncRevision();
+
+  const detail = el('div', 'fs-detail fs-card' + (it.snoozedUntil ? ' snoozed' : ''));
+  detail.dataset.topicId = topicIdFor(it);
+  detail.dataset.itemKey = key;
+  detail.dataset.stakes = it.stakes || '';
+  detail.tabIndex = -1;
+  const imminent = it.now_bucket === 1 && Number.isFinite(it.dueAt);
+  const urgent = it.tier === 'now' && !it.snoozedUntil && (it.overdue || it.priority === 'high' || imminent);
+  detail.classList.toggle('urgent', urgent);
+
+  // Scroll body
+  const scroll = el('div', 'fs-scroll');
+  if (ancestors.length) {
+    const parent = ancestors[ancestors.length - 1];
+    const backBtn = el('button', 'fs-parent-back', '↑ Back to ' + parent.title);
+    backBtn.type = 'button';
+    backBtn.dataset.fsCtrl = 'back-parent';
+    backBtn.addEventListener('click', () => selectEntry(itemKey(parent), {resetDetailScroll: true}));
+    scroll.appendChild(backBtn);
+  }
+
+  scroll.appendChild(renderCardTop(it, {slot, facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : taskFacts(it), tools: [copyTool(it), roadmapTool(it), pageTool(it)],
+    beside: renderVersionSwitch(it, key, () => redraw())}));
+
+  const choices = it.choices || [];
+  const actions = it.actions || [];
+  // Once he has written about this version of the card, the recommended option is no longer picked for him.
+  const written = () => wrote(pinsKey) || it.reply?.kind === 'ask' || answeredInWords.get(pinsKey) === it.content_hash ||
+    wroteAbout(agent, key, it.content_hash);
+  const recommended = choices.find(c => c.recommended) || null;
+  const selectedChoice = () => H.cardChoices.has(deliveryKey) ? choices.find(c => c.key === H.cardChoices.get(deliveryKey)) || null
+    : written() || fs.next?.touched.has(key) ? null : recommended;
+  // An option that he picked himself is the answer, and what he wrote goes along with it.
+  const ownPick = () => H.cardChoices.has(deliveryKey) && !!selectedChoice();
+  // The card changed under an unsent answer, and no option has been picked since.
+  const changed = () => H.cardChoices.get(deliveryKey) === '';
+  const locked = inFlight(state);
+  const renderedLocked = locked;
+  const pinsLocked = () => inFlight(state) || !!message?.locked() || !!it.gone;
+  function syncPins() {
+    const held = pinsLocked();
+    for (const field of detail.querySelectorAll('.rc-pin-in')) field.readOnly = held;
+    for (const button of detail.querySelectorAll('.rc-pin-btn, .rc-pin-del')) button.disabled = held;
+  }
+
+  const tidTask = topicIdFor(it);
+  const needsCardReview = () => !readOnly && (needsReviewMap.has(tidTask) || (wrote(pinsKey) && wordsFor.get(pinsKey) && wordsFor.get(pinsKey) !== it.content_hash));
+
+  function clearFailed() {
+    H.forgetOutcome(deliveryKey, state);
+    syncRevision();
+    if (!choices.length) H.cardChoices.delete(deliveryKey);   // with nothing to pick, an edit is the review
+  }
+  function pick(choiceKey) {
+    clearFailed();
+    needsReviewMap.delete(tidTask);
+    if (it.content_hash) wordsFor.set(pinsKey, it.content_hash);
+    H.cardChoices.set(deliveryKey, choiceKey);
+    redraw();
+  }
+
+  // Whose picture is in view. It stays, with the notes pinned to it, when writing takes the pick away.
+  const shown = selectedChoice() || (changed() ? null : recommended);
+  // Where no option can be picked none looks picked, except in an answer that was sent, or perhaps sent.
+  const choiceActive = editable || locked || state.uncertain;
+
+  renderQuestionBody(scroll, it, key, shown, {
+    editable, selectedKey: choiceActive ? selectedChoice()?.key : null, locked, onSelect: pick,
+  }, {
+    locked: pinsLocked,
+    onPinEdit: () => {
+      if (!inFlight(state)) clearFailed();
+      syncFooterState();
+      message?.edited();
+    },
+    onPinChange: opts => {
+      redraw();
+      if (opts?.reveal) popover.querySelector('.rc-hero-box')?.scrollIntoView({block: 'nearest'});
+      if (opts?.focusPin != null) {
+        const pin = popover.querySelector(`.rc-pin-in[data-pin-index="${opts.focusPin}"]`);
+        pin?.focus({preventScroll: true});
+        if (INBOX_IN_CHAT) pin?.scrollIntoView({block: 'nearest'});
+      }
+    },
+  });
+  if (!app.ui.obfuscate && previous && previous.hash !== it.content_hash && !fs.next && !it.gone) {
+    scroll.appendChild(renderDecision(previous, savedQuestion(key, previous), true, slot));
+  }
+
+  // Recursive nested serves: sub-tasks
+  const activeNested = activeChildrenOf(it);
+  if (activeNested.length) {
+    const nestWrap = el('div', 'fs-nested');
+    nestWrap.appendChild(el('div', 'fs-nested-head', `Serves (${activeNested.length})`));
+    nestWrap.appendChild(renderNestedTree(activeNested, 0, slot));
+    scroll.appendChild(nestWrap);
+  }
+
+  detail.appendChild(scroll);
+
+  // Sticky Footer
+  const foot = el('div', 'fs-foot');
+  const snoozeSlot = el('div', 'fs-snooze-slot');
+
+  const sel = selectedChoice();
+  // The message field can hold the first words or no more: then another option is picked, or none. A redraw replaces the
+  // field, so it waits for the end of an accent or a character that is still being composed.
+  let composing = false;
+  function messageChanged() {
+    syncFooterState();
+    if (detail.isConnected && !composing && selectedChoice() !== sel) redraw();
+  }
+
+  // Delivery status row (error, uncertain, check status, open link)
+  const status = el('div', 'card-send-status');
+  const notice = el('span');
+  notice.setAttribute('role', 'status');
+  const checkBtn = el('button', '', 'Check status');
+  checkBtn.type = 'button';
+  checkBtn.dataset.tierControl = 'check:' + key;
+  const failOpen = href ? H.taskLink(href, 'Open ' + agent.name + ' ↗') : null;
+  status.append(notice, checkBtn);
+  if (failOpen) status.appendChild(failOpen);
+  const stopped = H.stoppedNote();
+  const origTab = it.tier === 'now' ? 'now' : 'backlog';
+  // One field, and below it one row: what files the card away on the left, what is sent on the right.
+  const actionsRow = el('div', 'fs-foot-actions'), footLeft = el('div', 'fs-foot-left'), footRight = el('div', 'fs-foot-right');
+  actionsRow.append(footLeft, footRight);
+  const answers = editable && !app.ui.obfuscate, isPlain = !choices.length && !actions.length;
+  const enterAnswers = answers && answersOnEnter(it);
+  const notes = pinnedNotes(it, activeHeroImage(it, key, shown));
+  const message = H.sendEnabled(agent) && !it.gone ? renderMessageBox(it, {
+    agent, href, tab: origTab, pins: notes, slot,
+    change: messageChanged, held: () => (!!state.taken && inFlight(state)) || needsCardReview(), spent: () => !!state.taken && !!state.uncertain,
+    // An uncertain answer without words of his stays: these are not part of it.
+    edit: () => { if (!state.uncertain || state.taken) clearFailed(); },
+    row: actionsRow,
+    onEnter: enterAnswers ? () => {
+      if (!primaryBtn.hidden && !primaryBtn.disabled) answerOnEnter();
+    } : null,
+  }) : null;
+  if (message) footRight.appendChild(message.send);
+  message?.box.addEventListener('compositionstart', () => { composing = true; });
+  message?.box.addEventListener('compositionend', () => { composing = false; messageChanged(); });
+  if (!readOnly) foot.append(stopped, status);   // also what became of an answer whose owner has closed since
+
+  let dismissBtn = null;
+  if (!app.ui.obfuscate) {
+    const canDismiss = !readOnly && (it.tier === 'now' || it.tier === 'later') && it.role !== 'acknowledgment' && !it.question && !it.bridge && !!it.content_hash && canEdit();
+    if (canDismiss) {
+      dismissBtn = el('button', 'fs-quiet-btn fs-dismiss-btn', 'Dismiss');
+      dismissBtn.type = 'button';
+      dismissBtn.dataset.tierControl = 'dismiss:' + key;
+      dismissBtn.addEventListener('click', () => void dismissTask(it, {reselectOnUndo: !slot}));
+      footLeft.prepend(dismissBtn);
+    }
+    if (it.attention && canEdit()) {
+      if (it.snoozedUntil) {
+        footLeft.prepend(H.snoozeBadge(it));
+      } else {
+        const snBtn = el('button', 'fs-quiet-btn snooze-btn', 'Snooze ▾');
+        snBtn.type = 'button';
+        snBtn.setAttribute('aria-label', 'Snooze');
+        snBtn.setAttribute('aria-expanded', 'false');
+        snBtn.dataset.tierControl = 'snooze:' + key;
+        snBtn.addEventListener('click', () => {
+          const open = H.getSnoozePicker()?.trigger === snBtn;
+          H.closeSnoozePicker(false);
+          if (!open && canEdit()) {
+            const curTid = topicIdFor(it);
+            const nextKey = !fs.next && fs.selectedTopicId === curTid ? nextAfterSnooze(curTid) : null;
+            const wasOpen = viewingTopic(curTid);
+            H.openSnoozePicker(snBtn, it, snoozeSlot, () => snoozeFinished({
+              topicId: curTid, title: it.title, section: 'now', key,
+            }, {wasOpen, nextKey}));
+          }
+        });
+        footLeft.prepend(snBtn, snoozeSlot);
+      }
+    }
+  }
+
+  const {runSend, buildAnswer, buildPayload, answerOnEnter, checkAnswer, messageAlong, messageBusy, tooLong, detach} =
+    taskAnswers(it, {detail, message, state, status, stopped, sel, notes, syncFooterState, render: renderAnswer, redraw});
+  if (slot && message) {
+    const detachMessage = message.detach;
+    message.detach = () => { detachMessage(); detach(); };
+  }
+
   // His last message can become the answer, as long as he wrote it about the card as it is and nothing newer waits in the field.
   const usable = said => answers && !fs.next && said.kind === 'discussion' && said.hash === it.content_hash && !!said.text.trim() &&
     !['sending', 'uncertain'].includes(said.status) && !ownPick() && !wrote(pinsKey) && !hasPins(pinsKey) && !hasActiveDelivery(pinsKey) &&
@@ -5898,7 +6058,7 @@ function renderTaskDetail(it, ancestors = []) {
     canAnswer: usable,
     answer: ({text}) => runSend({kind: 'reply', choiceKey: '', text: (isPlain ? '' : 'Answer: ') + text.trim(),
       body: text.trim(), attrs: isPlain ? {} : {answer: 'true'}, summary: text.trim(), words: text.trim(), said: {kind: 'answer'}}),
-  });
+  }, slot);
   if (talk) scroll.appendChild(talk);
 
   const answerButton = (label, control, run) => {
@@ -5926,7 +6086,7 @@ function renderTaskDetail(it, ancestors = []) {
     else {
       const pictureName = INBOX_IN_CHAT && isVisualGrid(it) && sel?.image?.url && sel.label ? ` · ${sel.label}` : '';
       primaryBtn = actions.length ? answerButton(actions[0], 'send', () => runSend(buildPayload(actions[0])))
-        : answerButton(sel ? `Go with ${sel.key}${pictureName}` : '', 'send', () => runSend(buildPayload()));
+        : answerButton(sel ? `Go with ${sel.key}${pictureName}${enterAnswers ? ' ↵' : ''}` : '', 'send', () => runSend(buildPayload()));
       if (actions.length) primaryBtn.dataset.action = actions[0];
       answerBtn = answerButton('Send as my answer', 'answer', () => runSend(buildAnswer()));
     }
@@ -5934,11 +6094,6 @@ function renderTaskDetail(it, ancestors = []) {
 
   const primaryLabel = primaryBtn?.textContent;
 
-  const checkAnswer = () => {
-    const checkedRound = detail.isConnected && fs.next?.key === key ? fs.next : null;
-    return H.sendEnabled(agent) && H.checkDelivery(deliveryKey, state,
-      res => finalizeAcceptedTask(state.request, res, checkedRound), 'Delivery uncertain');
-  };
   checkBtn.addEventListener('click', checkAnswer);
 
   function syncFooterState() {
@@ -5983,34 +6138,21 @@ function renderTaskDetail(it, ancestors = []) {
     if (dismissBtn) {
       dismissBtn.disabled = !canEdit() || !it.content_hash || isLocked || hasActiveDelivery(pinsKey) || messageBusy() || serverHasSendingDelivery(key) || isOptimisticallyDismissed(it);
     }
-    syncTalkTools();
+    if (slot) slot.mount.current?.tools();
+    else syncTalkTools();
   }
 
-  state.render = () => {
-    if (detail.isConnected && !readOnly) {
-      // Inspecting a pending receipt remounts the sending card in the list.
-      // Finish the paused receipt even though the card can show its own error.
-      if (!state.busy && (state.failed || state.uncertain) && pendingDecision(key)) {
-        cameBack(key, {unsure: state.uncertain});
-      }
-      const nextLocked = inFlight(state);
-      const hashChanged = !nextLocked && H.cardHashes.has(deliveryKey) && H.cardHashes.get(deliveryKey) !== it.content_hash;
-      if (hashChanged || nextLocked !== renderedLocked) {
-        if (hashChanged) {
-          const activeEl = document.activeElement;
-          if (activeEl && detail.contains(activeEl) && activeEl.matches('.card-note-in, .rc-pin-in')) {
-            detail.focus({preventScroll: true});
-          }
-        }
-        renderFocusStage();
-        return;
-      }
-      syncFooterState();
-    } else if (state.failed || state.uncertain) {
-      const to = contactOf(state, agent, href);
-      focusFailedItem(origTab, key, failedText(state, to.name), to.href, to.name, {unsure: state.uncertain});
+  function renderAnswer() {
+    if (!detail.isConnected || readOnly) return;
+    const nextLocked = inFlight(state);
+    const hashChanged = !nextLocked && H.cardHashes.has(deliveryKey) && H.cardHashes.get(deliveryKey) !== it.content_hash;
+    if (!hashChanged && nextLocked === renderedLocked) return syncFooterState();
+    const activeEl = document.activeElement;
+    if (hashChanged && detail.contains(activeEl) && activeEl.matches('.card-note-in, .rc-pin-in')) {
+      detail.focus({preventScroll: true});
     }
-  };
+    redraw();
+  }
   syncFooterState();
   message?.sync();
 
@@ -6032,7 +6174,7 @@ function renderTaskDetail(it, ancestors = []) {
       wordsFor.set(pinsKey, it.content_hash);
       H.cardChoices.set(deliveryKey, '');
       H.cardHashes.set(deliveryKey, it.content_hash);
-      renderFocusStage();
+      redraw();
     });
     revBar.appendChild(reviewBtn);
     foot.prepend(revBar);
@@ -6197,7 +6339,7 @@ onQuestionChange((entry, outcome) => {
 });
 
 /* ---------- Focus Stage: Unified Single-Composer FYI Detail Pane (A19–A22) ---------- */
-function renderFyiDetail(topic, proj) {
+function renderFyiDetail(topic, slot = null) {
   const it = topic.card;
   const tid = topic.topicId;
   const key = itemKey(it);
@@ -6220,8 +6362,9 @@ function renderFyiDetail(topic, proj) {
 
   const scroll = el('div', 'fs-scroll'), date = formatRecordDate(it);
   scroll.appendChild(renderCardTop(it, {
-    facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : [...(date ? [date] : []), ...itemFacts(it)].map(text => fact(text)),
+    slot, facts: it.gone ? [fact(it.gone.state, 'reason-chip')] : [...(date ? [date] : []), ...itemFacts(it)].map(text => fact(text)),
     tools: [copyTool(it), roadmapTool(it)],
+    beside: renderVersionSwitch(it, key, () => slot ? slot.redraw() : renderFocusStage()),
   }));
 
   if (!app.ui.obfuscate) {
@@ -6250,8 +6393,9 @@ function renderFyiDetail(topic, proj) {
       }
     }
     if (body.hasChildNodes()) scroll.appendChild(body);
+    renderCardEvidence(scroll, it, key, it.choices?.find(choice => choice.recommended), {editable: false});
   }
-  const talk = cardTalk(it, agent, {topicId: tid});
+  const talk = cardTalk(it, agent, {topicId: tid}, slot);
   if (talk) scroll.appendChild(talk);
   detail.appendChild(scroll);
 
@@ -6265,11 +6409,12 @@ function renderFyiDetail(topic, proj) {
 
   // Split Reply & ack error recovery (A22): send succeeded, Ack failed -> inline Retry Ack without re-sending!
   const ackErr = fyiAckErrors.get(tid);
+  let retryBtn = null;
   if (ackErr && !app.ui.obfuscate) {
     const bar = el('div', 'fs-inline-alert warn');
     bar.setAttribute('role', 'status');
     bar.appendChild(el('span', '', 'Reply sent · Ack failed'));
-    const retryBtn = el('button', 'fs-pri-btn', 'Retry Ack');
+    retryBtn = el('button', 'fs-pri-btn', 'Retry Ack');
     retryBtn.type = 'button';
     retryBtn.dataset.noGuard = 'true';
     retryBtn.dataset.tierControl = 'retry-ack:' + key;
@@ -6290,8 +6435,8 @@ function renderFyiDetail(topic, proj) {
           kind: 'ack', text: 'Replied & acked', subject: it.title, undoLabel: 'Undo Ack',
           undo: () => void changeAcks([ackErr.ackItem], true, {silent: true}),
         });
-      }
-      renderFocusStage();
+        renderFocusStage();
+      } else syncOpenFyi();
     });
     bar.appendChild(retryBtn);
     foot.appendChild(bar);
@@ -6350,8 +6495,7 @@ function renderFyiDetail(topic, proj) {
         refreshAfterReply();
         return;
       }
-      state.render?.();
-      showStopped(state, agent, 'fyi', key, href, true);
+      showUnsentMessage(state, agent, 'fyi', key, href);
       return;
     }
 
@@ -6362,7 +6506,7 @@ function renderFyiDetail(topic, proj) {
       if (H.sentAvailable()) {
         void recordSent({
           id: req.id, name: req.to.name, target: sentTarget(req.target, req.to), text: req.text,
-          status: sentStatus(result), context: 'Agents Map · FYI reply', subject: req.subject, attached: req.attached,
+          status: sentStatus(result), context: 'Map · FYI reply', subject: req.subject, attached: req.attached,
           attachments: req.attachments,
         });
       }
@@ -6432,7 +6576,7 @@ function renderFyiDetail(topic, proj) {
     state.request = {
       id: H.requestId(), epoch: state.target.app_epoch, target: state.target,
       name: agent.name, text: rawWords, subject: it.title || it.id || '', tagged: true,
-      context: 'Agents Map · FYI reply', ...attachmentMarks(image), allowResume: warned, to,
+      context: 'Map · FYI reply', ...attachmentMarks(image), allowResume: warned, to,
       ackItem: capturedAck, onAccepted,
       record: cardRecord(it, agent, 'acknowledgment', rawWords),
     };
@@ -6451,6 +6595,7 @@ function renderFyiDetail(topic, proj) {
     const over = messageTooLong(replyWire(state?.draft || messageDrafts.get(deliveryKey) || ''), agent?.host, true);
     // Empty field -> Ack; typing reveals Discuss ↵ and Reply & ack in the same row!
     if (message?.send) message.send.hidden = !hasDraft || !!state?.uncertain;
+    if (retryBtn) retryBtn.disabled = fyiAckPending.has(tid) || isAckPending(key);
     if (replyAckBtn) {
       replyAckBtn.hidden = !hasDraft || !!state?.uncertain;
       replyAckBtn.disabled = unsettled || isAckPending(key) || !!unsent.preparing || over || (!unsent.words && !unsent.image);
@@ -6466,7 +6611,7 @@ function renderFyiDetail(topic, proj) {
 
   if (editable) {
     message = renderMessageBox(it, {
-      agent, href, tab: 'fyi', row: actionsRow,
+      agent, href, tab: 'fyi', row: actionsRow, slot,
       change: () => syncFyiControls(),
       held: () => fyiAckPending.has(tid) || isAckPending(key),
     });
@@ -6487,11 +6632,11 @@ function renderFyiDetail(topic, proj) {
     ackBtn.dataset.ackKey = key;
     ackBtn.dataset.ackCtrl = 'ack';
     if (isAckPending(key)) ackBtn.setAttribute('aria-disabled', 'true');
-    ackBtn.addEventListener('click', () => void ackFyiTopic(topic));
+    ackBtn.addEventListener('click', () => void ackFyiTopic(topic, {reselectOnUndo: !slot}));
     footRight.appendChild(ackBtn);
   }
 
-  syncOpenFyi = () => { if (detail.isConnected) syncFyiControls(); };
+  fyiControls.set(detail, syncFyiControls);
   refreshRowActions(tid, topic);
   if (message) {
     foot.appendChild(message.box);
@@ -6546,7 +6691,7 @@ async function ackFyiBatch(topics, {groupName = '', proj = null} = {}) {
   const eligibleTopics = topics.filter(isFyiTopicEligibleForBatchAck);
   const eligibleItems = eligibleTopics.map(t => t.card);
   const livePayload = ackPayload(eligibleItems);
-  if (!livePayload.length) { syncOpenFyi?.(); return false; }
+  if (!livePayload.length) { syncOpenFyi(); return false; }
   const skipped = topics.length - livePayload.length;
   const batchTopicIds = new Set(eligibleTopics.map(t => t.topicId));
   const prevTopicId = fs.selectedTopicId;
@@ -6657,14 +6802,22 @@ async function reopenTask(it, hash = it.content_hash) {
   // cancel the later notification, even if names are already visible again.
   const ownKey = 'reopen:' + messageKey(it), state = {busy: true, obfuscated: false};
   if (INBOX_IN_CHAT) H.pendingSends.set(ownKey, state);
-  const {saved} = await takeBackReply({source: it.source, id: it.id, hash});
+  const reply = optimisticallyResolved.get(key) || it.reply;
+  const discussion = reply?.kind === 'ask';
+  const {saved} = await takeBackReply({source: it.source, id: it.id, hash,
+    ...(discussion ? {if_kind: 'ask', if_request: reply.request} : {})});
   if (!saved) {
     if (H.pendingSends.get(ownKey) === state) H.pendingSends.delete(ownKey);
     return false;
   }
-  const told = tellReopened(it, agent, !app.ui.obfuscate && agent ? agentLink(agent) : null, ownKey, state)
-    .finally(() => { if (reopening.get(key) === told) reopening.delete(key); });
-  reopening.set(key, told);
+  if (discussion) {
+    // There was no answer to withdraw.
+    if (H.pendingSends.get(ownKey) === state) H.pendingSends.delete(ownKey);
+  } else {
+    const told = tellReopened(it, agent, !app.ui.obfuscate && agent ? agentLink(agent) : null, ownKey, state)
+      .finally(() => { if (reopening.get(key) === told) reopening.delete(key); });
+    reopening.set(key, told);
+  }
   optimisticallyResolved.delete(key);
   optimisticallyReopened.set(key, hash);
   return true;
@@ -6719,6 +6872,20 @@ function selectedNestedTopic(proj, key = fs.selectedKey) {
   return null;
 }
 
+// A detail can belong to the inbox or to an agent window with its own transcript
+// and redraw cycle. Only the inbox owns list navigation and Decide next.
+function renderTopicDetail(topic, proj, slot = null) {
+  let detail;
+  if (topic.section === 'threads' || topic.section === 'settled' || topic.snoozedConversation || !topic.card) {
+    detail = renderThreadDetail(topic, proj, slot);
+  } else if (topic.isQuestion) detail = renderQuestionDetail(topic.card);
+  else if (topic.isBridge) detail = renderBridgeDetail(topic.card);
+  else if (topic.section === 'fyi') detail = renderFyiDetail(topic, slot);
+  else detail = renderTaskDetail(topic.card, [], topic.decision, slot);
+  if (slot) tagCardLinks(detail);
+  return detail;
+}
+
 // Returns the open Session pane when Session deep dive is active; null otherwise.
 export function renderFocusStage(refresh = false, scopeChanged = false) {
   const popover = $('popover');
@@ -6742,7 +6909,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
   popover.classList.toggle('next', !!fs.next);
   if (fs.next) {
     fs.shown = null;
-    presentReview({topicId: fs.selectedTopicId, round: true});
+    presentReview({round: true});
     unmountChat();
     renderNext(popover, {refresh, restore: () => restoreFocusView(popover, saved)});
     return null;
@@ -6784,8 +6951,18 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
     if (direct && (!proj.agent || ((direct.agentId || direct.closedAgentId) === proj.agent.id &&
         (direct.agentEnv || '') === t3Env(proj.agent))) && (fs.project === 'All' || direct.projectName === fs.project)) curTopic = direct;
   }
-  // A standalone chat can acquire a collection prefix when its agent makes it a task.
   const previous = rowTalks.get(popover.querySelector('.fs-row.active'))?.topic;
+  // Follow this card between its question and its thread, unless the reader
+  // deliberately jumped to a different section while keeping the card open.
+  const moved = INBOX_IN_CHAT && curTopic?.cardKey && previous?.topicId === activeTopicId &&
+    previous.section !== curTopic.section && [previous.section, curTopic.section].includes(fs.section) &&
+    [previous.section, curTopic.section].includes('threads') && (curTopic.isOpenDecision || previous.isOpenDecision);
+  if (moved) {
+    fs.section = fs.tab = curTopic.section;
+    setActiveTabMeta(fs.section);
+    ensureTopicMaterialized(proj, fs.section, activeTopicId);
+  }
+  // A standalone chat can acquire a collection prefix when its agent makes it a task.
   const promoted = previous?.isChat && previous.talk && proj.promotedChats.get(talkKey(previous.talk));
   if (promoted && previous.topicId === activeTopicId && proj.byTopic.has(promoted.topicId) &&
       !curTopic?.hasIssue && !curTopic?.isSending && !promoted.hasIssue && !promoted.isSending) {
@@ -6835,11 +7012,12 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
     const gone = (!curTopic || (fs.card && fs.card.topicId === activeTopicId && fs.card.agentId && curTopic.agentId !== fs.card.agentId && hasUnsentDraftOrMedia(fs.card.item)))
       ? goneCard(proj) : null;
     if (gone) {
-      presentReview({topicId: activeTopicId});
+      // Keep the closed card in its agent's place so its old buttons don't land on the rail.
+      presentReview({unboundAgent: gone.agentId});
       fs.allClear = false;
       fs.cardAgentId = gone.agentId || null;
       detailNode = gone.role === 'acknowledgment'
-        ? renderFyiDetail({topicId: activeTopicId, card: gone, itemKey: itemKey(gone), section: 'fyi'}, proj)
+        ? renderFyiDetail({topicId: activeTopicId, card: gone, itemKey: itemKey(gone), section: 'fyi'})
         : renderTaskDetail(gone, []);
     } else {
       if (!curTopic) {
@@ -6849,7 +7027,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
         fs.selectedTopicId = activeTopicId;
         fs.selectedKey = pick ? (pick.cardKey || pick.itemKey || pick.topicId) : null;
       }
-      presentReview({topicId: activeTopicId});
+      presentReview({topic: curTopic});
       if (INBOX_IN_CHAT && curTopic?.section === 'fyi' && curTopic.card && !popover.inert &&
           !popover.classList.contains('review-list') && popover.hasAttribute('data-review-active')) calmFyis([curTopic.card]);
       fs.allClear = !curTopic;
@@ -6875,31 +7053,15 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
         detailNode = renderAllClear(proj);
       } else if (nestedHit && nestedHit.ancestors.length) {
         detailNode = renderTaskDetail(nestedHit.item, nestedHit.ancestors);
-      } else if (curTopic.section === 'threads' || curTopic.section === 'settled' || curTopic.snoozedConversation) {
-        detailNode = renderThreadDetail(curTopic, proj);
-      } else if (curTopic.isQuestion && curTopic.card) {
-        detailNode = renderQuestionDetail(curTopic.card);
-      } else if (curTopic.isBridge && curTopic.card) {
-        detailNode = renderBridgeDetail(curTopic.card);
-      } else if (curTopic.section === 'fyi' && curTopic.card) {
-        detailNode = renderFyiDetail(curTopic, proj);
-      } else if (curTopic.card) {
-        detailNode = renderTaskDetail(curTopic.card, []);
-      } else {
-        detailNode = renderThreadDetail(curTopic, proj);
-      }
+      } else detailNode = renderTopicDetail(curTopic, proj);
     }
   }
-
-  // Prepend inline stage Undo banner inside Focus Stage detail pane when active (A25, Phase 3)
-  const undoEl = renderUndoBanner();
-  if (undoEl) detailNode.prepend(undoEl);
 
   tagCardLinks(detailNode);
 
   const rowId = activeTopicId && (nested?.root.topicId || activeTopicId);
   const shell = el('div', 'fs-shell');
-  const head = renderWindowHead(proj, {topic: detailNode.matches('.fs-thread-detail') ? curTopic : null});
+  const head = renderWindowHead(proj, {topic: INBOX_IN_CHAT || detailNode.matches('.fs-thread-detail') ? curTopic : null});
   const rail = renderRail(proj, rowId, detailNode);
   arrangeReviewHead(head, rail);
   shell.append(head, rail, detailNode);
@@ -6912,8 +7074,10 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
     }
   }
   popover.replaceChildren(shell);
+  syncUndoBannerDom();
   settleTalk();
   restoreFocusView(popover, saved);
+  if (moved) rail.querySelector('.fs-row.active')?.scrollIntoView({block: 'nearest'});
   const live = fs.compose || !curTopic?.cardKey ? null : currentItem(curTopic.cardKey);
   const shown = JSON.stringify([fs.section, fs.selectedTopicId, !!fs.compose, live?.content_hash,
     !!live && isResolvedForFocus(live), !!live && isDismissedForFocus(live), curTopic?.section,

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Agents Map</title>
+<title>minibrain Map</title>
 <!-- Served by agents_map.py. No libraries, no network: the page talks only to that server. -->
 <link rel="stylesheet" href="/static/map.css">
 <link rel="stylesheet" href="/static/decorations.css">
@@ -16,7 +16,7 @@
 <body>
 <header id="bar" class="collapsed">
   <div id="bar-left">
-    <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" disabled>View ▾</button>
+    <button id="btn-layouts" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" disabled>View ▾</button>
     <input id="search" type="search" placeholder="Filter   /" aria-label="Filter agents" role="combobox" aria-autocomplete="list" aria-haspopup="grid" aria-controls="search-results" aria-expanded="false" autocomplete="off">
     <span id="match" aria-live="polite"></span>
   </div>
@@ -38,18 +38,20 @@
         <button id="btn-undo" type="button" disabled aria-label="Undo" title="Nothing to undo">&#9664;</button>
         <button id="btn-redo" type="button" disabled aria-label="Redo" title="Nothing to redo">&#9654;</button>
       </span>
-      <button id="btn-save" type="button">Save</button>
-      <button id="btn-saves" type="button">Saves &#9662;</button>
+      <button id="btn-save" type="button" aria-controls="bar-popup">Save</button>
+      <button id="btn-saves" type="button" aria-controls="bar-popup">Saves &#9662;</button>
       <button id="btn-table" type="button" aria-pressed="false" title="T">Table</button>
       <span id="age"></span>
     </div>
     <button id="bar-toggle" type="button" aria-expanded="false" aria-controls="bar-items" aria-label="Toolbar">▾</button>
-    <button id="btn-settings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden>
+    <button id="btn-presence" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" hidden>Presence ▾</button>
+    <button id="btn-settings" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" hidden>
       <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M7.48 3.51L7.71 1.51L10.29 1.51L10.52 3.51L11.81 4.04L13.39 2.79L15.21 4.61L13.96 6.19L14.49 7.48L16.49 7.71L16.49 10.29L14.49 10.52L13.96 11.81L15.21 13.39L13.39 15.21L11.81 13.96L10.52 14.49L10.29 16.49L7.71 16.49L7.48 14.49L6.19 13.96L4.61 15.21L2.79 13.39L4.04 11.81L3.51 10.52L1.51 10.29L1.51 7.71L3.51 7.48L4.04 6.19L2.79 4.61L4.61 2.79L6.19 4.04Z"/><circle cx="9" cy="9" r="2.4"/></svg>
     </button>
     <div id="bar-alerts">
-      <button id="btn-stale-routes" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden></button>
-      <button id="btn-t3-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover" hidden>Reconnect T3 Code</button>
+      <button id="btn-stale-routes" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" hidden></button>
+      <button id="btn-minibrain-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" hidden>Reconnect minibrain Agent</button>
+      <button id="btn-t3-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup" hidden>Reconnect T3 Code</button>
       <span id="sample-data" hidden>Sample data</span>
       <span id="status" hidden></span>
     </div>
@@ -76,7 +78,7 @@
     <div id="landing" hidden></div>
   </div>
   <div id="first-run" hidden>
-    <button id="btn-add-folder" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="popover">Add folder</button>
+    <button id="btn-add-folder" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="bar-popup">Add folder</button>
     <p>Add a folder that holds your minibrain brains to see their tasks, FYIs and roadmap here.</p>
   </div>
   <div id="map-corner">
@@ -154,6 +156,7 @@
 <div id="focus-backdrop" hidden></div>
 <div id="search-results" class="card" role="grid" aria-label="Matching agents" hidden></div>
 <div id="popover" class="card" hidden></div>
+<div id="bar-popup" class="card" tabindex="-1" hidden></div>
 <div id="focus-toast" class="focus-toast" role="status" aria-live="polite" hidden></div>
 <dialog id="task-lightbox" aria-labelledby="task-lightbox-name" hidden>
   <div class="task-lightbox-frame">

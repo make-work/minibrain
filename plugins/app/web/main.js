@@ -5,10 +5,10 @@ import { $, TEXT_SIZE_KEY, applyTextSize, el, linkDestination, store, t3Env, tex
 import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './render.js';
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { endWhenStuck, idle } from './server.js';
-import { activeQuery, applyFilter, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, dismissMapPopover, expandedChatOpen, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, syncSettings, syncTableSelection, toggleTable } from './panels.js';
+import { activeQuery, applyFilter, closeConnectionBox, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, closeStage, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openPresence, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, slowLiveAway, syncSettings, syncTableSelection, toggleTable } from './panels.js';
 import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
-import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
+import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, leaveMiddle, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeDecorationSearch } from './decorations.js';
@@ -60,7 +60,7 @@ function applyObfuscation(obfuscate) {
     const mark = $(id);
     if (mark) mark.hidden = obfuscate;
   }
-  if (!hasSwitcher) document.title = !obfuscate && brandName ? 'Agents Map · ' + brandName : 'Agents Map';
+  if (!hasSwitcher) document.title = !obfuscate && brandName ? 'minibrain Map · ' + brandName : 'minibrain Map';
   if (obfuscate || wasObfuscated) window.dispatchEvent(new Event('agents-obfuscate-change'));
 }
 applyObfuscation(document.documentElement.hasAttribute('data-obfuscate') || store('local', obfuscationKey) === true);
@@ -92,7 +92,7 @@ function renderBar(open) {
 }
 renderBar(store('local', barKey) === true);
 function setBarOpen(open) {
-  dismissMapPopover();
+  closePopover();
   store('local', barKey, open);
   renderBar(open);
   requestLayout();
@@ -116,12 +116,13 @@ function setObfuscation(obfuscate) {
   if (app.ui.obfuscate === obfuscate) return;
   closeSearchResults();
   closeMenu();   // its labels, and a name being typed in it, may be private
-  if (!obfuscate) closePopover();   // while names are still masked: closing the inbox would drop the images kept
+  if (!obfuscate) closeStage();   // while names are still masked: closing the inbox would drop the images kept
   applyObfuscation(obfuscate);
   if (obfuscate) clearAllFocusEphemeral();
   closeSnoozePicker(false);
   // A query written for the normal view may itself contain a private name.
   search.value = store('session', queryKey()) || '';
+  closeStage();
   closePopover();
   syncSettings();
   if (app.model) rebuild();
@@ -154,11 +155,12 @@ $('opt-autopack').addEventListener('change', ready(function () { setAutopack($('
 $('opt-autofit').addEventListener('change', ready(function () { setAutofit($('opt-autofit').checked); }));
 $('opt-live').addEventListener('change', function () { setLive($('opt-live').checked); });
 
-/* ---------- Live: poll every second while the page is visible ---------- */
+/* ---------- Live: poll while the page is visible ---------- */
 // One poll at a time, each scheduled when the last one ends. An unchanged map costs an
 // empty 304; errors back off (2, 4, 8, 10 s) until the first success. After a slow answer the
 // next poll waits three times as long as it took, up to 10 s: a busy Mac is not made busier.
-const LIVE_MS = 1000, MAX_BACKOFF_MS = 10000;
+const LIVE_MS = 1000, AWAY_LIVE_MS = 15000, MAX_BACKOFF_MS = 10000;
+function liveInterval() { return slowLiveAway() ? AWAY_LIVE_MS : LIVE_MS; }
 let liveTimer = 0, liveErrors = 0, liveCtrl = null;
 function agentsVisible() { return !document.hidden && !document.documentElement.classList.contains('show-journeys'); }
 function liveWanted() { return !!app.ui.live && agentsVisible(); }
@@ -181,7 +183,9 @@ async function liveTick() {
   const timedOut = ctrl.signal.reason?.name === 'TimeoutError';
   if (ctrl.signal.aborted && !timedOut) { if (!liveTimer) scheduleLive(0); return; }   // stopped (or restarted) by the switch
   liveErrors = ok && !timedOut ? 0 : liveErrors + 1;
-  if (!liveTimer) scheduleLive(Math.min(MAX_BACKOFF_MS, Math.max(LIVE_MS * 2 ** liveErrors, 3 * (performance.now() - began))));
+  const baseInterval = liveInterval();
+  if (!liveTimer) scheduleLive(Math.min(Math.max(MAX_BACKOFF_MS, baseInterval),
+    Math.max(baseInterval * 2 ** liveErrors, 3 * (performance.now() - began))));
 }
 // Follows the switch, however it changed, and the page's visibility.
 function syncLive(delay = 0) {
@@ -191,6 +195,7 @@ function syncLive(delay = 0) {
   if (!liveCtrl) scheduleLive(delay);
 }
 onLiveChange(() => { resetChatActivity(); syncLive(); });
+window.addEventListener('agents-presence-interval', () => syncLive(slowLiveAway() ? AWAY_LIVE_MS : 0));
 window.setInterval(function () { if (agentsVisible() && !app.ui.live) expireSnoozes(); }, 60000);
 $('btn-active').addEventListener('click', ready(function () {
   search.value = isActiveQuery(search.value.trim().toLowerCase()) ? '' : activeQuery();
@@ -239,24 +244,34 @@ for (const [kind, id] of [['now', 'bar-now'], ['backlog', 'bar-backlog'], ['fyi'
   anchor.addEventListener('click', ready(() => openTierPopover(kind, anchor)));
 }
 $('btn-layouts').addEventListener('click', ready(() => {
-  if ($('popover').dataset.kind === 'layouts') closePopover(true);
+  if ($('bar-popup').dataset.kind === 'layouts') closePopover(true);
   else openLayouts();
 }));
 $('btn-refresh').addEventListener('click', refreshFromServer);
 $('btn-undo').addEventListener('click', function () { history('undo'); });
 $('btn-redo').addEventListener('click', function () { history('redo'); });
-$('btn-save').addEventListener('click', ready(function () { if ($('popover').hidden || expandedChatOpen()) openSaveForm(); else closePopover(); }));
-$('btn-saves').addEventListener('click', ready(function () { if ($('popover').hidden || expandedChatOpen()) openSaves(); else closePopover(); }));
+$('btn-save').addEventListener('click', ready(() => {
+  if ($('bar-popup').dataset.kind === 'save') closePopover(true); else openSaveForm();
+}));
+$('btn-saves').addEventListener('click', ready(() => {
+  if ($('bar-popup').dataset.kind === 'saves') closePopover(true); else openSaves();
+}));
 // Settings work before any map is drawn: the first folder is added from an empty page.
+$('btn-presence').addEventListener('click', function () {
+  if ($('bar-popup').dataset.kind === 'presence') closePopover(true); else openPresence();
+});
 $('btn-settings').addEventListener('click', function () {
-  if ($('popover').dataset.kind === 'settings') closePopover(true); else openSettings();
+  if ($('bar-popup').dataset.kind === 'settings') closePopover(true); else openSettings();
 });
 $('btn-add-folder').addEventListener('click', function () { openSettings($('btn-add-folder'), { focus: 'folders', choose: true }); });
-$('btn-t3-alert').addEventListener('click', function () {
-  if ($('btn-t3-alert').getAttribute('aria-expanded') === 'true') closePopover(true); else openSettings($('btn-t3-alert'), { focus: 't3' });
-});
+for (const focus of ['minibrain', 't3']) {
+  const button = $('btn-' + focus + '-alert');
+  button.addEventListener('click', () => {
+    if (button.getAttribute('aria-expanded') === 'true') closePopover(true); else openSettings(button, {focus});
+  });
+}
 $('btn-stale-routes').addEventListener('click', ready(function () {
-  if ($('popover').dataset.kind === 'routes') closePopover(true); else openRoutes();
+  if ($('bar-popup').dataset.kind === 'routes') closePopover(true); else openRoutes();
 }));
 $('index-toggle').addEventListener('click', ready(function () {
   app.ui.indexCollapsed = !app.ui.indexCollapsed;
@@ -310,11 +325,21 @@ export async function selectViewIndex(index) {
   if (request === viewRequest && !showingJourneys()) return selectView(index);
 }
 
+// The editor underneath may handle Escape before the map's bubbling shortcuts.
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || $('bar-popup').hidden ||
+      showingJourneys() || $('task-lightbox').open) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat && !closeConnectionBox()) closePopover(true);
+}, true);
+
 document.addEventListener('keydown', function (e) {
   if (INBOX_IN_CHAT && (e.isComposing || e.keyCode === 229 || e.defaultPrevented)) return;
   if (e.key === 'Escape' && (cancelChatDrag() || closeLightbox())) { e.preventDefault(); return; }
   if (showingJourneys() || $('task-lightbox').open) return;
-  if (e.key !== 'Escape' && handleChatKeydown(e)) { e.preventDefault(); return; }
+  const popupOpen = !$('bar-popup').hidden;
+  if (!popupOpen && e.key !== 'Escape' && handleChatKeydown(e)) { e.preventDefault(); return; }
   if (modifiedViewDigit(e)) {
     if (e.defaultPrevented) return;
     e.preventDefault();
@@ -330,11 +355,25 @@ document.addEventListener('keydown', function (e) {
     const tipOpen = !$('tip').hidden, inTip = $('tip').contains(document.activeElement);
     hideTip();
     if (cancelDrag() || closeDecorationSearch() || closeMenu()) return;
-    // The chat windows step down wherever the focus is: the large one shrinks, then the small ones go to the footer.
-    // What he is using beside them comes first: a preview, the filter, the Roadmap.
-    const chats = !inTip && !$('popover').inert && !(e.target === search && search.value) && !e.target.closest?.('#roadmap-drawer');
-    if (!$('popover').hidden && (chats || !expandedChatOpen() || focusOwnsKeys(e))) {
-      if (!handleFocusKeydown(e, true)) closePopover(true);
+    // A preview, a filter or the Roadmap gets Escape before the window row.
+    const chats = !inTip && !(e.target === search && search.value) && !e.target.closest?.('#roadmap-drawer');
+    if (chats && !$('chat-slots').hidden) {
+      if (e.repeat) return;
+      if (leaveMiddle()) { e.preventDefault(); return; }
+      const selection = window.getSelection();
+      if (typing && e.target.selectionStart !== e.target.selectionEnd) {
+        e.target.selectionStart = e.target.selectionEnd;
+        e.preventDefault();
+        return;
+      }
+      if (selection && !selection.isCollapsed) {
+        selection.removeAllRanges();
+        e.preventDefault();
+        return;
+      }
+    }
+    if (!$('popover').hidden && !$('popover').inert && (chats || !INBOX_IN_CHAT || focusOwnsKeys(e))) {
+      if (!handleFocusKeydown(e, true)) closeStage(true);
       if (INBOX_IN_CHAT) e.preventDefault();
       return;
     }
@@ -346,9 +385,9 @@ document.addEventListener('keydown', function (e) {
     clearFilter();
     return;
   }
-  if (e.key === 'Tab' && handleFocusKeydown(e)) return;
+  if (!popupOpen && e.key === 'Tab' && handleFocusKeydown(e)) return;
   if (typing) return;
-  if (handleFocusKeydown(e)) return;
+  if (!popupOpen && handleFocusKeydown(e)) return;
   // Undo only when there is a step to take back (or an unsaved change), redo only when one waits.
   const canUndo = app.undo || app.unsaved, canRedo = app.redo && !app.unsaved;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
@@ -432,6 +471,17 @@ document.addEventListener('click', event => {
 
 /* ---------- go ---------- */
 const entryURL = new URL(location.href);
+// The address only navigates. Only a click in the card may ask Agent for a connection.
+function showAgentSettings() {
+  if (location.pathname !== '/' || location.hash !== '#connect-minibrain-agent') return false;
+  window.history.replaceState(window.history.state, '', location.pathname + location.search);
+  window.dispatchEvent(new Event('agents-url-change'));
+  if (!app.ui.obfuscate && !app.graph?.demo && app.graph?.minibrain_agent) {
+    openSettings($('btn-settings'), {focus: 'minibrain'});
+  }
+  return true;
+}
+window.addEventListener('hashchange', () => { if (!initialBoot) showAgentSettings(); });
 initLegend();
 // Back to where the page was before it loaded itself again. What has gone meanwhile is left out.
 async function restorePlace() {
@@ -440,9 +490,10 @@ async function restorePlace() {
   }
 }
 let initialBoot = boot().then(async function () {
-  syncLive(LIVE_MS);   // the initial graph is already fresh
+  syncLive(liveInterval());   // the initial graph is already fresh
   if (store('session', 'agents-map.table.v2')) toggleTable(true);
   await restorePlace();
+  if (showAgentSettings()) return;
   // Existing bookmarks can pin any map agent, including watched folders.
   const agentId = entryURL.searchParams.get('agent');
   const target = agentId && app.model?.byId.has(agentId) ? {agentId, map: true} : linkDestination(entryURL.href);

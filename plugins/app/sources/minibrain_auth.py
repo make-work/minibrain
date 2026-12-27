@@ -1,6 +1,6 @@
 """Private bearer-token store for Minibrain Agent Direct-Send v1.1.
 
-Stores the pasted connection JSON in <state-dir>/minibrain-agent.json with 0600 permissions
+Stores the connection JSON in <state-dir>/minibrain-agent.json with 0600 permissions
 via locked atomic replacement. Symlinks are refused on read, write, and delete. The raw token
 is never logged and never returned in status objects sent to the browser.
 """
@@ -9,8 +9,11 @@ import json
 import os
 import re
 import stat
+import subprocess
 import threading
+import uuid
 
+from . import repoprompt
 from .state_io import locked_path, replace_json
 
 FILE_NAME = "minibrain-agent.json"
@@ -18,7 +21,7 @@ MAX_FILE = 16 << 10
 EXPECTED_KEYS = frozenset({"version", "token", "token_id", "connected_at"})
 TOKEN_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,256}")
 ISO8601_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})"
+    r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})"
 )
 
 
@@ -36,23 +39,20 @@ def _valid_token(value):
             and all(0x21 <= ord(ch) <= 0x7e for ch in value))
 
 
-def _valid_iso8601(value):
-    if not isinstance(value, str) or not ISO8601_RE.fullmatch(value):
-        return False
-    probe = value[:-1] + "+00:00" if value.endswith("Z") else value
-    # Python 3.9 fromisoformat accepts at most 6 fractional digits.
-    match = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\.(\d+)([+-]\d{2}:\d{2})$", probe)
-    if match:
-        probe = "%s.%s%s" % (match.group(1), match.group(2)[:6].ljust(6, "0"), match.group(3))
+def connection_time(value):
+    """An instant comparable down to the last fractional digit, including on Python 3.9."""
+    match = ISO8601_RE.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        return None
+    whole, fraction, zone = match.groups()
     try:
-        datetime.fromisoformat(probe)
+        return datetime.fromisoformat(whole + ("+00:00" if zone == "Z" else zone)), (fraction or "").ljust(9, "0")
     except ValueError:
-        return False
-    return True
+        return None
 
 
 def parse_connect_payload(raw_json_or_dict):
-    """Validate and normalize pasted Minibrain Agent connection JSON or dict.
+    """Validate and normalize Minibrain Agent connection JSON or dict.
 
     Raises ValueError with a fixed, token-free message when malformed.
     """
@@ -78,7 +78,7 @@ def parse_connect_payload(raw_json_or_dict):
     if not isinstance(token_id, str) or not TOKEN_ID_RE.fullmatch(token_id):
         raise ValueError("invalid token id")
     connected_at = doc["connected_at"]
-    if not _valid_iso8601(connected_at):
+    if connection_time(connected_at) is None:
         raise ValueError("invalid connected timestamp")
     return {
         "version": 1,
@@ -86,6 +86,121 @@ def parse_connect_payload(raw_json_or_dict):
         "token_id": token_id,
         "connected_at": connected_at,
     }
+
+
+CONNECT_TIMEOUT = 160
+
+
+def _accept_reply(raw, request_id, store, cli):
+    """Keep the helper's reply private. Only fixed outcome names go back to the HTTP handler."""
+    if len(raw) > MAX_FILE or len(raw.splitlines()) != 1:
+        return 'failed'
+    try:
+        reply = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object_pairs)
+    except (ValueError, RecursionError):
+        return 'failed'
+    if not isinstance(reply, dict) or type(reply.get('version')) is not int or reply['version'] != 1:
+        return 'failed'
+    status, reason, echo = reply.get('status'), reply.get('reason'), reply.get('request_id')
+    if echo is not None and (not isinstance(echo, str) or echo.lower() != request_id):
+        return 'failed'
+    # Through Build 83 the ordinary invalid-request reply has no connection field.
+    if ('connection' not in reply and status == 'error' and isinstance(reason, dict)
+            and reason.get('code') == 'invalid_request'):
+        return 'invalid_request'
+    if echo is None or reply.keys() != {'version', 'request_id', 'status', 'connection', 'reason'}:
+        return 'failed'
+    connection = reply['connection']
+    if status == 'connected' and reason is None and isinstance(connection, dict):
+        try:
+            store.connect_payload(connection)
+        except (OSError, ValueError):
+            # Agent has already replaced any old bearer. Revoke only the new one, even
+            # before a first workspace exists or when the source switch is off.
+            if _valid_token(connection.get('token')):
+                repoprompt.direct_send({'version': 1, 'op': 'revoke', 'bearer_token': connection['token']},
+                                       cli_path=cli, product=repoprompt.MINIBRAIN_AGENT, timeout=5)
+            return 'not_saved'
+        return 'connected'
+    if connection is None and isinstance(reason, dict) and reason.get('acceptance_unknown') is False:
+        for outcome, code in (('declined', 'declined'), ('expired', 'confirmation_expired'), ('busy', 'confirmation_open')):
+            if status == outcome and reason.get('code') == code:
+                return outcome
+        if status == 'error' and reason.get('code') == 'persistence_failed':
+            return 'not_saved'
+    return 'failed'
+
+
+class AgentConfirmation:
+    """One map server's confirmation. A tab may leave while another tab cancels it."""
+
+    def __init__(self):
+        self._changed = threading.Condition()
+        self._helper = None
+        self._closed = False
+        self._cancelled = False
+
+    @property
+    def pending(self):
+        with self._changed:
+            return self._helper is not None
+
+    @staticmethod
+    def _end(helper):
+        if helper.poll() is None:
+            helper.terminate()
+            try:
+                helper.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                helper.kill()
+                helper.wait()
+
+    def cancel(self, *, closing=False):
+        with self._changed:
+            self._closed |= closing
+            helper = self._helper
+            if helper is not None:
+                self._cancelled = True
+                self._end(helper)
+                self._changed.wait_for(lambda: self._helper is not helper, timeout=6)
+
+    def connect(self, store):
+        request_id = str(uuid.uuid4())
+        request = json.dumps({'version': 1, 'op': 'connect', 'request_id': request_id}).encode() + b'\n'
+        with self._changed:
+            if self._closed:
+                return 'cancelled'
+            if self._helper is not None:
+                return 'busy'
+            cli = repoprompt.find_direct_send_cli(repoprompt.MINIBRAIN_AGENT)
+            if not cli:
+                return 'failed'
+            try:
+                helper = subprocess.Popen([cli, '--backend', 'app', '--agents-map-send'], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                return 'failed'
+            self._helper, self._cancelled = helper, False
+        try:
+            with helper:
+                try:
+                    raw, _ = helper.communicate(request, timeout=CONNECT_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    self._end(helper)
+                    try:
+                        raw, _ = helper.communicate(timeout=1)  # drain a reply already in the pipe
+                    except (OSError, subprocess.TimeoutExpired):
+                        return 'failed'
+                except OSError:
+                    self._end(helper)
+                    return 'failed'
+            # The helper can exit nonzero after delivering a complete reply.
+            outcome = _accept_reply(raw, request_id, store, cli)
+            return 'cancelled' if self._cancelled and outcome == 'failed' else outcome
+        finally:
+            with self._changed:
+                self._helper = None
+                self._changed.notify_all()
 
 
 def _disconnected_status():
@@ -149,7 +264,7 @@ class MinibrainAuthStore:
             return doc["token"] if doc else None
 
     def connect_payload(self, raw_json_or_dict):
-        """Validate and atomically store the pasted connection JSON with 0600 permissions."""
+        """Validate and atomically store the connection JSON with 0600 permissions."""
         doc = parse_connect_payload(raw_json_or_dict)
         with self._lock:
             self._check_not_symlink()

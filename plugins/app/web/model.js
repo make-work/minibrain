@@ -6,6 +6,7 @@ import { CHIP_W, CHIP_H, GAP, GAP_Y, PAD, PAD_Y, SUB_INDENT, SUB_H, SUB_GAP_Y, S
 import { clamp, hostTitle, namesakePlaces, t3Env } from './util.js';
 import { applyCollections, isActiveWork } from './attention.js';
 
+const CLI_CLASS = {codexExec: 'codex', claudeCode: 'claude', antigravity: 'antigravity'};   // a colour of its own; the rest share one
 const CLI = {
   codexExec: ['Codex', 'CX'], claudeCode: ['Claude Code', 'CC'], antigravity: ['Antigravity', 'AG'],
   openCode: ['OpenCode', 'OC'], cursor: ['Cursor', 'CU'], grokBuild: ['Grok Build', 'GB'],
@@ -309,7 +310,7 @@ export function buildModel(graph, arr, layout, shared) {
     a.replies = !obscure && Array.isArray(raw.replies) ? raw.replies.filter(n => typeof n === 'number' && Number.isFinite(n)) : [];
     const c = Object.prototype.hasOwnProperty.call(CLI, a.cli) ? CLI[a.cli] : [a.cli, a.cli.slice(0, 2).toUpperCase()];
     a.cliName = c[0]; a.abbr = c[1];
-    a.cliClass = a.cli === 'codexExec' ? 'codex' : a.cli === 'claudeCode' ? 'claude' : 'other';
+    a.cliClass = Object.prototype.hasOwnProperty.call(CLI_CLASS, a.cli) ? CLI_CLASS[a.cli] : 'other';
     a.hay = (a.name + ' ' + a.model + ' ' + (a.effort || '') + ' ' + a.cliName + ' ' + (a.brain ? '' : a.stale ? 'unconfirmed' : a.state) + (a.run ? ' active ' + a.run : '') + (a.needs ? ' attention' : '') + (a.pinned ? ' pinned' : '') + (obscure ? '' : isT3(a) ? ' t3 t3code' : isMinibrainAgent(a) ? ' minibrain' : '')).toLowerCase();
     allById.set(a.id, a);
     everyAgent.push(a);

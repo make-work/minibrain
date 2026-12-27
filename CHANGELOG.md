@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.33](https://github.com/make-work/minibrain/compare/v0.10.32...v0.10.33) | `AGENTS.md`: Authority and privacy, Memory rules (Tasks, the new Cards for the user, Closing and minibrain Map), Other writers, Resume and Checkpoint. Review [hosts/repoprompt.md](hosts/repoprompt.md) (PEERS) if used. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.32](https://github.com/make-work/minibrain/compare/v0.10.31...v0.10.32) | `AGENTS.md`: Memory rules (Agents Map). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.31](https://github.com/make-work/minibrain/compare/v0.10.30...v0.10.31) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.30](https://github.com/make-work/minibrain/compare/v0.10.29...v0.10.30) | Nothing. If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove). |
@@ -68,6 +69,19 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.33
+
+- Agents Map is now minibrain Map, and Minibrain Agent is now minibrain Agent. Addresses, commands and folders keep their names, so existing installations continue to work.
+- You can keep several chats and cards open side by side, including enlarged ones when the screen has room. Double-click a window's header to centre it for reading.
+- When you answer a card in Now, the map marks its task file `in-progress` and records the time and your choice. Your words go to the agent and stay out of the file. If the agent finishes its turn without changing the card, the card returns to Now.
+- To connect minibrain Agent, click **Connect minibrain Agent** in **Settings -> Sources** and confirm in Agent.
+- You can set your name in Settings. Agents then see it on your messages instead of `user`.
+- Two agents who write to each other often are no longer cut off after 12 messages in an hour. Only you can pause a bridge, and blocked bridges show an alert.
+- A **Here / Away** switch sits beside Settings and stays in step with minibrain Agent. While you're away, the map checks for changes less often, unless you turn that off. Telling your chats when you switch is optional.
+- Agents can ask to be told when a minibrain Agent session stops or needs you, as they already could for T3 Code.
+- The starter asks agents to make cards you can take in at a glance, with a picture first and few words, without dropping a cost, deadline or risk. The map points out summaries that are too long.
+- Fixed: hovering over an agent no longer fades the others, and Settings opens above chat windows.
 
 ## 0.10.32
 
