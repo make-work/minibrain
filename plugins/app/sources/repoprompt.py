@@ -1257,8 +1257,29 @@ def sent_times(session):
 NOOP = "[rp:noop]"   # an agent's whole reply to an update that needs nothing; the app hides it only when no tool was used
 
 
+def _clean_reply(text):
+    """Strip standalone [rp:noop] lines (including CRLF or merged into a multi-part assistant activity)."""
+    if not isinstance(text, str):
+        return ""
+    if NOOP not in text:
+        return text.strip()
+    out, dropped = [], False
+    for line in text.splitlines():
+        if line.strip() == NOOP:
+            dropped = True
+            continue
+        if dropped and not line.strip() and (not out or not out[-1].strip()):
+            continue
+        dropped = False
+        out.append(line)
+    return "\n".join(out).strip()
+
+
 def _hidden(act):
-    return bool(act.get("quietCheckInWakeID")) or (isinstance(act.get("text"), str) and act["text"].strip() == NOOP)
+    if act.get("quietCheckInWakeID"):
+        return True
+    text = act.get("text")
+    return isinstance(text, str) and bool(text.strip()) and not _clean_reply(text)
 
 
 def reply_times(session):
@@ -1382,7 +1403,7 @@ def _old_messages(session):
     for number, item in enumerate(_items(session.get("items"))):
         said_by = {item[key] for key in ("role", "itemKind", "kind") if isinstance(item.get(key), str)}
         role = next(iter(said_by)) if said_by in ({"user"}, {"assistant"}) else None   # a tool call has a kind of its own
-        text = clean_request(item.get("text")) if role == "user" else item.get("text")
+        text = clean_request(item.get("text")) if role == "user" else _clean_reply(item.get("text"))
         if role and isinstance(text, str) and text.strip():
             messages.append(_chat_message(item, role, text.strip(), "item-%d" % number))
     return messages
@@ -1415,16 +1436,18 @@ def turns(session):
             if _send_uuid(ext_req) and not msg.get("other"):
                 msg["request"] = ext_req.lower()
             messages.append(msg)
+        raw = ""
         for step, act in enumerate(acts):
-            said = act.get("text")
-            said = said.strip() if act.get("role") == act.get("itemKind") == "assistant" and isinstance(said, str) else ""
-            if said:
-                messages.append(_marked(_chat_message(act, "assistant", said, "turn-%d-%d" % (number, step)),
-                                        quiet=_hidden(act), partial=act.get("isStreaming") is True))
+            raw = act.get("text")
+            raw = raw.strip() if act.get("role") == act.get("itemKind") == "assistant" and isinstance(raw, str) else ""
+            said = _clean_reply(raw) if raw else ""
+            if raw:
+                messages.append(_marked(_chat_message(act, "assistant", said or raw, "turn-%d-%d" % (number, step)),
+                                        quiet=_hidden(act) or not said, partial=act.get("isStreaming") is True))
         ended = unix_time(turn.get("completedAt")) or unix_time(turn.get("lastActivityAt")) or max((m["at"] or 0 for m in messages), default=0)
         # A turn that ends in anything but whole words was cut off by the next message. One that ends in them may have been: the
         # app saves it like one that was done.
-        whole = (turn.get("conclusionActivityID") or (acts and said)) and not (acts and acts[-1].get("isStreaming") is True)
+        whole = (turn.get("conclusionActivityID") or (acts and raw)) and not (acts and acts[-1].get("isStreaming") is True)
         cut = not last and (not whole or (follows is not None and follows - ended < CUT_OFF and "maybe"))
         found.append({**_marked({"messages": messages, "ended": None if last and at_work else ended}, short=short), **({"cut": cut} if cut else {})})
         follows = messages[0]["at"] if text else None

@@ -73,7 +73,7 @@ export function configureFocus(host) {
   configureChatWorkspace({
     ...host, openFocusStage, openChat, selectTopic, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
     followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask, compactTask, taskDiscussionHeld,
-    renderTopicDetail, captureFocusView, restoreFocusView, calmFyis, syncUndoBannerDom,
+    renderTopicDetail, captureFocusView, restoreFocusView, calmFyis, syncUndoBannerDom, leaveReviewLayer,
     suspendInbox: () => ({...captureInbox(), linkOrigin: fs.linkOrigin, fresh: [...freshAcks]}),
   });
   // Migrate any legacy fyi: drafts into unified messageDrafts keyed by item+session when opened.
@@ -2452,6 +2452,18 @@ function focusReviewList() {
   row?.scrollIntoView({block: 'nearest'});
 }
 
+function leaveReviewLayer() {
+  if (!isFocusStageOpen()) return false;
+  if (leaveDeciding()) return true;
+  if (fs.query) { searchInbox(''); return true; }
+  if (INBOX_IN_CHAT && linkReturn()) return true;
+  if (INBOX_IN_CHAT && fs.sessionView && !$('popover').classList.contains('review-list') && !fs.agentId && fs.sessionOrigin?.topicId) {
+    leaveSession();
+    return true;
+  }
+  return false;
+}
+
 // `anywhere`: Escape reaches the open window from the whole map.
 export function handleFocusKeydown(e, anywhere = false) {
   if (!(anywhere && isFocusStageOpen()) && !focusOwnsKeys(e)) return false;
@@ -2467,22 +2479,13 @@ export function handleFocusKeydown(e, anywhere = false) {
       popover.querySelector('.fs-card, .fs-chat .chat-log')?.focus({preventScroll: true});
       return true;
     }
-    if (leaveDeciding()) return true;
-    if (INBOX_IN_CHAT && !list) {
-      if (fs.query) { searchInbox(''); return true; }
-      if (linkReturn()) return true;
-      if (stepChatsDown()) return true;
-    }
+    if (leaveReviewLayer()) return true;
+    if (INBOX_IN_CHAT && stepChatsDown({restoreFocus: true})) return true;
     if (fs.sessionView && !list) {
       leaveSession();
       if (singleDetail) focusReviewList();
       return true;
     }
-    if (fs.query) {
-      searchInbox('');
-      return true;
-    }
-    if (INBOX_IN_CHAT && linkReturn()) return true;
     if (singleDetail && !fs.sessionView) { focusReviewList(); return true; }
     return false;
   }

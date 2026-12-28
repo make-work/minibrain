@@ -913,7 +913,7 @@ html[data-obfuscate] :is(#chat-slots:not(:has(.chat-expanded)), #chat-tray), .sh
 :is(#chat-slots, #chat-tray)[inert] { visibility: hidden; }
 #chat-slots {
   position: absolute; top: 0; right: var(--chat-right); bottom: var(--chat-bottom); z-index: 25;
-  display: flex; align-items: stretch; gap: calc(var(--chat-gap) + var(--chat-reserve, 0px)); padding: var(--chat-gap);
+  display: flex; align-items: stretch; gap: var(--chat-gap); padding: var(--chat-gap);
   pointer-events: none;
 }
 #workspace:has(> #chat-tray:not([hidden])) #chat-slots { padding-bottom: 4px; }

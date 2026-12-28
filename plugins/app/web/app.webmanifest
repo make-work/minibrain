@@ -5,6 +5,15 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
+  "launch_handler": {
+    "client_mode": "focus-existing"
+  },
+  "protocol_handlers": [
+    {
+      "protocol": "web+minibrain",
+      "url": "/?open=%s"
+    }
+  ],
   "background_color": "#1a1a19",
   "theme_color": "#1a1a19",
   "icons": [

@@ -118,8 +118,21 @@ function threadDestination(address, env, agents) {
   return {agentId: 't3code:' + id, env: environment, href: 't3code://threads/' + encodeId(environment) + '/' + encodeId(id)};
 }
 
+function mapProtocolDestination(address) {
+  if (typeof address !== 'string' || address.length > 2048 || /[\x00-\x1f\x7f-\x9f\\]/.test(address)) return null;
+  const match = /^web\+minibrain:\/\/(?:(card|agent)\/([^?#\s]+)|\?(card|agent)=([^&#\s]+))$/i.exec(address);
+  if (!match) return null;
+  const kind = (match[1] || match[3]).toLowerCase();
+  let key;
+  try { key = decodeURIComponent(match[2] || match[4]); } catch { return null; }
+  if (kind === 'card') return CARD_KEY.test(key) ? {href: 'web+minibrain://card/' + key, card: key} : null;
+  const valid = key.startsWith('t3code:') ? validThreadId(key.slice(7)) : SESSION_ID.test(rawId(key));
+  return valid ? {href: 'web+minibrain://agent/' + encodeId(key), agentId: key, map: true} : null;
+}
+
 export function linkDestination(address, {raw = address, env, agents} = {}) {
   if (!address || address.length > 2048) return null;
+  if (/^web\+minibrain:\/\//i.test(address)) return mapProtocolDestination(address);
   const session = /^(minibrain-agent|repoprompt-ce):\/\/(agent\/session|workspace\/open)\?([a-zA-Z0-9_=&-]+)$/.exec(address);
   if (session) {
     const [, scheme, path, query] = session, params = new URLSearchParams(query);
@@ -146,9 +159,10 @@ export function linkDestination(address, {raw = address, env, agents} = {}) {
   if (!href) return null;
   const url = new URL(href);
   if (url.protocol !== 'http:' || url.port !== location.port || url.pathname !== '/') return {href};
-  const target = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/?\?(card|agent)=([^&#]+)$/.exec(address);
+  const target = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?\/?\?(card|agent|open)=([^&#]+)$/.exec(address);
   if (!target) return null;   // The map itself opens nothing.
   const key = url.searchParams.get(target[1]);
+  if (target[1] === 'open') return mapProtocolDestination(key);
   if (target[1] === 'card') return CARD_KEY.test(key) ? {href, card: key} : null;
   const valid = key.startsWith('t3code:') ? validThreadId(key.slice(7)) : SESSION_ID.test(rawId(key));
   return valid ? {href, agentId: key, map: true} : null;
@@ -171,7 +185,7 @@ export function appendLinkedText(parent, text, linkClass = 'inline-link') {
   text = String(text ?? '');
   let offset = 0;
   // Probe local and app addresses only at the start of a token.
-  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+|(?=(?:http|minibrain-agent|repoprompt-ce|t3code):\/\/)(?<=(?:^|[\s<>"'`])[([{]*)(?=([^\s<>"'`]+))/g)) {
+  for (const match of text.matchAll(/https:\/\/[^\s<>"'`]+|(?=(?:http|minibrain-agent|repoprompt-ce|t3code|web\+minibrain):\/\/)(?<=(?:^|[\s<>"'`])[([{]*)(?=([^\s<>"'`]+))/g)) {
     if (match.index < offset) continue;
     const raw = match[1] ?? match[0], label = trimUrlEnd(raw);
     const link = proseLink(label, label, {linkClass, raw});

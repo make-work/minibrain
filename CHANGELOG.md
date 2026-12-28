@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.35](https://github.com/make-work/minibrain/compare/v0.10.34...v0.10.35) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.34](https://github.com/make-work/minibrain/compare/v0.10.33...v0.10.34) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.33](https://github.com/make-work/minibrain/compare/v0.10.32...v0.10.33) | `AGENTS.md`: Authority and privacy, Memory rules (Tasks, the new Cards for the user, Closing and minibrain Map), Other writers, Resume and Checkpoint. Review [hosts/repoprompt.md](hosts/repoprompt.md) (PEERS) if used. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.32](https://github.com/make-work/minibrain/compare/v0.10.31...v0.10.32) | `AGENTS.md`: Memory rules (Agents Map). If you use Agents Map, [update the app](plugins/app/SETUP.md#update-stop-remove) first. |
@@ -70,6 +71,15 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.35
+
+This release changes only minibrain Map. Brains on 0.10.33 don't need an upgrade.
+
+- Pressing Esc or clicking empty space on the map now acts on the focused or most recently opened window instead of the oldest one. Unpinned clean windows close in one step, while pinned windows and ones with unsent drafts or attachments minimise to the footer. Only a floating chat you explicitly enlarged shrinks back to floating first.
+- Right-clicking a floating chat header, enlarged agent header, or footer chip opens that agent's menu (details, links, decorations and highlight) without closing the chat.
+- When minibrain Map is installed as a desktop web app, opening a card or agent link focuses the existing window instead of opening a new browser tab, and `web+minibrain://` links are supported.
+- Fixed: removed extra space between an enlarged window and a neighbouring floating chat, kept your read position when reopening a closed chat, and hid standalone `[rp:noop]` lines even when combined with other text in a reply.
 
 ## 0.10.34
 

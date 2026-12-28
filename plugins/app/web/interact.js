@@ -348,7 +348,7 @@ stage.addEventListener('click', function (e) {
   }
   else if (emptyMapPress && e.detail && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (app.ui.pin) setPin(null);
-    else if (!leaveMiddle() && !stepChatsDown() && !$('popover').hidden && !$('popover').inert) closeStage(true);
+    else if (!leaveMiddle() && !stepChatsDown({fromMap: true}) && !$('popover').hidden && !$('popover').inert) closeStage(true);
   }
   syncTableSelection();
 }, true);
@@ -445,7 +445,7 @@ export function closeMenu() {
 
 function resolveMenuTarget(st) {
   if (!st || !app.model) return null;
-  if (st.kind === 'agent') return app.model.byId.get(st.id) || null;
+  if (st.kind === 'agent') return app.model.byId.get(st.id) || app.model.allById.get(st.id) || null;
   if (st.kind === 'window') return app.model.winById.get(st.id) || null;
   if (st.kind === 'group') return groupById(st.id) || null;
   if (st.kind === 'subgroup') return groupById(st.gid)?.subgroups?.find(sg => sg.id === st.id) || null;
@@ -472,8 +472,9 @@ function placeMenu() {
   const maxLeft = Math.max(8, window.innerWidth - menu.offsetWidth - 8);
   const maxTop = Math.max(8, window.innerHeight - menu.offsetHeight - 8);
   let {x, y} = menuState;
-  // Keep the chip visible for previews, including when a resize refits the map.
-  const box = menu.querySelector('.decoration-picker') && resolveMenuTarget(menuState)?.el?.getBoundingClientRect();
+  // Keep the chip or chat header visible for previews, including when a resize refits the map.
+  const anchor = menuState.anchor?.isConnected ? menuState.anchor : resolveMenuTarget(menuState)?.el;
+  const box = menu.querySelector('.decoration-picker') && anchor?.getBoundingClientRect();
   if (box) {
     x = clamp(x, box.left, box.right);
     y = clamp(y, box.top, box.bottom);
@@ -499,10 +500,10 @@ function populateMenu(st, target) {
   placeMenu();
 }
 
-function openMenu(kind, id, x, y, gid) {
+function openMenu(kind, id, x, y, gid, anchor = null) {
   closePopover(); setHover(null);
   menuHovered = false;
-  menuState = { kind, id, gid, x, y, sig: '', obfuscate: app.ui.obfuscate };
+  menuState = { kind, id, gid, x, y, anchor, sig: '', obfuscate: app.ui.obfuscate };
   const target = resolveMenuTarget(menuState);
   if (!target) { closeMenu(); return; }
   populateMenu(menuState, target);
@@ -650,25 +651,29 @@ function sortedGroups(test) {
 }
 
 function agentMenu(a) {
-  const id = a.id;
+  const id = a.id, onMap = app.model.byId.has(id);
   mHead(a.label);
-  mItem('Details', () => toggleTip(id, 'details'), null, 'details');
-  if (a.needs && !a.seen) {
-    mItem('Seen', function () {
-      const cur = app.model?.byId.get(id);
-      if (!cur) return;
-      markSeen(cur);
-      cur.el.classList.remove('glow');
-    });
-  }
-  mSep();
-  linkRows('agents', id, a.sourceName);
-  mSep();
-  if (!app.ui.obfuscate) {
-    menu.append(decorationPicker(id, closeMenu, placeMenu));
+  if (onMap) {
+    mItem('Details', () => toggleTip(id, 'details'), null, 'details');
+    if (a.needs && !a.seen) {
+      mItem('Seen', function () {
+        const cur = app.model?.byId.get(id);
+        if (!cur) return;
+        markSeen(cur);
+        cur.el?.classList.remove('glow');
+      });
+    }
     mSep();
   }
-  pinItem({ kind: 'agent', id: id });
+  linkRows('agents', id, a.sourceName);
+  if (!app.ui.obfuscate) {
+    mSep();
+    menu.append(decorationPicker(id, closeMenu, placeMenu));
+  }
+  if (onMap) {
+    mSep();
+    pinItem({ kind: 'agent', id: id });
+  }
 }
 
 function windowMenu(w) {
@@ -870,6 +875,18 @@ stage.addEventListener('contextmenu', function (e) {
   if (!t) { closeMenu(); return; }   // background: the browser's own menu
   e.preventDefault();
   openMenu(t.kind, t.id, e.clientX, e.clientY, t.gid);
+});
+
+document.addEventListener('contextmenu', function (e) {
+  if (e.defaultPrevented || !canEdit() || e.target.closest('input, textarea, a[href]')) return;
+  const head = e.target.closest('#chat-slots article[data-agent-id] > .chat-slot-head, #popover[data-agent-id] .fs-window');
+  const chip = !head && e.target.closest('#chat-tray .chat-chip[data-agent-id]');
+  const anchor = head || chip;
+  const host = head ? head.closest('[data-agent-id]') : chip;
+  const id = host?.dataset.agentId;
+  if (!anchor || !id) return;
+  e.preventDefault();
+  openMenu('agent', id, e.clientX, e.clientY, null, anchor);
 });
 
 function leaveSearch(e) {

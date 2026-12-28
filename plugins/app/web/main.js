@@ -8,7 +8,7 @@ import { endWhenStuck, idle } from './server.js';
 import { activeQuery, applyFilter, closeConnectionBox, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, closeStage, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openPresence, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, slowLiveAway, syncSettings, syncTableSelection, toggleTable } from './panels.js';
 import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
-import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, leaveMiddle, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats } from './chat_workspace.js';
+import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, leaveMiddle, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats, reviewOwnsEscape } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeDecorationSearch } from './decorations.js';
@@ -372,6 +372,7 @@ document.addEventListener('keydown', function (e) {
         return;
       }
     }
+    if (chats && INBOX_IN_CHAT && !reviewOwnsEscape() && handleChatKeydown(e)) { e.preventDefault(); return; }
     if (!$('popover').hidden && !$('popover').inert && (chats || !INBOX_IN_CHAT || focusOwnsKeys(e))) {
       if (!handleFocusKeydown(e, true)) closeStage(true);
       if (INBOX_IN_CHAT) e.preventDefault();
@@ -481,6 +482,46 @@ function showAgentSettings() {
   }
   return true;
 }
+function entryTarget(url) {
+  const open = url.searchParams.get('open');
+  if (open) return /^web\+minibrain:\/\//i.test(open) ? linkDestination(open) : null;
+  const agentId = url.searchParams.get('agent');
+  if (agentId && app.model?.byId.has(agentId)) return {agentId, map: true};
+  return linkDestination(url.href);
+}
+let pendingLaunch = null, launchSeq = 0;
+async function openLaunchUrl(href) {
+  let url;
+  try { url = new URL(href, location.origin); } catch { return; }
+  if (url.origin !== location.origin || url.pathname !== '/') return;
+  if (url.hash === '#connect-minibrain-agent') {
+    if (showingJourneys()) $('journeys-frame')?.dispatchEvent(new Event('show-agents'));
+    if (!app.ui.obfuscate && !app.graph?.demo && app.graph?.minibrain_agent) {
+      openSettings($('btn-settings'), {focus: 'minibrain'});
+    }
+    return;
+  }
+  const seq = ++launchSeq;
+  const initialTarget = entryTarget(url);
+  if (!initialTarget) return;
+  if (showingJourneys()) $('journeys-frame')?.dispatchEvent(new Event('show-agents'));
+  if (!app.graph?.demo) {
+    try { await refresh(); } catch { /* fall back to the current map model */ }
+  }
+  if (seq !== launchSeq) return;
+  followLink(entryTarget(url) || initialTarget);
+}
+if (typeof window !== 'undefined' && window.launchQueue?.setConsumer) {
+  window.launchQueue.setConsumer(params => {
+    const href = params?.targetURL;
+    if (!href) return;
+    if (initialBoot) {
+      if (href !== entryURL.href) pendingLaunch = href;
+      return;
+    }
+    void openLaunchUrl(href);
+  });
+}
 window.addEventListener('hashchange', () => { if (!initialBoot) showAgentSettings(); });
 initLegend();
 // Back to where the page was before it loaded itself again. What has gone meanwhile is left out.
@@ -495,10 +536,9 @@ let initialBoot = boot().then(async function () {
   await restorePlace();
   if (showAgentSettings()) return;
   // Existing bookmarks can pin any map agent, including watched folders.
-  const agentId = entryURL.searchParams.get('agent');
-  const target = agentId && app.model?.byId.has(agentId) ? {agentId, map: true} : linkDestination(entryURL.href);
+  const target = entryTarget(entryURL);
   if (location.href === entryURL.href && followLink(target)) {
-    entryURL.searchParams.delete(target.card ? 'card' : 'agent');
+    for (const key of ['card', 'agent', 'open']) entryURL.searchParams.delete(key);
     window.history.replaceState(null, '', entryURL);
     window.dispatchEvent(new Event('agents-url-change'));
   }
@@ -506,6 +546,14 @@ let initialBoot = boot().then(async function () {
   const note = el('div', '', app.ui.obfuscate ? 'The map could not load' : 'The map could not load: ' + error.message);
   note.id = 'empty';
   $('stage').appendChild(note);
-}).finally(() => { initialBoot = null; bootChatSettled(); });
+}).finally(() => {
+  initialBoot = null;
+  bootChatSettled();
+  if (pendingLaunch) {
+    const href = pendingLaunch;
+    pendingLaunch = null;
+    void openLaunchUrl(href);
+  }
+});
 
 window.agents_map = { app: app, rebuild: rebuild, refresh, idle: idle, history: history, changed: changed, changeLayout, fitWindow: fitWindow, openRoadmapDrawer, closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, setDrawerPreset };   // for the page checks and the console

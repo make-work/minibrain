@@ -26,12 +26,14 @@ const cards = new Map();
 // A destination can disappear while names are hidden. Keep its delivery key in memory
 // so the unavailable chat can still hold a draft or attachment when names return.
 const hiddenUnsent = new Map();
-let hiddenLayout = null;
+let hiddenLayout = null, hiddenFromFloat = null;
 let H, order = [], dock = [], shown = [], folded = [], active = null, last = null;
 let parked = false, generation = 0, composing = false, pointer = null, deferred = null;
 let drag = null, requestLayout, pendingSync = false;
 let expansion = null, middle = null, suspendedInbox = null;
 let enlarged = new Set();   // agent addresses, including those still loading
+let enlargedFromFloat = new Set();   // explicitly enlarged from a floating chat; Esc shrinks first
+let useSeq = 0;
 let reading = {};
 let pinnedRefs = new Set(), autoDismissed = new Set(), restored = false, bootPending = true, pinsLoaded = false;
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -86,11 +88,8 @@ function expandedGeometry(width, height, index, scale, row, large, growing, revi
   const preferred = Math.ceil((round ? 838 : single && row.length === 1 ? 585 : 906) * scale);
   const pane = hasRail ? Math.max(0, Math.min(preferred, paneRoom) - (fullRail - rail)) : 0;
   const wide = companions ? Math.min(Math.ceil(618 * scale), Math.floor((space - pane) / companions)) : 0;
-  // A pair can keep both outer edges anchored. Leave the right-hand compact
-  // window its growth space on the inside, next to its enlarged neighbour.
-  const reserve = row.length === 2 && possible === 2 && large.has(row[0]) && !large.has(row[1]) ? wide - card : 0;
-  const offset = pane + wide * (large.size - Number(hasRail)) + large.size * gap + reserve;
-  return {...normal, card, row, large, pane, wide, reserve, offset, single, rail, foldedList,
+  const offset = pane + wide * (large.size - Number(hasRail)) + large.size * gap;
+  return {...normal, card, row, large, pane, wide, offset, single, rail, foldedList,
     coversMap: room - Math.max(pane, wide) < Math.ceil(256 * scale), stack: round && pane < Math.ceil(770 * scale)};
 }
 
@@ -161,7 +160,6 @@ function syncOverlay(size, visibleCount, minimizedCount, transferring = false) {
   slots.style.setProperty('--chat-width', size.card + 'px');
   slots.style.setProperty('--review-width', (size.wide || size.card) + 'px');
   slots.style.setProperty('--chat-gap', size.gap + 'px');
-  slots.style.setProperty('--chat-reserve', (middle ? 0 : size.reserve || 0) + 'px');
   tray.style.height = size.trayHeight + 'px';
 }
 
@@ -374,6 +372,7 @@ function placeChats(doc, proj) {
   const ready = refs => refs.map(ref => cards.get(ref)).filter(Boolean);
   order = ready(doc.open);
   enlarged = new Set(INBOX_IN_CHAT ? doc.expandedRefs : []);
+  for (const ref of [...enlargedFromFloat]) if (!enlarged.has(ref)) enlargedFromFloat.delete(ref);
   if (!enlarged.has(suspendedInbox?.card.ref)) suspendedInbox = null;
   dock = ready(chips);
 }
@@ -473,7 +472,9 @@ export function restoreSavedChats(snapshot) {
       else dispose(c);
     }
     active = last = null;
+    enlargedFromFloat.clear();
     placeChats(snapshot, proj);
+    for (const c of order) c.usedAt = ++useSeq;
     for (const c of keep) if (!dock.includes(c)) dock.push(c);
     pinnedRefs = new Set(snapshot.pinned);
     pinsLoaded = true;
@@ -520,13 +521,20 @@ export function restoreChats() {
   pinsLoaded = true;
   const proj = projection();
   const session = remembered(), place = placeOf('chats'), saved = agentLayout(place || session);
-  hiddenLayout = null;
+  const savedFromFloat = hiddenFromFloat || reading.fromFloat;
+  hiddenLayout = hiddenFromFloat = null;
+  delete reading.fromFloat;
   if (Array.isArray(saved?.dismissed)) {
     for (const ref of saved.dismissed) if (sessionRef(ref) && ref.startsWith('["session",')) autoDismissed.add(ref);
   }
   if (saved?.version === 1) {
     placeChats(saved, proj);
+    if (Array.isArray(savedFromFloat)) {
+      for (const ref of savedFromFloat) if (enlarged.has(ref)) enlargedFromFloat.add(ref);
+    }
+    for (const c of order) c.usedAt = ++useSeq;
     last = order.find(card => card.ref === saved.active) || null;
+    if (last) last.usedAt = ++useSeq;
   }
   hiddenUnsent.clear();
   if (validLayout(session?.pending)) {
@@ -555,6 +563,7 @@ export function restoreChats() {
 function wipe() {
   if (restored) {
     hiddenLayout = layout();
+    hiddenFromFloat = [...enlargedFromFloat];
     store('session', STORAGE, hiddenLayout);
   }
   generation++;
@@ -574,6 +583,7 @@ function wipe() {
   cards.clear();
   waiting.clear();
   enlarged.clear();
+  enlargedFromFloat.clear();
   middle = suspendedInbox = active = last = null;
   order = []; dock = []; shown = []; folded = [];
   if (expansion) expansion.card = null;
@@ -636,12 +646,12 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   const file = restore.appendChild(el('span', 'chat-paperclip'));
   file.setAttribute('aria-label', 'Attachment');
   file.appendChild(paperclipIcon());
-  const alert = chip.appendChild(button('chat-alert', '!', '', () => showIssue(c)));
+  const alert = chip.appendChild(button('chat-alert', '!', '', () => showIssue(c, false)));
   const chipPin = chip.appendChild(pinButton(() => togglePin(c, chipPin)));
   const chipClose = chip.appendChild(button('chat-close chat-chip-close', '×', 'Close', () => remove(c, true, {fromChip: true})));
   const whole = header.appendChild(button('fs-chat-btn', '', '', () => open(ref, whole, null)));
   whole.append(chatIcon(), 'Session');
-  const issue = header.appendChild(button('chat-alert', '!', '', () => showIssue(c)));
+  const issue = header.appendChild(button('chat-alert', '!', '', () => showIssue(c, true)));
   const hostOpen = header.appendChild(openInHostLink(agent, {compact: true}));
   const pinBtn = header.appendChild(pinButton(() => togglePin(c, pinBtn)));
   const minimize = header.appendChild(button('chat-minimize', '–', 'Minimize', () => remove(c, false)));
@@ -782,25 +792,33 @@ function updateStatus(c) {
   }
 }
 
-function showIssue(c) {
+function showIssue(c, fromHeader = false) {
   if (!c.available) return;
   const problem = c.owner.state?.uncertain || c.owner.state?.failed || c.topic?.hasIssue;
   const target = problem ? c.topic : c.issueTopic || c.question;
-  expandCard(c, target, c.chip.isConnected ? c.alert : c.issue);
+  const fromFloat = fromHeader && shown.includes(c) && !c.wide;
+  if (expandCard(c, target, fromHeader ? c.issue : c.alert) && fromFloat) enlargedFromFloat.add(c.ref);
 }
 
 function resizeCard(c) {
   changeLayout(() => {
     if (!shown.includes(c)) return;
     if (c.wide) return shrinkCard(c, true);
-    if (!expansion || (!expansion.card && !expansion.general) || middle) return expandCard(c);
+    if (!expansion || (!expansion.card && !expansion.general) || middle) {
+      if (expandCard(c)) enlargedFromFloat.add(c.ref);
+      return;
+    }
     if (!c.fits()) return syncChatWorkspace();
     // The inbox keeps its selection, rail, and live editor when another window grows.
     adoptRow();
     expansion.fullList = false;
     enlarged.add(c.ref);
+    enlargedFromFloat.add(c.ref);
     const size = fitOpened(c);
-    if (!size.large.has(expansion)) return expandCard(c);
+    if (!size.large.has(expansion)) {
+      if (!expandCard(c)) enlargedFromFloat.delete(c.ref);
+      return;
+    }
     render(size);
     save();
     focusCard(c);
@@ -918,7 +936,11 @@ function showWideSubject(c, force = false) {
 function claimThread(c) {
   const {agent, topic, owner} = c;
   return mountTalk(agent, topic.talk?.thread || topic.cardKey, {topicId: topic.topicId, whole: id => {
-    if (expandCard(c)) H.openChat(agent.id, id);
+    const fromFloat = shown.includes(c) && !c.wide;
+    if (expandCard(c)) {
+      if (fromFloat) enlargedFromFloat.add(c.ref);
+      H.openChat(agent.id, id);
+    }
   }}, owner.mount);
 }
 
@@ -990,7 +1012,7 @@ function saveReading(event) {
   for (const c of cards.values()) for (const {key, anchor} of c.owners.values()) {
     if (anchor) positions[key] = anchor;
   }
-  store('session', READING, {positions, focus});
+  store('session', READING, {positions, focus, fromFloat: [...enlargedFromFloat]});
 }
 
 function remember(c, root = c.root) {
@@ -1097,6 +1119,7 @@ function dispose(c) {
   }
   c.root.remove();
   c.chip.remove();
+  enlargedFromFloat.delete(c.ref);
   cards.delete(c.ref);
 }
 
@@ -1132,7 +1155,10 @@ function projectedRow(size) {
 function adoptRow() {
   suspendedInbox = null;
   order = shown.map(w => w === expansion ? w.card : w).filter(Boolean);
-  for (const c of cards.values()) if (!order.includes(c) || (c !== expansion?.card && !c.wide)) enlarged.delete(c.ref);
+  for (const c of cards.values()) if (!order.includes(c) || (c !== expansion?.card && !c.wide)) {
+    enlarged.delete(c.ref);
+    enlargedFromFloat.delete(c.ref);
+  }
 }
 
 // Only an explicit enlargement commits the other windows' smaller sizes.
@@ -1141,7 +1167,10 @@ function fitOpened(w) {
   if (!size.large) return size;
   for (const other of order) {
     if (other.agent.id === expansion?.unboundAgent) continue;
-    if (!size.large.has(other === expansion?.card ? expansion : other)) enlarged.delete(other.ref);
+    if (!size.large.has(other === expansion?.card ? expansion : other)) {
+      enlarged.delete(other.ref);
+      enlargedFromFloat.delete(other.ref);
+    }
   }
   return size;
 }
@@ -1149,7 +1178,10 @@ function fitOpened(w) {
 function placeRight(c, limit) {
   const next = [...order.filter(other => other !== c), c];
   order = next.slice(-limit);
-  for (const other of next) if (!order.includes(other)) enlarged.delete(other.ref);
+  for (const other of next) if (!order.includes(other)) {
+    enlarged.delete(other.ref);
+    enlargedFromFloat.delete(other.ref);
+  }
 }
 
 function autoDockEligible(a) {
@@ -1381,6 +1413,7 @@ export function syncChatWorkspace(proj = null) {
 
 function activate(c) {
   if (parked || !shown.includes(c)) return;
+  c.usedAt = ++useSeq;
   if (active === c && last === c && !expansion?.root.hasAttribute('data-review-active')) return;
   expansion?.root.removeAttribute('data-review-active');
   active = last = c;
@@ -1501,12 +1534,12 @@ function togglePin(c, trigger) {
   });
 }
 
-function remove(c, close, {focus = true, fromChip = false} = {}) {
+function remove(c, close, {focus = true, fromChip = false, fromEscape = false} = {}) {
   changeLayout(() => {
     if (parked || cards.get(c.ref) !== c) return;
     const large = expansion?.card === c;
     if (close && c.close.disabled) {
-      if (!large) return;
+      if (!large && !fromEscape) return;
       close = false;
     }
     if ((!fromChip && isPinned(c)) || (INBOX_IN_CHAT && hasUnsent(c))) close = false;
@@ -1517,6 +1550,7 @@ function remove(c, close, {focus = true, fromChip = false} = {}) {
     if (middle === (large ? expansion : c)) middle = null;
     order = order.filter(other => other !== c);
     enlarged.delete(c.ref);
+    enlargedFromFloat.delete(c.ref);
     if (suspendedInbox?.card === c) suspendedInbox = null;
     if (last === c) last = null;
     if (active === c) active = null;
@@ -1535,7 +1569,11 @@ function remove(c, close, {focus = true, fromChip = false} = {}) {
     save();
     if (!focus) return;
     if (!close) c.restore.focus({preventScroll: true});
-    else if (!large) ((shown[index] || shown.at(-1))?.root || dock[0]?.restore)?.focus({preventScroll: true});
+    else if (!large) {
+      const next = fromEscape ? escapeTarget() : (shown[index] || shown.at(-1));
+      if (next && next === expansion) focusReview();
+      else (next?.root || dock[0]?.restore)?.focus({preventScroll: true});
+    }
   });
 }
 
@@ -1543,6 +1581,7 @@ function shrinkCard(c, focus) {
   const review = c === expansion?.card;
   if (review) remember(c, expansion.root);
   enlarged.delete(c.ref);
+  enlargedFromFloat.delete(c.ref);
   middle = null;
   c.compact = true;
   const {capacity} = geometry();
@@ -1554,21 +1593,53 @@ function shrinkCard(c, focus) {
   if (focus || !capacity) active = last = c;
   if (review) H.closePopover(false);
   else render();
+  c.usedAt = ++useSeq;
   if (focus) focusCard(c);
   save();
 }
 
-// Escape works by place. Don't focus a different editor when the one in use survives.
-export function stepChatsDown() {
-  const first = shown[0];
-  if (!first || (first === expansion && !expansion.card)) return false;
+// Target the focused window, else the active one, else the most recently opened/used (LIFO).
+function escapeTarget() {
+  const visible = shown.filter(w => !w.root.inert && !w.root.hidden);
+  if (!visible.length) return null;
+  const focused = document.activeElement;
+  if (focused && focused !== document.body) {
+    const hit = visible.find(w => w.root.contains(focused));
+    if (hit) return hit;
+  }
+  if (expansion && visible.includes(expansion) && expansion.root.hasAttribute('data-review-active')) return expansion;
+  if (active && visible.includes(active) && active.root.classList.contains('active')) return active;
+  let best = visible.at(-1);
+  for (const w of visible) {
+    if ((w.usedAt || 0) > (best.usedAt || 0)) best = w;
+  }
+  return best;
+}
+
+export function reviewOwnsEscape() {
+  if (!expansion || expansion.root.hidden || expansion.root.inert) return false;
+  const target = escapeTarget();
+  return !target || target === expansion;
+}
+
+// Escape acts on the active or most recently opened window: shrink first only if explicitly
+// enlarged from a floating chat; otherwise close completely (minimizing only when pinned/unsent).
+export function stepChatsDown({restoreFocus = false, fromMap = false} = {}) {
+  const target = escapeTarget();
+  if (!target) return false;
+  if (fromMap && target === expansion && H.leaveReviewLayer?.()) return true;
   changeLayout(() => {
-    if (first !== shown[0]) return;
-    const focus = first.root.contains(document.activeElement);
-    if (first === expansion || first.wide) {
+    if (escapeTarget() !== target) return;
+    const focus = target.root.contains(document.activeElement);
+    if (target === expansion && !expansion.card) {
+      H.closePopover(focus || (restoreFocus && document.activeElement === document.body));
+      return;
+    }
+    const c = target === expansion ? target.card : target;
+    if ((target === expansion || target.wide) && enlargedFromFloat.has(c.ref)) {
       adoptRow();
-      shrinkCard(first === expansion ? first.card : first, focus);
-    } else remove(first, false, {focus});
+      shrinkCard(c, focus);
+    } else remove(c, true, {focus, fromEscape: true});
   });
   return true;
 }
@@ -1576,7 +1647,8 @@ export function stepChatsDown() {
 function takeCard(target) {
   const {ref, agent} = target;
   const key = H.composerKey(agent);
-  const c = cards.get(ref) || (!ownsDelivery(key) && createCard({ref, agent, key}));
+  const seen = store('local', STORAGE)?.seen?.[ref];
+  const c = cards.get(ref) || (!ownsDelivery(key) && createCard({ref, agent, key}, Number.isFinite(seen) ? {seen} : {}));
   if (!c || !selectSubject(c, target)) return null;
   autoDismissed.delete(c.ref);
   c.auto = false;
@@ -1627,6 +1699,7 @@ function open(ref, trigger = null, subject) {
       size = fitOpened(c);
     }
     active = last = c;
+    c.usedAt = ++useSeq;
     if (parked && target) {
       if (topic) claimThread(c);
       else mountChat(agent, c.owner.mount);
@@ -1722,7 +1795,10 @@ export function beginReview(root, trigger, preferList = false, restoring = false
 }
 
 function activateReview() {
-  if (!expansion || expansion.root.hasAttribute('data-review-active')) return;
+  if (!expansion) return;
+  expansion.usedAt = ++useSeq;
+  if (expansion.card) expansion.card.usedAt = expansion.usedAt;
+  if (expansion.root.hasAttribute('data-review-active')) return;
   expansion.root.setAttribute('data-review-active', '');
   for (const c of shown) c.root.classList.remove('active');
   syncReaders();
@@ -1750,11 +1826,16 @@ export function presentReview({session, topic, round = false, unboundAgent, gene
       // in the footer and the incoming agent gives up its other place, if any.
       order = order.filter(other => other !== c);
       enlarged.delete(previous.ref);
+      enlargedFromFloat.delete(previous.ref);
       order[order.indexOf(previous)] = c;
     } else if (c && (!order.includes(c) || (opening === true && c !== previous && !shown.includes(c)))) {
       placeRight(c, Math.max(3, geometry().capacity));
     }
     expansion.card = c;
+    if (opening === true || (opening !== 'restore' && (expansion.root.hasAttribute('data-review-active') || expansion.root.contains(document.activeElement)))) {
+      expansion.usedAt = ++useSeq;
+      if (c) c.usedAt = expansion.usedAt;
+    }
     if (c) {
       enlarged.add(c.ref);
       root.dataset.agentId = c.agent.id;
@@ -1769,7 +1850,10 @@ export function presentReview({session, topic, round = false, unboundAgent, gene
     } else {
       delete root.dataset.agentId;
       if (previous) {
-        if (!general) enlarged.delete(previous.ref);
+        if (!general) {
+          enlarged.delete(previous.ref);
+          enlargedFromFloat.delete(previous.ref);
+        }
         clearEditor(previous);
         previous.version = null;
         previous.summaryVersion = null;
@@ -1863,7 +1947,10 @@ export function showReviewList(show) {
 export function endReview() {
   if (!expansion) { parkChats(false); return; }
   const {root, home} = expansion;
-  if (expansion.card) enlarged.delete(expansion.card.ref);
+  if (expansion.card) {
+    enlarged.delete(expansion.card.ref);
+    enlargedFromFloat.delete(expansion.card.ref);
+  }
   if (middle === expansion) middle = null;
   expansion = null;
   root.classList.remove('chat-expanded', 'single-pane', 'review-list', 'review-folded', 'review-covered', 'round-stack');
@@ -1942,7 +2029,7 @@ export function handleChatKeydown(e) {
   }
   if (e.key === 'Escape') {
     if (!shown.length || app.ui.tableOpen) return false;
-    return e.repeat || stepChatsDown();
+    return e.repeat || stepChatsDown({restoreFocus: true});
   }
   const c = shown.find(card => card.root.contains(e.target));
   if (!c || c === expansion) return false;

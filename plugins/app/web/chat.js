@@ -177,7 +177,7 @@ function replaceTokensWithNames(text, fileMap) {
 }
 
 // Inside an address, * and _ belong to it, except at its end. They stand aside while emphasis is matched.
-const shield = text => text.replace(/(?<=\]\(<?[a-z0-9-]+):\/\/[^\s<>()"'`]+|:\/\/[^\s<>"'`]+/g, address => {
+const shield = text => text.replace(/(?<=\]\(<?[a-z0-9.+-]+):\/\/[^\s<>()"'`]+|:\/\/[^\s<>"'`]+/g, address => {
   let end = address.length;
   while (end && '*_.,;:!?)]}'.includes(address[end - 1])) end--;
   return address.slice(0, end).replaceAll('_', '\ue002').replaceAll('*', '\ue003') + address.slice(end);
