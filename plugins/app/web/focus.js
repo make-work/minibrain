@@ -1699,7 +1699,11 @@ export async function openLinkedCard(key, trigger, current) {
   const linkOrigin = INBOX_IN_CHAT && isFocusStageOpen() && $('popover').contains(trigger) ? captureInbox() : null;
   const agent = target.agentId && app.model.allById.get(target.agentId);
   const owner = INBOX_IN_CHAT && agent && t3Env(agent) === target.agentEnv ? agentRef(agent) : null;
-  openFocusStage(target.section, {itemKey: key, trigger, linkOrigin, reveal: target.topicId, owner});
+  const fromAgent = isFocusStageOpen() && fs.agentId;
+  openFocusStage(target.section, {
+    itemKey: key, trigger, linkOrigin, reveal: target.topicId, owner,
+    ...(fromAgent ? {agentId: owner?.id || fs.agentId} : {}),
+  });
 }
 
 export function openFocusStage(tab, options = {}) {
@@ -1715,7 +1719,7 @@ export function openFocusStage(tab, options = {}) {
     })) return;
   }
   if (INBOX_IN_CHAT && !options.enlarge && !options.restoring && !options.sessionView && !options.linkOrigin &&
-      (options.agentId || options.itemKey || options.topicId)) {
+      !options.trigger?.closest?.('#bar-tiers') && (options.agentId || options.itemKey || options.topicId)) {
     const proj = projectCurrentInbox({agentId: options.agentId || null, project: 'All', query: ''});
     const id = options.topicId || (options.itemKey && topicIdFor(options.itemKey));
     const section = tab === 'agent' ? pickAgentFocusTab(proj.counts) : normalizeSection(options.section || tab);
@@ -1757,8 +1761,8 @@ function showFocusStage(tab, {
   fs.trigger = {node: trigger, agentId, slot, chatAgent};
   fs.linkOrigin = linkOrigin;
   fs.revealed = reveal;
-  const general = !agentId && !sessionView && !wantedKey && !wantedTopicId && !unreadOnly && tab !== 'session';
-  beginReview(popover, trigger, list ?? general, restoring, enlarge, resume?.slim);
+  const preferList = !agentId && !sessionView && !wantedKey && !wantedTopicId && !unreadOnly && tab !== 'session';
+  beginReview(popover, trigger, list ?? preferList, restoring, enlarge, resume?.slim);
   fs.sessionAgentId = null;
   fs.agentId = agentId && focusAgent(agentId) ? agentId : null;
   fs.cardAgentId = fs.compose = fs.sessionOrigin = null;
@@ -1948,8 +1952,10 @@ export function restoreFocusStage() {
   fs.settledOpen = !!place.settledOpen;
   if (fs.trigger) fs.trigger.agentId = place.from;
   if (!app.ui.obfuscate) {
-    if (place.project) fs.project = place.project;
-    if (place.compose) fs.compose = restoreCompose(place.compose);
+    fs.project = 'All';
+    if (place.compose && (!fs.agentId || (!place.compose.launch && place.compose.id === fs.agentId))) {
+      fs.compose = restoreCompose(place.compose);
+    }
     if (place.sessionOrigin) fs.sessionOrigin = place.sessionOrigin;
   }
   renderFocusStage();
@@ -2167,22 +2173,6 @@ function leaveSession() {
   return true;
 }
 
-// Widens to the active Map view, retaining project, selected topic, and anchor where possible (§7.3).
-function clearAgentScope() {
-  navigation++;
-  H.closeSnoozePicker(false);
-  if (fs.sessionView) {
-    fs.sessionView = false;
-    fs.sessionAgentId = null;
-    fs.sessionOrigin = null;
-  }
-  fs.agentId = null;
-  fs.card = null;
-  setActiveTabMeta(fs.section);
-  renderFocusStage(false, true);
-  focusActiveJump();
-}
-
 function syncBarExpanded(activeSection) {
   if (!H?.tierButtons) return;
   const section = activeSection && normalizeSection(activeSection);
@@ -2240,7 +2230,10 @@ function focusFailedItem(preferredTab, key, fallbackNotice = '', fallbackHref = 
     if (!app.ui.obfuscate && fallbackNotice) showFocusToast(fallbackNotice);
     return;
   }
-  if (!proj.byTopic.has(tid) && fs.agentId) fs.agentId = null;
+  if (!proj.byTopic.has(tid) && fs.agentId) {
+    if (!app.ui.obfuscate && fallbackNotice) showFocusToast(fallbackNotice);
+    return;
+  }
   if (!proj.byTopic.has(tid) && fs.project !== 'All') fs.project = 'All';
   fs.compose = null;
   fs.sessionView = false;
@@ -2996,44 +2989,13 @@ function renderAgentScope(agent) {
   const bar = renderAgentLine('fs-agent-scope', INBOX_IN_CHAT ? {name: agent.name} : {
     name: agent.name, abbr: agent.brain ? '' : agent.abbr, cliClass: agent.cliClass, project: projectsOf(agent).join(' · '), agent});
   bar.querySelector('.fs-agent-name').classList.add('fs-scope-name');
-  const clear = el('button', 'fs-scope-clear', 'Show all ');
-  clear.type = 'button';
-  clear.dataset.fsCtrl = 'clear-agent';
-  clear.dataset.noGuard = 'true';
-  clear.setAttribute('aria-label', 'Show all');
-  clear.appendChild(el('span', '', '×'));
-  clear.addEventListener('click', clearAgentScope);
-  bar.appendChild(clear);
   return bar;
 }
 
-function renderProjectScope(proj) {
-  const projects = proj.projects || [], bar = el('div', 'fs-projects');
-  if (projects.length < 2) {
-    fs.project = 'All';
-    bar.appendChild(el('strong', 'fs-scope-all', 'Everything'));
-    return bar;
-  }
-  if (fs.project !== 'All' && !projects.includes(fs.project)) fs.project = 'All';
-  for (const p of ['All', ...projects]) {
-    const chip = el('button', 'fs-proj-chip' + (fs.project === p ? ' active' : ''), p === 'All' ? 'Everything' : p);
-    chip.type = 'button';
-    chip.dataset.fsCtrl = 'project:' + p;
-    chip.setAttribute('aria-pressed', String(fs.project === p));
-    chip.addEventListener('click', () => {
-      if (fs.project === p) return;
-      navigation++;
-      fs.project = p;
-      fs.revealed = null;
-      fs.sessionView = false;
-      fs.sessionOrigin = fs.sessionAgentId = fs.sessionMessageId = null;
-      fs.compose = null;
-      renderFocusStage(false, true);
-      $('popover').querySelector('.fs-proj-chip.active')?.scrollIntoView({block: 'nearest', inline: 'nearest'});
-    });
-    bar.appendChild(chip);
-  }
-  bar.addEventListener('wheel', e => { if (!e.deltaX) bar.scrollLeft += e.deltaY; }, {passive: true});
+function renderProjectScope() {
+  fs.project = 'All';
+  const bar = el('div', 'fs-projects');
+  bar.appendChild(el('strong', 'fs-scope-all', 'Everything'));
   return bar;
 }
 
@@ -3119,7 +3081,7 @@ function renderWindowHead(proj, conversation) {
   if (own.length) end.appendChild(renderTools('fs-agent-tools', own));
 
   const tools = end.appendChild(renderTools('fs-window-tools', []));
-  reviewWindowButtons(head, tools, conversation);
+  reviewWindowButtons(head, tools, {...conversation, general: !proj.agent});
   return head;
 }
 
@@ -3341,7 +3303,7 @@ function renderRail(proj, activeTopicId, detail) {
   }
   rail.appendChild(jumpBar);
 
-  if (!app.ui.obfuscate && (proj.agent && !INBOX_IN_CHAT ? H.sendEnabled(proj.agent)
+  if (!app.ui.obfuscate && (proj.agent ? H.sendEnabled(proj.agent)
       : (chatAgents().length || launchableProjects().length || (INBOX_IN_CHAT && (messageDrafts.has(FIRST_MESSAGE) || firstDrafts().size))))) {
     const start = el('button', 'fs-new-chat', '+ New chat');
     start.type = 'button';
@@ -5037,7 +4999,7 @@ function showChat(talk, title) {
   fs.tab = 'threads';
   fs.selectedTopicId = tid;
   fs.selectedKey = talk.thread;
-  if (fs.agentId && fs.agentId !== talk.agent) fs.agentId = null;
+  if (fs.agentId && fs.agentId !== talk.agent) return;
   if (INBOX_IN_CHAT) {
     cancelSettledSearch();
     fs.query = '';
@@ -5185,13 +5147,18 @@ function openNewChat(agent) {
   showReviewList(false);
   H.closeSnoozePicker(false);
   forgetRefusal();
-  const to = restoreCompose(store('session', WRITTEN_TO));
+  const scoped = scopedAgent();
   navigation++;
   fs.moveFrom = null;
-  if (to && pendingFirst(composeKey(to))) fs.compose = to;
-  else if (INBOX_IN_CHAT && pendingFirst(UNASSIGNED)) fs.compose = {};
-  else if (INBOX_IN_CHAT && !agent && firstDrafts().size) selectCompose(firstDrafts().values().next().value);
-  else writeTo(agent && H.sendEnabled(agent) ? agent : null);
+  if (scoped) {
+    writeTo(H.sendEnabled(scoped) ? scoped : null);
+  } else {
+    const to = restoreCompose(store('session', WRITTEN_TO));
+    if (to && pendingFirst(composeKey(to))) fs.compose = to;
+    else if (INBOX_IN_CHAT && pendingFirst(UNASSIGNED)) fs.compose = {};
+    else if (INBOX_IN_CHAT && !agent && firstDrafts().size) selectCompose(firstDrafts().values().next().value);
+    else writeTo(agent && H.sendEnabled(agent) ? agent : null);
+  }
   renderFocusStage();
   if (!focusMessage()) $('popover').querySelector('.fs-pick button, .fs-launch-row')?.focus({preventScroll: true});
 }
@@ -5386,9 +5353,11 @@ function renderLaunchBox(it, launchWin, {row, change = () => {}}) {
 }
 
 function renderNewChat() {
-  const agents = chatAgents(), projects = launchableProjects();
+  const scoped = scopedAgent();
+  const agents = scoped ? (H.sendEnabled(scoped) ? [scoped] : []) : chatAgents();
+  const projects = scoped ? [] : launchableProjects();
   const validAddress = !INBOX_IN_CHAT || !!verifiedCompose(fs.compose);
-  const launchWin = validAddress && fs.compose.launch
+  const launchWin = !scoped && validAddress && fs.compose.launch
     ? projects.find(w => (!INBOX_IN_CHAT || w.id === fs.compose.winId) && w.project_id === fs.compose.project && (w.env || '') === (fs.compose.env || '') &&
         (!fs.compose.host || (w.host || 't3code') === fs.compose.host)) || null
     : null;
@@ -5413,7 +5382,7 @@ function renderNewChat() {
   detail.tabIndex = -1;
   const scroll = detail.appendChild(el('div', 'fs-scroll'));
   scroll.appendChild(el('div', 'fs-title-row')).appendChild(el('h2', 't-reason fs-title', 'New chat'));
-  const tiles = chatTiles(agents, agent);
+  const tiles = scoped ? [] : chatTiles(agents, agent);
   if (tiles.length) {
     const grid = scroll.appendChild(el('div', 'fs-pick'));
     for (const to of tiles) {
@@ -5428,7 +5397,7 @@ function renderNewChat() {
       tile.addEventListener('click', () => pick(to));
     }
   }
-  if (agents.length > tiles.length) {
+  if (!scoped && agents.length > tiles.length) {
     const all = scroll.appendChild(agentPicker(agents));
     all.addEventListener('change', () => pick(agents.find(a => a.id === all.value)));
   }
@@ -5451,7 +5420,7 @@ function renderNewChat() {
     }
   }
 
-  if (INBOX_IN_CHAT) {
+  if (INBOX_IN_CHAT && !scoped) {
     const available = new Set([...agents.map(a => composeKey(agentRef(a))), ...projects.map(w => composeKey(launchRef(w)))]);
     for (const [key, address] of firstDrafts()) {
       if (key === composeKey(fs.compose) || available.has(key)) continue;
@@ -6894,16 +6863,10 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
   const saved = captureFocusView(popover);
   if (INBOX_IN_CHAT) setActiveTabMeta(fs.section);
 
-  // If scoped agent closed or left the view, keep stage alive cleanly.
+  // If scoped agent closed or left the view, close its window rather than turning it into the general inbox.
   if (fs.agentId && !scopedAgent()) {
-    scopeChanged = true;
-    fs.agentId = null;
-    if (fs.sessionView) {
-      fs.sessionView = false;
-      fs.sessionAgentId = null;
-      fs.sessionOrigin = null;
-    }
-    setActiveTabMeta(fs.section);
+    H.closePopover(false);
+    return null;
   }
 
   popover.classList.toggle('next', !!fs.next);
@@ -6926,7 +6889,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
   // Explicit full-transcript Session deep dive
   const sessionAgent = fs.sessionView ? focusAgent(fs.sessionAgentId || fs.agentId || fs.cardAgentId) : null;
   if (fs.sessionView && !fs.compose && canChatAgent(sessionAgent)) {
-    presentReview({session: sessionAgent});
+    presentReview({session: sessionAgent, general: !fs.agentId});
     fs.shown = null;
     unmountTalk();
     return renderSessionStage(popover, proj, sessionAgent, saved);
@@ -7004,7 +6967,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
 
   if (fs.compose) {
     activeTopicId = null;
-    presentReview();
+    presentReview(fs.agentId ? {session: scopedAgent()} : {general: true});
     fs.allClear = false;
     fs.cardAgentId = fs.compose.id || null;
     detailNode = renderNewChat(proj);
@@ -7013,7 +6976,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
       ? goneCard(proj) : null;
     if (gone) {
       // Keep the closed card in its agent's place so its old buttons don't land on the rail.
-      presentReview({unboundAgent: gone.agentId});
+      presentReview({unboundAgent: gone.agentId, general: !fs.agentId});
       fs.allClear = false;
       fs.cardAgentId = gone.agentId || null;
       detailNode = gone.role === 'acknowledgment'
@@ -7027,7 +6990,7 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
         fs.selectedTopicId = activeTopicId;
         fs.selectedKey = pick ? (pick.cardKey || pick.itemKey || pick.topicId) : null;
       }
-      presentReview({topic: curTopic});
+      presentReview({topic: curTopic, general: !fs.agentId});
       if (INBOX_IN_CHAT && curTopic?.section === 'fyi' && curTopic.card && !popover.inert &&
           !popover.classList.contains('review-list') && popover.hasAttribute('data-review-active')) calmFyis([curTopic.card]);
       fs.allClear = !curTopic;

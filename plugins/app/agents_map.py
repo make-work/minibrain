@@ -7042,7 +7042,7 @@ def serve(args, collect, forbidden):
     if server.brand.status == "invalid":
         print("brand profile not applied: %s" % server.brand.reason, file=sys.stderr)
     actual_url = "http://127.0.0.1:%d/" % server.server_address[1]
-    print("minibrain app at %s  (Ctrl-C stops it)" % actual_url, flush=True)
+    print("minibrain Map at %s  (Ctrl-C stops it)" % actual_url, flush=True)
     if not args.no_open:
         webbrowser.open(actual_url)
     try:

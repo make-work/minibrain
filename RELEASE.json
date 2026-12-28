@@ -5,7 +5,7 @@
     "summary": "Cards for you lead with a picture and few words, and agents know what to do when you answer a card on minibrain Map."
   },
   "app": {
-    "version": "0.10.33",
-    "summary": "Agents Map is now minibrain Map. Several chats stay open side by side, and answering a card updates its task file."
+    "version": "0.10.34",
+    "summary": "Agent windows stay separate from the general inbox, Live refreshes every 5 seconds while Away, and narrow headers no longer clip buttons."
   }
 }

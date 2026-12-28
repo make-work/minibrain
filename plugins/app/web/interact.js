@@ -348,7 +348,7 @@ stage.addEventListener('click', function (e) {
   }
   else if (emptyMapPress && e.detail && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (app.ui.pin) setPin(null);
-    else if (!leaveMiddle()) stepChatsDown();
+    else if (!leaveMiddle() && !stepChatsDown() && !$('popover').hidden && !$('popover').inert) closeStage(true);
   }
   syncTableSelection();
 }, true);

@@ -580,8 +580,9 @@ function progress(left, sending) {
 // him return to that card without announcing that the round is complete.
 function renderRoundDone(n, left) {
   const sending = [...n.sent.values()];
-  const otherNow = left || F.fs.project === 'All' ? 0 : INBOX_IN_CHAT
-    ? F.waiting({...n.scope, project: 'All'}).filter(asks).length
+  const narrowed = F.fs.project !== 'All' || !!(INBOX_IN_CHAT && n.scope?.query?.trim());
+  const otherNow = left || !narrowed ? 0 : INBOX_IN_CHAT
+    ? F.waiting({...n.scope, project: 'All', query: ''}).filter(asks).length
     : F.allWaitingCount();
   if (!left && !sending.length && !n.last && !otherNow) return F.allClear();
   const detail = el('div', 'fs-detail');
@@ -614,15 +615,22 @@ function renderRoundDone(n, left) {
   }
   const actions = el('div', 'fs-clear-actions');
   if (otherNow > 0) {
-    const allProj = el('button', 'fs-sec-btn', `All projects (${otherNow})`);
-    allProj.type = 'button';
-    allProj.dataset.noGuard = 'true';
-    allProj.addEventListener('click', () => {
+    const label = F.fs.project !== 'All' ? `All projects (${otherNow})` : `All decisions (${otherNow})`;
+    const widen = el('button', 'fs-sec-btn', label);
+    widen.type = 'button';
+    widen.dataset.noGuard = 'true';
+    widen.addEventListener('click', () => {
       F.fs.project = n.project = 'All';
-      if (n.scope) n.scope.project = 'All';
+      if (n.scope) {
+        n.scope.project = 'All';
+        if (n.scope.query) {
+          Object.assign(n.scope, {query: '', settledRemote: [], settledCursor: '', pending: false});
+          F.restoreSearch(n.scope);
+        }
+      }
       advance();
     });
-    actions.appendChild(allProj);
+    actions.appendChild(widen);
   }
   if (left) {
     const resume = button('fs-pri-btn', 'Resume', advance, 'decide-resume');

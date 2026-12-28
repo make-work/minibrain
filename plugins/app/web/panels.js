@@ -2429,18 +2429,19 @@ function openPopover(anchor) {
   placePopover(anchor);
 }
 
-const announceKey = 'agents-map.presence-announce.v1', slowKey = 'agents-map.presence-slow-away.v1';
-let announce = store('local', announceKey) === true, slowAway = store('local', slowKey) !== false;
+const announceKey = 'agents-map.presence-announce.v1';
+let announce = store('local', announceKey) === true;
 let presenceBusy = false, presenceError = '';
 
-export function slowLiveAway() { return slowAway && app.graph?.operator_presence?.state === 'away'; }
+export function slowLiveAway() { return app.graph?.operator_presence?.state === 'away'; }
 
-function renderPresence(intervalChanged = false) {
+function renderPresence() {
   const pill = $('btn-presence'), presence = app.graph?.operator_presence;
   const state = presence?.state || '', open = popover.dataset.kind === 'presence';
+  let intervalChanged = false;
   pill.hidden = !presence?.supported;
   if (pill.dataset.state !== state) {
-    intervalChanged ||= pill.dataset.state !== undefined || state === 'away';
+    intervalChanged = pill.dataset.state !== undefined || state === 'away';
     pill.dataset.state = state;
     pill.textContent = state === 'here' ? 'Here ▾' : state === 'away' ? 'Away ▾' : 'Presence ▾';
     if (open) placePopover(pill);
@@ -2453,7 +2454,6 @@ function renderPresence(intervalChanged = false) {
     button.disabled = presenceBusy;
   }
   $('presence-announce').checked = announce;
-  $('presence-slow-away').checked = slowAway;
   const note = popover.querySelector('.p-status'), count = presence.counts?.applied;
   const chats = count ? plural(count, 'participating chat', 'participating chats') : 'No participating chats';
   note.textContent = presenceError || (count == null ? '' : (presence.announced ? 'Announced · ' : '') + chats);
@@ -2461,11 +2461,9 @@ function renderPresence(intervalChanged = false) {
 }
 
 window.addEventListener('storage', e => {
-  if (e.key !== null && e.key !== announceKey && e.key !== slowKey) return;
-  const previous = slowAway;
+  if (e.key !== null && e.key !== announceKey) return;
   announce = store('local', announceKey) === true;
-  slowAway = store('local', slowKey) !== false;
-  renderPresence(previous !== slowAway);
+  renderPresence();
 });
 
 async function applyPresence(state) {
@@ -2500,19 +2498,16 @@ export function openPresence() {
     modes.append(button);
   }
   popover.append(modes);
-  for (const [id, text, key] of [['presence-announce', 'Announce to chats', announceKey], ['presence-slow-away', 'Slow Live while Away', slowKey]]) {
-    const label = el('label', 'p-check'), input = el('input');
-    input.type = 'checkbox';
-    input.id = id;
-    input.onchange = () => {
-      if (key === announceKey) announce = input.checked;
-      else slowAway = input.checked;
-      store('local', key, input.checked);
-      renderPresence(key === slowKey);
-    };
-    label.append(input, text);
-    popover.append(label);
-  }
+  const label = el('label', 'p-check'), input = el('input');
+  input.type = 'checkbox';
+  input.id = 'presence-announce';
+  input.onchange = () => {
+    announce = input.checked;
+    store('local', announceKey, input.checked);
+    renderPresence();
+  };
+  label.append(input, 'Announce to chats');
+  popover.append(label);
   note.setAttribute('role', 'status');
   popover.append(note);
   renderPresence();

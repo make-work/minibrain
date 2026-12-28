@@ -159,7 +159,7 @@ $('opt-live').addEventListener('change', function () { setLive($('opt-live').che
 // One poll at a time, each scheduled when the last one ends. An unchanged map costs an
 // empty 304; errors back off (2, 4, 8, 10 s) until the first success. After a slow answer the
 // next poll waits three times as long as it took, up to 10 s: a busy Mac is not made busier.
-const LIVE_MS = 1000, AWAY_LIVE_MS = 15000, MAX_BACKOFF_MS = 10000;
+const LIVE_MS = 1000, AWAY_LIVE_MS = 5000, MAX_BACKOFF_MS = 10000;
 function liveInterval() { return slowLiveAway() ? AWAY_LIVE_MS : LIVE_MS; }
 let liveTimer = 0, liveErrors = 0, liveCtrl = null;
 function agentsVisible() { return !document.hidden && !document.documentElement.classList.contains('show-journeys'); }

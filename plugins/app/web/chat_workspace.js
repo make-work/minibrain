@@ -60,7 +60,7 @@ function expandedGeometry(width, height, index, scale, row, large, growing, revi
   const min = Math.ceil(496 * scale), full = Math.ceil(718 * scale);
   const keep = growing || (review && !review.card ? review : [...large].at(-1));
   const round = review?.round;
-  const listWidth = review && (!review.card || review.fullList) && !review.slim ? full - min : 0;
+  const listWidth = review && ((!review.card && !review.general) || review.fullList) && !review.slim ? full - min : 0;
   // A direct inbox visit keeps the list and the normal width of adjacent chats.
   // Enlarging a window in place can squeeze its neighbours to their minimum.
   const compact = listWidth ? normal.card : minCard;
@@ -121,7 +121,7 @@ function geometry(withExpansion = false, growing = null) {
   return {...size, right: taken, covered};
 }
 
-function syncOverlay(size, visibleCount, minimizedCount) {
+function syncOverlay(size, visibleCount, minimizedCount, transferring = false) {
   const ws = $('workspace');
   const offset = middle ? 0 : size.offset || 0;
   // Do not leave the Display button or zoom path in the tab order off the left edge.
@@ -135,7 +135,7 @@ function syncOverlay(size, visibleCount, minimizedCount) {
     root.classList.toggle('review-folded', size.foldedList);
     const toggle = root.querySelector('.review-sidebar');
     if (toggle) syncSidebarButton(toggle);
-    if (size.single && !root.classList.contains('single-pane') && root.contains(document.activeElement)) {
+    if (!transferring && size.single && !root.classList.contains('single-pane') && root.contains(document.activeElement)) {
       const focused = document.activeElement;
       if (focused.closest('.fs-detail, .fs-session-wrap')) expansion.list = false;
       else if (focused.closest('.fs-rail, .fs-agent-scope, .fs-projects')) expansion.list = true;
@@ -793,7 +793,7 @@ function resizeCard(c) {
   changeLayout(() => {
     if (!shown.includes(c)) return;
     if (c.wide) return shrinkCard(c, true);
-    if (!expansion || !expansion.card || middle) return expandCard(c);
+    if (!expansion || (!expansion.card && !expansion.general) || middle) return expandCard(c);
     if (!c.fits()) return syncChatWorkspace();
     // The inbox keeps its selection, rail, and live editor when another window grows.
     adoptRow();
@@ -1140,6 +1140,7 @@ function fitOpened(w) {
   const size = geometry(true, w);
   if (!size.large) return size;
   for (const other of order) {
+    if (other.agent.id === expansion?.unboundAgent) continue;
     if (!size.large.has(other === expansion?.card ? expansion : other)) enlarged.delete(other.ref);
   }
   return size;
@@ -1312,7 +1313,7 @@ function render(size = geometry(true), {sync = false, transferring = false} = {}
   for (const w of reflow) remember(w.card || w, w.root);
   const editing = resized.find(c => c.root.contains(document.activeElement));
   for (const c of resized) setWide(c, isWide(c));
-  syncOverlay(size, visible.filter(w => !isWide(w)).length, chips.length);
+  syncOverlay(size, visible.filter(w => !isWide(w)).length, chips.length, transferring);
   for (const w of reflow) if (!resized.includes(w)) restoreAnchor(w.card || w, w.root);
   // Continuous splitter motion usually changes only the card width and right offset.
   if (!sync && !resized.length && visible.length === before.length && visible.every((c, i) => c === before[i]) &&
@@ -1617,11 +1618,13 @@ function open(ref, trigger = null, subject) {
     const c = takeCard(target || existing);
     if (!c) return;
     const large = expansion?.card;
+    const keepGeneral = !!(expansion?.general && c.agent.id !== expansion.unboundAgent);
+    let size = null;
     if (!shown.includes(c)) {
       adoptRow();
       placeRight(c, capacity);
       if (expansion) expansion.fullList = false;
-      fitOpened(c);
+      size = fitOpened(c);
     }
     active = last = c;
     if (parked && target) {
@@ -1629,7 +1632,9 @@ function open(ref, trigger = null, subject) {
       else mountChat(agent, c.owner.mount);
       if ($('popover').contains(c.owner.mount.current?.node)) remember(c, $('popover'));
     }
-    if (!$('popover').hidden && !(large && order.includes(large) && enlarged.has(large.ref))) {
+    const keeps = (keepGeneral && (size || geometry(true, c)).large?.has(expansion)) ||
+      (large && order.includes(large) && enlarged.has(large.ref));
+    if (!$('popover').hidden && !keeps) {
       if (large) remember(large, expansion.root);
       H.closePopover(false);
     }
@@ -1660,7 +1665,7 @@ export function openExistingSubject(topic, trigger, agentId) {
   return true;
 }
 
-export function reviewWindowButtons(head, tools, {session, topic, round = false} = {}) {
+export function reviewWindowButtons(head, tools, {session, topic, round = false, general = false} = {}) {
   const agent = session || (topic && app.model.allById.get(topic.agentId));
   const ref = expansion ? expansion.card?.ref : !topic?.dismissed && verified(agent, topic) && destination(agent);
   const close = button('fs-close-btn', '✕', 'Close', () => changeLayout(() => {
@@ -1669,7 +1674,7 @@ export function reviewWindowButtons(head, tools, {session, topic, round = false}
     else H.closePopover(true);
   }));
   close.dataset.fsCtrl = 'close';
-  if (round) { tools.append(close); return; }
+  if (round || general) { tools.append(close); return; }
   function transfer(minimize) {
     changeLayout(() => {
       if (!head.isConnected || !ref || !sameTarget(agent) || app.ui.obfuscate) return;
@@ -1723,17 +1728,18 @@ function activateReview() {
   syncReaders();
 }
 
-export function presentReview({session, topic, round = false, unboundAgent} = {}) {
+export function presentReview({session, topic, round = false, unboundAgent, general = false} = {}) {
   if (!expansion) return;
   if (round) stopMoves();
   const {card: previous, opening, root} = expansion, owner = previous?.owner;
   const startingRound = round && !expansion.round;
   const agent = session || (topic && app.model.allById.get(topic.agentId));
   const allowed = !topic?.dismissed || (topic.section !== 'settled' && topic.talk);
-  const target = !round && (!expansion.list || previous) && allowed && verified(agent, topic) &&
+  const target = !round && !general && (!expansion.list || previous) && allowed && verified(agent, topic) &&
     resolve(destination(agent), projection(), topic?.topicId);
   const c = target ? takeCard(target) : null;
   expansion.opening = false;
+  expansion.general = general;
   expansion.unboundAgent = c ? null : agent?.id || unboundAgent;
   expansion.round = round;
   const changed = opening || c !== previous || owner !== c?.owner;
@@ -1762,11 +1768,24 @@ export function presentReview({session, topic, round = false, unboundAgent} = {}
       updateStatus(c);
     } else {
       delete root.dataset.agentId;
-      if (previous) enlarged.delete(previous.ref);
+      if (previous) {
+        if (!general) enlarged.delete(previous.ref);
+        clearEditor(previous);
+        previous.version = null;
+        previous.summaryVersion = null;
+      }
     }
     if (previous && previous !== c) syncChipOpen(previous);
   }
-  const size = c && changed && opening !== 'restore' ? fitOpened(expansion) : geometry(true);
+  if (expansion.unboundAgent) {
+    for (const other of order) {
+      if (other.agent.id !== expansion.unboundAgent) continue;
+      clearEditor(other);
+      other.version = null;
+      other.summaryVersion = null;
+    }
+  }
+  const size = (c || general) && changed && opening !== 'restore' ? fitOpened(expansion) : geometry(true);
   if (opening && expansion.preferList && size.single) expansion.list = true;
   if (changed) save();
   render(size, {transferring: true, sync: changed});
