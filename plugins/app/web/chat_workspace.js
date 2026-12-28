@@ -13,7 +13,7 @@ import { onInboxBroadcast } from './marks.js';
 import { collapseRoadmapDrawer } from './drawer.js';
 import { keepsPlace, placeOf } from './reload.js';
 import { clearScreenshot, paperclipIcon, renderStagedAttachment } from './screenshot.js';
-import { cardScroller, destination, ownConversation, ownsDelivery, sameTarget, syncReaders, watchReaders } from './conversation.js';
+import { cardScroller, destination, nearConversationEnd, ownConversation, ownsDelivery, sameTarget, syncReaders, watchReaders } from './conversation.js';
 
 const STORAGE = 'agents-map.chats.v1';
 const READING = 'agents-map.chat-reading.v1';
@@ -1024,11 +1024,15 @@ function remember(c, root = c.root) {
   const caret = field && [field.selectionStart, field.selectionEnd, field.selectionDirection];
   const owner = c.owner || c;
   if (!first && owner.anchor?.first) return;
-  owner.anchor = {caret, top: log.scrollTop, end: !!log.scrollTop && log.scrollHeight - log.scrollTop - log.clientHeight < 60,
+  const near = nearConversationEnd(log);
+  const end = log.matches('.chat-log')
+    ? (owner.mount.current?.atEnd?.() ?? near)
+    : (near && (log.scrollTop > 0 || !!log.querySelector('.fs-talk:not([hidden])')));
+  owner.anchor = {caret, top: log.scrollTop, end,
     first: first?.dataset.messageId, offset: first && first.getBoundingClientRect().top - top};
 }
 
-function showCard(c) {
+function showCard(c, reentered = false) {
   const {root, agent, owner} = c;
   if (!c.available) {
     if (c.unavailable && c.unavailableFiles === owner.state?.attachments) return;
@@ -1072,6 +1076,8 @@ function showCard(c) {
     if (pane.node.parentNode !== root) {
       root.appendChild(pane.node);
       pane.shown();
+    } else if (reentered) {
+      pane.shown();
     }
   }
   restoreAnchor(c);
@@ -1102,10 +1108,18 @@ function restoreAnchor(c, root = c.root) {
   }
   if (first) owner.mount?.current?.unfoldTo?.(first);
   const row = first && log.querySelector(`[data-message-id="${CSS.escape(first)}"]`);
-  if (end) log.scrollTop = log.scrollHeight;
-  else if (row && offset < log.clientHeight) log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
-  else if (first && !row && log.querySelector('.chat-older:not([hidden])')) void owner.mount.current.reveal(first, offset);
-  else log.scrollTop = top;
+  if (end) {
+    if (owner.mount.current?.toBottom) owner.mount.current.toBottom();
+    else log.scrollTop = log.scrollHeight;
+  } else if (row && offset < log.clientHeight) {
+    log.scrollTop += row.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
+    owner.mount.current?.syncScroll?.();
+  } else if (first && !row && log.querySelector('.chat-older:not([hidden])')) {
+    void owner.mount.current.reveal(first, offset);
+  } else {
+    log.scrollTop = top;
+    owner.mount.current?.syncScroll?.();
+  }
   owner.anchor = null;
 }
 
@@ -1358,7 +1372,7 @@ function render(size = geometry(true), {sync = false, transferring = false} = {}
   for (const c of shown) {
     if (c === expansion || (!sync && before.includes(c) && !resized.includes(c))) continue;
     syncPills(c);
-    showCard(c);
+    showCard(c, !before.includes(c) || resized.includes(c));
     updateStatus(c);
   }
   if (editing && document.activeElement === document.body) focusCard(editing);

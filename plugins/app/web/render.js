@@ -219,8 +219,18 @@ function buildChip(a, bandY = 0, projection = null) {
     open.href = href;
     open.draggable = false;
     open.setAttribute('aria-label', app.ui.obfuscate && isMinibrainAgent(a) ? 'Open agent' : 'Open in ' + hostName(a));
+    const other = otherHostLink(a);
+    if (other) {
+      open.textContent = isT3(a) ? 'T3' : 'Agent';
+      open.classList.add('host-choice');
+      const alt = el('a', 'agent-open host-choice', isT3(a) ? 'Agent' : 'T3');
+      alt.href = other;
+      alt.draggable = false;
+      alt.setAttribute('aria-label', 'Open in ' + alt.textContent);
+      alt.appendChild(openIcon());
+      actions.append(open, alt);
+    } else actions.appendChild(open);
     open.appendChild(openIcon());
-    actions.appendChild(open);
   } else if (a.brain && app.graph?.watch?.reveal && !app.ui.obfuscate) {
     // No chat to open: the same action reveals the brain's folder instead.
     const open = el('button', 'agent-open');
@@ -367,10 +377,32 @@ export function workspaceLink(ws, tab, session) {
   return app.graph?.demo ? null : workspaceHref(ws, tab, session);
 }
 
-// The link that opens an agent's chat; a card from a watched folder has none.
+export function folderAgentLink(w) {
+  if (app.ui.obfuscate || app.graph?.demo || w.brain) return null;
+  const id = isMinibrainAgent(w) ? w.id : w.agent_workspace_id;
+  return /^minibrain-agent:[a-f0-9-]+$/i.test(id) ? workspaceLink(id) : null;
+}
+
+// T3 opens individual threads. Let the user pick one even when only one is visible.
+export function folderT3Chats(w) {
+  if (app.ui.obfuscate || app.graph?.demo || w.brain) return [];
+  const projects = isT3(w) ? [w] : isMinibrainAgent(w)
+    ? app.model.allWins.filter(p => isT3(p) && p.agent_workspace_id === w.id) : [];
+  return projects.flatMap(p => p.agents.filter(a =>
+    !a.closed && !a.stale && !a.subagent_of && a.ws === p.id && t3ThreadLink(a.open_url)));
+}
+
+// Only actual chat links go on a chip. Workspace links live on the folder.
+export function otherHostLink(a) {
+  if (app.ui.obfuscate || app.graph?.demo || a.brain) return null;
+  const url = a.other_host_url;
+  if (!isT3(a)) return t3ThreadLink(url);
+  return /^minibrain-agent:\/\/workspace\/open\?workspace_id=[a-f0-9-]+&tab_id=[a-f0-9-]+&session_id=[a-f0-9-]+$/i.test(url) ? url : null;
+}
+
 export function agentLink(a) {
-  if (a.brain || app.graph?.demo) return null;
-  if (isT3(a)) return app.ui.obfuscate ? null : t3ThreadLink(a.open_url);
+  if (a.brain || app.graph?.demo || (app.ui.obfuscate && (isT3(a) || isMinibrainAgent(a)))) return null;
+  if (isT3(a)) return t3ThreadLink(a.open_url);
   return workspaceLink(a.ws, a.tab, a.id);
 }
 
@@ -386,31 +418,24 @@ export function canSendAgent(a) {
   return hosts ? hosts.repoprompt === true : app.graph.can_send === true;
 }
 
-// Minibrain Agent Option C icon: midnight-navy squircle holding the pixel brain in amber-gold.
-let maLogoSeq = 0;
+// A freestanding pixel brain. The copper rim follows its outline on pale cards.
 function minibrainAgentLogo() {
-  const s = svg('svg', { viewBox: '50 50 412 412', 'aria-hidden': 'true' });
-  const gradId = 'ma-logo-bg-' + (++maLogoSeq);
-  const defs = svg('defs');
-  const grad = svg('linearGradient', { id: gradId, x1: '0', y1: '0', x2: '0', y2: '1' });
-  grad.appendChild(svg('stop', { offset: '0%', 'stop-color': '#242d3e' }));
-  grad.appendChild(svg('stop', { offset: '100%', 'stop-color': '#111829' }));
-  defs.appendChild(grad);
-  s.appendChild(defs);
-  s.appendChild(svg('rect', { x: 50, y: 50, width: 412, height: 412, rx: 92, fill: `url(#${gradId})` }));
-  s.appendChild(svg('rect', { x: 56, y: 56, width: 400, height: 400, rx: 86, fill: 'none', stroke: 'rgba(255,255,255,0.12)', 'stroke-width': 12 }));
-  const brain = svg('g', { transform: 'translate(64 64) scale(32)', 'shape-rendering': 'crispEdges' });
+  const s = svg('svg', { viewBox: '0.5 0.5 11 11', 'aria-hidden': 'true' });
+  s.appendChild(svg('path', {
+    d: 'M3 2H9V3H10V4H11V9H10V10H8V9H4V8H3V7H1V4H2V3H3Z',
+    fill: '#f5a112', stroke: '#bc710c', 'stroke-width': 0.9, 'stroke-linejoin': 'round'
+  }));
+  const facets = svg('g', { 'shape-rendering': 'crispEdges' });
   for (const [fill, d] of [
-    ['#f5a112', 'M3 2h3v1H3zM2 3h4v1H2zM1 4h6v1H1zM1 5h5v1H1zM1 6h4v1H1z'],
-    ['#fde487', 'M6 2h3v1H6zM6 3h4v1H6zM7 4h3v1H7zM6 5h3v1H6z'],
-    ['#fff2c5', 'M10 4h1v1h-1zM9 5h2v1H9zM8 6h3v1H8z'],
-    ['#b9570d', 'M5 6h3v1H5zM3 7h6v1H3zM4 8h4v1H4z'],
-    ['#60543c', 'M9 7h2v1H9zM9 8h2v1H9z'],
-    ['#887652', 'M8 8h1v1H8zM8 9h2v1H8z'],
-  ]) {
-    brain.appendChild(svg('path', { fill, d }));
-  }
-  s.appendChild(brain);
+    ['#ffcc45', 'M3 2H9V3H3ZM2 3H4V4H2ZM1 4H2V6H1Z'],
+    ['#ffe48a', 'M6 2H9V3H10V5H9V6H6V5H7V4H6Z'],
+    ['#fff9d9', 'M7 2H8V3H9V4H8V5H7V4H6V3H7Z'],
+    ['#e48112', 'M1 6H5V7H1ZM5 6H8V7H5ZM8 7H11V8H8Z'],
+    ['#be6012', 'M3 7H8V8H3ZM4 8H9V9H4Z'],
+    ['#ffbe36', 'M9 5H11V6H9ZM8 6H11V7H8ZM9 8H10V9H9Z'],
+    ['#d4831c', 'M10 8H11V9H10ZM8 9H10V10H8Z'],
+  ]) facets.appendChild(svg('path', { fill, d }));
+  s.appendChild(facets);
   return s;
 }
 
@@ -700,7 +725,7 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
     w.fg.dataset.id = w.id;
     if (w.closed) { w.bg.classList.add('closed'); w.fg.classList.add('closed'); }
     const title = el('a', 'win-title');
-    const href = w.brain || isT3(w) ? null : workspaceLink(w.id, w.tab, w.session);
+    const href = w.brain || isT3(w) || (app.ui.obfuscate && isMinibrainAgent(w)) ? null : workspaceLink(w.id, w.tab, w.session);
     if (href) title.href = href;
     title.draggable = false;
     if (w.workspaceColor) {
@@ -713,6 +738,27 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
     w.mbEl = w.minibrain?.length ? minibrainBadge(w) : null;
     if (w.mbEl) header.appendChild(w.mbEl);
     header.appendChild(title);
+    const agentFolder = folderAgentLink(w);
+    const t3Chats = folderT3Chats(w);
+    if (agentFolder || t3Chats.length) {
+      const actions = el('span', 'folder-actions');
+      if (agentFolder) {
+        const link = el('a', 'folder-open', 'Agent');
+        link.href = agentFolder;
+        link.draggable = false;
+        link.setAttribute('aria-label', 'Open in Agent');
+        link.appendChild(openIcon());
+        actions.appendChild(link);
+      }
+      if (t3Chats.length) {
+        const button = el('button', 'folder-open folder-t3', 'T3 ▾');
+        button.type = 'button';
+        button.setAttribute('aria-label', 'Open in T3');
+        button.setAttribute('aria-haspopup', 'menu');
+        actions.appendChild(button);
+      }
+      header.appendChild(actions);
+    }
     w.fg.appendChild(header);
     if (!w.agents.length) {
       const none = el('div', 'none'), badge = w.brain ? null : hostBadge(w);
@@ -755,9 +801,12 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
   if (nextAgent?.subagentCompacted) {
     nextAgent.subagentParent.el?.querySelector('.sub-pill')?.focus({preventScroll: true});
   } else if (nextChip) {
-    const next = focused === focusedChip ? nextChip : nextChip.querySelector(
+    // Two apps can be offered on one chip. Keep the exact destination on refresh,
+    // or fall back to the chip when it is no longer available.
+    const next = focused === focusedChip ? nextChip : focused.matches('.agent-open')
+      ? [...nextChip.querySelectorAll('.agent-open')].find(b => b.getAttribute('href') === focused.getAttribute('href'))
+      : nextChip.querySelector(
       focused.matches('.agent-chat') ? '.agent-chat'
-        : focused.matches('.agent-open') ? '.agent-open'
         : focused.matches('.sub-pill') ? '.sub-pill'
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
@@ -766,9 +815,12 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
         : focused.matches('.urgency-badge') ? '.urgency-badge'
         : '.rm-chip'
     );
-    // Keyboard-only actions are revealed by focus on the chip itself.
-    if (next?.closest('.agent-actions')) nextChip.focus({preventScroll: true});
+    // During a rebuild transitions are off. Keep the actions visible through the
+    // instant between losing focus on the old chip and gaining it on the link.
+    const actions = next?.closest('.agent-actions');
+    if (actions) actions.style.visibility = 'visible';
     (next || nextChip).focus({ preventScroll: true });
+    if (actions) actions.style.removeProperty('visibility');
   }
 }
 
@@ -785,17 +837,19 @@ export function linksSetting(e) {
 // One end of a link follows the most specific choice: its agent's, else its window's, else
 // the window's group's.
 function endSetting(a) {
-  return linksSetting(app.arr.agents[a.id]) || linksSetting(app.arr.windows[a.win.id]) || linksSetting(groupOf(a.win.id));
+  const source = app.arr.windows[a.win.id] || app.arr.unplacedWindows?.[a.win.id];
+  return linksSetting(app.arr.agents[a.id]) || linksSetting(source) || linksSetting(groupOf(a.win.id));
 }
 
 // A link is shown if either end asks to show its links (asking to see something's links
 // means all of them), hidden if an end asks to hide them, and otherwise follows the setting.
 function linkStyle(l) {
-  const A = app.arr.agents, W = app.arr.windows;
+  const A = app.arr.agents, W = app.arr.windows, unplaced = app.arr.unplacedWindows;
   const ends = [endSetting(l.src), endSetting(l.dst)], show = ends.indexOf('show') >= 0;
   let color = null;
   const [one, other] = l.talk && l.dst.id < l.src.id ? [l.dst, l.src] : [l.src, l.dst];   // a reply does not recolour a talk
-  [A[one.id], A[other.id], W[one.win.id], W[other.win.id]].forEach(function (e) { if (e && e.color && !color) color = e.color; });
+  [A[one.id], A[other.id], W[one.win.id] || unplaced?.[one.win.id], W[other.win.id] || unplaced?.[other.win.id]]
+    .forEach(function (e) { if (e && e.color && !color) color = e.color; });
   return { show: show, off: !show && ends.indexOf('hide') >= 0, color: /^c[123]$/.test(color || '') ? color : null };
 }
 
@@ -868,8 +922,11 @@ export function sync(stageW, stageH) {
 }
 
 /* ---------- geometry ---------- */
+// A conversation keeps its source window for routing and per-source settings.
+const drawnBox = a => app.model.winById.get(a.ws);
 function rectOf(a) {
-  return { x: a.win.px + a.cx, y: a.win.py + a.cy, w: a.subagentParent ? SUB_W : CHIP_W, h: a.subagentParent ? SUB_H : CHIP_H };
+  const w = drawnBox(a);
+  return { x: w.px + a.cx, y: w.py + a.cy, w: a.subagentParent ? SUB_W : CHIP_W, h: a.subagentParent ? SUB_H : CHIP_H };
 }
 
 function edgePath(S, T, sameSideLeft) {
@@ -895,7 +952,7 @@ export function placeWin(w) {
 
 export function placeLinks(list) {
   list.forEach(function (l) {
-    l.path.setAttribute('d', edgePath(rectOf(l.src), rectOf(l.dst), l.src.win === l.dst.win && l.src.col === 0 && l.dst.col === 0));
+    l.path.setAttribute('d', edgePath(rectOf(l.src), rectOf(l.dst), drawnBox(l.src) === drawnBox(l.dst) && l.src.col === 0 && l.dst.col === 0));
   });
 }
 
@@ -915,7 +972,7 @@ export function linksOf(wins) {
   const seen = new Set();
   wins.forEach(function (w) { w.agents.forEach(function (a) { a.out.forEach(function (l) { seen.add(l); }); a.inn.forEach(function (l) { seen.add(l); }); a.talks.forEach(function (l) { seen.add(l); }); }); });
   const moved = new Set(wins);
-  for (const l of app.model.bridges) if (moved.has(l.src.win) || moved.has(l.dst.win)) seen.add(l);
+  for (const l of app.model.bridges) if (moved.has(drawnBox(l.src)) || moved.has(drawnBox(l.dst))) seen.add(l);
   return Array.from(seen);
 }
 
@@ -943,8 +1000,9 @@ function reconcileZoom() {
 function applyZoom() {
   reconcileZoom();
   const z = app.ui.zoom, t = zoomTarget();
-  zoomIds = t ? new Set(shownMembers(t.sg || t.g).map(w => w.id)) : null;
-  app.ui.multiHost = mixedHosts(zoomIds ? app.model.wins.filter(w => zoomIds.has(w.id)) : app.model.wins);
+  const shown = (t ? shownMembers(t.sg || t.g) : app.model.wins).flatMap(w => w.sources || [w]);
+  zoomIds = t ? new Set(shown.map(w => w.id)) : null;
+  app.ui.multiHost = mixedHosts(shown);
   world.classList.toggle('multi-host', app.ui.multiHost);
   const hide = (node, off) => {
     node.classList.toggle('zoom-hidden', off);

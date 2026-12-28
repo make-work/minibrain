@@ -51,7 +51,7 @@ from functools import lru_cache
 import tasks
 from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, finder, head_line, outline, own, parse_tag, split_files, strip_words, tag_message
 
-from .repoprompt import SEND_TARGET_KEYS, minibrain_roots, repo_folder
+from .repoprompt import SEND_TARGET_KEYS, _safe_live_id, minibrain_roots, repo_folder
 from .state_io import replace_json
 
 HOST = "t3code"
@@ -701,6 +701,11 @@ def _may_join(facts, text):
 
 def _card(facts, env_id, stale):
     state, extra = thread_state(facts)
+    # Two turns can start between Live polls with no idle snapshot in between.
+    if not stale and (state == "running" or state.startswith("waitingFor")):
+        active = _safe_live_id(facts["run"][0])
+        if active:
+            extra["active_turn_id"] = active
     # Before answered questions are left out: one just answered here was never for T3 Code alone.
     if facts["ask"] and facts["ask"].kind == "user_input" and not facts["questions"]:
         extra["answer_in_host"] = True
@@ -1800,7 +1805,7 @@ class T3Source:
             raise _NotSent("app_unavailable")
         return view
 
-    def collect(self, brain_roots=None):
+    def collect(self, brain_roots=None, project_roots=None):
         """{windows, agents, links, warnings} for the map. When T3 Code cannot be read, the last good
         cards come back marked stale. `brain_roots` is filled as in repoprompt.collect."""
         creds, generation = self._credentials_with_generation()
@@ -1820,6 +1825,10 @@ class T3Source:
         view = view or last
         launchable = not stale and REQUIRED_SCOPES <= _scopes(creds.get("send_scope"))
         windows, agents, links = self._cards(view, stale, brain_roots, self._known_talks(view[2]), can_launch=launchable) if view else ([], [], [])
+        if view and project_roots is not None:
+            for project in view[0]:
+                if project.get("root"):
+                    project_roots[WINDOW_PREFIX + project["id"]] = (project["root"],)
         if not stale and scope:
             self._add_questions(agents, view, scope)
         return {"windows": windows, "agents": agents, "links": links, "warnings": warnings}

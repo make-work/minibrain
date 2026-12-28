@@ -120,7 +120,7 @@ At Resume, add `--offer-update` to hear once per version about a newer minibrain
 - Non-demo notices show current Acks, answers and dismissals on open records, even in watched-only inboxes. Check answers and dismissals with `--answers <collection-id/item-id>`. Recheck after possible edits or undo. Notices never close records. Silence is inconclusive.
 - Exit 1 for existing defaults absent from Map, unrouted items or empty registrations lacking destinations. Exit 0 cannot prove coverage. Match waits and FYIs to IDs, paths and exact owner cards/sessions. Verify both destinations even empty. Respect approved omissions. Report gaps without dummy records.
 - `--json` gives `agent_why`/`owner_why` as `ambiguous` (multiple matches), `elsewhere` (only windows lacking this brain or the other desktop app's copy), `hidden` (open off Map), `not_open`, `unnamed` (no lane or usable link).
-- Quality hints never affect exit codes. Review missing priorities, unblocked high-priority decisions without `now` or `due`, short leads due within 7 days and `in-progress` records over 14 days old.
+- Quality hints never affect exit codes. Record any missing commitments and close any listed tasks you have delivered. Review missing priorities, unblocked high-priority decisions without `now` or `due`, short leads due within 7 days and `in-progress` records over 14 days old.
 - Add `--check-text-hints` to flag possible user waits in `blocked` or `in-progress` records. Verify before changing state.
 - `hint: long summary` flags over 35 words on Now/Later decisions or 20 on `awaiting-user` FYIs.
 - `hint: long text` means over 90 visible words (choices, notes, checks, metrics included) without a picture, table or `preview`. Add one or shorten.

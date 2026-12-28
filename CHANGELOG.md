@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.36](https://github.com/make-work/minibrain/compare/v0.10.35...v0.10.36) | `AGENTS.md`: Checkpoint step 3. `tools/minibrain.py`: take the helper whole. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.35](https://github.com/make-work/minibrain/compare/v0.10.34...v0.10.35) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.34](https://github.com/make-work/minibrain/compare/v0.10.33...v0.10.34) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.33](https://github.com/make-work/minibrain/compare/v0.10.32...v0.10.33) | `AGENTS.md`: Authority and privacy, Memory rules (Tasks, the new Cards for the user, Closing and minibrain Map), Other writers, Resume and Checkpoint. Review [hosts/repoprompt.md](hosts/repoprompt.md) (PEERS) if used. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
@@ -71,6 +72,14 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.36
+
+- Checkpoint step 3 in `starter/AGENTS.md` and `plugins/app/TASKS.md` now tell agents to record missing commitments, close delivered tasks and update any whose next step changed.
+- Quiet in-progress reminders appear in existing checks: `agents_map.py --check-collections --brain <dir>` lists open `in-progress` task IDs before edits, and `minibrain.py` lists any still in progress after a successful working-tree check or commit (filtered to the committing seat under `--label`, capped at 10 IDs, silent when none remain, and never auto-closing anything).
+- In minibrain Map, an Agent workspace and a T3 Code project for the same folder in the same group now share one box, keeping separate host destinations and launch options.
+- Hovering or right-clicking a folder header in minibrain Map opens the matching Agent workspace or a picker for T3 Code threads, while agent chips open their own conversation directly. Right-clicking a folder can also move it straight into a subgroup, and a removed folder returns automatically on new activity or bridge traffic.
+- Fixed in minibrain Map: chats keep their scroll position across Session views, card threads, minimises and refreshes, and the in-map Agent badge uses a transparent golden brain icon.
 
 ## 0.10.35
 

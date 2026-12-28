@@ -3,7 +3,7 @@
 import { app } from './state.js';
 import { el, t3Env } from './util.js';
 import { promoteSend, stopAgent } from './server.js';
-import { cardScroller, controllers, focusThread, readActivity, sameTarget } from './conversation.js';
+import { cardScroller, controllers, focusThread, nearConversationEnd, readActivity, sameTarget } from './conversation.js';
 import { queuedRead } from './read_queue.js';
 import { holdsReload } from './reload.js';
 import { noticeText, promoteNotice, sendNotice, stopNotice } from './delivery.js';
@@ -219,8 +219,10 @@ function createView(agent, thread, key, local, options) {
   // In Decide next it scrolls by itself, under the options. Until he scrolls it or presses something in it, its last message
   // stays in view, or the beginning of one that is too long.
   let kept = null, reads = false;   // where he is in it while the card is drawn again; null at its end
+  let followEnd = false, lastTop = 0, autoScroll = false;
   const own = () => !!node.closest('.nx-answer');
-  for (const type of ['wheel', 'pointerdown', 'keydown']) node.addEventListener(type, () => { reads = true; }, {passive: true});
+  const cancelAutoScroll = () => { autoScroll = false; };
+  for (const type of ['wheel', 'pointerdown', 'keydown']) node.addEventListener(type, () => { reads = true; autoScroll = false; }, {passive: true});
   function reducedMotion() {
     return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
@@ -229,41 +231,73 @@ function createView(agent, thread, key, local, options) {
     newReplyBtn.hidden = true;
   }
   function toEnd(smooth = false) {
+    node.classList.remove('reading-earlier');
     hideNewReply();
     const last = list.lastElementChild;
-    if (!own()) return last?.scrollIntoView({block: 'nearest', behavior: smooth && !reducedMotion() ? 'smooth' : 'auto'});
+    if (!own()) {
+      const scroll = cardViewport();
+      followEnd = true;
+      if (scroll) {
+        if (smooth && !reducedMotion()) {
+          autoScroll = true;
+          scroll.scrollTo({top: scroll.scrollHeight, behavior: 'smooth'});
+        } else {
+          autoScroll = false;
+          scroll.scrollTop = scroll.scrollHeight;
+        }
+        lastTop = scroll.scrollTop;
+        return;
+      }
+      return last?.scrollIntoView({block: 'end', behavior: smooth && !reducedMotion() ? 'smooth' : 'auto'});
+    }
     reads = false;
     node.scrollTop = node.scrollHeight;
     if (last) node.scrollTop -= Math.max(0, node.getBoundingClientRect().top + parseFloat(getComputedStyle(node).paddingTop) - last.getBoundingClientRect().top);
   }
   newReplyBtn.addEventListener('click', () => {
-    const target = [...list.querySelectorAll('.chat-msg.in')].at(-1) || list.lastElementChild;
-    hideNewReply();
-    if (own()) { toEnd(true); return; }
-    target?.scrollIntoView({block: 'nearest', behavior: reducedMotion() ? 'auto' : 'smooth'});
+    toEnd(true);
     look();
   });
   let scrollHost = null;
   const cardViewport = () => cardScroller(node.closest('.fs-scroll'));
   const onHostScroll = () => {
-    look();
-    if (!hasUnseenBelow) return;
     const scroll = cardViewport() || node;
-    if (scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60) hideNewReply();
+    if (scroll?.clientHeight) {
+      lastTop = scroll.scrollTop;
+      const near = nearConversationEnd(scroll);
+      if (near) node.classList.remove('reading-earlier');
+      if (!own()) {
+        if (autoScroll) {
+          if (near) { autoScroll = false; followEnd = true; }
+        } else {
+          followEnd = near;
+        }
+      }
+      if (near && hasUnseenBelow) hideNewReply();
+    }
+    look();
   };
   function bindScrollHost() {
     // Capture both scroll positions across a resize without remounting this conversation.
     const nextHost = node.closest('.chat-expanded .fs-detail') || node.closest('.fs-scroll') || node;
     if (scrollHost === nextHost) return;
-    scrollHost?.removeEventListener('scroll', onHostScroll, true);
+    if (scrollHost) {
+      scrollHost.removeEventListener('scroll', onHostScroll, true);
+      for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) scrollHost.removeEventListener(type, cancelAutoScroll, true);
+    }
     scrollHost = nextHost;
     scrollHost.addEventListener('scroll', onHostScroll, {passive: true, capture: true});
+    for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) scrollHost.addEventListener(type, cancelAutoScroll, {passive: true, capture: true});
   }
   function toNews() {
     if (!openAt) return;
     requestAnimationFrame(() => {
       const target = [...list.querySelectorAll('.chat-msg.in')].at(-1) || list.lastElementChild, scroll = cardViewport();
-      if (openAt && !disposed && scroll) target?.scrollIntoView({block: target.offsetHeight > scroll.clientHeight ? 'start' : 'nearest'});
+      if (openAt && !disposed && scroll) {
+        target?.scrollIntoView({block: target.offsetHeight > scroll.clientHeight ? 'start' : 'nearest'});
+        lastTop = scroll.scrollTop;
+        followEnd = nearConversationEnd(scroll);
+      }
       openAt = false;
     });
   }
@@ -415,10 +449,12 @@ function createView(agent, thread, key, local, options) {
 
   // A reply's height may change after it is drawn; a frame later keeps the end in view and looks again.
   const sizes = new ResizeObserver(() => requestAnimationFrame(() => {
-    if (own() && !reads) toEnd();   // the field below it may have grown as well
+    if (disposed) return;
+    if (own() ? !reads : followEnd && atEnd()) toEnd();   // the field below it may have grown as well
     look();
   }));
   sizes.observe(node);
+  sizes.observe(list);
 
   const followUp = el('a');
 
@@ -433,9 +469,13 @@ function createView(agent, thread, key, local, options) {
   }
 
   function showEarlier() {
+    const scroll = own() ? node : cardViewport(), top = scroll?.scrollTop;
+    openAt = autoScroll = followEnd = false;
+    reads = true;
     folded = new Set();
-    draw();
-    if (own()) node.scrollTop = 0;
+    draw(true);
+    if (scroll) scroll.scrollTop = own() ? 0 : top;
+    if (!own()) node.classList.add('reading-earlier');
   }
   function earlier(count) {
     const button = el('button', 'fs-earlier', `Earlier (${count}${talk.cut ? '+' : ''})`);
@@ -457,7 +497,7 @@ function createView(agent, thread, key, local, options) {
     return () => { scroll.scrollTop += field.getBoundingClientRect().top - before.top; };
   }
 
-  function draw() {
+  function draw(revealingEarlier = false) {
     if (disposed) return;
     const all = items(), lastMine = all.findLast(message => message.role === 'user'), nodes = [];
     fold(all);
@@ -479,7 +519,8 @@ function createView(agent, thread, key, local, options) {
     const newestMine = lastMine && drawn.get(lastMine.id);
     placeFollowUp(followUp, cur, newestMine?.node, newestMine?.answer);
     // Only what changed moves, so selected text survives a new message.
-    const restoreEditor = keepEditor(), following = !restoreEditor && atEnd();
+    const restoreEditor = revealingEarlier ? null : keepEditor();
+    const following = !revealingEarlier && !restoreEditor && atEnd();
     let next = list.firstChild;
     for (const wanted of nodes) {
       if (wanted === next) next = next.nextSibling;
@@ -545,7 +586,7 @@ function createView(agent, thread, key, local, options) {
     bindScrollHost();
     restoreEditor?.();
     const scroll = cardViewport() || node;
-    const overflowsAbove = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight >= 60;
+    const overflowsAbove = !nearConversationEnd(scroll);
     if (following && (newestChanged || arrivedNewIncoming || !own() || !reads)) {
       toEnd();
     } else if (arrivedNewIncoming && overflowsAbove) {
@@ -554,10 +595,13 @@ function createView(agent, thread, key, local, options) {
     }
   }
 
-  // The end of the card is in view and he scrolled there: it stays in view. A card he has not scrolled never moves.
+  // Follow the end whenever the end of the conversation is in view (or stayed pinned across layout changes).
   function atEnd() {
-    const scroll = cardViewport() || node, near = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
-    return own() ? near || !reads : near && scroll.scrollTop > 0;
+    const scroll = cardViewport() || node;
+    if (!scroll?.clientHeight) return own() ? !reads : followEnd;
+    const near = nearConversationEnd(scroll);
+    if (own()) return near || !reads;
+    return autoScroll || near || (followEnd && Math.abs(scroll.scrollTop - lastTop) <= 2);
   }
 
   function tools() {
@@ -618,9 +662,22 @@ function createView(agent, thread, key, local, options) {
     shown() {
       bindScrollHost();
       activity.sync();
-      if (!own()) return;
+      if (!own()) {
+        const scroll = cardViewport();
+        if (scroll?.clientHeight && followEnd) toEnd();
+        return;
+      }
       if (kept === null) toEnd();
       else node.scrollTop = kept;
+    },
+    atEnd,
+    toBottom() { toEnd(false); },
+    syncScroll() {
+      autoScroll = false;
+      const scroll = cardViewport() || node;
+      if (!scroll?.clientHeight) return;
+      lastTop = scroll.scrollTop;
+      if (!own()) followEnd = nearConversationEnd(scroll);
     },
     dispose() {
       disposed = true;
@@ -630,7 +687,10 @@ function createView(agent, thread, key, local, options) {
       promoting.clear();
       sizes.disconnect();
       watch.disconnect();
-      scrollHost?.removeEventListener('scroll', onHostScroll, true);
+      if (scrollHost) {
+        scrollHost.removeEventListener('scroll', onHostScroll, true);
+        for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) scrollHost.removeEventListener(type, cancelAutoScroll, true);
+      }
       scrollHost = null;
       for (const type of ['wheel', 'pointerdown', 'keydown']) document.removeEventListener(type, touched, {capture: true});
     },

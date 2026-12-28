@@ -13,7 +13,7 @@ import { recordSent, sameSession, sentTarget } from './sent.js';
 import { attachmentMarks, clearScreenshot, keepScreenshotFor, moveFilesTo, renderStagedAttachment, screenshotControl, screenshotScope } from './screenshot.js';
 import { arrived, cameBack, configureDecide, decided, decideKeydown, dismissed as decidedDismissed, leaveDeciding, pausedQueueCount, pendingDecision, questionMoved, renderNext, resumeDeciding, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
 import { cameUp, showWait } from './guard.js';
-import { cardScroller, deliveryChanged, sameTarget } from './conversation.js';
+import { cardScroller, deliveryChanged, focusThread, nearConversationEnd, sameTarget } from './conversation.js';
 import { beginReview, configureChatWorkspace, deferChatChange, endReview, moveWindows, openExistingSubject, presentReview, reviewSidebarButton, reviewWindowButtons, showReviewList, stepChatsDown, syncChatWorkspace, unfoldReviewList } from './chat_workspace.js';
 import { clearChats, composerPlaceholder, configureChat, mountChat, unmountChat } from './chat.js';
 import { activeTalkStatuses, clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
@@ -2260,12 +2260,15 @@ function fieldSelection(field) {
 function captureFocusView(popover) {
   const active = document.activeElement;
   const inPop = active && popover.contains(active);
+  const detail = detailReader(popover);
+  const detailAtEnd = !!detail && !!detail.querySelector('.fs-talk:not([hidden])') && nearConversationEnd(detail);
   return {
     topicId: popover.querySelector('.fs-card')?.dataset.topicId || null,
     shellScroll: popover.querySelector('.fs-shell')?.scrollTop || 0,
     projectScroll: popover.querySelector('.fs-projects')?.scrollLeft || 0,
     railScroll: popover.querySelector('.fs-rail-list')?.scrollTop || 0,
-    detailScroll: detailReader(popover)?.scrollTop || 0,
+    detailScroll: detail?.scrollTop || 0,
+    detailAtEnd,
     heading: inPop && active.matches('.fs-detail h2.fs-title'),
     detail: INBOX_IN_CHAT && inPop && active.matches('.fs-detail.fs-card'),
     fsJump: inPop ? active.dataset.fsJump || null : null,
@@ -2295,8 +2298,13 @@ function restoreFocusView(popover, view, focus = true) {
   if (shell && view.shellScroll) shell.scrollTop = view.shellScroll;
   if (projects && view.projectScroll) projects.scrollLeft = view.projectScroll;
   if (rail && view.railScroll) rail.scrollTop = view.railScroll;
-  // A new heading gets the top of the card. Ordinary refreshes keep the reader's place.
-  if (detail && newHeading) detail.scrollTop = 0;
+  // A new heading gets the top of the card. Ordinary refreshes keep the reader's place,
+  // or stay pinned to the bottom of a live conversation when the reader was at the end.
+  if (detail && newHeading) {
+    detail.scrollTop = 0;
+    // A second refresh can reattach the conversation before a scroll event fires.
+    if (detail.contains(focusThread.current?.node || null)) focusThread.current.syncScroll();
+  } else if (detail && sameTopic && view.detailAtEnd) detail.scrollTop = detail.scrollHeight;
   else if (detail && sameTopic && view.detailScroll) detail.scrollTop = view.detailScroll;
   if (sameTopic && view.editor) {
     const editor = popover.querySelector('.fs-card .fs-followup-in');

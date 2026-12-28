@@ -121,14 +121,20 @@ function subgroupFields(g) {
 }
 
 const windowKeys = ['cols', 'fixed', 'color', 'fill'];
+// A source can own settings without occupying any cells in this View.
+export function windowOptions(shared, layout, id) {
+  const options = pick(shared.windows[id] || {}, windowKeys);
+  if (layout.links.windows[id]) options.links = layout.links.windows[id];
+  return options;
+}
+
 export function compose(shared, layout) {
   const arr = emptyArrangement(), members = membership(shared.groups);
   for (const id of new Set([...Object.keys(shared.windows), ...Object.keys(layout.windows)])) {
-    const w = shared.windows[id] || {};
     const p = effectivePosition(shared, layout, id, members);
-    if (!p) continue;
-    arr.windows[id] = { ...pick(w, windowKeys), ...p };
-    if (layout.links.windows[id]) arr.windows[id].links = layout.links.windows[id];
+    const options = windowOptions(shared, layout, id);
+    if (p) arr.windows[id] = {...options, ...p};
+    else (arr.unplacedWindows ||= {})[id] = options;
   }
   if (shared.hidden_windows?.length) arr.hidden_windows = shared.hidden_windows.slice();
   arr.agents = structuredClone(shared.agents);
@@ -147,10 +153,11 @@ export function decompose(arr, previousShared, layout) {
   const save = emptyArrangement(), members = membership(arr.groups);
   const previous = membership(previousShared.groups);
   save.groups = arr.groups.map(g => ({ ...pick(g, ['id', 'name', 'hue', 'fill']), members: g.members.slice(), ...subgroupFields(g) }));
-  for (const id of new Set([...Object.keys(previousShared.windows), ...Object.keys(arr.windows)])) {
+  const unplaced = arr.unplacedWindows || {};
+  for (const id of new Set([...Object.keys(previousShared.windows), ...Object.keys(arr.windows), ...Object.keys(unplaced)])) {
     const w = arr.windows[id], gid = members.get(id), anchor = layout.groups[gid];
     const old = previousShared.windows[id] || {};
-    const item = save.windows[id] = pick(w || old, windowKeys);
+    const item = save.windows[id] = pick(w || unplaced[id] || old, windowKeys);
     if (gid && anchor && w) Object.assign(item, { dx: w.x - anchor.x, dy: w.y - anchor.y });
     else if (!w && gid && gid === previous.get(id)) Object.assign(item, pick(old, ['dx', 'dy']));
   }

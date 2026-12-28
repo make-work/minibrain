@@ -1113,7 +1113,7 @@ function frameOf(target) {
   if (!m) return null;
   if (target.kind === 'agent') {
     const a = tipAgent(target.id);
-    return a && a.win && a.win.fg ? a.win.fg.getBoundingClientRect() : null;
+    return m.winById.get(a?.ws)?.fg?.getBoundingClientRect() || null;
   }
   if (target.kind === 'window') {
     const w = m.winById.get(target.id);
@@ -1439,7 +1439,7 @@ export function applyFilter() {
     if (a.match && shown.has(a)) hits++;
   });
   for (const w of m.wins) {
-    w.titleMatch = byText && terms.every(t => w.hay.includes(t));
+    w.titleMatch = byText && (w.sources || [w]).some(source => terms.every(t => source.hay.includes(t)));
     w.match = !active || w.titleMatch || w.agents.some(a => a.match);
     for (const node of [w.bg, w.fg]) {
       node.classList.toggle('nomatch', active && !w.match);
@@ -2069,7 +2069,7 @@ export function renderIndex() {
       body.appendChild(row);
     }
   }
-  const loose = single ? [] : m.allWins.filter(w => !w.emptyT3 && !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
+  const loose = single ? [] : m.layoutWins.filter(w => !w.emptyT3 && !groupOf(w.id) && (!w.closed || app.arr.windows[w.id])).sort(byName);
   if (loose.length) body.appendChild(el('div', 'i-head', groups.length ? 'Ungrouped' : 'Windows'));
   for (const w of loose) box('window', w.id, w.title, '', [w], () => { zoomOutAll(false); fitWindow(w, true); });
   $('btn-group-prefix').hidden = loose.filter(w => shown('window', w.id)).length < 2;
@@ -2247,7 +2247,7 @@ export function renderBarTiers() {
   for (const id of winIds) {
     const w = m.winById.get(id);
     if (!w) continue;
-    names.add(w.sourceName.toLowerCase());
+    for (const source of w.sources || [w]) names.add(source.sourceName.toLowerCase());
     for (const a of w.agents) {
       agentIds.add(a.id);
       names.add(a.sourceName.toLowerCase());

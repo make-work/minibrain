@@ -1502,7 +1502,7 @@ class Sources:
         if live and observe:
             observe(live)
 
-    def _collect_products(self, recent, known, shown, saved_tabs):
+    def _collect_products(self, recent, known, shown, saved_tabs, project_roots):
         """One document of RepoPrompt CE and Minibrain Agent. One that cannot be read leaves only a
         warning beside the other; with nothing else to show, its error is raised. One that is switched
         off is not read at all: only `sources` still says that it is there."""
@@ -1521,6 +1521,7 @@ class Sources:
             try:
                 doc = repoprompt.collect(base, recent=recent, known=known, brain_roots=roots, saved_tabs=tabs, product=product,
                                          on_live=self._agent_snapshot if product == repoprompt.MINIBRAIN_AGENT else None,
+                                         project_roots=project_roots if product == repoprompt.MINIBRAIN_AGENT else None,
                                          other_bases=[b for b in (self.app_support, self.minibrain_agent_support) if b and b != base])
             except Exception as error:
                 problem = error
@@ -1556,14 +1557,16 @@ class Sources:
         """(graph document, [(brain, has its own cards), ...]). The second part holds paths
         and stays in the server. So does `saved_tabs`, when given: it is filled as by repoprompt.collect, with the
         windows of T3 Code in `brains` as well (see routing.Roster)."""
-        shown = {}
-        data, has_repoprompt = self._collect_products(recent, known, shown, saved_tabs)
+        shown, project_roots = {}, {}
+        # The counterpart shortcuts need names of open tabs even when Recent is off.
+        tabs = {} if saved_tabs is None and self.t3 is not None else saved_tabs
+        data, has_repoprompt = self._collect_products(recent, known, shown, tabs, project_roots)
         if self.t3 is not None:
             t3_enabled = self.sources_enabled().get(t3code.HOST, True)
             data["sources"][t3code.HOST] = {"available": True, "enabled": t3_enabled}
             try:
                 if t3_enabled:
-                    extra = self.t3.collect(brain_roots=shown)
+                    extra = self.t3.collect(brain_roots=shown, project_roots=project_roots)
                     data["t3"] = self.t3.status()
                     self.t3.follow_talks()
                 else:
@@ -1574,6 +1577,9 @@ class Sources:
                 extra = {"windows": [], "agents": [], "warnings": [t3code.UNREADABLE_WARNING]}
             for key in ("windows", "agents", "links", "warnings"):
                 data[key] = [*data[key], *extra.get(key, [])]
+        if (data["sources"][repoprompt.MINIBRAIN_AGENT.host]["enabled"]
+                and data["sources"].get(t3code.HOST, {}).get("enabled")):
+            _other_host_links(data, project_roots, self.minibrain_agent_support, self.app_support, tabs)
         listed, notes = folders.read_folders(self.folders_file)
         found = self._scan(listed)
         def identity(path):
@@ -1706,6 +1712,87 @@ def _scheme_aliases(data):
 def _roster(data, entries, saved_tabs):
     """Whom records and commands mean among the agents of a graph document (see routing.Roster)."""
     return routing.Roster(data.get("agents", []), entries, saved_tabs, _scheme_aliases(data))
+
+
+def _other_host_links(data, project_roots, base, other, tabs):
+    """Pair one T3 project with one Agent workspace on the same local directory."""
+    if not base or not any(w.startswith(t3code.WINDOW_PREFIX) for w in project_roots):
+        return
+    # Closed workspaces are still valid destinations for Open in Agent.
+    try:
+        files, _ = repoprompt.workspace_files(base, [other] if other else [])
+    except (OSError, ValueError):
+        files = {}
+    for wid, path in files.items():
+        key = repoprompt.prefix_product_id(wid, repoprompt.MINIBRAIN_AGENT)
+        if key in project_roots:
+            continue
+        try:
+            info = os.stat(path)
+            project_roots[key] = repoprompt._saved_roots(path, info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError, RecursionError):
+            continue
+
+    # Match the directory itself, including aliases. Ambiguous and missing roots stay separate.
+    def directory(path):
+        if not os.path.isabs(path):
+            return None
+        try:
+            info = os.stat(path)
+        except (OSError, ValueError):
+            return None
+        return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+
+    pairs = {}
+    for wid, paths in project_roots.items():
+        roots = {directory(p) for p in set(paths)}
+        if len(roots) == 1 and None not in roots:
+            pairs.setdefault(roots.pop(), []).append(wid)
+    windows, peers = {}, {}
+    for root, ids in pairs.items():
+        if len(ids) != 2:
+            continue
+        agent = [wid for wid in ids if repoprompt.is_minibrain_agent_id(wid)]
+        t3 = [wid for wid in ids if wid.startswith(t3code.WINDOW_PREFIX)]
+        if len(agent) == len(t3) == 1:
+            windows[agent[0]] = windows[t3[0]] = root
+            peers[t3[0]] = agent[0]
+    for window in data["windows"]:
+        if window["id"] in peers:
+            window["agent_workspace_id"] = peers[window["id"]]
+
+    agents = data["agents"]
+    # A filter must never turn two open chats into one apparent match. Unshown
+    # tabs can disqualify a shortcut, but are never offered as its destination.
+    shown = {a["id"] for a in agents if not a.get("stale")}
+    unshown = set()
+    for session in tabs.get("sessions", ()):
+        sid, ws = session["id"], session["ws"]
+        if sid in shown or session.get("closed") or ws not in windows:
+            continue
+        record = tabs.get("names", {}).get(sid)
+        if record and record[1]:
+            unshown.add((windows[ws], repoprompt._clean_live_text(record[1])))
+    chats = {}
+    for a in agents:
+        root = windows.get(a.get("ws"))
+        name = a.get("name")
+        if (root and name and name.strip() and (root, name) not in unshown
+                and not (a.get("closed") or a.get("subagent_of") or a.get("stale"))):
+            chats.setdefault((root, a.get("host"), name), []).append(a)
+    agent_host = repoprompt.MINIBRAIN_AGENT.host
+    for a in agents:
+        root, host, name = windows.get(a.get("ws")), a.get("host"), a.get("name")
+        if not root or host not in (t3code.HOST, agent_host) or a.get("closed"):
+            continue
+        other_host = agent_host if host == t3code.HOST else t3code.HOST
+        origin = chats.get((root, host, name), ())
+        matches = chats.get((root, other_host, name), ())
+        if len(origin) != 1 or origin[0] is not a or len(matches) != 1 or not matches[0].get("tab"):
+            continue
+        url = _workspace_open_link(matches[0])
+        if url:
+            a["other_host_url"] = url
 
 
 def _workspace_open_link(agent):
@@ -6435,6 +6522,29 @@ def print_collection_hints(data, text_hints):
         print(line)
 
 
+def in_progress_hint(blocks):
+    """One reminder for this brain, using the task order and effective lanes already on the Map."""
+    active = [(block, item) for block in blocks
+              if block.get("role") != "acknowledgment" and tasks.SLUG.fullmatch(block["id"])
+              for item in block["items"] if item["state"] == "in-progress" and tasks.SLUG.fullmatch(item["id"])]
+    if not active:
+        return ""
+    qualify = len({block["id"] for block, _ in active}) > 1
+    groups = {}
+    for block, item in active[:10]:
+        lane = item.get("lane") or ""
+        # A record's own link can route away from the group whose lane it inherited.
+        inherited_elsewhere = lane == block.get("lane") and item.get("agent") != block.get("owner_id")
+        if (inherited_elsewhere or len(lane) > 80 or not lane.isprintable()
+                or any(c in lane for c in ("/", "\\", "|", "[path]"))):
+            lane = ""
+        ref = (block["id"] + "/" if qualify else "") + item["id"]
+        groups.setdefault(lane, []).append(ref)
+    parts = [(f"({lane}) " if lane else "") + "· " + ", ".join(refs) for lane, refs in groups.items()]
+    more = f", +{len(active) - 10} more" if len(active) > 10 else ""
+    return "hint: In progress " + " | ".join(parts) + more
+
+
 def check_brain_collections(brain, entries, inspection, cur_data, alt_data, active_recent, from_state,
                             *, state_dir=None, text_hints=False):
     owned, invalid, cut = inspection
@@ -6480,6 +6590,12 @@ def check_brain_collections(brain, entries, inspection, cur_data, alt_data, acti
         report_scoped_acks(blocks, paths, state_dir)
         report_answers(blocks, state_dir)
     print_collection_hints(cur_data, text_hints)
+    reminder = in_progress_hint(blocks)
+    if reminder:
+        try:
+            print(reminder)
+        except UnicodeEncodeError:  # A plain-text pipe must not turn a hint into a failed check.
+            print(reminder.replace("·", "-").encode("ascii", "backslashreplace").decode("ascii"))
     discovered = {e["id"] for e in entries if e.get("auto_discovered")}
     failed = cut or missing or conflicts or repoint_needed or ids - {b["id"] for b in blocks} or any(
         any(not item.get("agent") for item in b["items"]) if b["items"] else b["id"] not in discovered and not b.get("owner_id")

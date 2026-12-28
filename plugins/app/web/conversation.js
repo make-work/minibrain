@@ -120,6 +120,15 @@ export function cardScroller(area) {
     ? area.parentElement : area;
 }
 
+// The top of a scrollable card is a deliberate reading position, even when a
+// short reply puts the bottom just a few lines away. A conversation that fits
+// completely can follow the next reply without hiding anything being read.
+export function nearConversationEnd(scroll) {
+  const gap = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop;
+  // After Earlier, only an actual return to the bottom resumes following.
+  return gap <= 1 || (scroll.scrollTop > 0 && gap < 80 && !scroll.querySelector('.fs-talk.reading-earlier'));
+}
+
 function visibleReply(reply, root) {
   if (!reply || !root.contains(reply)) return false;
   const log = cardScroller(reply.closest('.chat-log, .fs-scroll, .nx-answer > .fs-talk')) || root;

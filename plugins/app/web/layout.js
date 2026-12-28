@@ -2,15 +2,21 @@
 // They update absolute positions and the current layout without drawing or writing.
 // Automatic placement never shifts an established box.
 
-import { app, compose, currentLayout, groupOf, hiddenWindows, membership, subgroupOf, visible } from './state.js';
+import { app, compose, currentLayout, groupOf, hiddenWindows, membership, subgroupOf, visible, windowOptions } from './state.js';
 import { CW, CH, FRAME_PAD_X, FRAME_PAD_TOP, GAPX, GAPY, bounds, conflicts, framePixels, frameRect, gather, hit, nearestFree, pack, placementCheck, settle, tidy } from './grid.js';
 import { discoveryPoint, forgetPoint } from './server.js';
 import { forceLayout } from './forces.js';
 import { HUES, groupHue } from './colors.js';
-import { sizeBox } from './model.js';
+import { boxIds, folderBoxes, sizeBox } from './model.js';
 import { byName, cleanName } from './util.js';
 
 function entry(wid) { return app.arr.windows[wid]; }
+
+// Both source ids find the same box. Only its anchor occupies grid cells.
+function layoutWindow(id) {
+  const w = app.model.winById.get(id) || app.model.allWinById.get(id);
+  return w?.id === id ? w : null;
+}
 
 function setPos(wid, x, y) {
   const e = app.arr.windows[wid];
@@ -22,21 +28,23 @@ export function boxOf(w) {
   return { id: w.id, x: e.x, y: e.y, w: w.wc, h: w.hc, g: g ? g.id : null };
 }
 
-export function scene(layoutId = currentLayout().id) {
-  const layout = app.layouts.find(l => l.id === layoutId);
-  const arr = layout === currentLayout() ? app.arr : compose(app.shared, layout);
-  const boxes = boxesFor(arr, layout);
-  if (layout.id === 'main' && layout !== currentLayout()) {
+function placementFor(layout) {
+  if (layout === currentLayout()) return {arr: app.arr, layoutWins: app.model.layoutWins, winById: app.model.winById};
+  const arr = compose(app.shared, layout);
+  // Include pending Main positions before choosing which source anchors a folder.
+  if (layout.id === 'main') {
     const members = membership(arr.groups);
     for (const w of app.model.allWins) {
-      if (w.emptyT3) continue;
       const p = discoveryPoint(w.id);
-      if (p && !arr.windows[w.id] && !members.has(w.id) && visible(layout, w.id)) {
-        boxes.set(w.id, {id: w.id, ...p, w: w.wc, h: w.hc, g: null});
-      }
+      if (p && !arr.windows[w.id] && !members.has(w.id)) arr.windows[w.id] = {...app.shared.windows[w.id], ...p};
     }
   }
-  return boxes;
+  return {arr, ...folderBoxes(app.model, arr, layout, app.shared)};
+}
+
+export function scene(layoutId = currentLayout().id) {
+  const layout = app.layouts.find(l => l.id === layoutId);
+  return boxesFor(placementFor(layout), layout);
 }
 
 export function sceneConflicts(boxes = scene()) {
@@ -50,9 +58,9 @@ export function sceneConflicts(boxes = scene()) {
   return {...c, subgroups, total: c.boxes.size + c.groups.size + subgroups.size};
 }
 
-function boxesFor(arr, layout) {
+function boxesFor({arr, layoutWins}, layout) {
   const boxes = new Map(), members = membership(arr.groups);
-  for (const w of app.model.allWins) {
+  for (const w of layoutWins) {
     if (w.emptyT3) continue;
     const p = arr.windows[w.id], g = members.get(w.id);
     if (p && visible(layout, w.id, g)) boxes.set(w.id, {id: w.id, x: p.x, y: p.y, w: w.wc, h: w.hc, g});
@@ -78,15 +86,14 @@ export function setStandalone(id, x, y) {
 }
 
 export function openMembers(g) {
-  return g.members.map(function (id) { return app.model.winById.get(id); }).filter(Boolean);
+  return g.members.map(id => app.model.winById.get(id)).filter((w, i) => w?.id === g.members[i]);
 }
 
 // The placed windows of a group that take up room: those drawn, and in a View of one subgroup the
 // hidden rest too. Asked of the group, not of the View: an edit may just have emptied its subgroup.
 function laidOutMembers(g) {
-  const {allWinById, winById} = app.model;
-  const wins = currentLayout().subgroup ? allWinById : winById;
-  return g.members.map(id => wins.get(id)).filter(w => w && !w.emptyT3 && entry(w.id));
+  const wins = currentLayout().subgroup ? g.members.map(layoutWindow).filter(Boolean) : openMembers(g);
+  return wins.filter(w => !w.emptyT3 && entry(w.id));
 }
 
 function readingOrder(a, b) {
@@ -129,36 +136,41 @@ function place(w, g, boxes, fallback) {
 
 export function placeMissing(viewW, viewH) {
   const current = currentLayout(), main = app.layouts[0], arr = app.arr;
-  const mainArr = current === main ? arr : compose(app.shared, main);
-  const boxes = scene(main.id), localBoxes = current === main ? boxes : scene();
+  const target = placementFor(main);
+  const boxes = boxesFor(target, main), localBoxes = current === main ? boxes : scene();
   const members = membership(arr.groups), seeds = {main_windows: {}}, patch = {windows: {}};
   let saveChanged = false;
   // A closed window is given no place, except one just restored from Hidden: arr.returning names those until here.
-  const wins = app.model.allWins.filter(w => !w.emptyT3 && (!w.closed || (arr.returning?.has(w.id) && !entry(w.id))))
+  const ordered = list => list.filter(w => !w.emptyT3 && (!w.closed || (arr.returning?.has(w.id) && !entry(w.id))))
     .sort((a, b) => b.peers.size - a.peers.size || byName(a, b));
+  const wins = ordered(app.model.layoutWins);
   const first = !boxes.size && wins.length
-    ? forcePositions(wins.filter(w => !members.has(w.id) && visible(main, w.id)), boxes, viewW, viewH)
+    ? forcePositions(ordered(target.layoutWins).filter(w => !members.has(w.id) && visible(main, w.id)), boxes, viewW, viewH)
     : new Map();
   for (const w of wins) {
     const id = w.id, gid = members.get(id);
     const options = app.shared.windows[id] || {};
     const mainAnchor = gid && (main.groups[gid] || current.groups[gid] || {x: 0, y: 0});
-    const priorPoint = discoveryPoint(id);
-    const discovered = !main.windows[id] && !priorPoint;
-    let mainPoint = mainArr.windows[id] || (!gid && priorPoint);
+    // A filtered View may show just one source. Reserve and seed its Main box once.
+    const mainWin = target.winById.get(id) || w, mainId = mainWin.id;
+    const priorPoint = discoveryPoint(mainId), seeded = seeds.main_windows[mainId];
+    const discovered = !main.windows[mainId] && !priorPoint && !seeded;
+    let mainPoint = target.arr.windows[mainId] || seeded || (!gid && priorPoint);
     if (!mainPoint || discovered) {
-      const p = mainPoint || first.get(id) || place(w, gid, boxes, mainAnchor);
+      const p = mainPoint || first.get(mainId) || place(mainWin, gid, boxes, mainAnchor);
       if (!mainPoint) {
         mainPoint = {x: p.x, y: p.y};
-        if (visible(main, id, gid)) boxes.set(id, {id, ...mainPoint, w: w.wc, h: w.hc, g: gid});
+        if (visible(main, mainId, gid)) boxes.set(mainId, {id: mainId, ...mainPoint, w: mainWin.wc, h: mainWin.hc, g: gid});
       }
       if (discovered) {
         const point = {x: p.x, y: p.y};
-        seeds.main_windows[id] = point;
-        current.windows[id] ??= point;
+        seeds.main_windows[mainId] = point;
+        // Discovery persists only mainId. A View showing the other source needs its own layout patch.
+        if (id === mainId && (!mainWin.sources || w.inView)) current.windows[id] ??= point;
         saveChanged = true;
       }
     }
+    if (mainWin.sources && !w.inView) continue;
     if (!entry(id)) {
       if (gid) {
         // A migrated group can have no positioned members and no anchor.
@@ -177,10 +189,20 @@ export function placeMissing(viewW, viewH) {
         }
         arr.windows[id] = {...options, x: p.x, y: p.y};
       }
+      delete arr.unplacedWindows?.[id];
       if (current.links.windows[id]) entry(id).links = current.links.windows[id];
       if (visible(current, id, gid)) localBoxes.set(id, boxOf(w));
     }
     if (w.colsKeep && entry(id).cols !== w.colsKeep) { entry(id).cols = w.colsKeep; saveChanged = true; }
+  }
+  // Discovery seeds only the Main anchor. Saves must still know both sources,
+  // even in a View that excludes the entire box or when only the peer is new.
+  for (const w of target.layoutWins) {
+    if (!w.sources) continue;
+    for (const {id} of w.sources) {
+      if (!app.shared.windows[id]) saveChanged = true;
+      if (!entry(id)) (arr.unplacedWindows ||= {})[id] ??= windowOptions(app.shared, current, id);
+    }
   }
   delete arr.returning;
   return {saveChanged, seeds, patch};
@@ -347,7 +369,7 @@ export function packMembers(only = null, {group = () => true, subgroup = () => t
       if (b) {
         members.set(id, { ...b, g: null });
       } else {
-        const p = entry(id), w = app.model.allWinById.get(id);
+        const p = entry(id), w = layoutWindow(id);
         if (p && w && !w.emptyT3) fixed.push({ x: p.x, y: p.y, w: w.wc, h: w.hc });
       }
     }
@@ -440,7 +462,8 @@ export function ungroupSubgroup(parent, sg) {
 export function removeFromSubgroup(parent, w) {
   const sg = subgroupOf(w.id, parent);
   if (!sg) return;
-  sg.members = sg.members.filter(id => id !== w.id);
+  const ids = boxIds(w);
+  sg.members = sg.members.filter(id => !ids.includes(id));
   if (!sg.members.length) ungroupSubgroup(parent, sg);
 }
 
@@ -458,10 +481,10 @@ function tidyAndClear(parent, before, force = false) {
 
 export function createSubgroup(parent, name, w) {
   const previous = subgroupOf(w.id, parent);
-  if (!parent.members.includes(w.id) || ((parent.subgroups?.length ?? 0) >= 100 && previous?.members.length !== 1)) return null;
+  if (!parent.members.includes(w.id) || ((parent.subgroups?.length ?? 0) >= 100 && previous?.members.length !== boxIds(w).length)) return null;
   const before = parentEnvelope(parent);
   removeFromSubgroup(parent, w);
-  const sg = {id: newSubgroupId(parent), name: cleanName(name) || 'subgroup', members: [w.id]};
+  const sg = {id: newSubgroupId(parent), name: cleanName(name) || 'subgroup', members: boxIds(w)};
   (parent.subgroups ||= []).push(sg);
   tidyAndClear(parent, before);
   return sg;
@@ -471,23 +494,30 @@ export function addToSubgroup(parent, sg, w) {
   if (!parent.members.includes(w.id) || !parent.subgroups?.includes(sg) || sg.members.includes(w.id)) return false;
   const before = parentEnvelope(parent);
   removeFromSubgroup(parent, w);
-  sg.members.push(w.id);
+  sg.members.push(...boxIds(w));
   tidyAndClear(parent, before);
   return true;
 }
 
 function folderBuckets(parent) {
-  const buckets = new Map();
+  const buckets = new Map(), layout = currentLayout();
+  // This command edits the whole group, including siblings outside a subgroup View.
+  const {winById} = layout.subgroup ? folderBoxes(app.model, app.arr, layout, app.shared) : app.model;
   for (const id of parent.members) {
-    const w = app.model.allWinById.get(id);
-    if (!w?.folder || !entry(id)) continue;
-    const key = w.folder.toLowerCase();
-    if (!buckets.has(key)) buckets.set(key, {name: w.folder, members: []});
-    buckets.get(key).members.push(id);
+    const w = winById.get(id) || app.model.allWinById.get(id);
+    if (w?.id !== id || w.emptyT3 || !entry(id)) continue;
+    const folder = w.folder || w.sources?.find(source => source.folder)?.folder;
+    if (!folder) continue;
+    const key = folder.toLowerCase();
+    if (!buckets.has(key)) buckets.set(key, {name: folder, boxes: []});
+    buckets.get(key).boxes.push(w);
   }
-  const plans = [...buckets.values()].filter(sg => sg.members.length >= 2);
+  // A shared box counts once for eligibility and ordering, then contributes both IDs.
+  const plans = [...buckets.values()].filter(sg => sg.boxes.length >= 2)
+    .sort((a, b) => b.boxes.length - a.boxes.length).slice(0, 100)
+    .map(({name, boxes}) => ({name, members: boxes.flatMap(boxIds)}));
   if (plans.length === 1 && plans[0].members.length === parent.members.length) return [];
-  return plans.sort((a, b) => b.members.length - a.members.length).slice(0, 100);
+  return plans;
 }
 
 export function canSubgroupByFolder(parent) { return folderBuckets(parent).length > 0; }
@@ -556,17 +586,18 @@ function newGroupId() {
 
 function newGroup(name, wins) {
   const id = newGroupId();
-  wins.forEach(function (w) { leaveGroups(w.id); });
-  const g = { id: id, name: cleanName(name) || 'group', members: wins.map(function (w) { return w.id; }) };
+  const members = wins.flatMap(boxIds);
+  members.forEach(leaveGroups);
+  const g = { id: id, name: cleanName(name) || 'group', members };
   app.arr.groups.push(g);
   return g;
 }
 
 // The limits here and under nesting match the server's (agents_map.py, clean_save): change both together.
-export function canJoin(g) { return g.members.length < 1000; }
+export function canJoin(g, w) { return g.members.length + boxIds(w).length <= 1000; }
 
 // Whether a window can start a group: the group it empties makes room for the new one.
-export function canCreateGroup(w) { return app.arr.groups.length < 200 || groupOf(w.id)?.members.length === 1; }
+export function canCreateGroup(w) { return app.arr.groups.length < 200 || groupOf(w.id)?.members.length === boxIds(w).length; }
 
 export function createGroup(name, w) {
   if (!canCreateGroup(w)) return null;
@@ -582,11 +613,12 @@ function seedGroup(g) {
 }
 
 export function addToGroup(g, w) {
-  if (!canJoin(g)) return false;
-  const others = g.members.map(id => app.model.allWinById.get(id)).filter(o => o && !o.emptyT3 && o !== w && entry(o.id));
-  leaveGroups(w.id);
+  if (!canJoin(g, w)) return false;
+  const others = g.members.map(layoutWindow).filter(o => o && !o.emptyT3 && o !== w && entry(o.id));
+  const ids = boxIds(w);
+  ids.forEach(leaveGroups);
   g = app.arr.groups.filter(function (x) { return x.id === g.id; })[0] || g;
-  if (g.members.indexOf(w.id) < 0) g.members.push(w.id);
+  g.members.push(...ids);
   if (app.arr.groups.indexOf(g) < 0) app.arr.groups.push(g);
   if (others.length) {   // drop it beside the group's other members
     const bb = bounds(others.map(boxOf));
@@ -597,20 +629,23 @@ export function addToGroup(g, w) {
 }
 
 export function removeFromGroup(w) {
-  leaveGroups(w.id);
+  const ids = boxIds(w);
+  ids.forEach(leaveGroups);
   ensureClear([w]);   // it may sit inside its former group's frame
-  return detach([w.id]);
+  return detach(ids);
 }
 
 // Takes a window off the map. One of a group's leaves no position behind; one of its own keeps its own for a restore.
 export function removeFromMap(w) {
-  if (groupOf(w.id)) {
-    leaveGroups(w.id);
-    delete app.arr.windows[w.id];
-    for (const layout of app.layouts) delete layout.windows[w.id];
-    forgetPoint(w.id);
+  const ids = boxIds(w);
+  for (const id of ids) {
+    if (!groupOf(id)) continue;
+    leaveGroups(id);
+    delete app.arr.windows[id];
+    for (const layout of app.layouts) delete layout.windows[id];
+    forgetPoint(id);
   }
-  app.arr.hidden_windows = [...new Set([...hiddenWindows(), w.id])].sort();
+  app.arr.hidden_windows = [...new Set([...hiddenWindows(), ...ids])].sort();
 }
 
 export function restoreToMap(ids) {
@@ -647,7 +682,7 @@ function takeSubgroup(parent, sg) {
 
 // Shifts these windows as one rigid block to just right of the group's own windows.
 function moveBeside(g, ids) {
-  const boxes = list => list.map(id => app.model.allWinById.get(id)).filter(w => w && !w.emptyT3 && entry(w.id)).map(boxOf);
+  const boxes = list => list.map(layoutWindow).filter(w => w && !w.emptyT3 && entry(w.id)).map(boxOf);
   const settled = boxes(g.members), moving = boxes(ids);
   if (!settled.length || !moving.length) return;
   const to = bounds(settled), from = bounds(moving);

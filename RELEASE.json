@@ -1,11 +1,11 @@
 {
   "schema": 1,
   "starter": {
-    "version": "0.10.33",
-    "summary": "Cards for you lead with a picture and few words, and agents know what to do when you answer a card on minibrain Map."
+    "version": "0.10.36",
+    "summary": "Checkpoint reminds agents to record missing commitments and close delivered tasks, and minibrain.py lists tasks still in progress."
   },
   "app": {
-    "version": "0.10.35",
-    "summary": "Esc closes the active window first, chat headers and chips have a right-click agent menu, and installed app links reuse the open window."
+    "version": "0.10.36",
+    "summary": "Same-folder Agent and T3 boxes share one card, folder headers open either host, chat scroll stays put, and checks list tasks in progress."
   }
 }

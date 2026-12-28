@@ -257,6 +257,180 @@ class GitReferenceTests(unittest.TestCase):
         (state / "collections.json").unlink()
         self.assertNotIn("app acknowledgment", self.tool("check"))
 
+    def task_text(self, *, state="in-progress", lane=None,
+                  title="Private task title", body="Private task body."):
+        headers = [f"- state: {state}"]
+        if lane is not None:
+            headers.append(f"- lane: {lane}")
+        return f"# {title}\n\n" + "\n".join(headers) + f"\n\n{body}\n"
+
+    def commit_tasks(self, records):
+        for name, text in records.items():
+            self.write(f"collection.tasks/{name}", text)
+        self.git("add", "--", "collection.tasks")
+        self.git("commit", "-qm", "Synthetic tasks")
+
+    def progress_notices(self, output):
+        return [line for line in output.splitlines() if line.startswith("notice: Still in progress")]
+
+    def test_in_progress_notice_silent_without_matching_tasks(self):
+        (self.root / "collection.tasks").mkdir()
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertNotIn("Still in progress", out)
+        self.commit_tasks({
+            "done-task.md": self.task_text(state="done"),
+            "awaiting-task.md": self.task_text(state="awaiting-user"),
+            "blocked-task.md": self.task_text(state="blocked", lane="Alpha"),
+            "parked-task.md": self.task_text(state="parked"),
+        })
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertNotIn("Still in progress", out)
+
+    def test_in_progress_notice_on_working_check_and_commit_only(self):
+        self.commit_tasks({
+            "task-one.md": self.task_text(title="PRIVATE TASK TITLE", body="PRIVATE TASK BODY"),
+        })
+        notice = "notice: Still in progress \u00b7 task-one"
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertEqual(self.progress_notices(out), [notice])
+        self.assertIn("clean\n" + notice + "\n", out)
+        self.assertNotIn("PRIVATE", out)
+        self.stage_change()
+        out = self.tool("check", "--staged")
+        self.assertNotIn("Still in progress", out)
+        out = self.tool("commit", "-m", "Synthetic save")
+        self.assertEqual(self.progress_notices(out), [notice])
+        self.assertIn("clean", out)
+        self.assertEqual(out.count(notice), 1)
+        self.assertLess(out.index("working-tree check follows"), out.index(notice))
+        self.assertEqual(self.progress_notices(self.tool("check")), [notice])
+
+    def test_in_progress_notice_groups_lanes_and_commit_filters_lock_seat(self):
+        self.commit_tasks({
+            "alpha-b.md": self.task_text(lane="Alpha"),
+            "alpha-a.md": self.task_text(lane="Alpha"),
+            "beta-a.md": self.task_text(lane="Beta"),
+            "edition-a.md": self.task_text(lane="\u00c9dition"),
+            "lead-other.md": self.task_text(lane="Lead (other)"),
+            "unsafe-lane.md": self.task_text(lane="../leak"),
+            "mixed-case.md": self.task_text(lane="alpha"),
+            "free-b.md": self.task_text(),
+            "free-a.md": self.task_text(),
+        })
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertEqual(self.progress_notices(out), [
+            "notice: Still in progress (Alpha) \u00b7 alpha-a, alpha-b, mixed-case"
+            " | (Beta) \u00b7 beta-a"
+            " | (Lead (other)) \u00b7 lead-other"
+            " | (\u00c9dition) \u00b7 edition-a"
+            " | (unassigned) \u00b7 free-a, free-b"
+            " | \u00b7 unsafe-lane",
+        ])
+        label = self.acquire("Alpha")
+        seat, _, token = label.partition("/")
+        self.stage_change()
+        out = self.tool("commit", "--label", label, "-m", "Synthetic save")
+        notices = self.progress_notices(out)
+        self.assertEqual(notices, [
+            "notice: Still in progress (Alpha) \u00b7 alpha-a, alpha-b, mixed-case"
+            " | (unassigned) \u00b7 free-a, free-b",
+        ])
+        for excluded in ("beta-a", "edition-a", "lead-other", "unsafe-lane", "../leak"):
+            self.assertNotIn(excluded, out)
+        for line in notices:
+            self.assertNotIn(token, line)
+            self.assertNotIn(label, line)
+
+    def test_in_progress_notice_cap_for_single_and_multiple_owners(self):
+        self.commit_tasks({f"a{i:02}.md": self.task_text(lane="Alpha") for i in range(1, 13)})
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertEqual(self.progress_notices(out), [
+            "notice: Still in progress (Alpha) \u00b7 " + ", ".join(f"a{i:02}" for i in range(1, 11))
+            + ", +2 more",
+        ])
+
+        # Replace the single-owner records with a multi-owner set that crosses the cap.
+        shutil.rmtree(self.root / "collection.tasks")
+        self.commit_tasks({
+            **{f"a{i:02}.md": self.task_text(lane="Alpha") for i in range(1, 7)},
+            **{f"b{i:02}.md": self.task_text(lane="Beta") for i in range(1, 7)},
+            "u01.md": self.task_text(),
+            "u02.md": self.task_text(),
+        })
+        out = self.tool("check")
+        notices = self.progress_notices(out)
+        self.assertEqual(notices, [
+            "notice: Still in progress (Alpha) \u00b7 " + ", ".join(f"a{i:02}" for i in range(1, 7))
+            + " | (Beta) \u00b7 " + ", ".join(f"b{i:02}" for i in range(1, 5))
+            + ", +4 more",
+        ])
+        self.assertNotIn("u01", out)
+        self.assertNotIn("b05", out)
+
+    def test_in_progress_notice_skips_invalid_records_and_failed_checks(self):
+        self.commit_tasks({
+            "task-ok.md": self.task_text(title="PRIVATE_TITLE", body="PRIVATE_BODY"),
+            "uppercase.md": self.task_text(state="In-Progress later", title="UPPER_TITLE"),
+            "bad-lane.md": self.task_text(lane="../leak", title="LANE_TITLE"),
+            "first-state-done.md": self.task_text(state="done\n- state: in-progress"),
+            ".archive.md": self.task_text(title="ARCHIVE_TITLE"),
+            "not a slug.md": self.task_text(lane="Alpha", title="SLUG_TITLE"),
+            "malformed.md": "# Malformed\n\nnot a field\n- state: in-progress\n",
+            "nested/deep.md": self.task_text(lane="Alpha", title="NESTED_TITLE"),
+        })
+        out = self.tool("check")
+        self.assertIn("clean", out)
+        self.assertEqual(self.progress_notices(out), [
+            "notice: Still in progress \u00b7 bad-lane, task-ok, uppercase",
+        ])
+        for hidden in ("PRIVATE", "UPPER", "LANE", "ARCHIVE", "SLUG", "NESTED", "../leak", "deep"):
+            self.assertNotIn(hidden, out)
+        self.write("MEMORY.md", "# Invalid memory\n")
+        out = self.tool("check", expected=1)
+        self.assertIn("PROBLEM:", out)
+        self.assertNotIn("Still in progress", out)
+
+    def test_in_progress_parser_reads_only_collection_task_headers(self):
+        helper = self.load_helper()
+        documents = {
+            "collection.tasks/one.md": "# One\n\n- state: in-progress now\n- lane: Studio Lead\n\nBody",
+            "collection.tasks/two.md": "# Two\n- state: IN-PROGRESS\n- lane: ../bad\n",
+            "collection.tasks/done.md": "# Done\n- state: done\n- state: in-progress\n",
+            "collection.tasks/body.md": "# Body\n\nBody line\n- state: in-progress\n",
+            "collection.tasks/after-body.md": "# Body\n\nBody line\n- state: in-progress\n",
+            "collection.tasks/.archive.md": "# Hidden\n\n- state: in-progress\n",
+            "collection.tasks/nested/three.md": "# Nested\n\n- state: in-progress\n",
+            "collection.other/four.md": "# Other\n\n- state: in-progress\n",
+            "collection.tasks/five.txt": "# Text\n\n- state: in-progress\n",
+        }
+        self.assertEqual(helper.in_progress_tasks(documents), [
+            ("one", "Studio Lead"),
+            ("two", "../bad"),
+        ])
+
+    def test_in_progress_notice_ascii_stdout_fallback(self):
+        self.commit_tasks({
+            "task-one.md": self.task_text(lane="Editor"),
+            "edition.md": self.task_text(lane="\u00c9dition"),
+        })
+        env = {**os.environ, "PYTHONIOENCODING": "ascii"}
+        for args in (("check",), ("commit", "-m", "ASCII check")):
+            if args[0] == "commit":
+                self.stage_change()
+            res = subprocess.run(
+                [sys.executable, str(self.root / "tools" / "minibrain.py"), *args],
+                cwd=self.root, env=env, text=True, capture_output=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("clean", res.stdout)
+            self.assertIn("notice: Still in progress (Editor) - task-one | (?dition) - edition", res.stdout)
+            self.assertNotIn("\\xb7", res.stdout)
+
     def test_intent_to_add_is_not_committed_but_a_staged_empty_file_is(self):
         self.write("topics/New.md", "# New\n")
         self.write("MAP.md", "- [[Project]]\n- [[New]]\n")

@@ -4,9 +4,9 @@
 import { app, currentLayout, findSubgroup, hiddenWindows, membership, topLevelIds, visible } from './state.js';
 import { el, store } from './util.js';
 import { snoozeExpired } from './attention.js';
-import { bridgeActivity, buildModel, compareSubagents, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
+import { boxIds, bridgeActivity, buildModel, compareSubagents, folderBoxesChanged, heatOf, layoutName, linkActivity, pctOf, refreshSearchNames, subgroupViewName } from './model.js';
 import { conflicts } from './grid.js';
-import { openMembers, packAll, packMembers, placeMissing, removeFromMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
+import { openMembers, packAll, packMembers, placeMissing, removeFromMap, restoreToMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, dismissTaskRequest, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
 import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
@@ -330,7 +330,7 @@ function subgroupViewStale() {
 
 export function redraw({ manualMove = null } = {}) {
   if (expireSnoozes()) return;
-  if (subgroupViewStale()) { rebuild(); return; }
+  if (subgroupViewStale() || folderBoxesChanged(app.model, app.arr)) { rebuild(); return; }
   sync();
   refreshSearchNames(app.model, app.arr);
   let handled = false;
@@ -517,7 +517,8 @@ export function zoomStepOut(fitting = true) {
 }
 
 export function createBoxView(name, id) {
-  return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(name), include: [id]});
+  const include = boxIds(app.model.winById.get(id) || {id});
+  return changeLayout('create', {source_id: currentLayout().id, name: uniqueViewName(name), include});
 }
 
 // A View of one subgroup, kept by its id: it follows the subgroup through renames and moves.
@@ -530,13 +531,14 @@ export async function setBoxHidden(kind, id, hidden) {
   const layout = currentLayout();
   if (layout.subgroup) return;   // it shows its subgroup and nothing else
   if (visible(layout, id) !== hidden) return;
+  const ids = boxIds(app.model.winById.get(id) || {id});
   if (layout.id === 'main') {
-    const include = topLevelIds().filter(key => key !== id);
+    const include = topLevelIds().filter(key => !ids.includes(key));
     const result = await changeLayout('create', {source_id: 'main', name: uniqueViewName('Custom'), include}, {fit: false});
     if (result === 'ok') flash('Created view "' + layoutName(currentLayout()) + '"', null, null, {sensitive: true});
     return;
   }
-  const include = layout.include = hidden ? layout.include.filter(key => key !== id) : [...layout.include, id];
+  const include = layout.include = hidden ? layout.include.filter(key => !ids.includes(key)) : [...layout.include, id];
   showResult(commitLayout({include}));
   rebuild();
   if (hidden) return;
@@ -549,9 +551,10 @@ export async function setBoxHidden(kind, id, hidden) {
   }
 }
 
-export function setLinkOverride(kind, id, value) {
-  currentLayout().links[kind][id] = value;
-  return layoutChanged({links: {[kind]: {[id]: value}}});
+export function setLinkOverride(kind, ids, value) {
+  const patch = Object.fromEntries(ids.map(id => [id, value]));
+  Object.assign(currentLayout().links[kind], patch);
+  return layoutChanged({links: {[kind]: patch}});
 }
 
 let viewTimer = 0, sendViewport = null;
@@ -693,7 +696,7 @@ export async function removeWindow(w) {
   const cur = app.model?.winById.get(w.id), zoom = app.ui.zoom;
   if (!canEdit() || !cur) return;
   if (!cur.closed) {
-    if (hiddenWindows().length >= HIDDEN_LIMIT) { tooManyHidden(); return; }
+    if (hiddenWindows().length + boxIds(cur).length > HIDDEN_LIMIT) { tooManyHidden(); return; }
     removeFromMap(cur);
     const done = changed('Removed ' + cur.sourceName, true);
     followRemoval(zoom);
@@ -849,6 +852,47 @@ export async function refresh({ live = false, signal = null } = {}) {
   return loading = load(live, signal);
 }
 
+// Restore removed folders on new activity, without widening the user's chosen view.
+// An existing run on first load, or one the user just hid, is not a new start.
+const filteredTurns = new Map();
+function newlyActiveFolders(next, recent) {
+  const before = app.graph;
+  if (!hiddenWindows().length || !before || next.demo) { filteredTurns.clear(); return []; }
+  if (!canEdit() || app.unsaved) return [];
+  const hidden = new Set(hiddenWindows()), restore = new Set();
+  const active = a => a && (a.state === 'running' || String(a.state).startsWith('waitingFor'));
+  const previous = new Map((before.bridges || []).map(b => [b.id, b.last_at]));
+  const priorAgents = new Map(before.agents.filter(a => hidden.has(a.ws)).map(a => [a.id, a]));
+  // Keep just the run identity when Recent filters out an active tab. A new
+  // chat first seen when Recent comes back on still counts as new activity.
+  if (!recent) {
+    for (const a of priorAgents.values()) {
+      if (active(a) && !a.stale && a.host !== 't3code') filteredTurns.set(a.id, a.active_turn_id);
+      else filteredTurns.delete(a.id);
+    }
+  }
+  const delivered = new Set();
+  for (const b of next.bridges || []) {
+    if (b.last_status === 'delivered' && !b.env_mismatch && !b.pending_from &&
+        b.last_at >= before.generated && b.last_at > (previous.get(b.id) || 0)) {
+      delivered.add(b.a);
+      delivered.add(b.b);
+    }
+  }
+  for (const a of next.agents) {
+    if (!hidden.has(a.ws) || a.closed || a.stale || a.brain || a.subagent_of) continue;
+    const prior = priorAgents.get(a.id);
+    // Back-to-back turns can start between two polls without an intervening idle state.
+    const wasActive = prior ? active(prior) : filteredTurns.has(a.id);
+    const turn = prior ? prior.active_turn_id : filteredTurns.get(a.id);
+    const newTurn = turn && a.active_turn_id && turn !== a.active_turn_id;
+    if (wasActive && active(a) && !newTurn) continue;
+    if (delivered.has(a.id) || (active(a) && (!prior?.stale || newTurn))) restore.add(a.ws);
+  }
+  if (recent) filteredTurns.clear();
+  return [...restore];
+}
+
 async function load(live, signal) {
   busy = true;
   const button = document.getElementById('btn-refresh');
@@ -885,10 +929,14 @@ async function load(live, signal) {
       app.ui.refreshError = null;
       const key = computeGraphKey(graph), talked = JSON.stringify(graph.threads) !== JSON.stringify(app.graph?.threads);
       const inboxChanged = JSON.stringify(graph.inbox ?? null) !== JSON.stringify(app.graph?.inbox ?? null);
+      const returning = newlyActiveFolders(graph, recent);
       app.graph = graph;
-      if (first || key !== graphKey) {
+      if (first || key !== graphKey || returning.length) {
         graphKey = key;
-        rebuild();
+        if (returning.length) {
+          restoreToMap(returning);
+          changed('Restored active ' + (returning.length === 1 ? 'folder' : 'folders'), true);
+        } else rebuild();
         if (first) restoreView();
       } else {
         showVolatile(graph);

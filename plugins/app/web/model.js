@@ -1,4 +1,4 @@
-import { app, findSubgroup, membership, visible } from './state.js';
+import { app, findSubgroup, membership, subgroupOf, visible } from './state.js';
 // Turns a graph document into linked objects: windows with their agents, agents with
 // their links, and each box's size. No DOM apart from one canvas to measure text.
 
@@ -52,7 +52,7 @@ function mainOverseer(a) {
 // Sets a box's column count, pixel and cell size, and each chip's place inside it.
 // Automatic columns follow the agents currently drawn, so boxes grow and shrink.
 // Columns the user fixed stay as set.
-export function sizeBox(w, arr, shared) {
+export function sizeBox(w, arr, shared, positionChips = true) {
   const stored = (arr.windows[w.id] || shared?.windows[w.id]);
   const primary = w.agents.filter(a => !a.subagentParent);
   const n = primary.length, strips = w.agents.length - n;
@@ -62,6 +62,7 @@ export function sizeBox(w, arr, shared) {
   w.colsKeep = fixed || colsFor(primary.filter(a => a.linked || a.pinned || a.brain).length);
   const emptyCells = clamp(Math.ceil((titleWidth(windowTitle(w.sourceName, w.count)) * 1.7 + 16 + GAPX) / CW), 4, 8);
   function position(agents, x, y, stride) {
+    if (!positionChips) return;   // measuring a different View must not move the drawn chips
     agents.forEach((a, i) => {
       a.col = i % cols;
       a.cx = x + a.col * (CHIP_W + GAP);
@@ -254,6 +255,61 @@ function groupSubagents(agents, byId) {
   }
 }
 
+export const boxIds = w => w.sources ? w.sources.map(source => source.id) : [w.id];
+
+// The server establishes folder identity. A pair can share a box only while both
+// sources are drawn and the user has put them in the same group and subgroup.
+function together(agent, project, groups, members) {
+  const gid = members.get(agent.id);
+  if (gid !== members.get(project.id)) return false;
+  const group = groups.find(g => g.id === gid) || null;
+  return subgroupOf(agent.id, group) === subgroupOf(project.id, group);
+}
+
+export function folderBoxesChanged(model, arr) {
+  if (!model.folderPairs.length) return false;
+  const members = membership(arr.groups);
+  return model.folderPairs.some(([agent, project]) => agent.inView && project.inView &&
+    together(agent, project, arr.groups, members) !==
+    (model.winById.get(agent.id) === model.winById.get(project.id)));
+}
+
+function matchingFolders(graph, allWinById) {
+  const projects = new Map(), folderPairs = [];
+  // Masking strips host links from the display model, but must keep the same geometry.
+  for (const w of graph.windows) {
+    if (graph.demo || !isT3(w) || !w.agent_workspace_id || w.closed) continue;
+    const id = w.agent_workspace_id;
+    projects.set(id, projects.has(id) ? null : allWinById.get(w.id));
+  }
+  for (const [id, project] of projects) {
+    const agent = allWinById.get(id);
+    if (!project || project.emptyT3 || !isMinibrainAgent(agent) || agent.closed || agent.brain || project.brain) continue;
+    folderPairs.push([agent, project]);
+  }
+  return folderPairs;
+}
+
+// An off-screen layout has its own visibility and positions, but shares source records.
+export function folderBoxes({allWins, folderPairs}, arr, layout, shared, drawn = null) {
+  const members = membership(arr.groups);
+  const winById = drawn || new Map(allWins.filter(w => visible(layout, w.id, members.get(w.id))).map(w => [w.id, w]));
+  for (const [agent, project] of folderPairs) {
+    if (!winById.has(agent.id) || !winById.has(project.id) || !together(agent, project, arr.groups, members)) continue;
+    // Only the drawing owns the combined list. Keep a.win and the launch picker
+    // on the original sources, and never save a combined automatic column count.
+    const anchor = !arr.windows[agent.id] && arr.windows[project.id] ? project : agent;
+    const box = {...anchor, sources: [agent, project], agents: [...agent.agents, ...project.agents],
+      minibrain: agent.minibrain || project.minibrain, starterVersion: agent.starterVersion || project.starterVersion};
+    sizeBox(box, arr, shared, !!drawn);
+    box.colsKeep = null;
+    winById.set(agent.id, box);
+    winById.set(project.id, box);
+  }
+  const layoutWins = [...new Set(allWins.map(w => winById.get(w.id) || w))];
+  return {layoutWins, winById};
+}
+
 export function buildModel(graph, arr, layout, shared) {
   const obscure = app.ui.obfuscate;
   const windowNames = obscure && aliases(graph.windows, i => 'window ' + String(i + 1).padStart(2, '0'));
@@ -268,6 +324,7 @@ export function buildModel(graph, arr, layout, shared) {
     const sourceName = String(w.name), name = windowNames ? windowNames.get(w.id) : sourceName;
     const o = { id: w.id, name, sourceName, count, title: windowTitle(name, count),
       folder: app.ui.obfuscate ? null : (w.folder || null), workspaceColor: w.color, tab: w.tab || null, session: w.session || null, closed: w.closed === true, brain: w.brain === true, host: w.host || 'repoprompt',
+      agent_workspace_id: !obscure && !graph.demo ? w.agent_workspace_id : null,
       can_launch: !obscure && !graph.demo && w.can_launch === true,
       project_id: !obscure && !graph.demo && typeof w.project_id === 'string' ? w.project_id : null,
       env: !obscure && !graph.demo && typeof w.env === 'string' ? w.env : null,
@@ -383,7 +440,6 @@ export function buildModel(graph, arr, layout, shared) {
     w.emptyT3 = w.host === 't3code' && !w.agents.length && !w.minibrain?.length;
     if (w.emptyT3) winById.delete(w.id);
   }
-  const wins = [...winById.values()];
   const agents = allAgents.filter(a => !a.subagentCompacted && winById.has(a.win.id));
   const byId = new Map(agents.map(a => [a.id, a]));
   // Bridges are no oversight: they count nowhere among an agent's links. One that waits for the user is not there yet.
@@ -414,7 +470,10 @@ export function buildModel(graph, arr, layout, shared) {
     });
     sizeBox(w, arr, shared);
   });
-  return { groupNames, linkCount, overseerCount: overseers.size, allWins, allWinById, allAgents, allById, wins: wins, agents: agents, links: links, bridges, byId: byId, winById: winById,
+  const folderPairs = matchingFolders(graph, allWinById);
+  const {layoutWins} = folderBoxes({allWins, folderPairs}, arr, layout, shared, winById);
+  const wins = [...new Set(winById.values())];
+  return { groupNames, linkCount, overseerCount: overseers.size, allWins, allWinById, allAgents, allById, folderPairs, layoutWins, wins, agents, links, bridges, byId, winById,
     generated: graph.generated, hidden: graph.hidden || {},
     warnings: (graph.warnings || []).map(w => obscure
       ? w.replace(/^(.*? unreadable for (?:window )?)'.*'\.$/s, '$1•••.')

@@ -7,7 +7,7 @@ import { agentLink, canSendAgent, openInHostLink, placeFollowUp, syncOpenInHostL
 import { hostName, stateText } from './model.js';
 import { flash, refresh } from './actions.js';
 import { openChatFile, promoteSend, stopAgent } from './server.js';
-import { controllers, deliveryChanged, destination, focusSession, readActivity, sameTarget, sessionReply } from './conversation.js';
+import { controllers, deliveryChanged, destination, focusSession, nearConversationEnd, readActivity, sameTarget, sessionReply } from './conversation.js';
 import { queuedRead } from './read_queue.js';
 import { talks } from './marks.js';
 import { acceptedText, isSavedNotStarted, messageTooLong, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
@@ -21,7 +21,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const HOT_MS = 30_000;          // keeps polling this long after a send, whatever the agent's state says
 const CLOCK_SLACK_MS = 300_000;
 const MAX_OUTGOING = 20;
-const NEAR_BOTTOM = 60;
 
 let H = null;
 export function configureChat(host) { H = host; }
@@ -685,30 +684,61 @@ function createPane(agent, key) {
   form.append(stopped, attachment.box, row, status);
 
   const readable = () => !disposed && !app.ui.obfuscate && !app.graph?.demo && !cur.brain;
-  const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < NEAR_BOTTOM;
+  let atEnd = true, lastTop = 0, autoScroll = false, prevHeight = 0;
+  const nearBottom = () => nearConversationEnd(log);
+  const followingEnd = () => {
+    if (!log.clientHeight) return atEnd;
+    if (autoScroll || nearBottom()) return true;
+    return atEnd && Math.abs(log.scrollTop - lastTop) <= 2;
+  };
   const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   let knownIncomingIds = null;
   const hideNewReply = () => { newReplyBtn.hidden = true; };
   const toBottom = (smooth = false) => {
     hideNewReply();
-    if (smooth && !reducedMotion()) log.scrollTo({top: log.scrollHeight, behavior: 'smooth'});
-    else log.scrollTop = log.scrollHeight;
+    atEnd = true;
+    if (smooth && !reducedMotion()) {
+      autoScroll = true;
+      log.scrollTo({top: log.scrollHeight, behavior: 'smooth'});
+    } else {
+      autoScroll = false;
+      log.scrollTop = log.scrollHeight;
+    }
+    lastTop = log.scrollTop;
   };
   newReplyBtn.addEventListener('click', () => {
     if (newest) showNewest();
     else toBottom(true);
     look();
   });
-  // A resized window keeps the end of the conversation in view, if that is where it was.
-  let atEnd = true;
+  const cancelAutoScroll = () => { autoScroll = false; };
+  for (const type of ['wheel', 'pointerdown', 'touchstart', 'keydown']) {
+    log.addEventListener(type, cancelAutoScroll, {passive: true});
+  }
+  // A resized window or growing content keeps the end of the conversation in view, if that is where it was.
   log.addEventListener('scroll', () => {
-    atEnd = nearBottom();
-    if (atEnd) hideNewReply();
+    if (!log.clientHeight) return;
+    lastTop = log.scrollTop;
+    const near = nearBottom();
+    if (autoScroll) {
+      if (near) { autoScroll = false; atEnd = true; hideNewReply(); }
+    } else {
+      atEnd = near;
+      if (atEnd) hideNewReply();
+    }
     if (atEnd && newest) showNewest();
     look();
   });
-  const resized = new ResizeObserver(() => { if (activity.visible()) { if (atEnd) toBottom(); look(); } });
+  const resized = new ResizeObserver(() => {
+    const h = log.clientHeight;
+    const wasHidden = !prevHeight;
+    prevHeight = h;
+    if (!h || !activity.visible()) return;
+    if (wasHidden ? atEnd : followingEnd()) toBottom();
+    look();
+  });
   resized.observe(log);
+  resized.observe(list);
 
   /* ----- reading ----- */
   // The newest page, or the one before those shown. One request at a time; what is asked for meanwhile follows it.
@@ -759,7 +789,12 @@ function createPane(agent, key) {
       deliveryChanged(key);
     }
     look();
-    if (before !== null) log.scrollTop = log.scrollHeight - from;   // what was being read stays where it was
+    if (before !== null) {
+      log.scrollTop = log.scrollHeight - from;   // what was being read stays where it was
+      autoScroll = false;
+      atEnd = nearBottom();
+      lastTop = log.scrollTop;
+    }
     if (wantOlder) {
       wantOlder = older.disabled = false;
       load(true);
@@ -806,7 +841,7 @@ function createPane(agent, key) {
     const ids = new Set(page.messages.map(message => message.id)), joint = loaded.findIndex(message => ids.has(message.id));
     newest = null;
     if (joint > 0) loaded = [...loaded.slice(0, joint), ...page.messages];
-    else if (joint < 0 && loaded.length && !stick && !nearBottom()) newest = page;
+    else if (joint < 0 && loaded.length && !stick && !followingEnd()) newest = page;
     else {
       loaded = page.messages;
       earlier = page.earlier ?? null;
@@ -837,7 +872,7 @@ function createPane(agent, key) {
   /* ----- drawing ----- */
   function draw() {
     if (disposed) return;
-    const masked = !!app.ui.obfuscate, bottom = stick || nearBottom();
+    const masked = !!app.ui.obfuscate, bottom = stick || followingEnd();
     const waiting = masked ? [] : settleOutgoing(key, loaded, readAt);
     const shots = previews.get(key);
     const nodes = [];
@@ -934,12 +969,12 @@ function createPane(agent, key) {
     if (readAt) knownIncomingIds = currentIncoming;
     if (bottom) toBottom();
     else if (newIncomingArrived && !masked) newReplyBtn.hidden = false;
-    stick = false;
+    if (log.clientHeight) stick = false;
   }
 
   function autosize() {
     if (!node.isConnected || !node.getClientRects().length) return;
-    const bottom = nearBottom();
+    const bottom = followingEnd();
     input.style.height = 'auto';
     input.style.height = Math.min(input.scrollHeight + 2, 140) + 'px';
     if (bottom) toBottom();
@@ -947,6 +982,7 @@ function createPane(agent, key) {
 
   function drawControls() {
     if (disposed) return;
+    const keepEnd = followingEnd();
     const canSend = canSendAgent(cur), sending = !!state.sent, href = app.ui.obfuscate ? null : agentLink(cur);
     const hadFocus = !canSend && form.contains(document.activeElement);
     form.hidden = !canSend;
@@ -979,6 +1015,7 @@ function createPane(agent, key) {
     notice.textContent = tooLong() ? 'Over 8192 bytes' : sending ? '' : noticeText(state.notice, app.ui.obfuscate);
     status.hidden = !notice.textContent && check.hidden && failOpen.hidden;
     autosize();
+    if (keepEnd && log.clientHeight) toBottom();
   }
 
   const tooLong = () => messageTooLong(input.value, cur.host);
@@ -1140,8 +1177,10 @@ function createPane(agent, key) {
         const wanted = list.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
         if (wanted) {
           atEnd = false;
+          autoScroll = false;
           if (offset === null) wanted.scrollIntoView({block: 'start'});
           else log.scrollTop += wanted.getBoundingClientRect().top - log.getBoundingClientRect().top - offset;
+          lastTop = log.scrollTop;
           return;
         }
         if (readAt && earlier === null) return;
@@ -1150,12 +1189,25 @@ function createPane(agent, key) {
       }
     },
     // Once the pane is on the page, where its field can be measured.
-    shown() { activity.sync(); autosize(); if (atEnd) toBottom(); look(); },
+    shown() {
+      activity.sync();
+      autosize();
+      if (atEnd && log.clientHeight) toBottom();
+      prevHeight = log.clientHeight;
+      look();
+    },
     focus() {
       if (form.hidden) node.focus({preventScroll: true});
       else input.focus({preventScroll: true});
     },
-    atEnd: nearBottom,
+    atEnd: followingEnd,
+    toBottom() { if (log.clientHeight) toBottom(false); else atEnd = true; },
+    syncScroll() {
+      autoScroll = false;
+      if (!log.clientHeight) return;
+      atEnd = nearBottom();
+      lastTop = log.scrollTop;
+    },
     dispose() {
       disposed = true;
       detach();

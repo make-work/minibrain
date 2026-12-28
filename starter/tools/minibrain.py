@@ -578,6 +578,7 @@ def extension(staged=False):
 
 ACK_FOLDERS = ("collection.fyi", "collection.awaiting-acknowledgment")
 ACK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+TASK_FOLDER = "collection.tasks"
 ACK_FIELD = re.compile(r"- ([A-Za-z][\w-]*):(?:[ \t](.*)|$)")
 ACK_FIELDLIKE = re.compile(r"^\s*[-*+][ \t]+[^\s:]+[ \t]*:(?!//)")
 
@@ -718,7 +719,114 @@ def report_acknowledgments():
         print(f"notice: app acknowledgment for {ref}; review the open record for closure")
 
 
-def check(staged_view=False, allow_unborn=False, base="HEAD"):
+def task_record_summary(text):
+    # Match ack_record_open's header block: skip the title and one optional blank line,
+    # then read consecutive field lines until the first body line.
+    lines = iter(re.split(r"\r\n|\r|\n", text))
+    next(lines, "")
+    line = next(lines, "")
+    if not line.strip():
+        line = next(lines, "")
+    state = lane = None
+    while line:
+        match = ACK_FIELD.fullmatch(line)
+        if match:
+            key, value = match[1].lower(), match[2] or ""
+            if key == "state" and state is None:
+                state = (value.split(maxsplit=1) or [""])[0].lower()
+            elif key == "lane" and lane is None:
+                lane = value.strip()
+        elif not ACK_FIELDLIKE.match(line):
+            break
+        line = next(lines, "")
+    return state, lane
+
+
+def safe_lane(lane):
+    return (bool(lane) and len(lane) <= 80 and lane.isprintable()
+            and not any(bad in lane for bad in ("/", "\\", "|", "[path]", "\u00b7")))
+
+
+def in_progress_tasks(documents):
+    prefix = TASK_FOLDER + "/"
+    tasks = []
+    for rel in sorted(documents):
+        if not rel.startswith(prefix):
+            continue
+        name = rel[len(prefix):]
+        if "/" in name or not name.endswith(".md"):
+            continue
+        stem = name[:-3]
+        if stem == ".archive" or not ACK_ID.fullmatch(stem):
+            continue
+        state, lane = task_record_summary(documents[rel])
+        if state != "in-progress":
+            continue
+        tasks.append((stem, lane or ""))
+    return tasks
+
+
+def report_in_progress(documents, owner_seat=None, limit=10):
+    tasks = in_progress_tasks(documents)
+    if not tasks or limit <= 0:
+        return
+    if owner_seat is not None:
+        # Filter on the raw declared lane before display sanitization so another
+        # owner's non-ASCII or unusual lane name never falls into unassigned.
+        seat = owner_seat.casefold()
+        tasks = [(task_id, raw_lane) for task_id, raw_lane in tasks
+                 if raw_lane == "" or raw_lane.casefold() == seat]
+        if not tasks:
+            return
+        owned = sorted(task_id for task_id, raw_lane in tasks if raw_lane)
+        unassigned = sorted(task_id for task_id, raw_lane in tasks if not raw_lane)
+        groups = []
+        if owned:
+            groups.append((owner_seat if safe_lane(owner_seat) else None, owned))
+        if unassigned:
+            groups.append(("unassigned" if owned else None, unassigned))
+    else:
+        named, unassigned, unnamed = {}, [], []
+        for task_id, raw_lane in tasks:
+            if not raw_lane:
+                unassigned.append(task_id)
+            elif safe_lane(raw_lane):
+                key = raw_lane.casefold()
+                if key not in named:
+                    named[key] = [raw_lane, []]
+                named[key][1].append(task_id)
+            else:
+                unnamed.append(task_id)
+        if not named:
+            groups = [(None, sorted(unassigned + unnamed))]
+        else:
+            groups = [(label, sorted(ids)) for _, (label, ids) in sorted(named.items())]
+            if unassigned:
+                groups.append(("unassigned", sorted(unassigned)))
+            if unnamed:
+                groups.append((None, sorted(unnamed)))
+    total = sum(len(ids) for _, ids in groups)
+    parts, emitted = [], 0
+    for label, ids in groups:
+        if emitted >= limit:
+            break
+        take = ids[:limit - emitted]
+        if not take:
+            continue
+        prefix = f"({label}) " if label is not None else ""
+        parts.append(prefix + "\u00b7 " + ", ".join(take))
+        emitted += len(take)
+    more = f", +{total - emitted} more" if total > emitted else ""
+    line = "notice: Still in progress " + " | ".join(parts) + more
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        line.encode(encoding)
+        print(line)
+    except (UnicodeEncodeError, LookupError):
+        print(line.replace("\u00b7", "-").encode("ascii", "replace").decode("ascii"))
+
+
+def check(staged_view=False, allow_unborn=False, base="HEAD", owner_seat=None):
     error = repository_error()
     if error:
         print(f"PROBLEM: {error}")
@@ -924,6 +1032,8 @@ def check(staged_view=False, allow_unborn=False, base="HEAD"):
         print("clean")
     if not staged_view:
         report_acknowledgments()
+        if not problems:
+            report_in_progress(documents, owner_seat=owner_seat)
     return 1 if problems else 0
 
 
@@ -1162,7 +1272,7 @@ def commit(args):
             print(f"PROBLEM after committing: cannot record this acquisition's commit ({error}); "
                   "lock remains held, do not amend without its receipt; preserve state and report")
             return 1
-    code = check()
+    code = check(owner_seat=label.partition("/")[0] if label else None)
     if code:
         print(f"PROBLEM after committing {head}: fix it, re-stage and recommit (--amend with the same label under "
               "a lock, a further commit otherwise); nothing was released")

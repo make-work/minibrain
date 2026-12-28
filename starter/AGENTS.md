@@ -87,7 +87,7 @@ Save what the user decides, defers, permits, corrects or teaches, even when no a
 
 1. For a new standing rule, preference, correction or lesson, or a change to these instructions, first read `.agents/skills/reflect/SKILL.md`.
 2. With minibrain Map, repeat the Resume check before locking or editing so answers and acknowledgments are read first.
-3. Reconcile actual waits and notable outcomes in Open threads and current work with owners' tasks and FYIs. Verify that every needed ask still open in chat has an `awaiting-user` card. Repair your gaps without inventing records. Update `MEMORY.md` and Focus as needed, and report gaps or misroutes. Skip the save only if nothing changed after all applicable checks.
+3. Reconcile your tasks and FYIs with Open threads and current work. Record any missing commitments, close delivered tasks and update any whose next step changed. Verify that every needed ask still open in chat has an `awaiting-user` card. Repair your gaps without inventing records. Update `MEMORY.md` and Focus as needed, and report gaps or misroutes. Skip the save only if nothing changed after all applicable checks.
 4. Stage your changes by name and commit in one call: `git add <files> && python3 tools/minibrain.py commit -m "<outcome>"` (repeat `-m` for more paragraphs; never `git add -A` or `git add .`). It runs the checks; don't run `check` yourself. If it reports changes you didn't make or someone else's lock: see Other writers.
 
 ## Other writers

@@ -1935,7 +1935,8 @@ def _tag(doc, product):
     return doc
 
 
-def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, product=REPOPROMPT_CE, other_bases=(), on_live=None):
+def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, product=REPOPROMPT_CE, other_bases=(),
+            on_live=None, project_roots=None):
     """One graph document. Only the fields named here leave the app's files.
 
     `known` holds window ids as the map knows them; another product's are ignored.
@@ -2057,6 +2058,9 @@ def collect(base, recent=False, known=(), brain_roots=None, saved_tabs=None, pro
             if folder is not None:
                 seen[wid]["folder"] = folder
         roots = [*(paths if isinstance(paths, list) else []), *primary_paths.get(wid, [])]
+        if project_roots is not None:
+            # Private input to cross-host folder matching. No paths enter the graph.
+            project_roots[prefix_product_id(wid, product)] = tuple(p for p in roots if isinstance(p, str) and p)
         found = []
         minibrains = minibrain_roots(roots, found)
         if minibrains:

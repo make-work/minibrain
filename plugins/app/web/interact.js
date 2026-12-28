@@ -1,7 +1,7 @@
 // Pointer input on the map: pan, zoom, dragging boxes and groups, hover, pinning and
 // the right-click menu.
 
-import { groupName, subgroupName } from './model.js';
+import { boxIds, groupName, subgroupName, subgroupPath } from './model.js';
 import { app, currentLayout, findSubgroup, groupOf, subgroupOf, LINK_COLORS } from './state.js';
 import { $, el, clamp, cleanName } from './util.js';
 import { markSeen } from './attention.js';
@@ -9,7 +9,7 @@ import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { decorationPicker, closeDecorationPicker } from './decorations.js';
 import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
-import { applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
+import { agentLink, folderAgentLink, folderT3Chats, otherHostLink, applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { applyFilter, hasFilterQuery, closePopover, closeStage, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { leaveMiddle, openSession, stepChatsDown } from './chat_workspace.js';
@@ -117,7 +117,7 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .folder-actions, .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;
@@ -291,6 +291,12 @@ stage.addEventListener('click', function (e) {
   if (swallowClick) { e.preventDefault(); e.stopPropagation(); return; }
   if (e.target.closest(CHROME)) return;
   const chip = e.target.closest('.agent'), winEl = e.target.closest('.win');
+  const t3Button = e.target.closest('.folder-t3');
+  if (t3Button && winEl) {
+    const box = t3Button.getBoundingClientRect();
+    openMenu('t3Chats', winEl.dataset.id, box.left, box.bottom + 4);
+    return;
+  }
   const rmChip = e.target.closest('.rm-chip');
   if (rmChip) {
     e.preventDefault(); e.stopPropagation();
@@ -336,7 +342,7 @@ stage.addEventListener('click', function (e) {
   }
   if (chip) togglePin({ kind: 'agent', id: chip.dataset.id });
   else if (winEl && e.shiftKey) { e.preventDefault(); togglePin({ kind: 'window', id: winEl.dataset.id }); }
-  else if (e.target.closest('a.win-title')) return;   // a plain click on a title opens that window
+  else if (e.target.closest('a.win-title, .folder-open')) return;   // a plain click on a title opens that window
   else if (e.target.closest('.frame-title') && groupById(e.target.closest('.frame-title').dataset.gid)) {
     const title = e.target.closest('.frame-title'), {gid, sgid} = title.dataset;
     if (e.shiftKey) {
@@ -446,7 +452,7 @@ export function closeMenu() {
 function resolveMenuTarget(st) {
   if (!st || !app.model) return null;
   if (st.kind === 'agent') return app.model.byId.get(st.id) || app.model.allById.get(st.id) || null;
-  if (st.kind === 'window') return app.model.winById.get(st.id) || null;
+  if (st.kind === 'window' || st.kind === 't3Chats') return app.model.winById.get(st.id) || null;
   if (st.kind === 'group') return groupById(st.id) || null;
   if (st.kind === 'subgroup') return groupById(st.gid)?.subgroups?.find(sg => sg.id === st.id) || null;
   return null;
@@ -454,12 +460,13 @@ function resolveMenuTarget(st) {
 
 function menuSig(st, t) {
   // All but an agent's menu list the other groups, as far as they have room.
-  const groups = () => app.arr.groups.map(g => [g.id, g.name, g.members.length, g.subgroups?.length || 0]);
-  if (st.kind === 'agent') return JSON.stringify([t.label, !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
+  const groups = () => app.arr.groups.map(g => [g.id, g.name, g.members.length, g.subgroups?.map(s => [s.id, s.name])]);
+  if (st.kind === 'agent') return JSON.stringify([t.label, agentLink(t), otherHostLink(t), !!(t.needs && !t.seen), setting('agents', t.id), app.ui.pin, app.ui.obfuscate]);
+  if (st.kind === 't3Chats') return JSON.stringify([t.title, folderT3Chats(t).map(a => [a.label, a.open_url])]);
   if (st.kind === 'window') {
     const w = app.arr.windows[t.id] || {};
-    return JSON.stringify([t.title, t.agents.length > 0, !!t.closed, groupOf(t.id) || null,
-      groups(), setting('windows', t.id), w.cols || null, !!w.fixed, app.ui.pin, app.ui.obfuscate]);
+    return JSON.stringify([t.title, folderAgentLink(t), folderT3Chats(t).length, t.agents.length > 0, !!t.closed, groupOf(t.id) || null,
+      groups(), boxIds(t).map(id => setting('windows', id)), w.cols || null, !!w.fixed, app.ui.pin, app.ui.obfuscate]);
   }
   if (st.kind === 'subgroup') return JSON.stringify([t, subgroupName(t), groupById(st.gid)?.name || '', groups(), app.ui.obfuscate]);
   return JSON.stringify([t, canSubgroupByFolder(t), groups(), app.ui.obfuscate]);
@@ -491,7 +498,15 @@ function populateMenu(st, target) {
   closeDecorationPicker();
   menu.textContent = '';
   if (st.kind === 'agent') agentMenu(target);
-  else if (st.kind === 'window') windowMenu(target);
+  else if (st.kind === 't3Chats') {
+    const chats = folderT3Chats(target);
+    if (!chats.length) { closeMenu(); return; }
+    mHead(target.title + ' · T3');
+    for (const chat of chats) {
+      const url = agentLink(chat);
+      mItem(chat.label, () => { location.href = url; }, null, url);
+    }
+  } else if (st.kind === 'window') windowMenu(target);
   else if (st.kind === 'subgroup') subgroupMenu(groupById(st.gid), target);
   else groupMenu(target);
   st.sig = menuSig(st, target);
@@ -507,6 +522,7 @@ function openMenu(kind, id, x, y, gid, anchor = null) {
   const target = resolveMenuTarget(menuState);
   if (!target) { closeMenu(); return; }
   populateMenu(menuState, target);
+  if (!menuState) return;
   menu.querySelector('button')?.focus({ preventScroll: true });
   menu.scrollTop = 0;
 }
@@ -527,6 +543,7 @@ export function refreshMenu() {
       || menu.querySelector('button.confirm')) return;
   const scrolled = menu.scrollTop;
   populateMenu(menuState, target);
+  if (!menuState) return;
   menu.scrollTop = scrolled;
   if (active) {
     // Only the same action takes the focus back: Enter must never run a neighbour that moved into its place.
@@ -540,7 +557,7 @@ function mHead(text) { menu.appendChild(el('div', 'm-head', text)); }
 function mSep() { menu.appendChild(el('div', 'm-sep')); }
 
 // Every button carries a key that names its action and target, so that a refresh finds it again.
-function mItem(label, run, confirmLabel, key = label) {
+function mItem(label, run, confirmLabel, key = label, parent = menu) {
   const b = el('button', 'm-item', label);
   b.dataset.menuKey = key;
   b.type = 'button'; b.setAttribute('role', 'menuitem');
@@ -553,7 +570,8 @@ function mItem(label, run, confirmLabel, key = label) {
     closeMenu();
     run();
   });
-  menu.appendChild(b);
+  parent.appendChild(b);
+  return b;
 }
 
 // A row of small choices; each option is [label, pressed, run, swatch class or null, tooltip].
@@ -588,15 +606,23 @@ function mForm(placeholder, value, submit, run) {
 }
 
 // Link settings (hide, colour) live in the arrangement per agent or per window.
-function setting(kind, id) { return app.arr[kind][id] || {}; }
+function setting(kind, id) {
+  return kind === 'windows' ? app.arr.windows[id] || app.arr.unplacedWindows?.[id] : app.arr.agents[id];
+}
+function settingIds(kind, id) {
+  return kind === 'windows' ? boxIds(app.model.winById.get(id) || {id}) : [id];
+}
 
 function setSetting(kind, id, key, value, label) {
-  const bag = app.arr[kind];
-  const e = bag[id] || (bag[id] = {});
-  if (value == null) delete e[key]; else e[key] = value;
-  if (key === 'links') delete e.hide;   // the older form of "hide"
-  if (kind === 'agents' && !Object.keys(e).length) delete bag[id];
-  if (key === 'links') setLinkOverride(kind, id, value);
+  const bag = app.arr[kind], ids = settingIds(kind, id);
+  for (const source of ids) {
+    const e = kind === 'windows' ? setting(kind, source) : (bag[source] ||= {});
+    if (!e) continue;
+    if (value == null) delete e[key]; else e[key] = value;
+    if (key === 'links') delete e.hide;   // the older form of "hide"
+    if (kind === 'agents' && !Object.keys(e).length) delete bag[source];
+  }
+  if (key === 'links') setLinkOverride(kind, ids, value);
   else changed(label);
 }
 
@@ -610,11 +636,17 @@ function linksRow(current, set) {
 }
 
 function linkRows(kind, id, name) {
-  const s = setting(kind, id);
-  linksRow(linksSetting(s), function (value, what) { setSetting(kind, id, 'links', value, 'Links of ' + name + ': ' + what); });
-  mRow('Link colour', [['Default', !s.color, function () { setSetting(kind, id, 'color', null, 'Default link colour for ' + name); }, 'plain']]
+  const records = settingIds(kind, id).map(source => setting(kind, source));
+  // Different pre-existing choices stay distinct until the user picks one for both.
+  const common = get => {
+    const first = get(records[0]);
+    return records.every(e => get(e) === first) ? first : 'mixed';
+  };
+  const color = common(e => e?.color);
+  linksRow(common(linksSetting), function (value, what) { setSetting(kind, id, 'links', value, 'Links of ' + name + ': ' + what); });
+  mRow('Link colour', [['Default', !color, function () { setSetting(kind, id, 'color', null, 'Default link colour for ' + name); }, 'plain']]
     .concat(LINK_COLORS.map(function (c) {
-      return [c[1], s.color === c[0], function () { setSetting(kind, id, 'color', c[0], 'Coloured links of ' + name); }, c[0]];
+      return [c[1], color === c[0], function () { setSetting(kind, id, 'color', c[0], 'Coloured links of ' + name); }, c[0]];
     })));
 }
 
@@ -653,6 +685,13 @@ function sortedGroups(test) {
 function agentMenu(a) {
   const id = a.id, onMap = app.model.byId.has(id);
   mHead(a.label);
+  if (!app.ui.obfuscate && ['minibrain-agent', 't3code'].includes(a.host)) {
+    const native = agentLink(a), other = otherHostLink(a);
+    const t3 = a.host === 't3code';
+    for (const [label, url] of [['Open in Agent', t3 ? other : native], ['Open in T3', t3 ? native : other]]) {
+      if (url) mItem(label, () => { location.href = url; }, null, url);
+    }
+  }
   if (onMap) {
     mItem('Details', () => toggleTip(id, 'details'), null, 'details');
     if (a.needs && !a.seen) {
@@ -679,6 +718,12 @@ function agentMenu(a) {
 function windowMenu(w) {
   const id = w.id, g = groupOf(id);
   mHead(w.title);
+  const agentFolder = folderAgentLink(w);
+  if (agentFolder) mItem('Open in Agent', () => { location.href = agentFolder; }, null, agentFolder);
+  if (folderT3Chats(w).length) {
+    const {x, y} = menuState;
+    mItem('Open in T3…', () => openMenu('t3Chats', id, x, y));
+  }
   linkRows('windows', id, w.sourceName);
   if (w.agents.length) {
     const fixed = !!app.arr.windows[id].fixed;
@@ -701,13 +746,27 @@ function windowMenu(w) {
       changed('Removed ' + cur.sourceName + ' from ' + curG.name, true, seeds);
     }, null, 'remove-group:' + g.id);
   }
-  sortedGroups(other => other !== g && canJoin(other)).forEach(function (other) {
+  sortedGroups(other => other !== g && canJoin(other, w)).forEach(function (other) {
     const otherId = other.id;
     mItem((g ? 'Move to ' : 'Add to ') + groupLabel(other), function () {
       const cur = app.model?.winById.get(id), dest = groupById(otherId);
       if (!cur || !dest || !addToGroup(dest, cur)) return;
       changed('Added ' + cur.sourceName + ' to ' + dest.name, true);
     }, null, (g ? 'move-group:' : 'add-group:') + otherId);
+    if (!other.subgroups?.length) return;
+    const row = menu.appendChild(el('div', 'm-subgroups'));
+    for (const sg of other.subgroups) {
+      const button = mItem(subgroupName(sg), () => {
+        const cur = app.model?.winById.get(id), dest = groupById(otherId);
+        const sub = dest?.subgroups?.find(s => s.id === sg.id);
+        if (!cur || !sub || groupOf(id) === dest || !addToGroup(dest, cur)) return;
+        const parent = groupOf(cur.id), target = parent?.subgroups?.find(s => s.id === sg.id);
+        const joined = target && addToSubgroup(parent, target, cur);
+        const name = joined ? subgroupPath({g: parent, sg: target}) : groupName(dest);
+        changed('Added ' + cur.sourceName + ' to ' + name, true);
+      }, null, 'join-subgroup:' + sg.id, row);
+      button.setAttribute('aria-label', (g ? 'Move to ' : 'Add to ') + subgroupPath({g: other, sg}));
+    }
   });
   if (canCreateGroup(w)) mForm('New group name', '', 'New group', function (name) {
     const cur = app.model?.winById.get(id), seeds = cur && createGroup(name, cur);
@@ -731,7 +790,7 @@ function windowMenu(w) {
         if (dest && addToSubgroup(parent, dest, w)) changed('Added window to ' + subgroupName(dest));
       }, null, 'join-subgroup:' + other.id);
     }
-    if ((g.subgroups?.length ?? 0) < 100 || sg?.members.length === 1) {
+    if ((g.subgroups?.length ?? 0) < 100 || sg?.members.length === boxIds(w).length) {
       mForm('Subgroup name', '', 'New subgroup', name => {
         const parent = groupOf(id), next = parent && createSubgroup(parent, name, w);
         if (next) changed('Created subgroup ' + subgroupName(next));
@@ -743,7 +802,7 @@ function windowMenu(w) {
     mItem('Hide window', () => setBoxHidden('window', id, true));
     mItem('New view', () => createBoxView(w.sourceName, id));
   }
-  mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, 'Really remove?');
+  mItem('Remove from map', () => { const cur = app.model?.winById.get(id); if (cur) removeWindow(cur); }, w.sources ? 'Remove both sources?' : 'Really remove?');
   pinItem({ kind: 'window', id: id });
 }
 
@@ -767,7 +826,7 @@ function groupMenu(g) {
     if (!cur) return;
     if (value) cur.links = value; else delete cur.links;
     delete cur.hide;
-    setLinkOverride('groups', id, value);
+    setLinkOverride('groups', [id], value);
   });
   hueRow(groupHue(g), function (value) {
     const cur = groupById(id);
