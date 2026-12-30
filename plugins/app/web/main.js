@@ -175,9 +175,9 @@ async function liveTick() {
   if (staleSnapshot()) resetChatActivity();
   // A stuck server aborts with its own reason, so refresh() reports it; Live off or a hidden page aborts plainly.
   const ctrl = liveCtrl = new AbortController(), unwatch = endWhenStuck(ctrl);
-  const began = performance.now();
-  let ok = false;
-  try { ok = await refresh({ live: true, signal: ctrl.signal }); }
+  // Deliberately waiting for a zoom to finish is not a slow server.
+  let began = performance.now(), ok = false;
+  try { ok = await refresh({ live: true, signal: ctrl.signal, onDeferred: ms => { began += ms; } }); }
   catch (e) { ok = false; }
   finally { unwatch(); liveCtrl = null; }
   const timedOut = ctrl.signal.reason?.name === 'TimeoutError';

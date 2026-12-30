@@ -1208,15 +1208,23 @@ function updateViewportScope(force = false, width, height) {
   if (focusChanged || idsChanged) scopeListener?.();
 }
 let animTimer = 0;
+export const WHEEL_GAP_MS = 140;  // quiet interval between gestures, including slower mouse notches
 const reduceWheelMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let wheelPaint = null, titleSettleTimer = 0, paintedTitleScale = 1;
+
+export function pendingWheelZoom() {
+  if (!wheelPaint) return null;
+  const paint = wheelPaint;
+  return paint.settled ??= new Promise(resolve => { paint.resolve = resolve; });
+}
 
 function stopWheelPaint() {
   if (!wheelPaint) return;
   cancelAnimationFrame(wheelPaint.frame);
   clearTimeout(wheelPaint.timer);
+  wheelPaint.resolve?.();
   wheelPaint = null;
-  world.classList.remove('wheel-zoom');
+  world.classList.remove('wheel-zoom', 'wheel-direct');
   stageGrid.classList.remove('wheel-grid-muted');
 }
 
@@ -1236,7 +1244,7 @@ export function finishWheelZoom() {
 
 function scheduleWheelSettle(paint) {
   clearTimeout(paint.timer);
-  // Outlast the world transform transition before correcting label sizes.
+  // A tick can arrive after the transform has finished but within the same gesture.
   paint.timer = setTimeout(() => {
     if (wheelPaint !== paint) return;
     const ratio = titleScale(app.ui.view.k, uiScale()) / paintedTitleScale;
@@ -1248,14 +1256,14 @@ function scheduleWheelSettle(paint) {
       titleSettleTimer = setTimeout(stopTitleSettle, 180);
     }
     paintCamera();
-  }, 90);
+  }, WHEEL_GAP_MS);
 }
 
 function paintWheel(paint) {
   if (wheelPaint !== paint) return;
   paint.frame = 0;
   // Don't flash the grid for a quick burst of ticks.
-  if (!paint.gridMuted && performance.now() - paint.startedAt >= 65) {
+  if (!paint.gridMuted && !reduceWheelMotion.matches && performance.now() - paint.startedAt >= 65) {
     paint.gridMuted = true;
     stageGrid.classList.add('wheel-grid-muted');
   }
@@ -1452,16 +1460,16 @@ export function viewFitScale() {
 
 // The zoom-out floor: about 85% of the fitted View, so the map keeps some breathing room but
 // never shrinks to a speck. Tiny Views cap at 0.85 rather than locking above 1.0.
-function minZoomScale() {
+function minZoomScale(fitK) {
   if (!app.model?.wins?.length) return 0.12;
-  return clamp(Math.min(1.0, viewFitScale()) * 0.85, 0.12, 0.85);
+  return clamp(Math.min(1.0, fitK ?? viewFitScale()) * 0.85, 0.12, 0.85);
 }
 
-export function zoomAt(px, py, factor, smooth = false) {
+export function zoomAt(px, py, factor, smooth = false, fitK) {
   smooth = smooth && !reduceWheelMotion.matches;
   const view = app.ui.view;
   // a saved viewport below the floor stays put on zoom out instead of jumping inward
-  const floor = factor >= 1 ? view.k : Math.min(view.k, minZoomScale());
+  const floor = factor >= 1 ? view.k : Math.min(view.k, minZoomScale(fitK));
   const k = clamp(view.k * factor, floor, 2.6);
   if (k === view.k) {
     if (!smooth) finishWheelZoom();
@@ -1471,16 +1479,21 @@ export function zoomAt(px, py, factor, smooth = false) {
   view.tx = px - (px - view.tx) * (k / view.k);
   view.ty = py - (py - view.ty) * (k / view.k);
   view.k = k; view.auto = false;
-  if (!smooth) applyView(false);
-  else {
-    if (!wheelPaint) {
-      // The leading direct tick painted the labels and grid. Freeze them until settle.
-      stopTitleSettle();
-      wheelPaint = {frame: 0, timer: 0, startedAt: performance.now(), gridMuted: false};
-      world.classList.add('wheel-zoom');
-    }
-    const paint = wheelPaint;
-    if (!paint.frame) paint.frame = requestAnimationFrame(() => paintWheel(paint));
+  // First tick, trackpad pinch and reduced motion move the camera immediately.
+  // All three can reuse the drawn labels until the gesture finishes.
+  if (!wheelPaint) {
+    stopTitleSettle();
+    wheelPaint = {frame: 0, timer: 0, startedAt: performance.now(), gridMuted: false};
+  }
+  const paint = wheelPaint;
+  world.classList.toggle('wheel-zoom', smooth);
+  world.classList.toggle('wheel-direct', !smooth);
+  if (!smooth) {
+    if (paint.frame) cancelAnimationFrame(paint.frame);
+    paintWheel(paint);
+  } else if (!paint.frame) {
+    clearTimeout(paint.timer);  // the previous tick must not settle ahead of this frame
+    paint.frame = requestAnimationFrame(() => paintWheel(paint));
   }
   persistViewport(true);
 }

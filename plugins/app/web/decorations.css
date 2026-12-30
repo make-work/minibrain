@@ -226,16 +226,16 @@
 }
 .chat-chip .chat-deco-pin svg { width: 100%; height: 100%; display: block; }
 
-.chat-slot-head > .decoration {
+:is(.chat-slot-head, .agent-window-head) > .decoration {
   --wash: color-mix(in srgb, var(--accent) 12%, transparent);
   position: absolute; inset: 0; pointer-events: none; z-index: 0;
   background: linear-gradient(to bottom, var(--wash), transparent 100%);
 }
-.chat-slot-head > .decoration::before {
+:is(.chat-slot-head, .agent-window-head) > .decoration::before {
   content: ''; position: absolute; left: 0; right: 0; top: 0; height: 3px;
   background: var(--rim, var(--accent));
 }
-.chat-slot-head > :not(.decoration) { position: relative; z-index: 1; }
+:is(.chat-slot-head, .agent-window-head) > :not(.decoration) { position: relative; z-index: 1; }
 .chat-slot-title .chat-deco-pin {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: calc(18px * var(--ui-scale, 1)); height: calc(18px * var(--ui-scale, 1));

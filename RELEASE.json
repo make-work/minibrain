@@ -5,7 +5,7 @@
     "summary": "Checkpoint reminds agents to record missing commitments and close delivered tasks, and minibrain.py lists tasks still in progress."
   },
   "app": {
-    "version": "0.10.38",
-    "summary": "See running agents in the footer, announce presence once, choose models in T3 or for Agent's next turn, queue Computer Use changes and keep your zoom after refresh."
+    "version": "0.10.39",
+    "summary": "Chat comes first in the sidebar. Pin or move a conversation while viewing its tasks. Busy maps redraw less as you zoom."
   }
 }

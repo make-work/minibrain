@@ -9,7 +9,7 @@ import { HUES, fillId, groupHue, scheme, theme } from './colors.js';
 import { decorationPicker, closeDecorationPicker } from './decorations.js';
 import { CW, CH, framePixels, nestedFramePixels, subframePixels } from './grid.js';
 import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGroup, canJoin, canNest, canPromote, canSubgroupByFolder, clearSubgroups, createGroup, createSubgroup, groupLanding, landing, moveSubgroupToGroup, openMembers, promoteSubgroup, removeFromGroup, removeFromSubgroup, setCols, setStandalone, subgroupByFolder, subgroupLanding, translateGroup, ungroup, ungroupSubgroup, wrapGroupInNewGroup } from './layout.js';
-import { agentLink, folderAgentLink, folderT3Chats, otherHostLink, applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
+import { agentLink, folderAgentLink, folderT3Chats, otherHostLink, applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, WHEEL_GAP_MS, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { applyFilter, hasFilterQuery, closePopover, closeStage, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
 import { openSession, stepChatsDown } from './chat_workspace.js';
@@ -200,7 +200,7 @@ stage.addEventListener('dragstart', function (e) { e.preventDefault(); });
 // puts back the camera from before zooming in. The rest of that flick (and a trackpad's momentum
 // tail) is absorbed so it lands on the restored view; a pause or a stronger new flick goes on.
 // Out of a saved View's own fit, the same tick opens Everything.
-const WHEEL_GAP_MS = 140, WHEEL_SMOOTH_GAP_MS = 68;
+const WHEEL_SMOOTH_GAP_MS = 68;
 let settleUntil = 0, absorbTail = false, lastWheelAt = 0, lastWheelDelta = 0;
 const settleTime = () => Date.now() + (reducedMotion() ? 180 : 340);
 stage.addEventListener('wheel', function (e) {
@@ -234,8 +234,9 @@ stage.addEventListener('wheel', function (e) {
     absorbTail = true;
     return;
   }
+  let fitK;
   if (!z && dy > 0 && currentLayout().id !== 'main' && !app.unsaved) {
-    const fitK = viewFitScale();
+    fitK = viewFitScale();
     if (app.ui.view.k <= fitK + 1e-4 || nextK < fitK) {
       absorbTail = true;
       settleUntil = Infinity;   // until the server has answered; then the Glide plays
@@ -243,7 +244,7 @@ stage.addEventListener('wheel', function (e) {
       return;
     }
   }
-  zoomAt(e.clientX - box.left, e.clientY - box.top, factor, !e.ctrlKey && gap < WHEEL_SMOOTH_GAP_MS);
+  zoomAt(e.clientX - box.left, e.clientY - box.top, factor, !e.ctrlKey && gap < WHEEL_SMOOTH_GAP_MS, fitK);
 }, { passive: false });
 
 /* ---------- click: agent card, chat link, or highlight pin ---------- */

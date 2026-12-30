@@ -8,7 +8,7 @@ import { boxIds, bridgeActivity, buildModel, compareSubagents, folderBoxesChange
 import { conflicts } from './grid.js';
 import { openMembers, packAll, packMembers, placeMissing, removeFromMap, restoreToMap, scene, sceneConflicts, tidyAll, tidyMembers } from './layout.js';
 import { ackItems, catalogue, changeFolders, commit, commitLayout, commitSettings, discover, dismissTaskRequest, fetchGraph, forgetWindow, getSave, idle, loadArrangement, restoreSave, retryUnsaved, undoReply, step } from './server.js';
-import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
+import { applyView as applyCamera, cancelViewTransition, captureViewTransition, playViewTransition, fit, fitChangedBounds, fitGroup, fitWindow, pendingWheelZoom, refreshHighlight, refreshZoom, renderAll, restoreView, soloView, sync, targetAgents, updateChipContext, viewportScope, visibleArea, WARN, CRIT, zoomFitScale, reducedMotion } from './render.js';
 import { applyFilter, hasFilterQuery, renderAge, renderPanels, renderStatus, renderView, refreshTip, closePopover, closeSearchResults, syncLayouts, updateTableVolatile, updateTipVolatile } from './panels.js';
 import { isFocusStageOpen, syncFocusPendingAcks, syncFocusRunState } from './focus.js';
 import { savedChats, restoreSavedChats } from './chat_workspace.js';
@@ -838,18 +838,38 @@ export function refreshAfterChange() {
 
 let lastRecent, lastPresence, lastEtag = null, refreshSeq = 0, againManual = false;
 let loading = null;   // the load under way, which ends after the one that follows it
+let resumeLive = null;
+
+// A Live redraw can replace thousands of nodes. Wait for a short gesture to
+// finish, but never block a manual refresh or starve Live during a long pinch.
+async function deferLive(zoom, signal, onDeferred) {
+  const began = performance.now();
+  let timer;
+  const interrupted = new Promise(resolve => {
+    resumeLive = resolve;
+    timer = setTimeout(resolve, 1000);
+    signal?.addEventListener('abort', resolve);
+  });
+  await Promise.race([zoom, interrupted]);
+  signal?.removeEventListener('abort', resumeLive);
+  clearTimeout(timer);
+  resumeLive = null;
+  onDeferred?.(performance.now() - began);
+}
+
 // Resolves false when the server could not be reached or answered with an error, else true
 // (also for a skipped or aborted load). Live polls pass live: no busy blink, conditional GET.
-export async function refresh({ live = false, signal = null } = {}) {
+export async function refresh({ live = false, signal = null, onDeferred } = {}) {
   if (transition || recovering || !currentLayout()) return true;
   if (dragging) { refreshWanted = true; return true; }
   if (busy) {   // asked again while loading: load once more afterwards (a Live poll needs no second load)
     if (live) return true;
     again = againManual = true;
+    resumeLive?.();
     document.getElementById('btn-refresh').classList.add('busy');
     return loading;
   }
-  return loading = load(live, signal);
+  return loading = load(live, signal, onDeferred);
 }
 
 // Restore removed folders on new activity, without widening the user's chosen view.
@@ -893,7 +913,7 @@ function newlyActiveFolders(next, recent) {
   return [...restore];
 }
 
-async function load(live, signal) {
+async function load(live, signal, onDeferred) {
   busy = true;
   const button = document.getElementById('btn-refresh');
   if (!live) button.classList.add('busy');
@@ -905,6 +925,9 @@ async function load(live, signal) {
   let ok = true, settled = false;
   try {
     const res = await fetchGraph(recent, { etag, signal });
+    const zoom = live && !againManual && !signal?.aborted && pendingWheelZoom();
+    if (zoom) await deferLive(zoom, signal, onDeferred);
+    signal?.throwIfAborted();
     if (seq !== refreshSeq) { /* a newer load answers */ }
     // A presence write replaces the object. A poll already in flight may still carry the old state.
     else if (ackVersion !== ackTurn || presence !== app.graph?.operator_presence) again = true;
@@ -966,7 +989,7 @@ async function load(live, signal) {
   if (again) {
     const manual = againManual;
     again = againManual = false;
-    return refresh({ live: !manual });
+    return refresh(manual ? {} : { live: true, signal, onDeferred });
   }
   return ok;
 }

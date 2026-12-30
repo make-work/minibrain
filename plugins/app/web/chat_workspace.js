@@ -650,13 +650,79 @@ function pinButton(run) {
   return b;
 }
 
+function syncPin(b, c, target = null) {
+  const pinned = isPinned(c);
+  if (target) b.disabled = !c.available || !sameTarget(target);
+  b.setAttribute('aria-pressed', String(pinned));
+  b.setAttribute('aria-label', (pinned ? 'Unpin ' : 'Pin ') + c.agent.name);
+}
+
+function chatGrip() {
+  const grip = button('chat-grip', '⠿', 'Move chat');
+  grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
+  return grip;
+}
+
+// The window may switch between a regular conversation and the inbox rail.
+// Both surfaces own their layout, but the controls always work on the same chat.
+function chatWindowButtons(parent, {pin, minimize, resize, close}, wide) {
+  const pinBtn = pinButton(pin);
+  const min = button('chat-minimize', '–', 'Minimize', minimize);
+  const expand = button('', '', '', resize);
+  syncSizeButton(expand, wide);
+  const exit = button('chat-close', '×', 'Close', close);
+  parent.append(pinBtn, min, expand, exit);
+  return {pinBtn, minimize: min, expand, close: exit};
+}
+
 function label(parent, agent) {
   const badge = hostBadge(agent) || el('span', 'cli-tag ' + agent.cliClass, agent.abbr);
   badge.removeAttribute('title');
   const name = el('span', 'chat-name'), dot = el('span', 'chat-state-dot running');
+  dot.setAttribute('role', 'img');
   dot.setAttribute('aria-label', 'Running');
   parent.append(badge, dot, name);
   return {name, dot};
+}
+
+function windowTitle(parent, agent) {
+  const title = label(parent, agent);
+  title.line = parent;
+  title.topic = parent.appendChild(el('span', 'chat-topic'));
+  const identity = el('span', 'chat-identity');
+  title.model = el('span', 'chat-model');
+  title.name.replaceWith(identity);
+  identity.append(title.name, title.model);
+  return title;
+}
+
+function syncTitle(title, c) {
+  const {agent, available} = c;
+  title.name.textContent = agent.name;
+  title.dot.hidden = !available || agent.run !== 'running';
+  const model = available && !app.ui.obfuscate && !agent.stale && !agent.closed && agent.model !== 'default'
+    ? H.modelLabel(agent.model, agent.effort) : '';
+  syncAgentControls(title.model, available ? agent : null, model);
+}
+
+// Only a review bound to this exact chat shares the chat's header and pin.
+export function reviewChatTitle(agent, cls, project, status) {
+  const card = expansion?.card;
+  if (!card || card.ref !== destination(agent) || !sameTarget(agent, card.agent)) return null;
+  const line = el('div', cls + ' chat-slot-title');
+  const title = windowTitle(line, agent);
+  // Live can replace card.agent under an active pointer before the header redraws.
+  const {id, ws, tab, host} = agent;
+  title.target = {id, ws, tab, host, env: t3Env(agent)};
+  title.name.classList.add('fs-agent-name');
+  title.model.classList.add('fs-agent-model');
+  title.model.before(status);
+  if (project && project !== agent.name && !app.ui.obfuscate) {
+    title.topic.classList.add('fs-project');
+    title.topic.textContent = project;
+  } else title.topic.remove();
+  syncTitle(title, card);
+  return title;
 }
 
 function syncDecoration(c) {
@@ -664,7 +730,12 @@ function syncDecoration(c) {
   if (c.decoKey === key) return;
   c.decoKey = key;
   decorateChipLike(c.chip, c.agent.id, {pinSlot: c.restore});
-  decorateChipLike(c.header, c.agent.id, {pinSlot: c.titleEl, pinBefore: c.title.topic});
+  decorateTitle(c, c.agent.id);
+  if (expansion?.card === c && expansion.header) decorateTitle(expansion, c.agent.id);
+}
+
+function decorateTitle({header, title}, id) {
+  decorateChipLike(header, id, {pinSlot: title.line, pinBefore: title.topic});
 }
 
 function createCard(match, {auto = false, dockBaseline = false, seen = null, baseline = null, pendingSubject = null} = {}) {
@@ -673,19 +744,11 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   root.tabIndex = -1;
   root.dataset.agentId = agent.id;
   guard(root);
-  const grip = header.appendChild(button('chat-grip', '⠿', 'Move chat'));
-  grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight');
-  const titleEl = header.appendChild(el('div', 'chat-slot-title'));
-  const title = label(titleEl, agent);
-  title.topic = titleEl.appendChild(el('span', 'chat-topic'));
-  const identity = el('span', 'chat-identity');
-  title.model = el('span', 'chat-model');
-  title.name.replaceWith(identity);
-  identity.append(title.name, title.model);
+  const grip = header.appendChild(chatGrip());
+  const title = windowTitle(header.appendChild(el('div', 'chat-slot-title')), agent);
   const chip = el('div', 'chat-chip'), restore = chip.appendChild(button('chat-restore', '', '', () => open(c.ref, restore)));
   chip.dataset.agentId = agent.id;
   const small = label(restore, agent), pencil = restore.appendChild(el('span', 'chat-pencil', '✎'));
-  small.dot.setAttribute('role', 'img');
   pencil.setAttribute('aria-label', 'Draft');
   const file = restore.appendChild(el('span', 'chat-paperclip'));
   file.setAttribute('aria-label', 'Attachment');
@@ -698,11 +761,10 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   whole.append(chatIcon(), 'Session');
   const issue = header.appendChild(button('chat-alert', '!', '', () => showIssue(c, true)));
   const hostOpen = header.appendChild(openInHostLink(agent, {compact: true}));
-  const pinBtn = header.appendChild(pinButton(() => togglePin(c, pinBtn)));
-  const minimize = header.appendChild(button('chat-minimize', '–', 'Minimize', () => remove(c, false)));
-  const expand = header.appendChild(button('', '', '', () => resizeCard(c)));
-  syncSizeButton(expand, false);
-  const close = header.appendChild(button('chat-close', '×', 'Close', () => remove(c, true)));
+  const {pinBtn, minimize, expand, close} = chatWindowButtons(header, {
+    pin: () => togglePin(c, pinBtn), minimize: () => remove(c, false),
+    resize: () => resizeCard(c), close: () => remove(c, true),
+  }, false);
   const owner = ownConversation(ref, key, H.composerDrafts, H.pendingSends, read => {
     updateStatus(c);
     if (read) saveRead(ref, owner.seen);
@@ -712,7 +774,7 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   owner.hasCursor = seen !== null || !dockBaseline || empty || (auto && !owner.seen);
   owner.needsBaseline = !owner.hasCursor && !owner.seen;
   const c = {...match, owner, session: owner, owners: new Map([[key, owner]]), whole, pendingSubject,
-    root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipOpen, chipPin,
+    root, header, grip, title, chip, restore, small, pencil, file, alert, chipOpen, chipPin,
     issue, hostOpen, pinBtn, minimize, expand, close, chipClose, auto, decoKey: undefined, unread: false, unreadTopic: false,
     available: true, previous: null};
   c.fits = () => {
@@ -737,6 +799,7 @@ function stopPulse(c) {
   clearTimeout(c.ring);
   c.small.dot.classList.remove('chat-activity');
   c.title.dot.classList.remove('chat-activity');
+  if (expansion?.card === c) expansion.title?.dot.classList.remove('chat-activity');
 }
 
 export function resetChatActivity() {
@@ -748,7 +811,7 @@ export function resetChatActivity() {
 
 function updateActivity(c, running) {
   const {agent} = c;
-  const dots = [c.small.dot, c.title.dot].filter(dot => dot.isConnected);
+  const dots = [c.small.dot, c.title.dot, expansion?.card === c && expansion.title?.dot].filter(dot => dot?.isConnected);
   // The dock never polls a transcript. Compare only facts from the same live
   // destination, with a fresh baseline after a pause or unconfirmed snapshot.
   const live = running && app.ui.live && !agent.stale && !app.ui.refreshError && !staleSnapshot() &&
@@ -796,8 +859,8 @@ function updateStatus(c) {
   c.unread = !!unread;
   updateActivity(c, running);
   syncDecoration(c);
-  c.title.name.textContent = c.small.name.textContent = agent.name;
-  c.title.dot.hidden = !running;
+  syncTitle(c.title, c);
+  c.small.name.textContent = agent.name;
   const footerRunning = running && !agent.stale && !agent.closed;
   c.small.dot.hidden = !footerRunning;
   if (c.chip.classList.contains('running') !== footerRunning) {
@@ -807,18 +870,18 @@ function updateStatus(c) {
   c.title.topic.textContent = topic?.title || '';
   c.title.topic.hidden = !topic;
   c.whole.hidden = !c.rail && !topic;
-  c.whole.setAttribute('aria-label', (c.rail ? 'Full chat · ' : 'Session · ') + agent.name);
-  const model = c.available && !app.ui.obfuscate && !agent.stale && !agent.closed && agent.model !== 'default'
-    ? H.modelLabel(agent.model, agent.effort) : '';
-  syncAgentControls(c.title.model, c.available ? agent : null, model);
+  c.whole.setAttribute('aria-label', (c.rail ? 'Chat · ' : 'Session · ') + agent.name);
   c.root.setAttribute('aria-label', targetLabel);
   c.root.classList.toggle('unread', !!unread);
   c.chip.classList.toggle('unread', chipUnread);
   for (const node of [c.root, c.chip]) node.classList.toggle('pinned', pinned);
   syncChipOpen(c);
-  for (const b of [c.pinBtn, c.chipPin]) {
-    b.setAttribute('aria-pressed', String(pinned));
-    b.setAttribute('aria-label', (pinned ? 'Unpin ' : 'Pin ') + agent.name);
+  syncPin(c.pinBtn, c);
+  syncPin(c.chipPin, c);
+  if (expansion?.card === c && expansion.pinBtn) {
+    syncTitle(expansion.title, c);
+    syncPin(expansion.pinBtn, c, expansion.title.target);
+    expansion.header.classList.toggle('unread', !!unread);
   }
   for (const b of [c.alert, c.issue]) {
     b.hidden = !attention;
@@ -871,7 +934,13 @@ function expandCard(c, topic = c.topic, trigger = c.expand, options = {}) {
 function selectSubject(c, target) {
   if (!target || target.ref !== c.ref) return false;
   const {topic, key} = target;
-  if (c.key === key && c.topic?.topicId === topic?.topicId) return true;
+  if (c.key === key && c.topic?.topicId === topic?.topicId) {
+    // Live renders the task header before the workspace sync. The same
+    // conversation can be on a new tab while keeping its editor and draft.
+    c.agent = target.agent;
+    c.available = true;
+    return true;
+  }
   if (!c.owners.has(key)) {
     if (ownsDelivery(key)) return false;
     const owner = ownConversation(c.ref, key, H.messageDrafts, H.pendingSends, () => updateStatus(c));
@@ -1527,24 +1596,27 @@ function changeLayout(run) {
 
 function swap(c, other) {
   if (!other || other === c || parked || app.ui.tableOpen || !shown.includes(c) || !shown.includes(other)) return;
-  if (other === expansion && !expansion.card) return;
+  if ((other === expansion || c === expansion) && !expansion.card) return;
   const i = shown.indexOf(c), j = shown.indexOf(other);
   const focused = document.activeElement === c.grip;
   [shown[i], shown[j]] = [other, c];
   // A manual edit adopts the narrow layout, including any temporary chips.
   adoptRow();
   // Swapping the outer cards with insertBefore detaches the middle card too.
-  if (!slots.moveBefore) for (const card of shown) remember(card);
+  const reflow = slots.moveBefore ? [] : shown.filter(w => w !== expansion || w.card);
+  for (const w of reflow) remember(w.card || w, w.root);
   arrangeSlots();
-  if (!slots.moveBefore) for (const card of shown) restoreAnchor(card);
+  for (const w of reflow) restoreAnchor(w.card || w, w.root);
   if (focused && document.activeElement !== c.grip) c.grip.focus({preventScroll: true});
   save();
   syncReaders();
 }
 
-function togglePin(c, trigger) {
+function togglePin(c, trigger, target = null) {
   changeLayout(() => {
     if (parked || !pinsAllowed() || cards.get(c.ref) !== c) return;
+    if (target && (!trigger.isConnected || expansion?.pinBtn !== trigger || expansion.card !== c ||
+        !c.available || !sameTarget(target))) return;
     const focused = document.activeElement === trigger;
     pinnedRefs = readPins();
     pinsLoaded = true;
@@ -1767,14 +1839,42 @@ export function openExistingSubject(topic, trigger, agentId) {
   return true;
 }
 
-export function reviewWindowButtons(head, tools, {session, topic, round = false, general = false} = {}) {
+export function reviewWindowButtons(head, tools, {session, topic, round = false, general = false, title = null} = {}) {
   const agent = session || (topic && app.model.allById.get(topic.agentId));
   const ref = expansion ? expansion.card?.ref : !topic?.dismissed && verified(agent, topic) && destination(agent);
-  const close = button('fs-close-btn', '✕', 'Close', () => changeLayout(() => {
+  const onClose = () => changeLayout(() => {
     if (!head.isConnected) return;
     if (expansion?.card && !round) remove(expansion.card, true);
     else H.closePopover(true);
-  }));
+  });
+  if (expansion) expansion.header = expansion.grip = expansion.pinBtn = expansion.title = null;
+  const card = expansion?.card;
+  if (card && title && !round && !general) {
+    expansion.header = head;
+    expansion.title = title;
+    head.classList.add('agent-window-head');
+    head.classList.toggle('unread', card.unread);
+    const grip = expansion.grip = chatGrip();
+    grip.dataset.fsCtrl = 'move';
+    head.querySelector('.fs-window-end').prepend(grip);
+    decorateTitle(expansion, card.agent.id);
+    tools.className = 'fs-window-tools chat-window-actions';
+    const {pinBtn, minimize, expand, close} = chatWindowButtons(tools, {
+      pin: () => togglePin(card, pinBtn, title.target),
+      minimize: () => transfer(true), resize: () => transfer(false), close: onClose,
+    }, !expansion.root.classList.contains('review-small'));
+    expansion.pinBtn = pinBtn;
+    syncPin(pinBtn, card, title.target);
+    pinBtn.dataset.fsCtrl = 'pin';
+    minimize.dataset.fsCtrl = 'minimize';
+    minimize.classList.add('review-minimize');
+    expand.dataset.fsCtrl = 'pop-out';
+    expand.classList.add('chat-pop-out');
+    close.dataset.fsCtrl = 'close';
+    close.classList.add('fs-close-btn');
+    return;
+  }
+  const close = button('fs-close-btn', '✕', 'Close', onClose);
   close.dataset.fsCtrl = 'close';
   if (round || general) { tools.append(close); return; }
   function transfer(minimize) {
@@ -1876,6 +1976,9 @@ export function presentReview({session, topic, round = false, unboundAgent, gene
       order[order.indexOf(previous)] = c;
     } else if (c && (!order.includes(c) || (opening === true && c !== previous && !shown.includes(c)))) {
       placeInRow(c, Math.max(1, geometry().capacity));
+    }
+    if (previous !== c) {
+      expansion.header = expansion.grip = expansion.pinBtn = expansion.title = null;
     }
     expansion.card = c;
     if (opening === true || (opening !== 'restore' && (expansion.root.hasAttribute('data-review-active') || expansion.root.contains(document.activeElement)))) {
@@ -2092,12 +2195,13 @@ export function handleChatKeydown(e) {
     return e.repeat || stepChatsDown({restoreFocus: true});
   }
   const c = shown.find(card => card.root.contains(e.target));
-  if (!c || c === expansion) return false;
+  if (!c) return false;
   if (e.target === c.grip && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
     if (e.ctrlKey || e.metaKey || e.altKey) return false;
     if (!e.shiftKey && pointer === null && !composing) swap(c, shown[shown.indexOf(c) + (e.key === 'ArrowLeft' ? -1 : 1)]);
     return true;   // Even at either end, the arrows belong to the grip, never map history.
   }
+  if (c === expansion) return false;
   if (e.key === 'Enter' && e.target.matches('.chat-log, .fs-scroll') && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     if (!e.repeat) focusCard(c);
     return true;
@@ -2133,10 +2237,10 @@ function dragTarget(e) {
 
 function clearDrag() {
   if (!drag) return;
-  const {card, target, id} = drag;
+  const {grip, target, id} = drag;
   drag = null;
   target?.root.classList.remove('chat-swap-target');
-  if (card.grip.hasPointerCapture(id)) card.grip.releasePointerCapture(id);
+  if (grip.hasPointerCapture(id)) grip.releasePointerCapture(id);
 }
 
 export function cancelChatDrag() {
@@ -2163,7 +2267,7 @@ function trackPointer(e) {
   }
   // Hit test the release itself, even when capture routes it back to the grip.
   const card = drag?.card;
-  const target = card && e.type === 'pointerup' && e.button === 0 && dragTarget(e);
+  const target = card && card.grip === drag.grip && e.type === 'pointerup' && e.button === 0 && dragTarget(e);
   clearDrag();
   pointer = null;
   if (target) swap(card, target);
@@ -2226,14 +2330,14 @@ export function initChatWorkspace(schedule) {
     pointer = e.pointerId;
     const card = shown.find(c => c.grip === e.target);
     if (!card || composing) return;
-    drag = {card, id: pointer, x: e.clientX, y: e.clientY};
+    drag = {card, grip: e.target, id: pointer, x: e.clientX, y: e.clientY};
     if (e.isTrusted) {
       try { card.grip.setPointerCapture(pointer); }
       catch { cancelChatDrag(); }
     }
   }, true);
   slots.addEventListener('lostpointercapture', e => {
-    if (drag?.id === e.pointerId && drag.card.grip === e.target) cancelChatDrag();
+    if (drag?.id === e.pointerId && drag.grip === e.target) cancelChatDrag();
   });
   for (const type of ['pointerup', 'pointercancel', 'pointermove', 'contextmenu', 'blur']) window.addEventListener(type, trackPointer, true);
   document.addEventListener('visibilitychange', () => {

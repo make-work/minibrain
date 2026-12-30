@@ -339,6 +339,8 @@ body.dragging #stage { cursor: grabbing; }
 #world.anim { transition: transform 260ms ease; }
 @media (prefers-reduced-motion: no-preference) {
   #world.wheel-zoom:not(.anim) { transition: transform 62ms ease-out -12ms; }
+  /* Keep the same compositor path for pinch, but jump straight to the pointer on every tick. */
+  #world.wheel-direct:not(.anim) { transition: transform 50ms step-start; }
   #stage-grid { transition: opacity 80ms ease-out; }
   #stage-grid.wheel-grid-muted { opacity: 0; }
   #world.wheel-title-settle :is(.win-header, .frame-title) { transition: transform 140ms ease-out; }
@@ -971,11 +973,10 @@ html[data-obfuscate] :is(#chat-slots:not(:has(.chat-expanded)), #chat-tray), .sh
   position: absolute; z-index: 2; left: 14px; top: calc(7px - 20px * var(--att-scale));
 }
 :is(.chat-slot, .chat-expanded) > :is(.fs-chat, .fs-detail) { flex: 1; border-radius: 0 0 14px 14px; overflow: hidden; }
-.chat-expanded .chat-slot-title .chat-topic { display: none; }
+.chat-expanded .chat-slot-head .chat-topic { display: none; }
 #chat-slots > .chat-swap-target { outline: 2px solid var(--cli-codex); outline-offset: 3px; }
-.chat-slot-head button.chat-grip { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
-.chat-slot-head button.chat-grip:active { cursor: grabbing; }
-.chat-slot-head .chat-grip:focus-visible, .chat-slot-head a.host-open-link:focus-visible, .chat-slot-head button:focus-visible, .chat-chip button:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: -2px; }
+.chat-window-actions { display: flex; flex: none; align-items: center; gap: 2px; }
+.chat-grip:focus-visible, .chat-slot-head a.host-open-link:focus-visible, :is(.chat-slot-head, .chat-window-actions, .chat-chip) button:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: -2px; }
 .chat-slot-title, .chat-restore { flex: 1; min-width: 0; gap: 7px; }
 .chat-slot-title { flex-wrap: wrap; row-gap: 3px; }
 .chat-name, .chat-topic { min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
@@ -987,10 +988,12 @@ html[data-obfuscate] :is(#chat-slots:not(:has(.chat-expanded)), #chat-tray), .sh
 .chat-topic { font-size: var(--text-meta); color: var(--ink-2); }
 .chat-slot-title .chat-topic { flex-basis: 100%; }
 :is(.chat-slot, .chat-chip).unread .chat-name { font-weight: 700; }
-.chat-slot-head > button, .chat-slot-head a.host-open-link, .chat-chip button {
+:is(.chat-slot-head, .chat-window-actions) > button, button.chat-grip, .chat-slot-head a.host-open-link, .chat-chip button {
   flex: none; border: 0; border-radius: 7px; background: transparent; color: var(--ink-2); cursor: pointer;
 }
-.chat-slot-head > button, .chat-slot-head a.host-open-link { width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); padding: 0; font-size: calc(17px * var(--ui-scale)); }
+:is(.chat-slot-head, .chat-window-actions) > button, button.chat-grip, .chat-slot-head a.host-open-link { width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); padding: 0; font-size: calc(17px * var(--ui-scale)); }
+button.chat-grip { cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
+button.chat-grip:active { cursor: grabbing; }
 .chat-slot-head .chat-list-toggle { margin-inline: 5px; }
 .has-chat-controls {
   display: inline-flex; flex-wrap: wrap; align-items: center; min-width: 0;
@@ -1060,13 +1063,13 @@ html[data-obfuscate] :is(#chat-slots:not(:has(.chat-expanded)), #chat-tray), .sh
 .chat-slot-head button.fs-chat-btn { display: inline-flex; align-items: center; gap: 4px; width: auto; padding-inline: 5px; font-size: var(--text-meta); }
 .chat-slot-head .fs-chat-btn svg { width: 14px; height: 14px; }
 .chat-slot-head a.host-open-link.compact .host-open-arrow { font-size: inherit; }
-.chat-slot-head > button:hover:not(:disabled), .chat-slot-head a.host-open-link:hover, .chat-chip button:hover { background: var(--hover-row); color: var(--ink); }
-.chat-slot-head button:disabled { opacity: 0.36; cursor: default; }
-.chat-slot-head .chat-close:hover:not(:disabled) { color: var(--danger-ink); }
+:is(.chat-slot-head, .chat-window-actions) > button:hover:not(:disabled), button.chat-grip:hover, .chat-slot-head a.host-open-link:hover, .chat-chip button:hover { background: var(--hover-row); color: var(--ink); }
+:is(.chat-slot-head, .chat-window-actions) button:disabled { opacity: 0.36; cursor: default; }
+:is(.chat-slot-head, .chat-window-actions) .chat-close:hover:not(:disabled) { color: var(--danger-ink); }
 /* A compact chat requested on a phone can be narrower than 336 scaled pixels. */
 @container (width <= max(360px, 24em)) {
   html[data-text-size] .chat-slot-head { padding-inline: 3px 4px; gap: 0; }
-  html[data-text-size] .chat-slot-head > button { width: 24px; font-size: 20px; }
+  html[data-text-size] :is(.chat-slot-head, .chat-window-actions) > button, html[data-text-size] button.chat-grip { width: 24px; font-size: 20px; }
   .chat-slot-head a.host-open-link.compact { padding-inline: 2px; }
   html[data-text-size] .chat-slot-title { gap: 4px; }
 }
@@ -3139,6 +3142,25 @@ body.focus-stage-open:has(#status:not([hidden])) #focus-toast { display: none; }
   .review-agent { flex: 1 1 140px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 7px; }
   .review-agent .fs-agent-name { max-width: calc(100% - 32px * var(--ui-scale)); }
   .review-agent .fs-project { overflow-wrap: anywhere; }
+  .fs-window.agent-window-head {
+    position: relative; border-color: var(--border-soft);
+    .fs-window-end { gap: 2px; padding: 9px 8px 9px 5px; }
+    .chat-slot-title { align-items: flex-start; gap: 3px 7px; }
+    .chat-name { max-width: 100%; font-weight: 400; }
+    &.unread .chat-name { font-weight: 700; }
+    /* The shared header already has a running dot. Keep the Background label. */
+    .fs-run-pill.plain-state, .fs-run-pill.running .fs-run-dot { display: none; }
+    .fs-run-pill { max-width: 100%; width: fit-content; white-space: normal; }
+    .chat-topic { order: 2; align-self: center; flex-basis: auto; max-width: 38%; }
+  }
+  /* On a one-agent window the title already names the list. Keep the scope
+     heading for a narrow screen showing the list on its own. */
+  &:not(.single-pane) .fs-window.agent-window-head {
+    display: flex;
+    .fs-agent-scope { display: none; }
+    .review-sidebar { flex: none; width: calc(28px * var(--ui-scale)); margin: 0 5px 0 10px; }
+    .fs-window-end { flex: 1; padding-left: 2px; box-shadow: none; }
+  }
   .fs-window-tools { margin-left: auto; }
   .review-back { display: none; }
   &.review-empty :is(.review-sidebar, .review-back, .fs-rail, .fs-agent-scope) { display: none !important; }
@@ -3241,7 +3263,7 @@ body.focus-stage-open:has(#status:not([hidden])) #focus-toast { display: none; }
   #popover.chat-expanded.single-pane:not(.next, .review-list, .review-drawer) {
     .review-back { order: -2; }
     .fs-agent-tools { order: -1; margin-left: auto; }
-    .fs-window-tools { order: -1; }
+    .chat-grip, .fs-window-tools { order: -1; }
     .fs-agent-tools + .fs-window-tools { margin-left: 0; }
     .review-agent { flex-basis: 100%; }
   }

@@ -15,7 +15,7 @@ import { attachmentMarks, clearScreenshot, keepScreenshotFor, moveFilesTo, rende
 import { arrived, cameBack, configureDecide, decided, decideKeydown, dismissed as decidedDismissed, leaveDeciding, pausedQueueCount, pendingDecision, questionMoved, renderNext, resumeDeciding, snoozed, startDeciding, stepOf, syncNext, syncNextButtons } from './decide.js';
 import { cameUp, showWait } from './guard.js';
 import { cardScroller, deliveryChanged, focusThread, nearConversationEnd, sameTarget } from './conversation.js';
-import { beginReview, configureChatWorkspace, deferChatChange, endReview, moveWindows, openExistingSubject, presentReview, reviewSidebarButton, reviewWindowButtons, showReviewList, stepChatsDown, syncChatWorkspace, unfoldReviewList } from './chat_workspace.js';
+import { beginReview, configureChatWorkspace, deferChatChange, endReview, moveWindows, openExistingSubject, presentReview, reviewChatTitle, reviewSidebarButton, reviewWindowButtons, showReviewList, stepChatsDown, syncChatWorkspace, unfoldReviewList } from './chat_workspace.js';
 import { clearChats, composerPlaceholder, configureChat, mountChat, unmountChat } from './chat.js';
 import { activeTalkStatuses, clearTalks, configureTalk, mountTalk, noteSent, selectingTalk, settleTalk, startTalk, syncTalk, syncTalkTools, unmountTalk, wroteAbout } from './talk.js';
 import { keepsField, keptMap } from './drafts.js';
@@ -2551,7 +2551,10 @@ export function handleFocusKeydown(e, anywhere = false) {
   }
   if (e.key === 'c' || e.key === 'C') {
     e.preventDefault();
-    if (!e.repeat && !focusChatField()) openChat(chatTarget());
+    if (e.repeat || app.ui.obfuscate || app.graph?.demo || focusChatField()) return true;
+    if (INBOX_IN_CHAT && !fs.compose && (fs.sessionView || !fs.allClear)) {
+      popover.querySelector('.fs-rail-chat, .fs-window .fs-chat-btn')?.click();
+    } else openChat(chatTarget());
     return true;
   }
   if (fs.sessionView && !fs.compose && !list && ['ArrowDown', 'ArrowUp', 'j', 'k'].includes(e.key)) return true;
@@ -2977,10 +2980,12 @@ function sessionButton(agent, rail = false) {
   btn.type = 'button';
   btn.dataset.fsCtrl = rail ? 'full-chat' : 'session';
   btn.dataset.noGuard = 'true';
-  const label = rail ? 'Full chat' : 'Session';
+  const label = rail ? 'Chat' : 'Session';
   btn.setAttribute('aria-label', label + ' · ' + agent.name);
   btn.append(chatIcon(rail), rail ? el('span', 'fs-jump-label', label) : label);
-  btn.addEventListener('click', () => openChat(agent.id));
+  btn.addEventListener('click', () => {
+    if (btn.isConnected && !app.ui.obfuscate && !app.graph?.demo && sameTarget(agent)) openChat(agent.id);
+  });
   return btn;
 }
 
@@ -3042,7 +3047,26 @@ function syncRoundButton(btn, proj) {
   return true;
 }
 
-function renderWindowHead(proj, conversation) {
+// The transcript follows the displayed owner, including a retained card after reassignment.
+function renderWindowNav(proj, conversation, activeTopicId, detail) {
+  const topic = detail.dataset.gone ? fs.card : conversation.topic;
+  let agent = conversation.session || proj.agent;
+  if (INBOX_IN_CHAT && topic) {
+    // Keep a closed workspace's identity and status in its own window.
+    // Only an open agent can supply Chat or Open actions.
+    const closed = !topic.agentId && proj.agent?.closed && topic.closedAgentId === proj.agent.id;
+    const owner = closed ? proj.agent : topic.agentId && focusAgent(topic.agentId);
+    agent = owner && t3Env(owner) === (topic.agentEnv || '') ? owner : null;
+  } else if (!INBOX_IN_CHAT && !agent && fs.cardAgentId) {
+    agent = focusAgent(fs.cardAgentId);
+  }
+  const withRail = INBOX_IN_CHAT && !$('popover').classList.contains('review-empty');
+  const head = renderWindowHead(proj, conversation, agent, !withRail);
+  const rail = renderRail(proj, activeTopicId, detail, withRail && !fs.compose ? agent : null);
+  return {head, rail};
+}
+
+function renderWindowHead(proj, conversation, sessionAgent, withSession) {
   const head = el('div', 'fs-window'), end = el('div', 'fs-window-end');
   if (INBOX_IN_CHAT) head.append(reviewSidebarButton());
   head.append(proj.agent ? renderAgentScope(proj.agent) : renderProjectScope(proj), end);
@@ -3087,26 +3111,23 @@ function renderWindowHead(proj, conversation) {
     end.appendChild(next);
   }
 
-  const sessionAgent = fs.sessionView && fs.sessionAgentId ? focusAgent(fs.sessionAgentId)
-    : INBOX_IN_CHAT && fs.cardAgentId ? focusAgent(fs.cardAgentId)
-    : proj.agent || (fs.cardAgentId ? focusAgent(fs.cardAgentId) : null);
   const own = sessionAgent && !(INBOX_IN_CHAT && fs.compose)
-    ? agentTools(sessionAgent, null, !INBOX_IN_CHAT || proj.agent?.id !== sessionAgent.id) : [];
+    ? agentTools(sessionAgent, null, withSession && !(INBOX_IN_CHAT && fs.sessionView)) : [];
+  let title = null;
   if (INBOX_IN_CHAT && sessionAgent && !fs.compose) {
     const identity = 'review-agent fs-agent-facts' + (fs.sessionView ? ' fs-session-agent' : '');
-    end.prepend(renderAgentLine(identity, {name: sessionAgent.name, agent: sessionAgent,
-      abbr: sessionAgent.brain ? '' : sessionAgent.abbr, cliClass: sessionAgent.cliClass,
-      project: sessionAgent.place || projectsOf(sessionAgent).join(' · ')}, true));
+    const project = sessionAgent.place || projectsOf(sessionAgent).join(' · ');
+    if (proj.agent && sameTarget(sessionAgent, proj.agent)) {
+      title = reviewChatTitle(sessionAgent, identity, project, runPill(sessionAgent));
+    }
+    end.prepend(title?.line || renderAgentLine(identity, {name: sessionAgent.name, agent: sessionAgent,
+      abbr: sessionAgent.brain ? '' : sessionAgent.abbr, cliClass: sessionAgent.cliClass, project}, true));
   }
-  if (fs.sessionView) {
-    const index = own.findIndex(tool => tool.matches('.fs-chat-btn'));
-    if (index >= 0 && INBOX_IN_CHAT) own.splice(index, 1);
-    else own[index]?.classList.add('here');
-  }
+  if (fs.sessionView) own.find(tool => tool.matches('.fs-chat-btn'))?.classList.add('here');
   if (own.length) end.appendChild(renderTools('fs-agent-tools', own));
 
   const tools = end.appendChild(renderTools('fs-window-tools', []));
-  reviewWindowButtons(head, tools, {...conversation, general: !proj.agent});
+  reviewWindowButtons(head, tools, {...conversation, general: !proj.agent, title});
   return head;
 }
 
@@ -3299,11 +3320,11 @@ function syncSectionPill(btn, p) {
   btn.setAttribute('aria-label', `${p.label} ${p.count}${p.unread ? ', unread' : ''}`);
 }
 
-function renderRail(proj, activeTopicId, detail) {
+function renderRail(proj, activeTopicId, detail, chatAgent) {
   const rail = el('aside', 'fs-rail');
   rail.dataset.section = fs.section;
-  const chat = INBOX_IN_CHAT && proj.agent && !fs.compose && sessionButton(proj.agent, true);
-  const fullChat = chat && fs.sessionView && (fs.sessionAgentId || fs.agentId) === proj.agent.id;
+  const chat = chatAgent && sessionButton(chatAgent, true);
+  const fullChat = chat && fs.sessionView;
   const jumpBar = el('nav', 'fs-jump-bar');
   jumpBar.setAttribute('aria-label', 'Sections');
   if (fullChat) {
@@ -6717,6 +6738,7 @@ function syncRunPill(pill, agent, why) {
   const live = agent && !agent.closed;
   pill.className = 'fs-run-pill ' + (live && agent.run === 'running' ? 'running'
     : live && (agent.run === 'waiting' || agent.run === 'failed') ? 'waiting' : 'idle');
+  pill.classList.toggle('plain-state', live && (label === 'idle' || label === 'running'));
   pill.lastChild.textContent = label[0].toUpperCase() + label.slice(1);
 }
 function runPill(agent, why) {
@@ -6793,8 +6815,7 @@ async function reopenTask(it, hash = it.content_hash) {
 /* ---------- Focus Stage: explicit Session deep dive with ← Back ---------- */
 function renderSessionStage(popover, proj, sessionAgent, saved) {
   const pane = mountChat(sessionAgent);
-  const head = renderWindowHead(proj, {session: sessionAgent});
-  const rail = renderRail(proj, fs.selectedTopicId, pane.node);
+  const {head, rail} = renderWindowNav(proj, {session: sessionAgent}, fs.selectedTopicId, pane.node);
 
   const sessionBar = INBOX_IN_CHAT ? document.createDocumentFragment() : el('div', 'fs-session-bar');
   const backBtn = el('button', 'fs-quiet-btn fs-session-back', '← Back');
@@ -7036,8 +7057,8 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
 
   const rowId = activeTopicId && (nested?.root.topicId || activeTopicId);
   const shell = el('div', 'fs-shell');
-  const head = renderWindowHead(proj, {topic: INBOX_IN_CHAT || detailNode.matches('.fs-thread-detail') ? curTopic : null});
-  const rail = renderRail(proj, rowId, detailNode);
+  const topic = INBOX_IN_CHAT || detailNode.matches('.fs-thread-detail') ? curTopic : null;
+  const {head, rail} = renderWindowNav(proj, {topic}, rowId, detailNode);
   arrangeReviewHead(head, rail);
   shell.append(head, rail, detailNode);
   if (detailNode.dataset.gone) {

@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.39](https://github.com/make-work/minibrain/compare/v0.10.38...v0.10.39) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.38](https://github.com/make-work/minibrain/compare/v0.10.37...v0.10.38) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.37](https://github.com/make-work/minibrain/compare/v0.10.36...v0.10.37) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.36](https://github.com/make-work/minibrain/compare/v0.10.35...v0.10.36) | `AGENTS.md`: Checkpoint step 3. `tools/minibrain.py`: take the helper whole. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
@@ -74,6 +75,15 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.39
+
+This release changes only minibrain Map. Brains on 0.10.36 don't need an upgrade.
+
+- **Chat** now comes first on the left sidebar in both the shared inbox and agent windows whenever the selected agent's conversation is available, with a **Back** button in expanded windows to return to the topic you came from.
+- Single-agent task and chat views share matching headers, so you can pin, move, resize, minimise or close a conversation while looking at that agent's tasks.
+- Pinch and wheel zoom do less redraw work during gestures on busy maps (some stutter can still happen as items cross the screen edge).
+- Fixed: refreshed tabs keep their **Pin** and **Move** controls, and closed workspaces show their name and status without letting you send.
 
 ## 0.10.38
 
