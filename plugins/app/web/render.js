@@ -52,7 +52,7 @@ export function updateChipContext(a, before) {
 // restyles only what moves and paints nothing in between. The clock gives the place in each cycle, so a redraw never starts
 // one again, and what was paused is back in step at once.
 const BEAT = 150;   // ms; whole beats in each cycle below, and a step well under half a dash and gap, or it seems to run back
-const MOVING = '#world:not(.links-never) .edge.active:is(:not(.off), .on), #world :is(.live-border, .urgency-badge)';
+const MOVING = '#world:not(.links-never) .edge.active:is(:not(.off), .on), #world :is(.live-border, .urgency-badge), #chat-tray:not([hidden], [inert]) .chat-chip.running';
 const still = window.matchMedia('(prefers-reduced-motion: reduce)');
 const motion = new CSSStyleSheet({media: '(prefers-reduced-motion: no-preference)'});
 motion.replaceSync(`.edge.active {} .edge.active.up {} .live-border.running .lb-stroke, .rim-running {}
@@ -346,7 +346,7 @@ const chipBorder = {w: CHIP_W, h: CHIP_H, radius: 9, pathLength: 560};
 const stripBorder = {w: SUB_W, h: SUB_H, radius: 6, pathLength: 476};
 
 // Cut the dashes out of the finish itself. All decorated boxes share these masks, even
-// during a picker preview. Only the two running masks move, on the plain border's beat.
+// during a picker preview. Running masks move on the plain border's beat.
 let rims = false;
 function addRims() {
   if (rims) return;
@@ -362,6 +362,19 @@ function addRims() {
       defs.append(mask);
     }
   }
+}
+
+// The footer can be the only place a running agent is visible. One shared mask
+// follows the box at every text size, independent of the map's zoom.
+export function keepFooterMoving() {
+  if (!$('rim-running-footer')) {
+    const w = 188, h = 30, inset = 1.25;
+    const mask = svg('mask', {id: 'rim-running-footer', 'mask-type': 'alpha', maskContentUnits: 'objectBoundingBox'});
+    mask.append(svg('rect', {class: 'rim-running', transform: `scale(${1 / w} ${1 / h})`,
+      x: inset, y: inset, width: w - 2 * inset, height: h - 2 * inset, rx: 10 - inset, pathLength: 420}));
+    document.querySelector('#edges defs').append(mask);
+  }
+  keepMoving();
 }
 
 function liveBorder(run, strip) {
@@ -487,9 +500,12 @@ export function syncOpenInHostLink(link, agent) {
   const host = agent.host || (isMinibrainAgent(agent) ? 'minibrain-agent' : isT3(agent) ? 't3code' : 'repoprompt');
   if (link.dataset.host !== host) {
     link.dataset.host = host;
-    const arrow = el('span', 'host-open-arrow', '↗');
-    arrow.setAttribute('aria-hidden', 'true');
-    link.replaceChildren(hostOpenMark(agent), arrow);
+    if (link.classList.contains('icon-only')) link.replaceChildren(openIcon());
+    else {
+      const arrow = el('span', 'host-open-arrow', '↗');
+      arrow.setAttribute('aria-hidden', 'true');
+      link.replaceChildren(hostOpenMark(agent), arrow);
+    }
   }
   link.href = href;
   link.setAttribute('aria-label', 'Open in ' + hostName(agent));
@@ -499,6 +515,7 @@ export function syncOpenInHostLink(link, agent) {
 
 export function openInHostLink(agent, opts = {}) {
   const link = el('a', 'host-open-link' + (opts.compact ? ' compact' : ''));
+  if (opts.iconOnly) link.classList.add('icon-only');
   link.draggable = false;
   link.dataset.noGuard = 'true';
   return syncOpenInHostLink(link, agent);

@@ -278,7 +278,8 @@ def _control_revision(value):
     return isinstance(value, str) and 1 <= len(value) <= 256 and value.isprintable()
 
 
-CONTROL_VALUES = {"set_computer_use": "enabled", "set_model": "model_id"}
+CONTROL_VALUES = {"set_computer_use": "enabled", "set_model": "model_id", "set_next_model": "model_id"}
+V2_OPS = ("controls_v2", "set_next_model")
 
 
 def _control_model_id(value):
@@ -294,7 +295,9 @@ def _control_model_id(value):
 
 
 def _control_change(data, op, *, receipt=False):
-    valid = _control_model_id(data.get("model_id")) if op == "set_model" else type(data.get("enabled")) is bool
+    if op == "set_next_model" and not _send_uuid(data.get("turn_id")):
+        return False
+    valid = type(data.get("enabled")) is bool if op == "set_computer_use" else _control_model_id(data.get("model_id"))
     return (valid and _send_uuid(data.get("request_id"))
             and (receipt or _control_revision(data.get("expected_revision"))))
 
@@ -376,9 +379,11 @@ def prefix_send(result, product):
 
 
 def encode_direct_send(payload):
-    if not isinstance(payload, dict) or type(payload.get("version")) is not int or payload["version"] != 1:
+    if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+        raise ValueError("invalid send operation")
+    op = payload["op"]
+    if type(payload.get("version")) is not int or payload["version"] != (2 if op in V2_OPS else 1):
         raise ValueError("invalid send version")
-    op = payload.get("op")
     keys = {"version", "op"}
     if op == "resolve":
         if not _send_lookup(payload.get("target")):
@@ -388,7 +393,7 @@ def encode_direct_send(payload):
             if not _send_bearer_token(payload["bearer_token"]):
                 raise ValueError("invalid bearer token")
             keys.add("bearer_token")
-    elif op in ("controls", "set_computer_use", "set_model"):
+    elif op in ("controls", "controls_v2") or op in CONTROL_VALUES:
         if not _control_target(payload.get("target")) or not _send_bearer_token(payload.get("bearer_token")):
             raise ValueError("invalid controls fields")
         keys.update(("target", "bearer_token"))
@@ -396,6 +401,8 @@ def encode_direct_send(payload):
             if not _control_change(payload, op):
                 raise ValueError("invalid control change")
             keys.update(("request_id", CONTROL_VALUES[op], "expected_revision"))
+            if op == "set_next_model":
+                keys.add("turn_id")
     elif op == "pending":
         target = payload.get("target")
         if not (_send_lookup(target) or _send_target(target)):
@@ -473,7 +480,7 @@ def encode_direct_send(payload):
 
 def direct_send_error(payload, unavailable=False):
     op = payload["op"]
-    read_only = op in ("resolve", "pending", "controls")
+    read_only = op in ("resolve", "pending", "controls", "controls_v2")
     code = "app_unavailable" if unavailable or read_only else (
         "receipt_unavailable" if op == "receipt" else "outcome_unknown")
     result = {"version": 1, "status": "error", "reason": {
@@ -482,7 +489,7 @@ def direct_send_error(payload, unavailable=False):
     if op in ("submit", "receipt", "create"):
         result.update(request_id=payload["request_id"], accepted=False, persisted=False,
                       dispatched=False, transcript_item_id=None)
-    elif op in ("stop", "respond", "set_computer_use", "set_model"):
+    elif op in ("stop", "respond") or op in CONTROL_VALUES:
         result["request_id"] = payload["request_id"]
     if op == "pending":
         result["interaction"] = None
@@ -536,9 +543,17 @@ def set_operator_presence(action, *, cli_path=None, timeout=15, product=MINIBRAI
     return {"status": "error", "error": "invalid_response"}
 
 
+def _unique_control_fields(pairs):
+    # Duplicate JSON keys could hide an ambiguous refusal behind an apparent legacy reply.
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate control field")
+    return result
+
+
 def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE, controls=False):
     raw = encode_direct_send(payload)
-    controls = controls or payload["op"] in ("controls", "set_computer_use", "set_model")
+    controls = controls or payload["op"] in ("controls", "controls_v2") or payload["op"] in CONTROL_VALUES
     if controls and product != MINIBRAIN_AGENT:
         raise ValueError("controls require Minibrain Agent")
     try:
@@ -548,11 +563,11 @@ def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE, co
         lines = result.stdout.splitlines()
         if result.returncode != 0 or len(lines) != 1:
             raise ValueError("unexpected CLI output")
-        response = json.loads(lines[0].decode("utf-8"))
+        response = json.loads(lines[0].decode("utf-8"), object_pairs_hook=_unique_control_fields if controls else None)
         if not isinstance(response, dict):
             raise ValueError("unexpected CLI response")
         return response
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
         if not controls:
             print("%s direct-send CLI did not return a response" % product.name, file=sys.stderr)
         return direct_send_error(payload)
@@ -610,15 +625,75 @@ def _sanitize_interaction(raw):
     }
 
 
+def _legacy_controls_refusal(reply):
+    # Only the old decoder's exact rejection establishes that v2 is unsupported.
+    # Check types too: JSON false and 0 compare equal in Python.
+    reason = reply.get("reason")
+    return (reply.keys() == {"version", "status", "request_id", "accepted", "persisted", "dispatched",
+                             "transcript_item_id", "target", "reason"}
+            and reply["version"] == 1 and reply["status"] == "error"
+            and all(reply[k] is None for k in ("request_id", "transcript_item_id", "target"))
+            and all(reply[k] is False for k in ("accepted", "persisted", "dispatched"))
+            and reason == {"code": "unsupported_version", "acceptance_unknown": False}
+            and reason["acceptance_unknown"] is False)
+
+
+def _v2_models(controls, safe, token):
+    active = safe.get("model_id")
+    turn = controls.get("turn_id")
+    pending = controls.get("next_model_id")
+    choices = controls.get("next_model_ids")
+    confirmation = controls.get("model_change_confirmation")
+    if (not active or type(controls.get("can_set_model")) is not bool or not isinstance(controls.get("model_ids"), list)
+            or type(controls.get("can_set_next_model")) is not bool or not isinstance(choices, list)
+            or confirmation not in ("required", "routine_allowed")
+            or ("turn_id" in controls and (not _send_uuid(turn) or token in turn))
+            or (not turn and (choices or controls["can_set_next_model"] or "next_model_id" in controls))):
+        return False
+    provider = active.partition(":")[0] + ":"
+
+    def eligible(value):
+        return _control_model_id(value) and token not in value and value.startswith(provider)
+
+    if "next_model_id" in controls:
+        if pending == active or not eligible(pending):
+            return False
+        safe["next_model_id"] = pending
+    if turn:
+        safe["turn_id"] = turn
+    menu = list(dict.fromkeys(item for item in choices if eligible(item)))
+    # An armed session must stay on Codex. Agent decides which Codex models
+    # support the current session and whether a change is possible this turn.
+    if safe["computer_use_enabled"]:
+        safe["model_ids"] = [item for item in safe["model_ids"] if eligible(item)]
+        if provider != "codexExec:":
+            safe["model_ids"] = []
+            menu = []
+    safe.update(model_change_confirmation=confirmation, next_model_ids=menu,
+                can_set_computer_use=not turn and safe["can_set_computer_use"],
+                can_set_next_model=bool(menu) and controls["can_set_next_model"],
+                can_set_model=not turn and bool(safe["model_ids"]) and safe["can_set_model"])
+    return True
+
+
 def sanitize_controls(payload, response, *, receipt_op=None):
     """Only an echoed native ID can establish acceptance here, including on a receipt lookup."""
     op = payload["op"]
-    write = op in ("set_computer_use", "set_model", "receipt")
+    write = op in CONTROL_VALUES or op == "receipt"
     unknown = {"status": "uncertain" if write else "error"}
     if (not isinstance(response, dict) or type(response.get("version")) is not int
-            or response["version"] != 1 or not isinstance(response.get("status"), str)):
+            or not isinstance(response.get("status"), str)):
         return unknown
+    if op == "controls_v2" and _legacy_controls_refusal(response):
+        return {"status": "legacy"}
     status, reason = response["status"], response.get("reason")
+    # The helper can report v1 failures before reaching a v2 app. These never negotiate fallback.
+    # Even set_next_model and its receipts use the v1 mutation envelope.
+    if op == "controls_v2":
+        if response["version"] != 2 and not (response["version"] == 1 and status in ("error", "refused")):
+            return unknown
+    elif response["version"] != 1:
+        return unknown
     if reason is not None and not isinstance(reason, dict):
         return unknown
     code = (reason or {}).get("code", status)
@@ -648,7 +723,7 @@ def sanitize_controls(payload, response, *, receipt_op=None):
         # An incomplete refusal or a failed receipt lookup cannot settle a change.
         refusal = ("busy", "closed_or_missing", "needs_approval")
         terminal = ("declined", "confirmation_expired", "connection_denied", "not_sendable", "manual_approval_required",
-                    "confirmation_open", "stale_revision", "target_changed", *refusal)
+                    "confirmation_open", "stale_revision", "target_changed", "turn_changed", *refusal)
         if status in refusal and code not in terminal:
             code = status
         if (status not in ("error", "refused", *refusal) or ambiguous is not False
@@ -664,7 +739,7 @@ def sanitize_controls(payload, response, *, receipt_op=None):
         if op == "resolve" and status in ("ready", "resolved"):
             return {"status": "resolved", "target": target}
         controls = response.get("controls")
-        if (op != "controls" or status != "controls" or not isinstance(controls, dict)
+        if (op not in ("controls", "controls_v2") or status != "controls" or not isinstance(controls, dict)
                 or not _control_revision(controls.get("revision")) or token in controls["revision"]
                 or type(controls.get("computer_use_enabled")) is not bool
                 or type(controls.get("can_set_computer_use")) is not bool):
@@ -674,15 +749,24 @@ def sanitize_controls(payload, response, *, receipt_op=None):
         safe = {key: controls[key] for key in ("revision", "computer_use_enabled", "can_set_computer_use")}
         model, choices = controls.get("model_id"), controls.get("model_ids")
         # The selected model also verifies changes. Keep it even if the menu is large or unavailable.
-        if _control_model_id(model) and token not in model:
-            menu = choices[:256] if isinstance(choices, list) else []
-            eligible = [item for item in menu if _control_model_id(item) and token not in item]
-            safe.update(model_id=model, model_ids=eligible,
-                        can_set_model=bool(eligible) and controls.get("can_set_model") is True)
+        if not _control_model_id(model) or token in model:
+            return unknown
+        # Agent groups IDs by provider. Cutting the list before version filtering
+        # can drop entire providers and leave older releases as the only choices.
+        menu = choices if isinstance(choices, list) else []
+        eligible = list(dict.fromkeys(item for item in menu if _control_model_id(item) and token not in item))
+        safe.update(model_id=model, model_ids=eligible,
+                    can_set_model=bool(eligible) and controls.get("can_set_model") is True)
+        if op == "controls_v2":
+            if reason is not None or not _v2_models(controls, safe, token):
+                return unknown
+            return {"status": status, "target": target, "controls": safe, "controls_version": 2}
+        if safe["computer_use_enabled"]:
+            safe["can_set_model"] = False  # Legacy controls have no armed model changes.
         return {"status": status, "target": target, "controls": safe}
     if code in ("unsupported", "unsupported_method", "unsupported_version", "invalid_request", "app_unavailable"):
         return {"status": "unsupported"}
-    if code in ("stale", "stale_revision", "target_changed", "closed_or_missing", "target_not_resident",
+    if code in ("stale", "stale_revision", "target_changed", "turn_changed", "closed_or_missing", "target_not_resident",
                 "workspace_not_active", "target_unavailable"):
         return {"status": "stale"}
     if code in ("denied", "invalid_bearer_token", "declined", "confirmation_expired", "connection_denied"):

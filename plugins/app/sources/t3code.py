@@ -561,6 +561,7 @@ def _thread_facts(raw):
                 fold(lineage.get("rootThreadId"), ask, _question(item))
             continue
         facts = _facts(item, ask, lineage)
+        facts["ambiguous"] = listed[item["id"]] != 1
         if subagent and not _raw_id(item.get("latestRunId")):
             facts["observation"]["followable"] = False
         if not subagent:
@@ -1442,6 +1443,8 @@ class T3Source:
         self._talks_skipped = {}                # thread -> (its _heard() when it could not be read, when to try again, the wait until then)
         self._talks_go = None                   # marks the reads under way; what an older go still finds is dropped
         self._talks_after = 0.0
+        self._model_revisions = OrderedDict()   # short-lived menu snapshots, consumed once under _lock
+        self._model_change = False              # serialize model changes across Map pages
         self._reading = threading.Lock()        # held during each t3_thread_read: one at a time
         # Conversations by (environment, thread). Only the cards keep words, in memory.
         self._wanted = {}                       # earliest time, priority, and earliest active question

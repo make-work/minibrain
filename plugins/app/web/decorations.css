@@ -216,6 +216,7 @@
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
 }
+.chat-chip.running > .decoration::before { padding: 0; mask: url(#rim-running-footer); }
 .chat-chip:has(> .decoration) { box-shadow: var(--chat-chip-shadow); }
 .chat-chip.pinned:has(> .decoration) { box-shadow: 0 0 0 1px var(--ack-soft-border), var(--chat-chip-shadow); }
 .chat-chip > :not(.decoration) { position: relative; z-index: 1; }

@@ -3,7 +3,7 @@
 // Resizing and reading in the middle only change what is shown.
 import { app, INBOX_IN_CHAT, staleSnapshot } from './state.js';
 import { $, clamp, el, store, svg, t3Env, uiScale } from './util.js';
-import { agentPills, canChatAgent, chatIcon, hostBadge, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
+import { agentPills, canChatAgent, chatIcon, hostBadge, keepFooterMoving, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
 import { decorateChipLike, decorationKey } from './decorations.js';
 import { mountChat } from './chat.js';
 import { syncAgentControls } from './agent_controls.js';
@@ -685,11 +685,13 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   const chip = el('div', 'chat-chip'), restore = chip.appendChild(button('chat-restore', '', '', () => open(c.ref, restore)));
   chip.dataset.agentId = agent.id;
   const small = label(restore, agent), pencil = restore.appendChild(el('span', 'chat-pencil', '✎'));
+  small.dot.setAttribute('role', 'img');
   pencil.setAttribute('aria-label', 'Draft');
   const file = restore.appendChild(el('span', 'chat-paperclip'));
   file.setAttribute('aria-label', 'Attachment');
   file.appendChild(paperclipIcon());
   const alert = chip.appendChild(button('chat-alert', '!', '', () => showIssue(c, false)));
+  const chipOpen = chip.appendChild(openInHostLink(agent, {iconOnly: true}));
   const chipPin = chip.appendChild(pinButton(() => togglePin(c, chipPin)));
   const chipClose = chip.appendChild(button('chat-close chat-chip-close', '×', 'Close', () => remove(c, true, {fromChip: true})));
   const whole = header.appendChild(button('fs-chat-btn', '', '', () => open(ref, whole, null)));
@@ -710,7 +712,7 @@ function createCard(match, {auto = false, dockBaseline = false, seen = null, bas
   owner.hasCursor = seen !== null || !dockBaseline || empty || (auto && !owner.seen);
   owner.needsBaseline = !owner.hasCursor && !owner.seen;
   const c = {...match, owner, session: owner, owners: new Map([[key, owner]]), whole, pendingSubject,
-    root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipPin,
+    root, header, grip, titleEl, title, chip, restore, small, pencil, file, alert, chipOpen, chipPin,
     issue, hostOpen, pinBtn, minimize, expand, close, chipClose, auto, decoKey: undefined, unread: false, unreadTopic: false,
     available: true, previous: null};
   c.fits = () => {
@@ -794,9 +796,13 @@ function updateStatus(c) {
   c.unread = !!unread;
   updateActivity(c, running);
   syncDecoration(c);
-  for (const part of [c.title, c.small]) {
-    part.name.textContent = agent.name;
-    part.dot.hidden = !running;
+  c.title.name.textContent = c.small.name.textContent = agent.name;
+  c.title.dot.hidden = !running;
+  const footerRunning = running && !agent.stale && !agent.closed;
+  c.small.dot.hidden = !footerRunning;
+  if (c.chip.classList.contains('running') !== footerRunning) {
+    c.chip.classList.toggle('running', footerRunning);
+    if (footerRunning && c.chip.isConnected) keepFooterMoving();
   }
   c.title.topic.textContent = topic?.title || '';
   c.title.topic.hidden = !topic;
@@ -823,6 +829,7 @@ function updateStatus(c) {
   c.chipClose.disabled = c.closeBlocked;
   c.expand.disabled = !c.available && !c.wide;
   syncOpenInHostLink(c.hostOpen, c.available ? agent : null);
+  syncOpenInHostLink(c.chipOpen, c.available && !agent.stale ? agent : null);
   c.pencil.hidden = !owners.some(o => o.words) && !c.otherWords && !c.pillCounts?.hasPins;
   c.file.hidden = !owners.some(o => o.media) && !c.otherFiles;
   c.priority = attention || !c.pencil.hidden || c.closeBlocked ? 3 : chipUnread ? 2 : running || topic?.awaited ? 1 : 0;
@@ -1399,6 +1406,7 @@ function render(size = geometry(true), {sync = false, transferring = false} = {}
   folded = chips;
   arrangeSlots();
   arrange(tray, folded.map(c => c.chip));
+  if (tray.querySelector('.chat-chip.running')) keepFooterMoving();
   for (const c of folded) syncChipOpen(c);
   for (const c of shown) {
     if (c === expansion || (!sync && before.includes(c) && !resized.includes(c))) continue;

@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.38](https://github.com/make-work/minibrain/compare/v0.10.37...v0.10.38) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.37](https://github.com/make-work/minibrain/compare/v0.10.36...v0.10.37) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.36](https://github.com/make-work/minibrain/compare/v0.10.35...v0.10.36) | `AGENTS.md`: Checkpoint step 3. `tools/minibrain.py`: take the helper whole. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.35](https://github.com/make-work/minibrain/compare/v0.10.34...v0.10.35) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
@@ -73,6 +74,17 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.38
+
+This release changes only minibrain Map. Brains on 0.10.36 don't need an upgrade.
+
+- Running agents show moving dashes around their footer boxes, and hovering or focusing a footer box reveals inline **↗** (open in host), **Pin** and **×** buttons.
+- **Here** and **Away** now update your presence quietly. Click **Announce Here** or **Announce Away** to notify participating chats in minibrain Agent once.
+- Model pickers put the latest recognised models and strongest thinking levels first, with an **Older models** checkbox to reveal earlier versions. On supporting hosts (such as minibrain Agent 88), you can queue a model choice for the next turn while an agent is working, showing current and queued models separately under Agent's normal confirmation policy. Earlier builds keep idle-only controls.
+- T3 Code chats gain searchable model and thinking-level pickers where supported, allowing same-provider switches during a run and provider changes when idle.
+- In a busy eligible minibrain Agent chat, you can queue or cancel a Computer Use change from the header menu. Map keeps the request until the agent is ready, the target stays ineligible after idle, or Map restarts, under Agent's normal confirmation rules. In minibrain Agent 88, model changes stay locked while Computer Use is active.
+- Fixed: refreshing the page now keeps your zoomed group view and camera position.
 
 ## 0.10.37
 

@@ -2431,8 +2431,6 @@ function openPopover(anchor) {
   placePopover(anchor);
 }
 
-const announceKey = 'agents-map.presence-announce.v1';
-let announce = store('local', announceKey) === true;
 let presenceBusy = false, presenceError = '';
 
 export function slowLiveAway() { return app.graph?.operator_presence?.state === 'away'; }
@@ -2451,34 +2449,33 @@ function renderPresence() {
   if (intervalChanged) window.dispatchEvent(new Event('agents-presence-interval'));
   if (!open) return;
   if (pill.hidden) { closePopover(true); return; }
-  for (const button of popover.querySelectorAll('button')) {
+  for (const button of popover.querySelectorAll('.p-modes button')) {
     button.setAttribute('aria-pressed', String(button.dataset.state === state));
     button.disabled = presenceBusy;
   }
-  $('presence-announce').checked = announce;
+  const announce = $('presence-announce');
+  announce.disabled = presenceBusy || !state || presence.updated_at == null;
+  announce.textContent = state === 'here' ? 'Announce Here' : state === 'away' ? 'Announce Away' : 'Announce to chats';
   const note = popover.querySelector('.p-status'), count = presence.counts?.applied;
   const chats = count ? plural(count, 'participating chat', 'participating chats') : 'No participating chats';
   note.textContent = presenceError || (count == null ? '' : (presence.announced ? 'Announced · ' : '') + chats);
   note.hidden = !note.textContent;
 }
 
-window.addEventListener('storage', e => {
-  if (e.key !== null && e.key !== announceKey) return;
-  announce = store('local', announceKey) === true;
-  renderPresence();
-});
-
-async function applyPresence(state) {
+async function applyPresence(action) {
   if (presenceBusy) return;
+  const stamp = action === 'announce' ? app.graph.operator_presence.updated_at : undefined;
   presenceBusy = true;
   presenceError = '';
   renderPresence();
   try {
-    const action = announce ? (state === 'here' ? 'announce' : 'announce_away') : state;
-    const result = await setOperatorPresence(action);
+    const result = await setOperatorPresence(action, stamp);
     if (result?.ok && result.operator_presence) app.graph.operator_presence = result.operator_presence;
     else presenceError = 'Could not update presence';
-  } catch (error) { presenceError = error.data?.message || 'Could not update presence'; }
+  } catch (error) {
+    if (error.data?.operator_presence) app.graph.operator_presence = error.data.operator_presence;
+    presenceError = error.data?.message || 'Could not update presence';
+  }
   finally { presenceBusy = false; renderPresence(); }
 }
 
@@ -2499,19 +2496,17 @@ export function openPresence() {
     button.onclick = () => applyPresence(button.dataset.state);
     modes.append(button);
   }
-  popover.append(modes);
-  const label = el('label', 'p-check'), input = el('input');
-  input.type = 'checkbox';
-  input.id = 'presence-announce';
-  input.onchange = () => {
-    announce = input.checked;
-    store('local', announceKey, input.checked);
-    renderPresence();
+  const announce = el('button');
+  announce.type = 'button';
+  announce.id = 'presence-announce';
+  announce.onclick = event => {
+    if (event.detail < 2) applyPresence('announce');
   };
-  label.append(input, 'Announce to chats');
-  popover.append(label);
+  announce.onkeydown = event => {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+  };
   note.setAttribute('role', 'status');
-  popover.append(note);
+  popover.append(modes, announce, note);
   renderPresence();
   placePopover(pill);
   (modes.querySelector('[aria-pressed=true]:enabled') || modes.querySelector(':enabled') || popover).focus();

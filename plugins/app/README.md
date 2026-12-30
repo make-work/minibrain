@@ -17,6 +17,10 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 - New chats open expanded on the left of the row. **□** switches between compact and expanded. The browser remembers your choice for each chat. Double-click the title to focus on one chat in the center.
 - **Esc**, **✕** or a click on empty map space closes the active chat. Pinned chats and chats with unsent work stay in the footer. Use **–** to minimize a chat and click its name in the footer to bring it back.
+- Running agents have moving dashes around their footer boxes, in green or their own decoration colors. Hover or focus a box for **↗** to open the conversation in its app, **Pin** and **×**. A pinned chat keeps its pin visible.
+- **Here** and **Away** quietly update your status. Use **Announce Here** or **Announce Away** to notify participating minibrain Agent chats once.
+- Open a chat’s model menu to choose a model or thinking level. **Older models** reveals earlier versions. On supporting hosts, you can choose a model for the next turn while the agent works. T3 Code can change providers when idle.
+- In a busy Codex chat, queue a Computer Use change or cancel it from the same menu. Map keeps the request until the agent is ready or Map restarts. Turning it on still requires an eligible active chat and the permissions set in minibrain Agent.
 - When an agent has topics, the button at the top left opens the list. **Full chat** shows the whole conversation. The section icons open **Now**, **Threads**, **Backlog** or **FYI**. The conversation keeps its width as the list opens and closes. If space is tight, the list opens over the chat.
 - Click a sent picture to enlarge it. Session and thread history can show PNG and JPEG previews while the local copies are available, for up to seven days. Other files keep their names.
 - Pick and send an answer in either size. Follow-ups clear the field straight away and come back if delivery fails. New replies scroll into view unless you're reading earlier messages.

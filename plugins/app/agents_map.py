@@ -77,6 +77,7 @@ import routing
 import tasks
 import threads
 import updates
+from sources import t3_models
 from sources import bridge, chat_files, demo, folders, follows, minibrain_auth, parse_version, read_version_file, repoprompt, send_screenshots, t3code
 from sources.state_io import json_text, locked_path, replace_json
 
@@ -2286,6 +2287,9 @@ ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
 QUESTION_REF = re.compile(r"[0-9a-f]{64}")
 MINIBRAIN_CONTROL_OPS = {"/api/minibrain-agent/controls": "controls",
+                         "/api/minibrain-agent/computer-use/options": "computer_options",
+                         "/api/minibrain-agent/computer-use/queue": "queue_computer_use",
+                         "/api/minibrain-agent/computer-use/cancel": "cancel_computer_use",
                          "/api/minibrain-agent/computer-use": "set_computer_use",
                          "/api/minibrain-agent/model": "set_model"}
 MINIBRAIN_STOP_REASONS = frozenset({
@@ -2727,6 +2731,139 @@ def presence_error(code):
     return status, {"ok": False, "error": code, "message": message}
 
 
+class ComputerUseQueue:
+    """Process-local choices. Only the worker can claim a choice for native dispatch."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = {}
+        self.menus = {}
+        self.workers = {}
+        self.next_check = 0
+        self.closed = False
+
+    def graph(self):
+        with self.lock:
+            states = {}
+            for item in self.items.values():
+                data = item['data']
+                if item['status'] in ('queued', 'sending'):
+                    states[data['agent']] = item['status']
+                elif item['status'] == 'applied' and not item.get('seen'):
+                    states[data['agent']] = 'applied_on' if data['enabled'] else 'applied_off'
+            return states
+
+    def lookup(self, sid, *, cancel=None):
+        with self.lock:
+            item = self.items.get(sid)
+            if not item:
+                return None
+            data = item['data']
+            if cancel is not None:
+                if any(cancel[k] != data[k] for k in ('request_id', 'target', 'enabled')):
+                    return {'status': 'stale'}
+                if item['status'] == 'queued':
+                    item['status'] = 'cancelled'
+                    item.pop('connection', None)
+            return dict(status=item['status'], target=data['target'], request_id=data['request_id'], enabled=data['enabled'])
+
+    def take_notice(self, sid, previous):
+        with self.lock:
+            item = self.items.get(sid)
+            if item and item['data']['request_id'] == previous['request_id'] and not item.get('seen'):
+                item['seen'] = True
+                return item['status']
+
+    def menu_revision(self, sid, previous, target, connection, turn, enabled):
+        # Native v1 revisions change on streamed output. Keep a separate snapshot for
+        # the busy menu. Only its revision goes to the page, never the connection.
+        with self.lock:
+            old = self.items.get(sid)
+            if self.closed or (old and old['data']['request_id']) != (previous and previous['request_id']):
+                return None
+            if enabled is None:
+                self.menus.pop(sid, None)
+                return None
+            snapshot = (target, connection, turn, enabled)
+            menu = self.menus.get(sid)
+            if not menu or menu[1] != snapshot:
+                self.menus[sid] = (str(uuid.uuid4()), snapshot)
+            return self.menus[sid][0]
+
+    def add(self, sid, data, connection, turn):
+        with self.lock:
+            old = self.items.get(sid)
+            snapshot = (data['target'], connection, turn, data['enabled'])
+            if self.menus.get(sid) != (data['expected_revision'], snapshot):
+                return {'status': 'stale'}
+            if self.closed or (old and (old['status'] in ('queued', 'sending') or
+                                        old['data']['request_id'] == data['request_id'])):
+                return {'status': 'stale'}
+            del self.menus[sid]
+            self.items[sid] = dict(status='queued', data=data, connection=connection)
+            return dict(status='queued', target=data['target'], request_id=data['request_id'], enabled=data['enabled'])
+
+    def claim(self, sid, item):
+        with self.lock:
+            if self.closed or self.items.get(sid) is not item or item['status'] != 'queued':
+                return False
+            if time.monotonic() >= item['deadline']:
+                return False
+            if item['data']['enabled'] and any(other['status'] == 'sending' and other['data']['enabled']
+                                                for other in self.items.values()):
+                return False
+            item['status'] = 'sending'
+            return True
+
+    def clear(self, *, closing=False):
+        with self.lock:
+            self.closed |= closing
+            self.items.clear()
+            self.menus.clear()
+
+    def service(self, server, now):
+        if now < self.next_check:
+            return
+        self.next_check = now + 2
+        # A native On confirmation must not hold up an Off in a different session.
+        self.workers = {sid: worker for sid, worker in self.workers.items() if worker.is_alive()}
+        with self.lock:
+            for sid, item in list(self.items.items()):
+                if len(self.workers) >= 4:
+                    break
+                if sid in self.workers or item['status'] not in ('queued', 'sending'):
+                    continue
+                self.items[sid] = self.items.pop(sid)  # rotate through larger queues
+                worker = threading.Thread(target=self.run, args=(server, sid, item), daemon=True)
+                self.workers[sid] = worker
+                worker.start()
+
+    def run(self, server, sid, item):
+        with self.lock:
+            if self.items.get(sid) is not item or item['status'] not in ('queued', 'sending'):
+                return
+            check = item['status'] == 'sending'
+        try:
+            data = item['data'].copy()
+            if check:
+                del data['expected_revision']
+            result = server.minibrain_controls('controls' if check else 'set_computer_use', data, queued=item)
+            status = result['status']
+        except Exception:
+            status = 'uncertain'  # Never repeat a possible dispatch, even if the worker raised.
+        with self.lock:
+            if item['status'] == 'queued' and status == 'busy':
+                return
+            if item['status'] == 'sending' and status == 'pending':
+                now = time.monotonic()
+                if now < item.setdefault('receipt_deadline', now + 160):
+                    return  # Future probes can only ask for this request's receipt.
+                status = 'uncertain'
+            if item['status'] in ('queued', 'sending'):
+                item['status'] = 'applied' if status == 'controls' else status
+                item.pop('connection', None)
+
+
 class MapServer(ThreadingHTTPServer):
     daemon_threads = True
     read_only = False
@@ -2768,6 +2905,7 @@ class MapServer(ThreadingHTTPServer):
         self.bridges = None if self.demo_mode else bridge.BridgeStore(store.dir)
         self.follows = None
         self.minibrain_auth = None if self.demo_mode else minibrain_auth.MinibrainAuthStore(store.dir)
+        self.computer_use = ComputerUseQueue()
         self.minibrain_confirmation = minibrain_auth.AgentConfirmation()
         self.minibrain_changing = threading.Lock()  # serialize confirmation, pasting a code and disconnecting
         self.question_secret = secrets.token_bytes(32)
@@ -2822,10 +2960,12 @@ class MapServer(ThreadingHTTPServer):
                 pass  # never log screenshot filesystem paths
         if self.t3 is not None:
             self.t3.maintain(self.server_address[1])
+        self.computer_use.service(self, now)
         if self.follows and self.follows.pending:
             self.follows.service(now)
 
     def server_close(self):
+        self.computer_use.clear(closing=True)
         self.minibrain_confirmation.cancel(closing=True)
         if self.follows:
             self.follows.closed = True
@@ -3092,11 +3232,20 @@ class MapServer(ThreadingHTTPServer):
             return dict(supported=supported, state=current["state"], announced=current["announced"],
                         updated_at=current["updated_at"], counts=current["counts"])
 
-    def change_presence(self, action):
+    def change_presence(self, action, *, updated_at=None):
         # Serialize writes across tabs without making graph reads wait on the CLI.
         with self._presence_writing:
             if not self.presence_supported():
                 return presence_error("unsupported")
+            # Announce only the state the user chose in Map. A newer choice in
+            # another tab or an Agent restart invalidates the button they saw.
+            if action == "announce":
+                current = self.presence_status()
+                if not current["state"] or updated_at != current["updated_at"]:
+                    return 409, {"ok": False, "error": "presence_changed", "message": "Presence changed. Nothing announced.",
+                                 "operator_presence": current}
+                if current["state"] == "away":
+                    action = "announce_away"
             epoch = self._presence_epoch()
             result = {"counts": DEMO_PRESENCE_COUNTS}
             if not self.demo_mode:
@@ -3271,6 +3420,276 @@ class MapServer(ThreadingHTTPServer):
             brains = []
         return all_entries(tasks.read_registry(self.collections_file)[0], brains)
 
+    def minibrain_controls(self, op, data, *, queued=None):
+        """Resolve a session, pin its controls revision and verify changes against a fresh read."""
+        product = repoprompt.MINIBRAIN_AGENT
+        options = op == 'computer_options'
+        enqueue = op == 'queue_computer_use'
+        cancel = op == 'cancel_computer_use'
+        if options or enqueue or cancel:
+            if 'model_id' in data or 'controls_version' in data or (options and 'request_id' in data):
+                raise Invalid('computer use')
+            op = 'set_computer_use' if enqueue else 'controls'
+        write = op in repoprompt.CONTROL_VALUES
+        check = not write and "request_id" in data
+        if cancel and not check:
+            raise Invalid('request id')
+        change = op if write else ("set_model" if "model_id" in data else "set_computer_use")
+        fields = {"agent"}
+        v2 = "controls_version" in data
+        if v2:
+            # Computer Use mutations and their receipt checks always use the v1 snapshot.
+            if (write or check) and change == "set_computer_use":
+                raise Invalid("Computer Use requires v1 controls")
+            if type(data["controls_version"]) is not int or data["controls_version"] != 2:
+                raise Invalid("controls version")
+            fields.add("controls_version")
+            if change == "set_model" and "turn_id" in data:
+                change = "set_next_model"
+                fields.add("turn_id")
+        read_op = "controls_v2" if v2 else "controls"
+        value_key = repoprompt.CONTROL_VALUES[change]
+        if write or check:
+            fields.update(("target", value_key, "request_id"))
+        if write:
+            fields.add("expected_revision")
+        _fields(data, fields, "controls", required=fields)
+        agent = data["agent"]
+        sid = repoprompt.strip_product_prefix(agent, product)
+        if not repoprompt.is_minibrain_agent_id(agent) or not repoprompt._send_uuid(sid):
+            raise Invalid("agent")
+        if write or check:
+            supplied = repoprompt.strip_send(data, product)["target"]
+            if (repoprompt.send_product(data) != product or not repoprompt._control_target(supplied)
+                    or supplied["session_id"].lower() != sid.lower()
+                    or not repoprompt._control_change(data, change, receipt=check)):
+                raise Invalid("controls")
+
+        sid = sid.upper()
+        if cancel:
+            return self.computer_use.lookup(sid, cancel=data) or {'status': 'stale'}
+        previous = None
+        if options or (write and change == 'set_computer_use' and queued is None):
+            previous = self.computer_use.lookup(sid)
+            if previous and previous['status'] in ('queued', 'sending'):
+                return previous if options else {'status': 'busy'}
+
+        def before_dispatch(status):
+            # A failed lookup says nothing about an earlier write. A new
+            # change that failed before dispatch can never have a receipt.
+            if check:
+                status = "pending" if status in ("busy", "pending") else "uncertain"
+            elif write and status in ("error", "pending", "uncertain"):
+                status = "not_sent"
+            return {"status": status}
+
+        token = self.minibrain_agent_token()
+        if not token or not self.minibrain_agent_can_send():
+            return before_dispatch("unsupported")
+        token_id = self.minibrain_auth.load_status()["token_id"]
+
+        connection = (token_id, token)
+        if queued and (queued.get('connection') != connection or self.read_only):
+            return before_dispatch('denied')
+        provider = None
+        idle = running = False
+        turn = None
+
+        def blocked(target=None, *, dispatch=False):
+            nonlocal provider, idle, running, turn
+            live = self.minibrain_live()
+            if not live:
+                return {"status": "unsupported"}
+            if "connection_token_id" in live and (not token_id or live["connection_token_id"] != token_id):
+                return {"status": "denied"}
+            entry = live["sessions"].get(sid.upper())
+            provider = entry and entry.get("agent_kind")
+            if (not provider or repoprompt._safe_live_id(provider) != provider or provider.lower() in ("unknown", "t3code", "t3")
+                    or ((options or write) and change == "set_computer_use" and provider != "codexExec")):
+                return {"status": "unsupported"}
+            if target:
+                raw = repoprompt.strip_send({"target": target}, product)["target"]
+                if (raw["session_id"].lower() != sid.lower()
+                        or raw["app_epoch"].upper() != repoprompt.upper(live.get("app_epoch"))
+                        or any(raw[k].upper() != repoprompt.upper(entry.get(k)) for k in ("workspace_id", "tab_id"))):
+                    return {"status": "stale"}
+            state = entry.get("run_state")
+            idle = state in ("idle", "completed", "cancelled")
+            turn = entry.get('active_turn_id')
+            running = (v2 or options or enqueue) and state in ("running", "working")
+            if queued and queued['status'] == 'queued':
+                # Allow a short settling interval after the first idle observation. Never
+                # arm unexpectedly on a later visit to a previously ineligible tab.
+                now = time.monotonic()
+                if idle:
+                    queued.setdefault('deadline', now + 15)
+                if now >= queued.get('deadline', float('inf')):
+                    return {'status': 'unsupported'}
+            if queued and not idle and state not in ('running', 'working') and not str(state).startswith('waitingFor'):
+                return {'status': 'stale'}
+            if (not (idle or running or (v2 and state == "failed"))
+                    or entry.get("has_pending_interaction", False) is not False):
+                return {"status": "busy"}
+            if dispatch and v2:
+                if change == "set_next_model":
+                    active = entry.get("active_turn_id")
+                    if not running or (active is not None and repoprompt.upper(active) != data["turn_id"].upper()):
+                        return {"status": "stale"}
+                elif not idle:
+                    return {"status": "busy"}
+
+        def access_changed():
+            return (self.read_only or not self.source_enabled(product)
+                    or self.minibrain_agent_token() != token)
+
+        def send(operation, **args):
+            if access_changed():
+                return {"status": "uncertain" if operation == "receipt" else "denied"}
+            # Native confirmation can stay open for 120 seconds.
+            confirm = operation in ("set_model", "set_next_model") or (operation == "set_computer_use" and args["enabled"])
+            result = self.deliver_minibrain_op(operation, dict(args, bearer_token=token), timeout=160 if confirm else None,
+                                               controls=True, receipt_op=change if operation == "receipt" else None)
+            if (v2 or options or enqueue) and result["status"] == "controls" and (access_changed() or blocked(result["target"])):
+                return {"status": "stale"}
+            if result["status"] == "controls":
+                capabilities = result["controls"]
+                if provider != "codexExec" or not idle:
+                    capabilities["can_set_computer_use"] = False
+                if result.get("controls_version") == 2:
+                    blocked_provider = capabilities["computer_use_enabled"] and provider != "codexExec"
+                    if not idle or blocked_provider:
+                        capabilities["can_set_model"] = False
+                    if not running or blocked_provider:
+                        capabilities["can_set_next_model"] = False
+            return result
+
+        if refusal := blocked(data['target'] if queued else None):
+            return before_dispatch(refusal["status"])
+        resolved = send("resolve", target={"session_id": agent})
+        if resolved["status"] != "resolved":
+            return before_dispatch(resolved["status"])
+        target = resolved["target"]
+        if (write or check) and data["target"] != target:
+            return before_dispatch("stale")
+        if refusal := blocked(target):
+            return before_dispatch(refusal["status"])
+
+        def receipt():
+            return send("receipt", request_id=data["request_id"], app_epoch=target["app_epoch"])
+
+        if check:
+            result = receipt()
+        else:
+            original_provider = provider
+            current = send(read_op, target=target)
+            if current["status"] == "legacy":
+                # Discovery only. A write must use the protocol of the original snapshot.
+                if write:
+                    return {"status": "not_sent"}
+                if refusal := blocked(target):
+                    return refusal
+                return send("controls", target=target) if idle else {"status": "busy"}
+            if current["status"] != "controls":
+                return before_dispatch(current["status"])
+            if ((options or write) and change == "set_computer_use"
+                    and not current["controls"]["model_id"].startswith("codexExec:")):
+                return before_dispatch("stale")
+            if options:
+                revision = self.computer_use.menu_revision(
+                    sid, previous, target, connection, turn,
+                    not current['controls']['computer_use_enabled'] if running else None)
+                if revision:
+                    current['queue_revision'] = revision
+                if previous and previous['target'] == target:
+                    current['previous'] = self.computer_use.take_notice(sid, previous)
+            if not write:
+                return current
+            controls = current["controls"]
+            if enqueue:
+                if not running or controls['computer_use_enabled'] == data['enabled']:
+                    return {'status': 'stale'}
+                return self.computer_use.add(sid, data, connection, turn)
+            # For queued choices, Agent atomically checks the fresh idle revision below.
+            if not queued and controls["revision"] != data["expected_revision"]:
+                return {"status": "stale"}
+            if queued and controls['computer_use_enabled'] == data['enabled']:
+                return current
+            if change == "set_next_model":
+                if controls.get("turn_id") != data["turn_id"]:
+                    return {"status": "stale"}
+                if not controls["can_set_next_model"] or data["model_id"] not in controls["next_model_ids"]:
+                    return {"status": "denied"}
+            elif change == "set_model":
+                if not controls.get("can_set_model") or data["model_id"] not in controls["model_ids"]:
+                    return {"status": "denied"}
+            elif not controls["can_set_computer_use"]:
+                return {"status": "busy" if queued else "denied"}
+            if refusal := blocked(target, dispatch=True):
+                return refusal
+            if provider != original_provider:
+                return {"status": "stale"}
+            if queued:
+                if not self.minibrain_agent_can_send() or access_changed():
+                    return {'status': 'not_sent'}
+                if not self.computer_use.claim(sid, queued):
+                    return {'status': 'busy'}
+            args = {value_key: data[value_key]}
+            if change == "set_next_model":
+                args["turn_id"] = data["turn_id"]
+            result = send(change, target=target, request_id=data["request_id"],
+                          expected_revision=controls["revision"], **args)
+            if result["status"] == "uncertain":
+                if v2 and blocked(target):
+                    return result
+                result = receipt()
+        if result["status"] != "accepted":
+            return result
+        if result["target"] != target or blocked(target):
+            return {"status": "uncertain"}
+        after = send(read_op, target=target)
+        if after["status"] != "controls":
+            return {"status": "uncertain"}
+        if change == "set_next_model":
+            snapshot = after["controls"]
+            if snapshot.get("turn_id") != data["turn_id"]:
+                return dict(after, outcome="turn_changed")
+            # Selecting the active model clears the pending choice.
+            selected = snapshot.get("next_model_id", snapshot["model_id"])
+            if selected != data["model_id"] or (write and snapshot["model_id"] != controls["model_id"]):
+                return dict(after, outcome="mismatch")
+            return after
+        # Agent accepted the request but the operator may have changed this
+        # setting again. A verified different value ends the original attempt.
+        actual = after["controls"].get("model_id" if change == "set_model" else "computer_use_enabled")
+        if actual is None:
+            return {"status": "uncertain"}
+        return after if actual == data[value_key] else {"status": "mismatch"}
+
+    def deliver_minibrain_op(self, op, data, *, timeout=None, controls=False, receipt_op=None):
+        """Send one Minibrain Agent op, never logging tokens or payloads."""
+        product = repoprompt.MINIBRAIN_AGENT
+        version = 2 if op in repoprompt.V2_OPS else 1
+        payload = repoprompt.strip_send({**data, "version": version, "op": op}, product)
+        try:
+            repoprompt.encode_direct_send(payload)
+        except ValueError:
+            raise Invalid("send payload") from None
+        kwargs = {"product": product}
+        if not self.custom_send:
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if controls:
+                kwargs["controls"] = True
+        try:
+            response = self.direct_send(payload, **kwargs)
+        except Exception:
+            if not controls:
+                print("%s direct send failed" % product.name, file=sys.stderr)
+            response = repoprompt.direct_send_error(payload)
+        result = (repoprompt.sanitize_controls(payload, response, receipt_op=receipt_op) if controls else
+                  repoprompt.sanitize_direct_send(payload, response))
+        return repoprompt.prefix_send(result, product)
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "agents-map/" + SERVER_VERSION
@@ -3357,7 +3776,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if url.query:
                     raise Invalid("controls query")
-                result = self.minibrain_controls(MINIBRAIN_CONTROL_OPS[path], self.body(strict=True))
+                result = self.server.minibrain_controls(MINIBRAIN_CONTROL_OPS[path], self.body(strict=True))
             except ValueError:
                 return self.reply_json(400, {"status": "error"})
             except OverflowError:
@@ -3384,9 +3803,13 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     return self.reply_json(403, {"ok": False, "error": "refused", "message": "Connection denied"})
                 data = self.body(strict=True)
-                if data.keys() != {"action"} or data["action"] not in repoprompt.PRESENCE_ACTIONS:
+                # Older pages combined changing state and announcing via a saved checkbox.
+                quiet = data.keys() == {"action"} and data["action"] in ("here", "away")
+                announce = (data.keys() == {"action", "updated_at"} and data["action"] == "announce"
+                            and type(data["updated_at"]) in (int, float))
+                if not (quiet or announce):
                     return self.reply_json(400, {"ok": False, "error": "invalid_request", "message": "Invalid presence action"})
-                return self.reply_json(*self.server.change_presence(data["action"]))
+                return self.reply_json(*self.server.change_presence(data["action"], updated_at=data.get("updated_at")))
             if method == "POST" and path == "/api/updates":
                 if not self.page_token():
                     self.close_connection = True
@@ -3474,7 +3897,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/arrangement":
                 return self.reply_json(200, store.current())
             if method == "PUT" and path == "/api/arrangement":
-                return self.reply_json(200, store.put(data))
+                saved = store.put(data)
+                if data.get('op') == 'settings' and data['patch'].get('sources', {}).get('minibrain-agent') is False:
+                    self.server.computer_use.clear()
+                return self.reply_json(200, saved)
             if method == "POST" and path == "/api/ack":
                 changes, undo = ack_items(data)
                 try:
@@ -4112,133 +4538,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(400, {"error": str(error)})
         return self.reply_json(200, sources.watched())
 
-    def minibrain_controls(self, op, data):
-        """Read or change one idle Agent session. Agent owns eligibility and confirmation."""
-        product = repoprompt.MINIBRAIN_AGENT
-        write = op in repoprompt.CONTROL_VALUES
-        check = not write and "request_id" in data
-        change = op if write else ("set_model" if "model_id" in data else "set_computer_use")
-        value_key = repoprompt.CONTROL_VALUES[change]
-        fields = {"agent"}
-        if write or check:
-            fields.update(("target", value_key, "request_id"))
-        if write:
-            fields.add("expected_revision")
-        _fields(data, fields, "controls", required=fields)
-        agent = data["agent"]
-        sid = repoprompt.strip_product_prefix(agent, product)
-        if not repoprompt.is_minibrain_agent_id(agent) or not repoprompt._send_uuid(sid):
-            raise Invalid("agent")
-        if write or check:
-            supplied = repoprompt.strip_send(data, product)["target"]
-            if (repoprompt.send_product(data) != product or not repoprompt._control_target(supplied)
-                    or supplied["session_id"].lower() != sid.lower()
-                    or not repoprompt._control_change(data, change, receipt=check)):
-                raise Invalid("controls")
-
-        def before_dispatch(status):
-            # A failed lookup says nothing about an earlier write. A new
-            # change that failed before dispatch can never have a receipt.
-            if check:
-                status = "pending" if status in ("busy", "pending") else "uncertain"
-            elif write and status in ("error", "pending", "uncertain"):
-                status = "not_sent"
-            return {"status": status}
-
-        token = self.server.minibrain_agent_token()
-        if not token or not self.server.minibrain_agent_can_send():
-            return before_dispatch("unsupported")
-        token_id = self.server.minibrain_auth.load_status()["token_id"]
-
-        provider = None
-
-        def blocked(target=None):
-            nonlocal provider
-            live = self.server.minibrain_live()
-            if not live:
-                return {"status": "unsupported"}
-            if "connection_token_id" in live and (not token_id or live["connection_token_id"] != token_id):
-                return {"status": "denied"}
-            entry = live["sessions"].get(sid.upper())
-            provider = entry and entry.get("agent_kind")
-            if (not provider or repoprompt._safe_live_id(provider) != provider or provider.lower() in ("unknown", "t3code", "t3")
-                    or (write and change == "set_computer_use" and provider != "codexExec")):
-                return {"status": "unsupported"}
-            if (entry.get("run_state") not in ("idle", "completed", "cancelled")
-                    or entry.get("has_pending_interaction", False) is not False):
-                return {"status": "busy"}
-            if target:
-                raw = repoprompt.strip_send({"target": target}, product)["target"]
-                if (raw["session_id"].lower() != sid.lower()
-                        or raw["app_epoch"].upper() != repoprompt.upper(live.get("app_epoch"))
-                        or any(raw[k].upper() != repoprompt.upper(entry.get(k)) for k in ("workspace_id", "tab_id"))):
-                    return {"status": "stale"}
-
-        def send(operation, **args):
-            if (self.server.read_only or not self.server.source_enabled(product)
-                    or self.server.minibrain_agent_token() != token):
-                return {"status": "uncertain" if operation == "receipt" else "denied"}
-            # Native confirmation can stay open for 120 seconds.
-            confirm = operation == "set_model" or (operation == "set_computer_use" and args["enabled"])
-            result = self.deliver_minibrain_op(operation, dict(args, bearer_token=token), timeout=160 if confirm else None,
-                                               controls=True, receipt_op=change if operation == "receipt" else None)
-            if result["status"] == "controls" and provider != "codexExec":
-                result["controls"]["can_set_computer_use"] = False
-            return result
-
-        if refusal := blocked():
-            return before_dispatch(refusal["status"])
-        resolved = send("resolve", target={"session_id": agent})
-        if resolved["status"] != "resolved":
-            return before_dispatch(resolved["status"])
-        target = resolved["target"]
-        if (write or check) and data["target"] != target:
-            return {"status": "stale"}
-        if refusal := blocked(target):
-            return before_dispatch(refusal["status"])
-
-        def receipt():
-            return send("receipt", request_id=data["request_id"], app_epoch=target["app_epoch"])
-
-        if check:
-            result = receipt()
-        else:
-            original_provider = provider
-            current = send("controls", target=target)
-            if current["status"] != "controls":
-                return before_dispatch(current["status"])
-            if not write:
-                return current
-            controls = current["controls"]
-            if controls["revision"] != data["expected_revision"]:
-                return {"status": "stale"}
-            if change == "set_model":
-                if not controls.get("can_set_model") or data["model_id"] not in controls["model_ids"]:
-                    return {"status": "denied"}
-            elif not controls["can_set_computer_use"]:
-                return {"status": "denied"}
-            if refusal := blocked(target):
-                return refusal
-            if provider != original_provider:
-                return {"status": "stale"}
-            result = send(change, target=target, request_id=data["request_id"],
-                          expected_revision=data["expected_revision"], **{value_key: data[value_key]})
-            if result["status"] == "uncertain":
-                result = receipt()
-        if result["status"] != "accepted":
-            return result
-        if result["target"] != target or blocked(target):
-            return {"status": "uncertain"}
-        after = send("controls", target=target)
-        if after["status"] != "controls":
-            return {"status": "uncertain"}
-        # Agent accepted the request but the operator may have changed this
-        # setting again. A verified different value ends the original attempt.
-        actual = after["controls"].get("model_id" if change == "set_model" else "computer_use_enabled")
-        if actual is None:
-            return {"status": "uncertain"}
-        return after if actual == data[value_key] else {"status": "mismatch"}
-
     def minibrain_agent_route(self, method, path):
         """Status, connect and disconnect for Minibrain Agent bearer-token auth."""
         if self.server.demo_mode or self.server.minibrain_auth is None:
@@ -4292,7 +4591,7 @@ class Handler(BaseHTTPRequestHandler):
                     "minibrain_agent": self.server.minibrain_agent_status(),
                 })
             if self.server.minibrain_agent_can_send():
-                probe = self.deliver_minibrain_op(
+                probe = self.server.deliver_minibrain_op(
                     "resolve",
                     {"target": {"session_id": "00000000-0000-0000-0000-000000000000"}, "bearer_token": doc["token"]},
                     timeout=5,
@@ -4320,9 +4619,10 @@ class Handler(BaseHTTPRequestHandler):
 
         def revoke_fn(tok):
             # Disconnect is available before Agent has saved its first workspace.
-            return self.deliver_minibrain_op("revoke", {"bearer_token": tok}, timeout=5)
+            return self.server.deliver_minibrain_op("revoke", {"bearer_token": tok}, timeout=5)
 
         try:
+            self.server.computer_use.clear()
             outcome = self.server.minibrain_auth.disconnect(revoke_fn=revoke_fn)
         except OSError:
             print("minibrain-agent auth delete failed", file=sys.stderr)
@@ -4458,7 +4758,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise Invalid("tab")
                     lookup["tab_id"] = tab_val
                 req = {"target": lookup, **({"bearer_token": token} if token else {})}
-                res = self.deliver_minibrain_op("pending", req)
+                res = self.server.deliver_minibrain_op("pending", req)
                 return self.reply_json(200, self._pending_to_response(agent, res, connected=bool(token)))
             if not self.server.minibrain_agent_can_send():
                 return self.reply_json(200, {"questions": []})
@@ -4484,7 +4784,7 @@ class Handler(BaseHTTPRequestHandler):
                 if agent_doc.get("tab"):
                     lookup["tab_id"] = agent_doc["tab"]
                 req = {"target": lookup, **({"bearer_token": token} if token else {})}
-                item = self._pending_to_response(agent_doc["id"], self.deliver_minibrain_op("pending", req), connected=bool(token))
+                item = self._pending_to_response(agent_doc["id"], self.server.deliver_minibrain_op("pending", req), connected=bool(token))
                 if item.get("status") in ("ready", "approval"):
                     found.append(item)
             return self.reply_json(200, {"questions": found})
@@ -4533,7 +4833,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(200, {"status": "error", "error": "not_connected"})
 
         lookup = target if target is not None else {"session_id": agent}
-        live = self.deliver_minibrain_op("pending", {"target": lookup, "bearer_token": token})
+        live = self.server.deliver_minibrain_op("pending", {"target": lookup, "bearer_token": token})
         live_code = (live.get("reason") or {}).get("code")
         if live_code == "invalid_bearer_token":
             return self.reply_json(200, {"status": "error", "error": "invalid_bearer_token"})
@@ -4563,7 +4863,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             wire_answer = data["answer"]
 
-        res = self.deliver_minibrain_op("respond", {
+        res = self.server.deliver_minibrain_op("respond", {
             "request_id": request_id, "target": target,
             "interaction_id": interaction_id, "answer": wire_answer, "bearer_token": token,
         })
@@ -4605,6 +4905,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(303, b'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/">'
                                    b'<title>T3 Code</title><p><a href="/">Back to the map</a></p>',
                               "text/html; charset=utf-8", headers=(("Location", "/"),))
+        if method == "POST" and path == "/api/t3/model":
+            if query or not self.page_token() or self.server.read_only or self.server.demo_mode or not self.server.t3_can_send():
+                self.close_connection = True
+                return self.reply_json(403, {"status": "denied"})
+            try:
+                result = t3_models.controls(t3, self.body(strict=True), self.server.t3_source_enabled)
+            except ValueError:
+                return self.reply_json(400, {"status": "error"})
+            return self.reply_json(200, result)
+
         if method == "POST" and path in ("/api/t3/question/read", "/api/t3/question/respond"):
             return self.t3_question(path.rsplit("/", 1)[1])
         port = self.server.server_address[1]
@@ -4997,7 +5307,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply_json(200, {"ok": False, "status": "error", "reason": "app_unavailable"})
             if not repoprompt._send_uuid(turn_id):
                 raise Invalid("turn_id")
-            resolved = self.deliver_minibrain_op("resolve", {"target": {"session_id": agent}, "bearer_token": token})
+            resolved = self.server.deliver_minibrain_op("resolve", {"target": {"session_id": agent}, "bearer_token": token})
             if not resolved.get("target") or resolved["target"]["session_id"].lower() != agent.lower():
                 code = (resolved.get("reason") or {}).get("code")
                 if resolved.get("target"):
@@ -5012,7 +5322,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": False, "status": "error",
                     "reason": code if code in MINIBRAIN_STOP_REASONS else "app_unavailable",
                 })
-            res = self.deliver_minibrain_op("stop", {
+            res = self.server.deliver_minibrain_op("stop", {
                 "request_id": request_id, "target": resolved["target"],
                 "turn_id": turn_id, "bearer_token": token,
             })
@@ -5299,7 +5609,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(200, {"ok": False, "status": "refused", "reason": "app_unavailable"})
 
         def run_create(message_text):
-            return self.deliver_minibrain_op("create", {
+            return self.server.deliver_minibrain_op("create", {
                 "request_id": request_id, "workspace_id": ws_id,
                 "text": message_text, "bearer_token": token,
             })
@@ -5659,30 +5969,6 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Invalid("send payload") from None
 
-    def deliver_minibrain_op(self, op, data, *, timeout=None, controls=False, receipt_op=None):
-        """Send one Minibrain Agent v1.1 op, never logging tokens or payloads."""
-        product = repoprompt.MINIBRAIN_AGENT
-        payload = repoprompt.strip_send({**data, "version": 1, "op": op}, product)
-        try:
-            repoprompt.encode_direct_send(payload)
-        except ValueError:
-            raise Invalid("send payload") from None
-        kwargs = {"product": product}
-        if not self.server.custom_send:
-            if timeout is not None:
-                kwargs["timeout"] = timeout
-            if controls:
-                kwargs["controls"] = True
-        try:
-            response = self.server.direct_send(payload, **kwargs)
-        except Exception:
-            if not controls:
-                print("%s direct send failed" % product.name, file=sys.stderr)
-            response = repoprompt.direct_send_error(payload)
-        result = (repoprompt.sanitize_controls(payload, response, receipt_op=receipt_op) if controls else
-                  repoprompt.sanitize_direct_send(payload, response))
-        return repoprompt.prefix_send(result, product)
-
     def deliver_message(self, op, data, *, attach_bearer=False, tagged=False):
         return self.server.deliver_message(op, data, from_page=attach_bearer, tagged=tagged)
 
@@ -5889,6 +6175,8 @@ class Handler(BaseHTTPRequestHandler):
             mb_status = self.server.minibrain_agent_status()
             data["minibrain_agent"] = mb_status
             if mb_status["connected"] and data["send_hosts"]["minibrain-agent"]:
+                if queue := self.server.computer_use.graph():
+                    data['computer_use'] = queue
                 open_agent_wins = {a["ws"] for a in data.get("agents", ()) if not a.get("closed") and not a.get("brain")}
                 for window in data.get("windows", ()):
                     if (window.get("host") == repoprompt.MINIBRAIN_AGENT.host

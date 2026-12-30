@@ -66,8 +66,11 @@ async function guarded(path, body, method = 'POST', signal) {
   if ((path === '/api/send' || path === '/api/launch') && dirtySettings.has('your_name')) await queue;
   try { return await api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal); }
   catch (err) {
+    if (path === '/api/t3/model' && body.revision) throw err;  // T3 writes have no idempotency key.
+    if (path === '/api/operator-presence' && body.action === 'announce') throw err;
     // A change that can prompt for native confirmation must never be replayed.
-    if (err.status !== 403 || path === '/api/minibrain-agent/computer-use' || path === '/api/minibrain-agent/model' ||
+    if (err.status !== 403 || path === '/api/minibrain-agent/model' ||
+        (path.startsWith('/api/minibrain-agent/computer-use') && !path.endsWith('/options')) ||
         !await refreshSendToken().catch(() => false)) throw err;
     return api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal);
   }
@@ -126,13 +129,15 @@ export function queryInboxTopics({disposition = '', q = '', cursor = '', limit =
   return guarded('/api/inbox/topics' + (qs ? '?' + qs : ''), null, 'GET');
 }
 
-export function setOperatorPresence(action) { return guarded('/api/operator-presence', {action}); }
+export function setOperatorPresence(action, updated_at) { return guarded('/api/operator-presence', {action, updated_at}); }
 
 export function changeUpdates(body) { return guarded('/api/updates', body); }
 
 // Watched folders: the list with the brains found in each; op is add, remove, rescan, choose or reveal.
 export function listFolders() { return guarded('/api/folders', null, 'GET'); }
 export function changeFolders(op, body) { return guarded('/api/folders/' + op, body); }
+
+export function t3Model(body) { return guarded('/api/t3/model', body); }
 
 // T3 Code: its state, and the map's own sign-in to it. Every reply but the status holds the new status as `t3`.
 export function t3Status() { return guarded('/api/t3/status', null, 'GET'); }
@@ -141,14 +146,27 @@ export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback',
 export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
 export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
 // Minibrain Agent. Only the fallback for older builds sends a pasted code.
-export function minibrainControls(agent, receipt) {
-  if (!receipt) return guarded('/api/minibrain-agent/controls', {agent});
-  const {target, request_id, enabled, model_id} = receipt;
-  return guarded('/api/minibrain-agent/controls', {agent, target, request_id, enabled, model_id});
+export function minibrainComputerUse(agent) {
+  return guarded('/api/minibrain-agent/computer-use/options', {agent});
 }
-export function changeAgentControl(agent, {target, request_id, enabled, model_id}, expected_revision) {
+export function queueComputerUse(agent, {target, queue_revision}, enabled) {
+  return guarded('/api/minibrain-agent/computer-use/queue', {
+    agent, target, expected_revision: queue_revision, request_id: crypto.randomUUID(), enabled,
+  });
+}
+export function cancelComputerUse(agent, {target, request_id, enabled}) {
+  return guarded('/api/minibrain-agent/computer-use/cancel', {agent, target, request_id, enabled});
+}
+export function minibrainControls(agent, receipt) {
+  if (!receipt) return guarded('/api/minibrain-agent/controls', {agent, controls_version: 2});
+  const {target, request_id, enabled, model_id, controls_version, turn_id} = receipt;
+  return guarded('/api/minibrain-agent/controls', {agent, target, request_id, enabled, model_id, controls_version, turn_id});
+}
+export function changeAgentControl(agent, {target, request_id, enabled, model_id, controls_version, turn_id}, expected_revision) {
   const action = model_id === undefined ? 'computer-use' : 'model';
-  return guarded('/api/minibrain-agent/' + action, {agent, target, expected_revision, request_id, enabled, model_id});
+  return guarded('/api/minibrain-agent/' + action, {
+    agent, target, expected_revision, request_id, enabled, model_id, controls_version, turn_id,
+  });
 }
 export function minibrainStatus() {
   return guarded('/api/minibrain-agent/status' + (app.ui.obfuscate ? '?obfuscate=1' : ''), null, 'GET');

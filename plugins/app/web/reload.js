@@ -15,9 +15,11 @@ const own = !framed && document.querySelector('meta[name="agents-map-page"]')?.c
 
 const holds = [], written = [], places = new Map(), pages = [];
 const closedItems = new Set();
-// Read once: a reload by hand starts afresh. What no module has asked for yet goes along with the next reload.
+// Read once. What no module has asked for yet goes along with the next automatic reload.
 const kept = !framed && store('session', PLACE_KEY) || {};
 if (!framed) store('session', PLACE_KEY, null);
+if (kept.manual && performance.getEntriesByType('navigation')[0]?.type !== 'reload') delete kept.map;
+delete kept.manual;
 
 // Track cards whose source item closed underneath the user while Focus was open.
 export function noteClosedUnderFocus(keys) {
@@ -171,6 +173,12 @@ if (!framed) {
   watchPage(window);
   window.addEventListener('click', onLink, true);
   window.addEventListener('beforeunload', askFirst);
+  window.addEventListener('pagehide', () => {
+    if (leaving) return;   // automatic reload already captured every registered surface
+    // Manual refresh preserves the map scope and camera, without saving open transient panels.
+    const map = places.get('map')?.();
+    if (map) store('session', PLACE_KEY, {map, manual: true});
+  });
 }
 if (own) {
   document.addEventListener('visibilitychange', () => {
