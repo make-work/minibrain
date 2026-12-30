@@ -66,7 +66,9 @@ async function guarded(path, body, method = 'POST', signal) {
   if ((path === '/api/send' || path === '/api/launch') && dirtySettings.has('your_name')) await queue;
   try { return await api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal); }
   catch (err) {
-    if (err.status !== 403 || !await refreshSendToken().catch(() => false)) throw err;
+    // A change that can prompt for native confirmation must never be replayed.
+    if (err.status !== 403 || path === '/api/minibrain-agent/computer-use' || path === '/api/minibrain-agent/model' ||
+        !await refreshSendToken().catch(() => false)) throw err;
     return api(method, path, body, {'X-Agents-Map-Token': sendToken}, signal);
   }
 }
@@ -78,6 +80,15 @@ function send(path, body) { return guarded('/api/send' + path, body); }
 export function readChat(agent, {env = '', limit, before = null, signal} = {}) {
   const query = new URLSearchParams({agent, limit, ...(env ? {env} : {}), ...(before === null ? {} : {before})});
   return guarded('/api/chat?' + query, null, 'GET', signal);
+}
+
+// Only an opaque reference from that message can retrieve a saved image.
+export async function readChatImage(id) {
+  if (app.ui.obfuscate || app.graph?.demo || !/^[a-f0-9]{32}$/.test(id)) return null;
+  const image = await guarded('/api/chat-image/' + id, null, 'GET');
+  if (!['image/png', 'image/jpeg'].includes(image?.mime) || typeof image.data !== 'string' ||
+      !image.data || /[^a-zA-Z0-9+/=]/.test(image.data)) return null;
+  return 'data:' + image.mime + ';base64,' + image.data;
 }
 
 // Open or reveal a chat-mentioned file by ephemeral server id.
@@ -130,6 +141,15 @@ export function t3ConnectFallback() { return guarded('/api/t3/connect/fallback',
 export function t3CancelFallback() { return guarded('/api/t3/connect/cancel', {}); }
 export function t3Disconnect() { return guarded('/api/t3/disconnect', {}); }
 // Minibrain Agent. Only the fallback for older builds sends a pasted code.
+export function minibrainControls(agent, receipt) {
+  if (!receipt) return guarded('/api/minibrain-agent/controls', {agent});
+  const {target, request_id, enabled, model_id} = receipt;
+  return guarded('/api/minibrain-agent/controls', {agent, target, request_id, enabled, model_id});
+}
+export function changeAgentControl(agent, {target, request_id, enabled, model_id}, expected_revision) {
+  const action = model_id === undefined ? 'computer-use' : 'model';
+  return guarded('/api/minibrain-agent/' + action, {agent, target, expected_revision, request_id, enabled, model_id});
+}
 export function minibrainStatus() {
   return guarded('/api/minibrain-agent/status' + (app.ui.obfuscate ? '?obfuscate=1' : ''), null, 'GET');
 }

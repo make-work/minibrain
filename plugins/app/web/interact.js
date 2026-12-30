@@ -12,7 +12,7 @@ import { addGroupToGroup, addToGroup, addToSubgroup, applyPositions, canCreateGr
 import { agentLink, folderAgentLink, folderT3Chats, otherHostLink, applyView, cancelCameraAnim, cancelViewTransition, finishWheelZoom, frames, subframes, linksOf, linksSetting, placeFrame, placeLinks, placeWin, reducedMotion, sync, viewFitScale, zoomAt } from './render.js';
 import { canEdit, changed, createBoxView, createSubgroupView, flash, followZoom, layoutChanged, persistViewport, refitChangedMap, removeWindow, selectNumberedView, setBoxHidden, setLinkOverride, setDragging, setHover, setPin, togglePin, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { applyFilter, hasFilterQuery, closePopover, closeStage, closeSearchResults, dismissTipOutside, openAgentCoordination, openAgentPill, syncTableSelection, toggleTable, toggleTip } from './panels.js';
-import { leaveMiddle, openSession, stepChatsDown } from './chat_workspace.js';
+import { openSession, stepChatsDown } from './chat_workspace.js';
 import { isDrawerOpen, openRoadmapDrawer, syncDrawerWithAgent } from './drawer.js';
 import { holdsReload } from './reload.js';
 
@@ -258,6 +258,9 @@ function resetTablePress() {
 }
 document.addEventListener('pointerdown', function (e) {
   if (e.button !== 0) return;
+  // Suppress only the click from the drag itself. A fresh press can arrive
+  // before the timer from the preceding pointerup has run.
+  if (e.isPrimary) swallowClick = false;
   resetTablePress();
   tablePressOutside = app.ui.tableOpen && !e.target.closest(TABLE_KEEP);
   // Remember what this press will dismiss before the outside-click handlers run.
@@ -354,7 +357,7 @@ stage.addEventListener('click', function (e) {
   }
   else if (emptyMapPress && e.detail && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (app.ui.pin) setPin(null);
-    else if (!leaveMiddle() && !stepChatsDown({fromMap: true}) && !$('popover').hidden && !$('popover').inert) closeStage(true);
+    else if (!stepChatsDown({fromMap: true}) && !$('popover').hidden && !$('popover').inert) closeStage(true);
   }
   syncTableSelection();
 }, true);

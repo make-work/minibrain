@@ -320,11 +320,14 @@ export function agentPills(a, inboxCounts = {}, mapLabels = null) {
   return tiers;
 }
 
-export function chatIcon() {
+export function chatIcon(transcript = false) {
   const s = svg('svg', { viewBox: '0 0 18 18', fill: 'none', 'aria-hidden': 'true' });
   s.appendChild(svg('path', {
     d: 'M2 5A2.5 2.5 0 0 1 4.5 2.5H13.5A2.5 2.5 0 0 1 16 5V10A2.5 2.5 0 0 1 13.5 12.5H8L4.5 15.5V12.5A2.5 2.5 0 0 1 2 10Z',
     fill: 'none', stroke: 'currentColor', 'stroke-width': 1.75, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+  }));
+  if (transcript) s.appendChild(svg('path', {
+    d: 'M5.5 6h7M5.5 9h4', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linecap': 'round'
   }));
   return s;
 }

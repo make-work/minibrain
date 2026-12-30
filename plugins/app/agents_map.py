@@ -37,6 +37,7 @@ Usage:
   python3 agents_map.py --brand-status   print the brand profile the app applies at its next start
 """
 import argparse
+import base64
 import datetime
 import glob
 import hashlib
@@ -350,43 +351,82 @@ def _chat_text(text, resolver=None, files=None, nonce=""):
         at = end
 
 
-def attachment_marks(names):
-    """Preserve single marks for older pages. In an ordered batch None denotes a screenshot."""
-    marks = {}
-    if None in names:
-        marks["screenshot"] = True
-    first_file = next((name for name in names if name), None)
-    if first_file:
-        marks["attachment"] = first_file
-    if len(names) > 1:
-        marks["attachments"] = names
-    return marks
+class _ChatImages:
+    """Resolve only this chat's own sends, before dropping private fields at the page boundary."""
+
+    def __init__(self, server, agent, env):
+        self.server, self.agent, self.env = server, agent, env
+        self.owners = None
+
+    def _belongs(self, path, message):
+        if self.owners is None:
+            try:
+                entries = (self.server.threads.read() or {}).get("entries", ())
+            except OSError:
+                return False
+            self.owners = {e["image_batch"]: e for e in entries if isinstance(e.get("image_batch"), str)}
+        owner = self.owners.get(os.path.basename(path)[:32])
+        if not owner:
+            return True  # historical sends and launches have only their wire markup
+        if owner.get("env") != self.env or not isinstance(owner.get("agent"), str):
+            return False
+        if self.env:
+            return owner["agent"] == self.agent
+        if owner["agent"].lower() != self.agent.lower():
+            return False
+        # Never use a request inferred by threads.page from words.
+        request = message.get("_source_request", message.get("request"))
+        return bool(request and request.lower() == owner["id"].lower())
+
+    def previews(self, message, paths):
+        state = self.server.store.dir
+        prefix = message.get("_image_batch")
+        if isinstance(prefix, str) and chat_files.FILE_ID_RE.fullmatch(prefix):
+            # Only a standalone log row can use the saved batch.
+            names = message.get("attachments") or [message.get("attachment")]
+            if not isinstance(names, list) or len(names) > send_screenshots.MAX_ITEMS:
+                return []
+            if any(name is not None and not isinstance(name, str) for name in names):
+                return []
+            batch = [(name, None) for name in names]
+            paths = [os.path.join(state, folder, name) for folder, name, _ in send_screenshots.artifacts(prefix, batch)]
+        elif self.env and not message.get("_map_verified"):
+            return []
+        if not paths or len(paths) > send_screenshots.MAX_ITEMS:
+            return []
+        return [self.server.chat_images.register(path)["id"]
+                if self._belongs(path, message) and send_screenshots.sent_image(state, path, probe=True) else None
+                for path in paths]
 
 
-def _chat_message(message, resolver=None, *, parsed=False):
+def _chat_message(message, resolver=None, *, parsed=False, images=None):
     """One message for the page: without host paths, and with a mark in place of a pasted screenshot or attachment note."""
     text, shown_id = message["text"].rstrip(), message["id"]
-    names, tagged = [], None
+    names, previews = [], []
     if message["role"] == "user" and not message.get("other") and not threads.other_text(text):
-        if not parsed:
-            tag = threads.parse_tag(text)
-            if tag:
-                tagged = threads.file_names(threads.split_files(tag["body"])[1])
-                text = threads.display_tag(tag["attrs"], tag["body"])
-            else:
-                words, files = threads.split_files(text)
-                if files:
-                    tagged = threads.file_names(files)
-                    text = words
-        if tagged is not None:
-            names = tagged
-        else:
+        paths = message.get("_sent_files", [])
+        tag = None if parsed else threads.parse_tag(text)
+        if tag:
+            _, paths = threads.split_files(tag["body"])
+            text = threads.display_tag(tag["attrs"], tag["body"])
+        elif not parsed:
+            text, paths = threads.split_files(text)
+        if paths:
+            names = threads.file_names(paths)
+        elif not tag and not message.get("_image_batch"):
+            # Older sends used a label followed by the exact stored path.
+            paths = []
             for _ in range(send_screenshots.MAX_ITEMS):
                 note = SCREENSHOT_END.search(text) or ATTACHMENT_END.search(text)
                 if not note:
                     break
-                names.append(note.groupdict().get("name"))
+                name = note.groupdict().get("name")
+                path = note[0].rstrip().rsplit("\n", 1)[-1]
+                names.insert(0, name)
+                paths.insert(0, path if threads.file_names([path]) == [name] else "")
                 text = text[:note.start()].rstrip()
+        if images is not None:
+            previews = images.previews(message, paths)
     if shown_id[:1] in ("/", "\\", "~") or _chat_text(shown_id) != shown_id:
         shown_id = "id-%08x" % zlib.crc32(shown_id.encode("utf-8", "replace"))   # the same in every reply, so pages still join
     body = text
@@ -399,7 +439,9 @@ def _chat_message(message, resolver=None, *, parsed=False):
     else:
         clean_body = _chat_text(body)
     out = {"id": shown_id, "text": clean_body, **{key: message[key] for key in CHAT_FIELDS if key in message}}
-    out.update(attachment_marks(names if tagged is not None else list(reversed(names))))
+    out.update(threads.attachment_marks(names))
+    if any(previews):
+        out["attachment_previews"] = previews
     if files:
         out["files"] = files
     return out
@@ -2243,6 +2285,9 @@ ACK_HASH = re.compile(r"[0-9a-f]{64}")
 ROUTE_DIGEST = re.compile(r"^[0-9a-f]{16}$")
 IMAGE_HASH = re.compile(r"^[0-9a-f]{12}$")
 QUESTION_REF = re.compile(r"[0-9a-f]{64}")
+MINIBRAIN_CONTROL_OPS = {"/api/minibrain-agent/controls": "controls",
+                         "/api/minibrain-agent/computer-use": "set_computer_use",
+                         "/api/minibrain-agent/model": "set_model"}
 MINIBRAIN_STOP_REASONS = frozenset({
     "stopped", "not_running", "turn_changed", "unsupported", "in_progress",
     "invalid_bearer_token", "not_connected", "app_unavailable", "outcome_unknown",
@@ -2710,6 +2755,7 @@ class MapServer(ThreadingHTTPServer):
         self.screenshot_locks_guard = threading.Lock()
         self.screenshot_sweep_at = 0
         self.chat_files = chat_files.ChatFileCache()
+        self.chat_images = chat_files.ChatFileCache()  # never accepted by /api/open-file
         self.updates = updates.Checker(store.dir, self.demo_mode)
         self.acks = AckStore(store.dir, self.demo_mode)
         self.threads = threads.ThreadLog(store.dir, self.demo_mode, lambda sources: open_items(self.entries(), sources))
@@ -3305,6 +3351,20 @@ class Handler(BaseHTTPRequestHandler):
         bridge_op = bridge_op if bridge_op in BRIDGE_OPS else None
         # An agent's command is no page and names no Origin; one that is named must still be this server's.
         status = self.refused(api, method != "GET" and not bridge_op)
+        if path in MINIBRAIN_CONTROL_OPS:
+            if status or method != "POST" or not self.page_token() or self.server.read_only or self.server.demo_mode:
+                return self.reply_json(status or 403, {"status": "denied"})
+            try:
+                if url.query:
+                    raise Invalid("controls query")
+                result = self.minibrain_controls(MINIBRAIN_CONTROL_OPS[path], self.body(strict=True))
+            except ValueError:
+                return self.reply_json(400, {"status": "error"})
+            except OverflowError:
+                return self.reply_json(413, {"status": "error"})
+            except OSError:
+                return self.reply_json(500, {"status": "error"})
+            return self.reply_json(200, result)
         if status:
             if method == "POST" and path in (
                 "/api/send", "/api/send/promote", "/api/stop", "/api/launch", "/api/journeys/send",
@@ -3397,6 +3457,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/graph":
                 qs = urllib.parse.parse_qs(url.query)
                 return self.graph(qs.get("recent") == ["1"], qs.get("obfuscate") == ["1"])
+            if method == "GET" and path.startswith("/api/chat-image/"):
+                return self.chat_image(path[len("/api/chat-image/"):], url.query)
             if method == "GET" and path == "/api/chat":
                 return self.chat(url.query)
             if (method, path) in (("GET", "/api/chats"), ("POST", "/api/chats/close")):
@@ -3521,10 +3583,24 @@ class Handler(BaseHTTPRequestHandler):
             progress = {**progress, "can_stop": True}
         resolver = chat_files.Resolver(self.server.chat_files, self.server.safe_file_roots(),
                                        deny_roots=(self.server.store.dir,))
+        images = _ChatImages(self.server, agent, env_id)
         return self.reply_json(200, {**result,
-                                     "messages": [_chat_message(message, resolver, parsed=bool(thread) or message.get("tag_parsed") is True)
+                                     "messages": [_chat_message(message, resolver, images=images,
+                                                                parsed=bool(thread) or message.get("tag_parsed") is True)
                                                   for message in result["messages"]],
                                      "progress": _chat_progress(progress)})
+
+    def chat_image(self, image_id, query):
+        if not self.page_token(require_origin=False):
+            return self.reply_json(403, {"error": "refused"})
+        if self.server.demo_mode:
+            return self.reply_json(403, {"ok": False, "error": "demo"})
+        path = self.server.chat_images.get(image_id) if not query else None
+        image = path and send_screenshots.sent_image(self.server.store.dir, path)
+        if not image:
+            return self.reply_json(404, {"error": "unavailable"})
+        mime, raw = image
+        return self.reply_json(200, {"mime": mime, "data": base64.b64encode(raw).decode("ascii")})
 
     def open_chat_file(self):
         """Open or reveal a previously resolved chat file by ephemeral id."""
@@ -4035,6 +4111,133 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:   # the reasons are fixed texts without paths
             return self.reply_json(400, {"error": str(error)})
         return self.reply_json(200, sources.watched())
+
+    def minibrain_controls(self, op, data):
+        """Read or change one idle Agent session. Agent owns eligibility and confirmation."""
+        product = repoprompt.MINIBRAIN_AGENT
+        write = op in repoprompt.CONTROL_VALUES
+        check = not write and "request_id" in data
+        change = op if write else ("set_model" if "model_id" in data else "set_computer_use")
+        value_key = repoprompt.CONTROL_VALUES[change]
+        fields = {"agent"}
+        if write or check:
+            fields.update(("target", value_key, "request_id"))
+        if write:
+            fields.add("expected_revision")
+        _fields(data, fields, "controls", required=fields)
+        agent = data["agent"]
+        sid = repoprompt.strip_product_prefix(agent, product)
+        if not repoprompt.is_minibrain_agent_id(agent) or not repoprompt._send_uuid(sid):
+            raise Invalid("agent")
+        if write or check:
+            supplied = repoprompt.strip_send(data, product)["target"]
+            if (repoprompt.send_product(data) != product or not repoprompt._control_target(supplied)
+                    or supplied["session_id"].lower() != sid.lower()
+                    or not repoprompt._control_change(data, change, receipt=check)):
+                raise Invalid("controls")
+
+        def before_dispatch(status):
+            # A failed lookup says nothing about an earlier write. A new
+            # change that failed before dispatch can never have a receipt.
+            if check:
+                status = "pending" if status in ("busy", "pending") else "uncertain"
+            elif write and status in ("error", "pending", "uncertain"):
+                status = "not_sent"
+            return {"status": status}
+
+        token = self.server.minibrain_agent_token()
+        if not token or not self.server.minibrain_agent_can_send():
+            return before_dispatch("unsupported")
+        token_id = self.server.minibrain_auth.load_status()["token_id"]
+
+        provider = None
+
+        def blocked(target=None):
+            nonlocal provider
+            live = self.server.minibrain_live()
+            if not live:
+                return {"status": "unsupported"}
+            if "connection_token_id" in live and (not token_id or live["connection_token_id"] != token_id):
+                return {"status": "denied"}
+            entry = live["sessions"].get(sid.upper())
+            provider = entry and entry.get("agent_kind")
+            if (not provider or repoprompt._safe_live_id(provider) != provider or provider.lower() in ("unknown", "t3code", "t3")
+                    or (write and change == "set_computer_use" and provider != "codexExec")):
+                return {"status": "unsupported"}
+            if (entry.get("run_state") not in ("idle", "completed", "cancelled")
+                    or entry.get("has_pending_interaction", False) is not False):
+                return {"status": "busy"}
+            if target:
+                raw = repoprompt.strip_send({"target": target}, product)["target"]
+                if (raw["session_id"].lower() != sid.lower()
+                        or raw["app_epoch"].upper() != repoprompt.upper(live.get("app_epoch"))
+                        or any(raw[k].upper() != repoprompt.upper(entry.get(k)) for k in ("workspace_id", "tab_id"))):
+                    return {"status": "stale"}
+
+        def send(operation, **args):
+            if (self.server.read_only or not self.server.source_enabled(product)
+                    or self.server.minibrain_agent_token() != token):
+                return {"status": "uncertain" if operation == "receipt" else "denied"}
+            # Native confirmation can stay open for 120 seconds.
+            confirm = operation == "set_model" or (operation == "set_computer_use" and args["enabled"])
+            result = self.deliver_minibrain_op(operation, dict(args, bearer_token=token), timeout=160 if confirm else None,
+                                               controls=True, receipt_op=change if operation == "receipt" else None)
+            if result["status"] == "controls" and provider != "codexExec":
+                result["controls"]["can_set_computer_use"] = False
+            return result
+
+        if refusal := blocked():
+            return before_dispatch(refusal["status"])
+        resolved = send("resolve", target={"session_id": agent})
+        if resolved["status"] != "resolved":
+            return before_dispatch(resolved["status"])
+        target = resolved["target"]
+        if (write or check) and data["target"] != target:
+            return {"status": "stale"}
+        if refusal := blocked(target):
+            return before_dispatch(refusal["status"])
+
+        def receipt():
+            return send("receipt", request_id=data["request_id"], app_epoch=target["app_epoch"])
+
+        if check:
+            result = receipt()
+        else:
+            original_provider = provider
+            current = send("controls", target=target)
+            if current["status"] != "controls":
+                return before_dispatch(current["status"])
+            if not write:
+                return current
+            controls = current["controls"]
+            if controls["revision"] != data["expected_revision"]:
+                return {"status": "stale"}
+            if change == "set_model":
+                if not controls.get("can_set_model") or data["model_id"] not in controls["model_ids"]:
+                    return {"status": "denied"}
+            elif not controls["can_set_computer_use"]:
+                return {"status": "denied"}
+            if refusal := blocked(target):
+                return refusal
+            if provider != original_provider:
+                return {"status": "stale"}
+            result = send(change, target=target, request_id=data["request_id"],
+                          expected_revision=data["expected_revision"], **{value_key: data[value_key]})
+            if result["status"] == "uncertain":
+                result = receipt()
+        if result["status"] != "accepted":
+            return result
+        if result["target"] != target or blocked(target):
+            return {"status": "uncertain"}
+        after = send("controls", target=target)
+        if after["status"] != "controls":
+            return {"status": "uncertain"}
+        # Agent accepted the request but the operator may have changed this
+        # setting again. A verified different value ends the original attempt.
+        actual = after["controls"].get("model_id" if change == "set_model" else "computer_use_enabled")
+        if actual is None:
+            return {"status": "uncertain"}
+        return after if actual == data[value_key] else {"status": "mismatch"}
 
     def minibrain_agent_route(self, method, path):
         """Status, connect and disconnect for Minibrain Agent bearer-token auth."""
@@ -5205,7 +5408,9 @@ class Handler(BaseHTTPRequestHandler):
             tagged = tagged or threads.wrapped(data.get("text")) is not None
         self.check_send_payload({**data, "text": data.get("text") or "screenshot", "version": 1, "op": "submit"}, tagged=tagged)
         record["agent"] = target["session_id"]
-        record.update(attachment_marks([name for name, _ in batch]))
+        record.update(threads.attachment_marks([name for name, _ in batch]))
+        if batch:
+            record["image_batch"] = self.screenshot_name(target["app_epoch"], message_id)[:32]
         if t3code.is_session_id(target["session_id"]):
             record["env"] = target["persistent_binding_generation"]
         else:
@@ -5454,7 +5659,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Invalid("send payload") from None
 
-    def deliver_minibrain_op(self, op, data, *, timeout=None):
+    def deliver_minibrain_op(self, op, data, *, timeout=None, controls=False, receipt_op=None):
         """Send one Minibrain Agent v1.1 op, never logging tokens or payloads."""
         product = repoprompt.MINIBRAIN_AGENT
         payload = repoprompt.strip_send({**data, "version": 1, "op": op}, product)
@@ -5463,14 +5668,20 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise Invalid("send payload") from None
         kwargs = {"product": product}
-        if timeout is not None and not self.server.custom_send:
-            kwargs["timeout"] = timeout
+        if not self.server.custom_send:
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if controls:
+                kwargs["controls"] = True
         try:
             response = self.server.direct_send(payload, **kwargs)
         except Exception:
-            print("%s direct send failed" % product.name, file=sys.stderr)
+            if not controls:
+                print("%s direct send failed" % product.name, file=sys.stderr)
             response = repoprompt.direct_send_error(payload)
-        return repoprompt.prefix_send(repoprompt.sanitize_direct_send(payload, response), product)
+        result = (repoprompt.sanitize_controls(payload, response, receipt_op=receipt_op) if controls else
+                  repoprompt.sanitize_direct_send(payload, response))
+        return repoprompt.prefix_send(result, product)
 
     def deliver_message(self, op, data, *, attach_bearer=False, tagged=False):
         return self.server.deliver_message(op, data, from_page=attach_bearer, tagged=tagged)

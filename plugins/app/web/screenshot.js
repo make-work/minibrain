@@ -82,7 +82,7 @@ export function renderStagedAttachment(item) {
 }
 
 // Keep two device pixels per CSS pixel in the bubble. The staging strip uses the same canvas.
-function thumbnail(bitmap) {
+export function thumbnail(bitmap) {
   const {width, height} = bitmap;
   const scale = Math.min(1, 640 / width, 448 / height);
   const canvas = document.createElement('canvas');

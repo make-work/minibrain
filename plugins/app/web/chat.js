@@ -6,13 +6,13 @@ import { formatRecordDay, formatTimeHHMM } from './attention.js';
 import { agentLink, canSendAgent, openInHostLink, placeFollowUp, syncOpenInHostLink } from './render.js';
 import { hostName, stateText } from './model.js';
 import { flash, refresh } from './actions.js';
-import { openChatFile, promoteSend, stopAgent } from './server.js';
+import { openChatFile, promoteSend, readChatImage, stopAgent } from './server.js';
 import { controllers, deliveryChanged, destination, focusSession, nearConversationEnd, readActivity, sameTarget, sessionReply } from './conversation.js';
 import { queuedRead } from './read_queue.js';
 import { talks } from './marks.js';
 import { acceptedText, isSavedNotStarted, messageTooLong, noticeText, promoteNotice, sendNotice, sentStatus, stopNotice } from './delivery.js';
 import { onSentChange, recordSent, screenshotMark, sentTarget, updateSentStatus } from './sent.js';
-import { attachmentMarks, screenshotControl, screenshotScope } from './screenshot.js';
+import { attachmentMarks, screenshotControl, screenshotScope, thumbnail } from './screenshot.js';
 import { holdsReload } from './reload.js';
 import { keepsField } from './drafts.js';
 
@@ -398,12 +398,15 @@ function settleOutgoing(key, loaded, readAt) {
   const list = outgoing.get(key) || [];
   for (const sent of list) {
     if (sent.matched) continue;
-    const hit = loaded.find(message => message.role === 'user' && !sent.known.has(message.id) &&
-      (message.at == null || message.at * 1000 >= sent.at - CLOCK_SLACK_MS) && sameText(message.text, sent.text, message.files));
+    // Two screenshot-only messages have identical captions. Prefer the
+    // receipt and never move a preview onto another sender's message.
+    const hit = loaded.find(m => m.role === 'user' && !m.other && m.request && m.request === sent.request) ||
+      loaded.find(m => m.role === 'user' && !m.other && !m.request && !sent.known.has(m.id) &&
+        (m.at == null || m.at * 1000 >= sent.at - CLOCK_SLACK_MS) && sameText(m.text, sent.text, m.files));
     if (!hit) continue;
     sent.matched = hit.id;
     for (const other of list) other.known.add(hit.id);
-    if (sent.preview) {
+    if (sent.preview && (hit.request || !hit.attachment_previews)) {
       if (!previews.has(key)) previews.set(key, new Map());
       previews.get(key).set(hit.id, sent.preview);
     }
@@ -438,14 +441,76 @@ function formatChatTime(ms) {
 
 const outcomes = {sending: 'Sending...', sent: 'Sent', queued: 'Queued', not_started: 'Saved · did not start'};
 
-function previewCanvas(preview) {
-  const canvas = preview.cloneNode();
-  canvas.getContext('2d').drawImage(preview, 0, 0);
+// Keep just a thumbnail in the bubble. Full-size data lives only in the open viewer.
+function showPicture(slot, canvas, id, name) {
   canvas.className = 'chat-shot';
   canvas.style.width = Math.max(1, canvas.width / 2) + 'px';
   canvas.setAttribute('role', 'img');
   canvas.setAttribute('aria-label', 'Sent screenshot');
-  return canvas;
+  const zoom = el('button', 'chat-shot-open');
+  zoom.type = 'button';
+  zoom.setAttribute('aria-label', 'Open ' + (name || 'screenshot'));
+  zoom.appendChild(canvas);
+  zoom.addEventListener('click', async () => {
+    if (app.ui.obfuscate || zoom.hasAttribute('aria-busy')) return;
+    zoom.setAttribute('aria-busy', 'true');
+    const url = id && await readChatImage(id).catch(() => null);
+    zoom.removeAttribute('aria-busy');
+    if (zoom.isConnected && !app.ui.obfuscate && zoom.getClientRects().length) {
+      H.openLightbox(url || canvas.toDataURL(), name || 'Screenshot', zoom);
+    }
+  });
+  if (name) slot.prepend(zoom);
+  else slot.replaceChildren(zoom);
+}
+
+// An old screenshot starts as the normal attachment mark. Read only those in
+// view, in the same slot as the original file, never by matching caption text.
+export function chatPictures(list) {
+  const observer = new IntersectionObserver(entries => {
+    for (const {target: slot, isIntersecting} of entries) {
+      if (!isIntersecting || !list.contains(slot) || app.ui.obfuscate) continue;
+      observer.unobserve(slot);
+      const id = slot.dataset.pendingShot;
+      if (!id) continue;
+      delete slot.dataset.pendingShot;
+      void load(slot, id);
+    }
+  });
+  async function load(slot, id) {
+    try {
+      const url = await readChatImage(id);
+      if (!url || app.ui.obfuscate || !list.contains(slot)) return;
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      if (!app.ui.obfuscate && list.contains(slot)) showPicture(slot, thumbnail(image), id, slot.dataset.fileName);
+    } catch { /* The file may have expired. Leave its mark in place. */ }
+  }
+  return {
+    sync() {
+      observer.disconnect();
+      if (!app.ui.obfuscate) for (const slot of list.querySelectorAll('[data-pending-shot]')) observer.observe(slot);
+    },
+    dispose() { observer.disconnect(); },
+  };
+}
+
+function attachmentSlot(name, preview, id) {
+  const slot = el('div', 'chat-attachment');
+  if (name || !preview) {
+    const chip = slot.appendChild(el('span', 'chat-attached-file'));
+    chip.append(screenshotMark(name ? 'File attached' : 'Screenshot attached'), ' ' + (name || 'Screenshot'));
+  }
+  if (preview) {
+    const canvas = preview.cloneNode();
+    canvas.getContext('2d').drawImage(preview, 0, 0);
+    showPicture(slot, canvas, id, name);
+  } else if (id) {
+    slot.dataset.pendingShot = id;
+    if (name) slot.dataset.fileName = name;
+  }
+  return slot;
 }
 
 // Who wrote a message that reached this agent, when he did not.
@@ -457,21 +522,16 @@ function senderName({other, sender, text}) {
 
 // `said` words the status; `answer`: his choice or answer stands out from what he only said.
 // `other`: another agent wrote it to this one. It never looks like his own words.
-export function messageNode({other = false, sender = '', role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', attachments, preview = null, answer = false, files = null, env = ''}) {
+export function messageNode({other = false, sender = '', role, text, at, status = '', said = outcomes[status], attached = false, attachment = '', attachments, attachment_previews: images, preview = null, answer = false, files = null, env = ''}) {
   const mine = role === 'user' && !other, node = el('div', 'chat-msg ' + (mine ? 'out' : other ? 'out from-agent' : 'in'));
   const bubble = node.appendChild(el('div', 'chat-bubble ' + (mine ? 'out' : 'in')));
   const fileMap = buildFileMap(files);
   if (mine) {
     const marks = attachments || (attachment || attached || preview ? [attachment] : []);
-    marks.forEach((name, index) => {
-      const picture = preview?.[index];
-      if (picture) bubble.append(previewCanvas(picture));
-      if (name || !picture) {
-        const chip = el('span', 'chat-attached-file');
-        chip.append(screenshotMark(name ? 'File attached' : 'Screenshot attached'), ' ' + (name || 'Screenshot'));
-        bubble.append(chip);
-      }
-    });
+    if (marks.length) {
+      const gallery = bubble.appendChild(el('div', 'chat-attachments'));
+      marks.forEach((name, i) => gallery.appendChild(attachmentSlot(name, preview?.[i], images?.[i])));
+    }
     const words = el('span', 'chat-text'), decided = answer && /^(?:Choice|Action|Answer): [^\n]*/.exec(text)?.[0];
     if (decided) words.append(el('strong', '', decided));
     appendTextWithFiles(words, decided ? text.slice(decided.length) : text, fileMap, true);
@@ -567,6 +627,7 @@ function createPane(agent, key) {
   const older = log.appendChild(el('button', 'chat-older', 'Load older'));
   older.type = 'button';
   const list = log.appendChild(el('div', 'chat-list'));
+  const pictures = chatPictures(list);
   const note = log.appendChild(el('div', 'chat-note'));
   note.setAttribute('role', 'status');
   const noteText = note.appendChild(el('span'));
@@ -880,12 +941,12 @@ function createPane(agent, key) {
       for (const message of loaded) {
         const preview = shots?.get(message.id) || null;
         const signature = JSON.stringify([message.role, stableMessageText(message.text, message.files), message.at,
-          message.screenshot === true, message.attachment || '', message.attachments, stableMessageFiles(message.files), !!preview, senderName(message)]);
+          message.screenshot === true, message.attachment || '', message.attachments, message.attachment_previews, stableMessageFiles(message.files), !!preview, senderName(message)]);
         let held = drawn.get(message.id);
         if (held?.signature !== signature) {
           held = {signature, node: messageNode({role: message.role, other: message.other, sender: message.sender, text: message.text, env: t3Env(cur),
             at: message.at == null ? NaN : message.at * 1000, attached: message.screenshot === true,
-            attachment: message.attachment || '', attachments: message.attachments, files: message.files || null, preview})};
+            attachment: message.attachment || '', attachments: message.attachments, attachment_previews: message.attachment_previews, files: message.files || null, preview})};
           held.node.dataset.messageId = message.id;
           drawn.set(message.id, held);
         }
@@ -953,6 +1014,7 @@ function createPane(agent, key) {
       next = next.nextSibling;
       gone.remove();
     }
+    pictures.sync();
     older.hidden = masked || earlier === null;
     noteText.textContent = masked ? 'Messages hidden'
       : problem ? sendNotice(problem, cur.host) || 'Conversation unavailable'
@@ -1135,6 +1197,7 @@ function createPane(agent, key) {
     }
     state.request = {id: H.requestId(), epoch: state.target.app_epoch, target: state.target, name: to.name, text: words,
       context: 'Map', allowResume: warned, sent, record: {kind: 'chat', name: to.name, words}};
+    sent.request = state.request.id;
     await H.submitDelivery(key, state, words, accept, undefined, image);
     H.dropMovedScreenshot(key, state, to.id);
     if (state.sent === sent) {   // not taken, or nobody knows
@@ -1212,6 +1275,7 @@ function createPane(agent, key) {
       disposed = true;
       detach();
       resized.disconnect();
+      pictures.dispose();
       activity.dispose();
       loaded = [];
       newest = null;

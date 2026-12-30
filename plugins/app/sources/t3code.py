@@ -49,7 +49,7 @@ from contextlib import closing
 from functools import lru_cache
 
 import tasks
-from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_names, finder, head_line, outline, own, parse_tag, split_files, strip_words, tag_message
+from threads import BRIDGE_MARK, NEW_CHAT, NEW_THREAD, NOTICE_MARK, bare, display_tag, file_marks, finder, head_line, outline, own, parse_tag, split_files, strip_words, tag_message
 
 from .repoprompt import SEND_TARGET_KEYS, _safe_live_id, minibrain_roots, repo_folder
 from .state_io import replace_json
@@ -1078,22 +1078,17 @@ def _chat_page_from_doc(page, sent=None, display_tags=False):
         extra = {"sender": AGENT_PREFIX + item["senderThreadId"]} if marks["other"] and _raw_id(item.get("senderThreadId")) else {}
         verified = bool(sent and _map_item(item) and _raw_id(item.get("messageId"))
                         and sent.get(item["messageId"]) == _digest(text))
+        if verified:
+            extra["_map_verified"] = True
         if verified and text.startswith(USER_PREFIX):
             text = text[len(USER_PREFIX):]
         elif verified and display_tags:
             tag = parse_tag(text)
             if tag:
                 _, files = split_files(tag["body"])
-                names = file_names(files)
+                extra.update(file_marks(files))
                 text = display_tag(tag["attrs"], tag["body"])
                 extra["tag_parsed"] = True
-                if None in names:
-                    extra["screenshot"] = True
-                first_file = next((name for name in names if name), None)
-                if first_file:
-                    extra["attachment"] = first_file
-                if len(names) > 1:
-                    extra["attachments"] = names
         found.append((item["position"], {
             "id": item_id if isinstance(item_id, str) and item_id else str(item["position"]), "role": role,
             "text": text + ("\u2026" if item.get("textTruncated") is True else ""), "at": _unix(item.get("updatedAt")),

@@ -1,6 +1,7 @@
 // Focus Stage modal and shared rich declarative decision-card renderers.
 
 import { app, groupOf, INBOX_IN_CHAT } from './state.js';
+import { syncAgentControls } from './agent_controls.js';
 import { $, ago, appendLinkedText, clamp, deliveryDay, deliveryLabel, dueWord, el, formatSnoozeStatus, formatSnoozeUntil, hostOfId, store, svg, t3Env } from './util.js';
 import { ackPayload, backlogIcon, bellIcon, infoIcon, threadsIcon, formatCalendarDay, formatRecordDate, formatRecordDay, formatTimeHHMM, isActiveWork, isDismissedReply, isLateWork, isResolvedReply, itemFacts, itemMeta, markAckSeen, pickAgentFocusTab, replyLine } from './attention.js';
 import { agentLink, canChatAgent, chatIcon, hostBadge, hostOpenMark, openInHostLink, syncOpenInHostLink } from './render.js';
@@ -71,8 +72,7 @@ export function configureFocus(host) {
   host.sawTalk = sawTalk;
   configureTalk(host);
   configureChatWorkspace({
-    ...host, openFocusStage, openChat, selectTopic, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem, renderMessageBox,
-    followedThread, settleSelectedTopic, restoreSelectedTopic, restoreDismissedTask, compactTask, taskDiscussionHeld,
+    ...host, openFocusStage, openChat, selectTopic, keepsFocus, projectCurrentInbox, messageDrafts, messageKey, threadItem,
     renderTopicDetail, captureFocusView, restoreFocusView, calmFyis, syncUndoBannerDom, leaveReviewLayer,
     suspendInbox: () => ({...captureInbox(), linkOrigin: fs.linkOrigin, fresh: [...freshAcks]}),
   });
@@ -779,7 +779,7 @@ function renderVersionSwitch(it, key, onChange) {
     btn.addEventListener('click', () => {
       if (getHeroVersion(key) === ver) return;
       setHeroVersion(key, ver);
-      if (INBOX_IN_CHAT) cameUp(btn.closest('.chat-expanded') || $('popover'));
+      if (INBOX_IN_CHAT) cameUp(btn.closest('.chat-expanded, .chat-slot') || $('popover'));
       onChange?.(ver);
     });
     box.appendChild(btn);
@@ -1583,7 +1583,7 @@ export function isFocusStageOpen() {
 export function holdingFocusStage() {
   const popover = $('popover');
   if (!isFocusStageOpen()) return false;
-  if (selectingTalk()) return true;
+  if (selectingTalk() || popover.querySelector('.chat-control[aria-expanded=true]')) return true;
   const active = document.activeElement;
   if (active?.matches('.fs-kept')) return true;
   if (active && popover.contains(active) && !active.closest('.fs-chat') && !(active.matches('.fs-followup-in') && !active.value) &&
@@ -1745,24 +1745,25 @@ function showFocusStage(tab, {
   list = null,
   owner = null,
   restoring = false,
-  enlarge = false,
+  restoreDrawer = false,
   resume = null,
 } = {}) {
   if (!app.model) return;
   const popover = $('popover');
+  const toggleFocused = trigger && trigger === document.activeElement;
   navigation++;
   fs.next = fs.pausedNext = fs.shown = null;
   if (!INBOX_IN_CHAT) clearUndoBanner();
   else $('workspace').querySelector(':scope > .chat-receipt')?.remove();
   H.prepareFocusStage();
-  const slot = trigger?.closest?.(INBOX_IN_CHAT ? '.chat-slot, .chat-chip' : '.chat-slot');
+  const slot = trigger?.closest?.(INBOX_IN_CHAT ? '.chat-slot, .chat-chip, article.chat-expanded' : '.chat-slot');
   const chatAgent = slot && slot.dataset.agentId === agentId ? app.model.allById.get(agentId)
     : INBOX_IN_CHAT && owner?.id && verifiedCompose(owner) ? app.model.allById.get(owner.id) : null;
   fs.trigger = {node: trigger, agentId, slot, chatAgent};
   fs.linkOrigin = linkOrigin;
   fs.revealed = reveal;
   const preferList = !agentId && !sessionView && !wantedKey && !wantedTopicId && !unreadOnly && tab !== 'session';
-  beginReview(popover, trigger, list ?? preferList, restoring, enlarge, resume?.slim);
+  beginReview(popover, trigger, list ?? preferList, restoring, resume?.slim, restoreDrawer);
   fs.sessionAgentId = null;
   fs.agentId = agentId && focusAgent(agentId) ? agentId : null;
   fs.cardAgentId = fs.compose = fs.sessionOrigin = null;
@@ -1846,7 +1847,13 @@ function showFocusStage(tab, {
   setActiveTabMeta(targetSection);
   const chat = renderFocusStage();
   if (restoring && INBOX_IN_CHAT) return;
-  if (chat) chat.focus();
+  // Keep keyboard focus on the control being replaced. An overlay also
+  // needs focus on the list because the composer is covered.
+  if (INBOX_IN_CHAT && trigger?.matches?.('.chat-list-toggle') && (toggleFocused || popover.classList.contains('review-list'))) {
+    const sidebar = popover.querySelector('.review-sidebar');
+    if (sidebar?.getClientRects().length) sidebar.focus({preventScroll: true});
+    else focusReviewList();
+  } else if (chat) chat.focus();
   else if (INBOX_IN_CHAT && trigger?.matches?.('.chat-expand') && focusMessage()) return;
   else {
     scrollRailToSection(targetSection, {instant: true});
@@ -1926,7 +1933,8 @@ keepsPlace('inbox', () => {
   return {
     section, agentId, project, expanded, selectedTopicId, selectedKey, sessionView, sessionAgentId, sessionOrigin,
     compose, snoozedOpen, settledOpen, from: trigger?.agentId, view,
-    ...(INBOX_IN_CHAT ? {list: $('popover').classList.contains('review-list'), reveal: fs.revealed,
+    ...(INBOX_IN_CHAT ? {list: $('popover').matches('.review-list, .review-small:not(.single-pane, .review-folded)'), reveal: fs.revealed,
+      drawer: $('popover').classList.contains('review-small'),
       owner: trigger?.chatAgent && agentRef(trigger.chatAgent)} : {}),
     versions: [...heroVersions], fresh: [...freshAcks],
   };
@@ -1943,7 +1951,7 @@ export function restoreFocusStage() {
     agentId: place.agentId,
     sessionView: !!place.sessionView,
     sessionAgentId: place.sessionAgentId || null,
-    list: place.list, reveal: place.reveal, owner: place.owner, restoring: true,
+    list: place.list, reveal: place.reveal, owner: place.owner, restoring: true, restoreDrawer: !!place.drawer,
   });
   if (!isFocusStageOpen()) return;
   for (const key of place.fresh || []) freshAcks.add(key);
@@ -2033,7 +2041,7 @@ export function focusReturnTarget(trigger = fs.trigger) {
 function focusActiveJump() {
   const root = $('popover');
   const target = root.matches('.single-pane:not(.review-list)') ? root.querySelector('.fs-card')
-    : root.querySelector('.fs-jump-pill.active, .fs-jump-pill.located');
+    : root.querySelector('.fs-rail-chat[aria-current=page], .fs-jump-pill.active, .fs-jump-pill.located');
   target?.focus({preventScroll: true});
 }
 
@@ -2454,7 +2462,7 @@ function focusReviewList() {
   const root = $('popover');
   // A closed subject may have lost its row and left the current section empty.
   // An empty search box would consume the next Escape instead of closing.
-  const row = root.querySelector('.fs-row.active') || root.querySelector('.fs-jump-pill.active:enabled') ||
+  const row = root.querySelector('.fs-rail-chat[aria-current=page], .fs-row.active') || root.querySelector('.fs-jump-pill.active:enabled') ||
     root.querySelector('.fs-jump-pill:enabled') || root.querySelector('.fs-close-btn');
   row?.focus({preventScroll: true});
   row?.scrollIntoView({block: 'nearest'});
@@ -2559,7 +2567,7 @@ export function handleFocusKeydown(e, anywhere = false) {
   }
   if (e.key === '/') {
     const inp = popover.querySelector('.fs-search-in');
-    if (inp && !inp.hidden) {
+    if (inp && !inp.hidden && !popover.classList.contains('review-empty')) {
       e.preventDefault();
       if (singleDetail) showReviewList(true);
       else unfoldReviewList();
@@ -2957,25 +2965,30 @@ function renderAgentLine(cls, {name, abbr, cliClass, project = '', agent = null,
   const line = el('div', cls), disc = cliDiscEl(abbr, cliClass, small);
   if (disc) line.appendChild(disc);
   if (name) line.appendChild(el('strong', 'fs-agent-name', name));
-  if (agent && !agent.brain) line.appendChild(agentStatus(agent));
+  if (agent && !agent.brain) line.appendChild(agentStatus(agent, line.classList.contains('review-agent')));
   if (!agent && NOBODY[why]) line.appendChild(runPill(null, why));
   if (!app.ui.obfuscate && project && project !== name) line.appendChild(el('span', 'fs-project', project));
   return line;
 }
 
-// Explicit Session button + external host link (↗).
-function agentTools(agent, it = null) {
+function sessionButton(agent, rail = false) {
+  if (app.ui.obfuscate || app.graph?.demo || !canChatAgent(agent) || !focusAgent(agent.id)) return null;
+  const btn = el('button', 'fs-chat-btn' + (rail ? ' fs-rail-chat fs-jump-pill' : ''));
+  btn.type = 'button';
+  btn.dataset.fsCtrl = rail ? 'full-chat' : 'session';
+  btn.dataset.noGuard = 'true';
+  const label = rail ? 'Full chat' : 'Session';
+  btn.setAttribute('aria-label', label + ' · ' + agent.name);
+  btn.append(chatIcon(rail), rail ? el('span', 'fs-jump-label', label) : label);
+  btn.addEventListener('click', () => openChat(agent.id));
+  return btn;
+}
+
+// The general inbox follows the selected card. An agent window has one fixed conversation in its list.
+function agentTools(agent, it = null, withSession = true) {
   const tools = [], open = agent && !agent.closed && !app.ui.obfuscate;
-  if (open && canChatAgent(agent) && focusAgent(agent.id) && !app.graph?.demo) {
-    const sessionBtn = el('button', 'fs-chat-btn');
-    sessionBtn.type = 'button';
-    sessionBtn.dataset.fsCtrl = 'session';
-    sessionBtn.dataset.noGuard = 'true';
-    sessionBtn.setAttribute('aria-label', 'Session · ' + agent.name);
-    sessionBtn.append(chatIcon(), 'Session');
-    sessionBtn.addEventListener('click', () => openChat(agent.id));
-    tools.push(sessionBtn);
-  }
+  const session = withSession && sessionButton(agent);
+  if (session) tools.push(session);
   const href = open ? agentLink(agent) : null;
   if (href) {
     const link = H.openRef(href, agent.name);
@@ -3077,7 +3090,8 @@ function renderWindowHead(proj, conversation) {
   const sessionAgent = fs.sessionView && fs.sessionAgentId ? focusAgent(fs.sessionAgentId)
     : INBOX_IN_CHAT && fs.cardAgentId ? focusAgent(fs.cardAgentId)
     : proj.agent || (fs.cardAgentId ? focusAgent(fs.cardAgentId) : null);
-  const own = sessionAgent && !(INBOX_IN_CHAT && fs.compose) ? agentTools(sessionAgent) : [];
+  const own = sessionAgent && !(INBOX_IN_CHAT && fs.compose)
+    ? agentTools(sessionAgent, null, !INBOX_IN_CHAT || proj.agent?.id !== sessionAgent.id) : [];
   if (INBOX_IN_CHAT && sessionAgent && !fs.compose) {
     const identity = 'review-agent fs-agent-facts' + (fs.sessionView ? ' fs-session-agent' : '');
     end.prepend(renderAgentLine(identity, {name: sessionAgent.name, agent: sessionAgent,
@@ -3288,11 +3302,18 @@ function syncSectionPill(btn, p) {
 function renderRail(proj, activeTopicId, detail) {
   const rail = el('aside', 'fs-rail');
   rail.dataset.section = fs.section;
+  const chat = INBOX_IN_CHAT && proj.agent && !fs.compose && sessionButton(proj.agent, true);
+  const fullChat = chat && fs.sessionView && (fs.sessionAgentId || fs.agentId) === proj.agent.id;
   const jumpBar = el('nav', 'fs-jump-bar');
   jumpBar.setAttribute('aria-label', 'Sections');
+  if (fullChat) {
+    chat.setAttribute('aria-current', 'page');
+    chat.classList.add('active');
+  }
+  if (chat) jumpBar.appendChild(chat);
   const pills = sectionPills(proj);
   for (const [id, p] of Object.entries(pills)) {
-    const isAct = fs.section === id;
+    const isAct = fs.section === id && !fullChat;
     const btn = el('button', 'fs-jump-pill' + (isAct ? ' active located' : ''));
     btn.type = 'button';
     btn.dataset.fsJump = id;
@@ -3778,23 +3799,10 @@ const answersOnEnter = it => !it.actions?.length && (!it.choices?.length || !!pi
 // A task card answers with the same words. Its buttons are the `row` below the field, where it places `send`. `onEnter`: Enter
 // answers there, and `send` only talks. Nothing is sent while `held()`: the words are on their way with an answer or a reply. `spent`: they may have
 // arrived with one, so only an edit, told to `edit`, makes them new.
-function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, compact = null, slot = null}) {
+function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null, held = () => false, spent = () => false, edit = () => {}, row = null, onEnter = null, accepted = () => {}, cardKind = 'task', closedCard = false, slot = null}) {
   const key = itemKey(it), deliveryKey = messageKey(it), open = tab !== 'activity' && !closedCard;
   const state = H.pendingSends.get(deliveryKey) || {keepFailed: true, draft: messageDrafts.get(deliveryKey) || ''};
   state.keepFailed = true;
-  // In a compact task one field shows both the answer's and the discussion's delivery status.
-  const taskKey = compact?.taskDetail && cardKey('task', it);
-  const answerState = taskKey && (H.pendingSends.get(taskKey) || {keepFailed: true});
-  let reply, picked;
-  if (answerState) {
-    H.syncCardRevision(it, taskKey, answerState, wrote(deliveryKey) || hasPins(deliveryKey));
-    picked = pickedOption(it);
-    if (answersOnEnter(it)) onEnter = () => {
-      if (held() || hasActiveDelivery(deliveryKey) || !compact.fits() || pickedOption(it) !== picked) return;
-      reply.answerOnEnter();
-    };
-    edit = () => H.forgetOutcome(taskKey, answerState);
-  }
   // A new chat gets its id from his words as it goes out. Until then the field counts one of the same length.
   const replyTarget = it.fresh ? null : it.talk ? threadOf(it) : it.bridge ? itemKey(it) : replyTo(it);
   const wireFor = (words, chat) => messageTag({from: 'user', reply_to: it.fresh ? (chat || chatId(words)) : replyTarget,
@@ -3810,10 +3818,14 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   const box = el('div', 'fs-message');
 
   const chatting = !!(it.talk || it.fresh);
+  // The draft belongs to the delivery until accepted. A reopened editor must
+  // show the same pending state and recover the original words on refusal.
+  const followUp = !it.fresh && (!open || chatting);
+  const sendingFollowUp = () => followUp && state.busy && !state.uncertain;
   if (state.draft || state.attachments) rememberDraft(it, agent, deliveryKey);
   if (INBOX_IN_CHAT && it.fresh) {
     box.appendChild(el('div', 'fs-message-label', `Message · ${agent.name} · ${agent.win.name}`));
-  } else if (INBOX_IN_CHAT && !compact) {
+  } else if (INBOX_IN_CHAT) {
     const action = onEnter ? 'Answer' : !open || chatting ? 'Follow-up' : 'Discuss';
     box.appendChild(el('div', 'fs-message-label', `${action} · ${it.title || it.id}`));
   } else if (open && !chatting && !row) box.appendChild(el('div', 'fs-message-label', onEnter ? 'Answer' : 'Discussion'));
@@ -3821,7 +3833,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   const form = el('form', 'fs-note-row fs-followup-row');
   const input = el('textarea', 'card-note-in fs-followup-in'), label = open && !chatting ? (onEnter ? 'Discuss' : 'Discuss ↵') : 'Send ↵';
   input.rows = 1;
-  input.value = state.draft || '';
+  input.value = sendingFollowUp() ? '' : state.draft || '';
   composerPlaceholder(input, onEnter ? 'Answer...' : open ? `Message ${agent.name}...` : `Send follow-up to ${agent.name}...`);
   const address = box.querySelector('.fs-message-label');
   input.setAttribute('aria-label', INBOX_IN_CHAT && address ? `${agent.name} · ${address.textContent}`
@@ -3886,24 +3898,24 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   }
 
   function sync({resetDraft = false} = {}) {
-    if (resetDraft) input.value = '';
+    if (resetDraft || sendingFollowUp()) input.value = '';
+    else if (followUp && !input.value && state.draft) input.value = state.draft;
     const over = tooLong();
-    const outcome = answerState && (answerState.busy || answerState.uncertain || answerState.failed || answerState.stopped) ? answerState : state;
     syncLock();
     if (hostOpen) syncOpenInHostLink(hostOpen, app.model ? app.model.allById.get(agent.id) || null : agent);
-    send.textContent = H.syncStopped(stopped, outcome, agent) ? resumeLabel(label) : label;
-    send.hidden = !!outcome.uncertain;
+    send.textContent = H.syncStopped(stopped, state, agent) ? resumeLabel(label) : label;
+    send.hidden = !!state.uncertain;
     attachment?.draw();
-    checkBtn.hidden = !H.canCheck(outcome);
-    checkBtn.disabled = !!outcome.busy;
-    if (failOpen) failOpen.hidden = !outcome.failed && !outcome.uncertain;
-    notice.textContent = over ? 'Over 8192 bytes' : noticeText(outcome.notice, app.ui.obfuscate);
+    checkBtn.hidden = !H.canCheck(state);
+    checkBtn.disabled = !!state.busy;
+    if (failOpen) failOpen.hidden = !state.failed && !state.uncertain;
+    notice.textContent = over ? 'Over 8192 bytes' : sendingFollowUp() ? 'Sending...' : noticeText(state.notice, app.ui.obfuscate);
     status.hidden = !notice.textContent && checkBtn.hidden && (!failOpen || failOpen.hidden);
-    if (!compact) deliveryChanged(deliveryKey);
+    deliveryChanged(deliveryKey);
     change();
   }
 
-  const detach = compact || slot ? H.attachDeliveryView(deliveryKey, state, sync) : null;
+  const detach = slot ? H.attachDeliveryView(deliveryKey, state, sync) : null;
   if (!detach) state.render = opts => {
     deliveryChanged(deliveryKey);
     const revised = dropRevisedScreenshots();
@@ -3956,7 +3968,6 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
 
   // The item may have been revised, closed or handed to another agent while typing held back the redraw.
   function itemChanged() {
-    if (compact && !compact.fits()) return true;
     if (slot && !slot.fits()) return true;
     if (chatting || closedCard) return false;
     const live = currentItem(key);
@@ -3965,7 +3976,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
   }
   function reviewAgain() {
     if (state.obfuscated || app.ui.obfuscate) return;
-    if (compact || slot || !isFocusStageOpen()) {
+    if (slot || !isFocusStageOpen()) {
       flash('Item changed');
       syncChatWorkspace();
       return;
@@ -3997,7 +4008,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
       if (!e.repeat) form.requestSubmit();   // a held Enter that came to this field must not send the saved draft
     }
   });
-  if (!compact && !slot && !it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
+  if (!slot && !it.fresh) leaveOnEscape(input, state);   // New chat closes at once, and keeps it all
   form.addEventListener('submit', e => {
     e.preventDefault();
     (onEnter || sendMessage)();
@@ -4021,7 +4032,7 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     if (changed || !state.target || state.obfuscated || !H.sendEnabled(agent) || state.attachments !== image) {
       state.busy = false;
       if (changed || !(state.failed || H.isStopped(state, agent)) || app.ui.obfuscate || state.obfuscated) H.releasePending(deliveryKey, state);
-      if (changed) { reviewAgain(); return; }
+      if (changed) { state.render?.(); reviewAgain(); return; }
       showUnsentMessage(state, agent, tab, key, href);
       return;
     }
@@ -4042,16 +4053,10 @@ function renderMessageBox(it, {agent, href, tab, change = () => {}, pins = null,
     syncFocusPendingAcks();
   }
   checkBtn.addEventListener('click', () => {
-    if (answerState && H.canCheck(answerState)) return reply.checkAnswer();
     if (H.sendEnabled(agent)) H.checkDelivery(deliveryKey, state, state.request?.onAccepted || accept, lockedNotice(agent));
   });
   const message = {box, send, state, sync, syncLock, edited, detach, locked: () => H.deliveryLocked(state)};
   if (slot) slot.message = message;
-  if (answerState) {
-    const notes = pinnedNotes(it, activeHeroImage(it, key, picked));
-    reply = taskAnswers(it, {detail: compact.taskDetail, message, state: answerState, status, stopped, sel: picked, notes, syncFooterState: sync});
-    message.detach = () => { detach(); reply.detach(); };
-  }
   return message;
 }
 
@@ -4606,30 +4611,6 @@ function nextNowButton(proj) {
   return btn;
 }
 
-// The compact card shows the exact option picked in the inbox.
-function compactTask(topic) {
-  if (!topic.cardKey || topic.isChat) return null;
-  const {replyObj, srcCard} = threadDecision(topic);
-  const card = topic.isOpenDecision ? topic.card : srcCard;
-  if (!card) return null;
-  const body = el('div', 'chat-task');
-  body.appendChild(el('h2', 'fs-title', card.title || topic.title));
-  // An earlier turn may still be waiting when the agent asks the question again.
-  if (!topic.isOpenDecision && topic.statusLabel) body.appendChild(fact(topic.statusLabel));
-  if (replyObj && !topic.isOpenDecision) body.appendChild(renderDecision(replyObj, card));
-  else {
-    const picked = pickedOption(card);
-    renderQuestionBody(body, card, itemKey(card), picked || card.choices?.find(c => c.recommended),
-      {editable: false, locked: true, selectedKey: picked?.key});
-  }
-  return body;
-}
-
-function taskDiscussionHeld({topic, item, key}) {
-  return hasPins(key) || hasActiveDelivery(cardKey('task', item)) || needsReviewMap.has(topic.topicId) ||
-    (wrote(key) && wordsFor.has(key) && wordsFor.get(key) !== item.content_hash);
-}
-
 function threadItem(topic, agent) {
   if (topic.isChat) return chatItem(topic.talk || {agent: agent.id, env: topic.agentEnv, thread: topic.topicId.slice(5)}, topic.title);
   return topic.card || resolvedCardFor(topic.cardKey, topic.title, agent.id);
@@ -4766,6 +4747,10 @@ function renderThreadDetail(topic, proj, slot = null) {
   detail.tabIndex = -1;
 
   const scroll = detail.appendChild(el('div', 'fs-scroll'));
+  if (slot) {
+    scroll.tabIndex = 0;
+    scroll.setAttribute('role', 'log');
+  }
   const facts = [];
   if (topic.statusLabel) {
     facts.push(fact(topic.statusLabel, topic.hasIssue ? 'over' : topic.statusLabel === 'Done' ? 'done' : ''));
@@ -6748,14 +6733,16 @@ function syncModelTag(tag, agent) {
   const known = agent && !app.ui.obfuscate && !agent.closed && !agent.stale && t3Env(agent) === tag.dataset.modelEnv && agent.model !== 'default';
   const label = known ? H.modelLabel(agent.model, agent.effort) : '';
   const badge = label && app.ui.multiHost ? hostBadge(agent) : null, shown = JSON.stringify([label, badge?.title]);
+  if (tag.hasAttribute('data-control-header')) return syncAgentControls(tag, agent, label, badge);
   if (tag.dataset.shown !== shown) {
     tag.dataset.shown = shown;
     tag.replaceChildren(...(badge ? [badge, label] : [label]));
   }
   tag.hidden = !label;
 }
-function agentStatus(agent) {
+function agentStatus(agent, header = false) {
   const status = document.createDocumentFragment(), tag = el('span', 'fs-agent-model');
+  if (header) tag.dataset.controlHeader = '';
   tag.dataset.modelAgent = agent.id;
   tag.dataset.modelEnv = t3Env(agent);
   syncModelTag(tag, agent);
@@ -6896,6 +6883,20 @@ export function renderFocusStage(refresh = false, scopeChanged = false) {
     fs.selectedTopicId = fs.selectedKey = fs.card = fs.cardAgentId = null;
   }
   askTitles();
+
+  // A search with no matches still needs its rail. If the last item vanished,
+  // hide the list but keep any retained card or draft in place.
+  const empty = INBOX_IN_CHAT && proj.agent && !fs.compose && !fs.query && !proj.byTopic.size;
+  popover.classList.toggle('review-empty', !!empty);
+  if (empty) {
+    showReviewList(false);
+    if (!fs.sessionView && !fs.card && !app.ui.obfuscate && !app.graph?.demo && canChatAgent(proj.agent)) {
+      fs.sessionView = true;
+      fs.sessionAgentId = proj.agent.id;
+      fs.sessionOrigin = null;
+      setActiveTabMeta(fs.section);
+    }
+  }
 
   // Explicit full-transcript Session deep dive
   const sessionAgent = fs.sessionView ? focusAgent(fs.sessionAgentId || fs.agentId || fs.cardAgentId) : null;

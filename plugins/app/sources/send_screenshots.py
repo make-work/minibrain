@@ -258,6 +258,47 @@ def _artifact(info):
             and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1)
 
 
+def sent_image(state, path, *, probe=False):
+    """Check an exact Map wire path. Probe only the start and end markers when listing chat."""
+    name = os.path.basename(path)
+    if NAME.fullmatch(name):
+        folder = DIRECTORY
+    elif ATTACH_NAME.fullmatch(name):
+        folder = ATTACH_DIRECTORY
+    else:
+        return None
+    if path != os.path.join(state, folder, name):
+        return None
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in ('.png', '.jpg', '.jpeg'):
+        return None
+    try:
+        with directory(state, folder=folder) as fd:
+            handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                info = os.fstat(handle)
+                if (not _artifact(info) or not 50 <= info.st_size <= LIMIT
+                        or info.st_mtime <= time.time() - MAX_AGE):
+                    return None
+                if ext == '.png':
+                    mime, start, end = 'image/png', SIGNATURE + b'\x00\x00\x00\rIHDR', b'\x00\x00\x00\x00IEND\xaeB\x60\x82'
+                else:
+                    mime, start, end = 'image/jpeg', b'\xff\xd8\xff', b'\xff\xd9'
+                if probe:
+                    if (os.pread(handle, len(start), 0) == start
+                            and os.pread(handle, len(end), info.st_size - len(end)) == end):
+                        return mime, None
+                else:
+                    raw = os.read(handle, info.st_size + 1)
+                    if len(raw) == info.st_size and raw.startswith(start) and raw.endswith(end):
+                        return mime, raw
+            finally:
+                os.close(handle)
+    except OSError:
+        pass
+    return None
+
+
 def remove(fd, name):
     try:
         if _artifact(os.stat(name, dir_fd=fd, follow_symlinks=False)):

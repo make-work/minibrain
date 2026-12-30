@@ -8,7 +8,7 @@ import { endWhenStuck, idle } from './server.js';
 import { activeQuery, applyFilter, closeConnectionBox, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, closeStage, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openPresence, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, slowLiveAway, syncSettings, syncTableSelection, toggleTable } from './panels.js';
 import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
-import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, leaveMiddle, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats, reviewOwnsEscape } from './chat_workspace.js';
+import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats, reviewOwnsEscape } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
 import { cancelDrag, closeMenu } from './interact.js';
 import { closeDecorationSearch } from './decorations.js';
@@ -355,11 +355,17 @@ document.addEventListener('keydown', function (e) {
     const tipOpen = !$('tip').hidden, inTip = $('tip').contains(document.activeElement);
     hideTip();
     if (cancelDrag() || closeDecorationSearch() || closeMenu()) return;
+    const controls = document.querySelector('.chat-control[aria-expanded=true]');
+    if (controls) {
+      e.preventDefault();
+      controls.popoverTargetElement?.hidePopover();
+      controls.focus({preventScroll: true});
+      return;
+    }
     // A preview, a filter or the Roadmap gets Escape before the window row.
     const chats = !inTip && !(e.target === search && search.value) && !e.target.closest?.('#roadmap-drawer');
     if (chats && !$('chat-slots').hidden) {
       if (e.repeat) return;
-      if (leaveMiddle()) { e.preventDefault(); return; }
       const selection = window.getSelection();
       if (typing && e.target.selectionStart !== e.target.selectionEnd) {
         e.target.selectionStart = e.target.selectionEnd;

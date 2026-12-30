@@ -103,6 +103,7 @@ SEND_TARGET_KEYS = {
 }
 
 
+_cli_support_ready = threading.Condition()
 _DIRECT_SEND_SUPPORT = {}
 _OPERATOR_PRESENCE_SUPPORT = {}
 PRESENCE_ACTIONS = ("here", "away", "announce", "announce_away")
@@ -117,14 +118,22 @@ def supports_operator_presence(cli_path):
 
 
 def _supports_cli(cli_path, flag, cache):
-    """Probe once per CLI file version with an empty request. Only stdout is protocol data."""
+    """Cache success per CLI file version. An update can make the first empty probe fail."""
     try:
         st = os.stat(cli_path)
     except (OSError, TypeError, ValueError):
         return False
     key = (os.path.realpath(cli_path), st.st_mtime_ns, st.st_size)
-    if key in cache:
-        return cache[key]
+    with _cli_support_ready:
+        # Share the first probe. During a retry other tabs can keep the last negative answer.
+        while key in cache and cache[key] is None:
+            _cli_support_ready.wait()
+        previous = cache.get(key)
+        if previous is not None:
+            supported, retry_at = previous
+            if supported or time.monotonic() < retry_at:
+                return supported
+        cache[key] = None if previous is None else (False, math.inf)
     supported = False
     try:
         result = subprocess.run([cli_path, "--backend", "app", flag], input=b"{}",
@@ -140,7 +149,12 @@ def _supports_cli(cli_path, flag, cache):
                     supported = result.returncode == 0 and isinstance(reason, dict) and reason.get("code") == "invalid_request"
     except (OSError, subprocess.SubprocessError, ValueError):
         supported = False
-    cache[key] = supported
+    finally:
+        # Retry on demand after startup, then less often for genuinely unsupported helpers.
+        with _cli_support_ready:
+            delay = 5 if previous is None else 60
+            cache[key] = (supported, None if supported else time.monotonic() + delay)
+            _cli_support_ready.notify_all()
     return supported
 
 
@@ -251,6 +265,40 @@ def _send_target(target):
             and re.fullmatch(r"[0-9]+", target["binding_transition_generation"]) is not None)
 
 
+def _control_target(target):
+    # All seven fields round-trip through the page. In particular, JS must keep the window number exact.
+    return (_send_target(target) and abs(target["window_id"]) < 2**53
+            and all(_send_uuid(target[key]) for key in ("session_id", "workspace_id", "app_epoch"))
+            and all(re.fullmatch(r"[A-Za-z0-9_-]{1,256}", target[key]) for key in
+                    ("tab_id", "persistent_binding_generation", "binding_transition_generation")))
+
+
+def _control_revision(value):
+    # Opaque, including punctuation and Base64 padding. Echo it without trimming or decoding.
+    return isinstance(value, str) and 1 <= len(value) <= 256 and value.isprintable()
+
+
+CONTROL_VALUES = {"set_computer_use": "enabled", "set_model": "model_id"}
+
+
+def _control_model_id(value):
+    # Compound identifiers can contain provider/model and effort components, never path roots or traversal.
+    if not isinstance(value, str) or not 1 <= len(value) <= 256:
+        return False
+    provider, _, model = value.partition(":")
+    part = r"[A-Za-z0-9][A-Za-z0-9._+-]*"
+    return (provider.lower() not in ("file", "t3code", "agent-selection")
+            and re.fullmatch(part, provider) is not None
+            and re.fullmatch(rf"{part}(?:[:/]{part})*", model) is not None
+            and not re.search(r"(?:^|[:/])(?:sk-|gh[pousr]_|github_pat_|bearer:|token:|api[_-]?key:)", value, re.I))
+
+
+def _control_change(data, op, *, receipt=False):
+    valid = _control_model_id(data.get("model_id")) if op == "set_model" else type(data.get("enabled")) is bool
+    return (valid and _send_uuid(data.get("request_id"))
+            and (receipt or _control_revision(data.get("expected_revision"))))
+
+
 def _send_lookup(target):
     return (isinstance(target, dict) and not (target.keys() - {"session_id", "workspace_id", "tab_id"})
             and _send_uuid(target.get("session_id"))
@@ -340,6 +388,14 @@ def encode_direct_send(payload):
             if not _send_bearer_token(payload["bearer_token"]):
                 raise ValueError("invalid bearer token")
             keys.add("bearer_token")
+    elif op in ("controls", "set_computer_use", "set_model"):
+        if not _control_target(payload.get("target")) or not _send_bearer_token(payload.get("bearer_token")):
+            raise ValueError("invalid controls fields")
+        keys.update(("target", "bearer_token"))
+        if op in CONTROL_VALUES:
+            if not _control_change(payload, op):
+                raise ValueError("invalid control change")
+            keys.update(("request_id", CONTROL_VALUES[op], "expected_revision"))
     elif op == "pending":
         target = payload.get("target")
         if not (_send_lookup(target) or _send_target(target)):
@@ -417,7 +473,7 @@ def encode_direct_send(payload):
 
 def direct_send_error(payload, unavailable=False):
     op = payload["op"]
-    read_only = op in ("resolve", "pending")
+    read_only = op in ("resolve", "pending", "controls")
     code = "app_unavailable" if unavailable or read_only else (
         "receipt_unavailable" if op == "receipt" else "outcome_unknown")
     result = {"version": 1, "status": "error", "reason": {
@@ -426,7 +482,7 @@ def direct_send_error(payload, unavailable=False):
     if op in ("submit", "receipt", "create"):
         result.update(request_id=payload["request_id"], accepted=False, persisted=False,
                       dispatched=False, transcript_item_id=None)
-    elif op in ("stop", "respond"):
+    elif op in ("stop", "respond", "set_computer_use", "set_model"):
         result["request_id"] = payload["request_id"]
     if op == "pending":
         result["interaction"] = None
@@ -435,7 +491,7 @@ def direct_send_error(payload, unavailable=False):
     return result
 
 
-def _run_app_cli(product, cli_path, flag, raw, timeout):
+def _run_app_cli(product, cli_path, flag, raw, timeout, *, retry_start=True):
     def run(path):
         return subprocess.run([path, "--backend", "app", flag], input=raw,
                               capture_output=True, timeout=timeout, check=False)
@@ -447,7 +503,7 @@ def _run_app_cli(product, cli_path, flag, raw, timeout):
         return run(cli)
     except OSError:
         # Only a failure to start can be retried. A moved app may have a new CLI path.
-        if cli_path:
+        if cli_path or not retry_start:
             raise
         _clear_app_process_cache()
         retry = find_direct_send_cli(product)
@@ -480,10 +536,13 @@ def set_operator_presence(action, *, cli_path=None, timeout=15, product=MINIBRAI
     return {"status": "error", "error": "invalid_response"}
 
 
-def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
+def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE, controls=False):
     raw = encode_direct_send(payload)
+    controls = controls or payload["op"] in ("controls", "set_computer_use", "set_model")
+    if controls and product != MINIBRAIN_AGENT:
+        raise ValueError("controls require Minibrain Agent")
     try:
-        result = _run_app_cli(product, cli_path, "--agents-map-send", raw, timeout)
+        result = _run_app_cli(product, cli_path, "--agents-map-send", raw, timeout, retry_start=not controls)
         if result is None:
             return direct_send_error(payload, unavailable=True)
         lines = result.stdout.splitlines()
@@ -494,7 +553,8 @@ def direct_send(payload, *, cli_path=None, timeout=45, product=REPOPROMPT_CE):
             raise ValueError("unexpected CLI response")
         return response
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        print("%s direct-send CLI did not return a response" % product.name, file=sys.stderr)
+        if not controls:
+            print("%s direct-send CLI did not return a response" % product.name, file=sys.stderr)
         return direct_send_error(payload)
 
 
@@ -548,6 +608,90 @@ def _sanitize_interaction(raw):
         "multiple": raw.get("multiple") is True,
         "options": options,
     }
+
+
+def sanitize_controls(payload, response, *, receipt_op=None):
+    """Only an echoed native ID can establish acceptance here, including on a receipt lookup."""
+    op = payload["op"]
+    write = op in ("set_computer_use", "set_model", "receipt")
+    unknown = {"status": "uncertain" if write else "error"}
+    if (not isinstance(response, dict) or type(response.get("version")) is not int
+            or response["version"] != 1 or not isinstance(response.get("status"), str)):
+        return unknown
+    status, reason = response["status"], response.get("reason")
+    if reason is not None and not isinstance(reason, dict):
+        return unknown
+    code = (reason or {}).get("code", status)
+    ambiguous = (reason or {}).get("acceptance_unknown")
+    target = response.get("target")
+    token = payload["bearer_token"]
+    if isinstance(target, dict) and any(token in value for value in target.values() if isinstance(value, str)):
+        return unknown
+    if write:
+        request_id = response.get("request_id")
+        matched = _send_uuid(request_id) and request_id.lower() == payload["request_id"].lower()
+        epoch = payload["app_epoch"] if op == "receipt" else payload["target"]["app_epoch"]
+        if (not matched or response.get("op", op) not in (op, receipt_op or op)
+                or upper(response.get("app_epoch", epoch)) != epoch.upper()
+                or response.get("persisted") is not False or response.get("dispatched") is not False
+                or response.get("transcript_item_id") is not None):
+            return unknown
+        if status == "accepted":
+            if (not _control_target(target) or response.get("accepted") is not True
+                    or (op != "receipt" and target != payload["target"]) or reason is not None):
+                return unknown
+            return {"status": status, "target": target}
+        if response.get("accepted") is not False or "target" not in response or target is not None:
+            return unknown
+        if op == "receipt" and status == "error" and code == "in_progress" and ambiguous is True:
+            return {"status": "pending"}
+        # An incomplete refusal or a failed receipt lookup cannot settle a change.
+        refusal = ("busy", "closed_or_missing", "needs_approval")
+        terminal = ("declined", "confirmation_expired", "connection_denied", "not_sendable", "manual_approval_required",
+                    "confirmation_open", "stale_revision", "target_changed", *refusal)
+        if status in refusal and code not in terminal:
+            code = status
+        if (status not in ("error", "refused", *refusal) or ambiguous is not False
+                or not reason or (op == "receipt" and code not in terminal)):
+            return unknown
+        if code in ("needs_approval", "manual_approval_required"):
+            return {"status": "denied"}
+    if ambiguous is not None and ambiguous is not False:
+        return unknown
+    if status in ("ready", "resolved", "controls"):
+        if reason or not _control_target(target):
+            return unknown
+        if op == "resolve" and status in ("ready", "resolved"):
+            return {"status": "resolved", "target": target}
+        controls = response.get("controls")
+        if (op != "controls" or status != "controls" or not isinstance(controls, dict)
+                or not _control_revision(controls.get("revision")) or token in controls["revision"]
+                or type(controls.get("computer_use_enabled")) is not bool
+                or type(controls.get("can_set_computer_use")) is not bool):
+            return unknown
+        if target != payload["target"]:
+            return {"status": "stale"}
+        safe = {key: controls[key] for key in ("revision", "computer_use_enabled", "can_set_computer_use")}
+        model, choices = controls.get("model_id"), controls.get("model_ids")
+        # The selected model also verifies changes. Keep it even if the menu is large or unavailable.
+        if _control_model_id(model) and token not in model:
+            menu = choices[:256] if isinstance(choices, list) else []
+            eligible = [item for item in menu if _control_model_id(item) and token not in item]
+            safe.update(model_id=model, model_ids=eligible,
+                        can_set_model=bool(eligible) and controls.get("can_set_model") is True)
+        return {"status": status, "target": target, "controls": safe}
+    if code in ("unsupported", "unsupported_method", "unsupported_version", "invalid_request", "app_unavailable"):
+        return {"status": "unsupported"}
+    if code in ("stale", "stale_revision", "target_changed", "closed_or_missing", "target_not_resident",
+                "workspace_not_active", "target_unavailable"):
+        return {"status": "stale"}
+    if code in ("denied", "invalid_bearer_token", "declined", "confirmation_expired", "connection_denied"):
+        return {"status": "denied"}
+    if code in ("pending", "in_progress", "needs_approval", "manual_approval_required"):
+        return {"status": "pending"}
+    if code in ("busy", "not_sendable", "confirmation_open"):
+        return {"status": "busy"}
+    return unknown
 
 
 def sanitize_direct_send(payload, response):

@@ -16,6 +16,7 @@ const CLI = {
   minibrain: ['Watched folder', 'MB']   // a brain found in a watched folder: a card without a session
 };
 
+export const cliTitle = id => Object.hasOwn(CLI, id) ? CLI[id][0] : id;
 export const cliOrder = new Map(Object.keys(CLI).map((cli, i) => [cli, i]));
 
 let measure = null;

@@ -7,7 +7,7 @@ import { $ } from './util.js';
 
 const WAIT = 800, WAIT_HIGH = 2000;   // milliseconds; the second for what answers a card with high stakes
 const WAITS = '.fs-foot :is(button, .fs-link-btn), .fs-clear-actions button, .fs-settle-btn, [data-tier-control^="talk-answer:"]';
-// A compact task can answer on Enter. Its Discuss button still sends a message immediately.
+// A follow-up can go at once. Open decisions share the same wait in either size.
 const TALKING = '.fs-start-chat, .fs-one-chat, .fs-thread-detail';
 const waiting = node => !node.hasAttribute('data-no-guard') &&
   (!node.closest(TALKING) || !node.matches('form:not([data-answers]), [data-tier-control^="message-send:"]'));
@@ -49,14 +49,14 @@ export function guard(root) {
   for (const type of ['click', 'submit']) root.addEventListener(type, e => {
     const node = e.target.closest(type === 'submit' ? '.fs-foot form' : WAITS);
     if (!node || !waiting(node)) return;
-    const expanded = root.classList.contains('chat-expanded');
-    if (e.submitter && (!expanded || e.submitter === approved)) return;
+    const card = root.classList.contains('chat-expanded') || !!node.closest('.chat-slot .fs-card:not(.fs-thread-detail)');
+    if (e.submitter && (!card || e.submitter === approved)) return;
     // Native activation already passed the click gate. A direct requestSubmit
     // must independently pass it, including one dispatched by the Enter handler.
-    const began = type === 'submit' ? down || (expanded ? e.timeStamp : Infinity)
+    const began = type === 'submit' ? down || (card ? e.timeStamp : Infinity)
       : !e.isTrusted ? down || Infinity : e.detail ? pointer : key || e.timeStamp;
     if (began >= since(root) + waitOf(node)) {
-      if (expanded && type === 'click' && node.type === 'submit') {
+      if (card && type === 'click' && node.type === 'submit') {
         approved = node;
         queueMicrotask(() => { approved = null; });
       }

@@ -178,6 +178,27 @@ def file_names(files):
     return out
 
 
+def attachment_marks(names):
+    """Preserve single marks for older pages. In an ordered batch None denotes a screenshot."""
+    marks = {}
+    if None in names:
+        marks["screenshot"] = True
+    first_file = next((name for name in names if name), None)
+    if first_file:
+        marks["attachment"] = first_file
+    if len(names) > 1:
+        marks["attachments"] = names
+    return marks
+
+
+def file_marks(files):
+    """Preserve original references for the server only, before display_tag strips them."""
+    marks = attachment_marks(file_names(files))
+    if 0 < len(files) <= send_screenshots.MAX_ITEMS:
+        marks["_sent_files"] = files
+    return marks
+
+
 def _split_pins(text):
     at = text.find("\n\nPinned screenshot notes (")
     return (text[:at], text[at:]) if at >= 0 else (text, "")
@@ -1077,16 +1098,16 @@ def page(turns, names, thread, entries, working=True, since=None):
                **({"writing": True} if message.get("partial") else {}),
                **({"request": message["request"]} if message.get("request") else {})}
         if message["role"] == "user" and not message.get("other") and not other_text(message.get("text")):
+            if message.get("_map_verified"):
+                row["_map_verified"] = True
             parsed = parse_tag(message["text"])
             if parsed:
-                attached = file_names(split_files(parsed["body"])[1])
-                if None in attached:
-                    row["screenshot"] = True
-                first_file = next((name for name in attached if name), None)
-                if first_file:
-                    row["attachment"] = first_file
-                if len(attached) > 1:
-                    row["attachments"] = attached
+                row.update(file_marks(split_files(parsed["body"])[1]))
+            else:
+                words, files = split_files(row["text"])
+                if files:
+                    row["text"] = words
+                    row.update(file_marks(files))
         rows.append(row)
     his = [row for row in rows if row["role"] == "user"]
     if found["state"]:
@@ -1095,6 +1116,8 @@ def page(turns, names, thread, entries, working=True, since=None):
     for entry in reversed(entries):
         hit = next((n for n in range(first - 1, -1, -1) if _same(entry, his[n])), None)
         if hit is not None:
+            if his[hit].get("screenshot") or his[hit].get("attachment") or entry.get("image_batch"):
+                his[hit]["_source_request"] = his[hit].get("request")
             his[hit].update(_on_record(entry))
             first = hit
             if entry["delivery"] == "queued" and his[hit].get("status") == "unread":
@@ -1106,6 +1129,7 @@ def page(turns, names, thread, entries, working=True, since=None):
             at = next((n for n, row in enumerate(rows) if (row["at"] or 0) > entry["at"]), len(rows))
             rows.insert(at, {"id": entry["id"], "role": "user", "text": entry.get("lead", "") + entry["words"], "at": entry["at"],
                              **_on_record(entry), "status": STATUS[entry["delivery"]],
+                             **({"_image_batch": entry["image_batch"]} if entry.get("image_batch") else {}),
                              **({"screenshot": True} if entry.get("screenshot") else {}),
                              **({"attachment": entry["attachment"]} if entry.get("attachment") else {}),
                              **({"attachments": entry["attachments"]} if entry.get("attachments") else {})})

@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.37](https://github.com/make-work/minibrain/compare/v0.10.36...v0.10.37) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.36](https://github.com/make-work/minibrain/compare/v0.10.35...v0.10.36) | `AGENTS.md`: Checkpoint step 3. `tools/minibrain.py`: take the helper whole. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove) first. |
 | [0.10.35](https://github.com/make-work/minibrain/compare/v0.10.34...v0.10.35) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.34](https://github.com/make-work/minibrain/compare/v0.10.33...v0.10.34) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
@@ -72,6 +73,17 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.37
+
+This release changes only minibrain Map. Brains on 0.10.36 don't need an upgrade.
+
+- New chats open expanded on the left, **□** switches between compact and expanded, and your browser remembers each chat's size. Opening the topic list keeps the conversation at its chosen width when the screen has room, or overlays the chat when space is tight.
+- In connected minibrain Agent chats, clicking the model name or Computer Use in the header opens choices directly, with keyboard navigation and search by provider, model or effort.
+- Cards without an agent offer **Ask agent to help** with a searchable helper picker, an editable message, and an optional **Map maintainer** preference in **Settings -> Sources**. Clicking **Send** delivers the request from the popup without touching your chat draft.
+- Click a sent picture to enlarge it. Session and thread history show PNG and JPEG previews for up to seven days while local copies remain.
+- You can pick and send card answers in either chat size. Follow-ups clear the field straight away and return if delivery fails, and new replies scroll into view unless you are reading earlier messages.
+- Fixed: clicking **✕** on a pinned chat or one with unsent work now minimises it to the footer instead of doing nothing, and chat and presence recover after minibrain Agent restarts.
 
 ## 0.10.36
 

@@ -10,12 +10,12 @@ import { CRIT, WARN, centerOn, fitWindow, frames, soloView, subframes, syncAgent
 import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnoozeFor, threadsIcon, topUserItems } from './attention.js';
 import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, savedWorkspace, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
-import { bridgeNotice, bridgeOutcomes, noticeText, sendNotice, taskStaleNotice } from './delivery.js';
-import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, sameSession } from './sent.js';
+import { acceptedText, bridgeNotice, bridgeOutcomes, messageTooLong, noticeText, sendNotice, sentStatus, taskStaleNotice } from './delivery.js';
+import { clearSentHistory, hasSentHistory, isT3Target, onSentChange, recordSent, sameSession, sentTarget } from './sent.js';
 import { clearScreenshot, screenshotScope } from './screenshot.js';
 import { clearClosedUnderFocus, holdsReload, holdsWritten, isClosedUnderFocus, keepsPlace, placeOf, tellsUpdate } from './reload.js';
 import { keptMap } from './drafts.js';
-import { deliveryChanged } from './conversation.js';
+import { controllers, deliveryChanged, destination } from './conversation.js';
 import { openSession, resetChatActivity, stopMoves } from './chat_workspace.js';
 import {
   clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage, keepDraftFiles,
@@ -59,7 +59,7 @@ let lightboxIndex = 0;
 const staleImageUrls = new Set();
 
 function refreshTaskImage(url) {
-  if (staleImageUrls.has(url)) return false;
+  if (url.startsWith('data:') || staleImageUrls.has(url)) return false;
   if (staleImageUrls.size >= 200) staleImageUrls.delete(staleImageUrls.values().next().value);
   staleImageUrls.add(url);
   refresh();
@@ -2374,6 +2374,7 @@ export function closePopover(restoreFocus = false) {
   settingsPointerId = null;
   t3DrawDeferred = mbDrawDeferred = false;
   const kind = popover.dataset.kind;
+  if (kind === 'routes') for (const key of routeReviews.keys()) detachRouteReview(key);
   if (document.activeElement?.matches('#settings-name input')) document.activeElement.blur();
   if (kind === 'settings') {
     hideDisplay(false);
@@ -2404,7 +2405,8 @@ function placePopover(anchor) {
   const want = anchor.closest('#bar-live') ? rect.left + rect.width / 2 - width / 2 : rect.left;
   popover.style.left = clamp(want, 8, window.innerWidth - width - 8) + 'px';
   // The bar paints over the menu, and on a narrow screen it goes on for rows below these buttons.
-  const below = Math.max(rect.bottom + 6, ['btn-layouts', 'btn-presence', 'btn-settings', 'btn-minibrain-alert', 'btn-t3-alert'].includes(anchor.id) ? $('bar').getBoundingClientRect().bottom + 4 : 0);
+  const below = Math.max(rect.bottom + 6, ['btn-stale-routes', 'btn-layouts', 'btn-presence', 'btn-settings', 'btn-minibrain-alert', 'btn-t3-alert'].includes(anchor.id) ? $('bar').getBoundingClientRect().bottom + 4 : 0);
+  if (anchor.id === 'btn-stale-routes') popover.style.maxHeight = 'min(60vh, ' + (window.innerHeight - below - 8) + 'px)';
   popover.style.top = (anchor.closest('#view') ? Math.max(8, rect.top - 6 - popover.offsetHeight) : below) + 'px';
 }
 
@@ -3131,8 +3133,18 @@ function mountSources(box) {
   const cards = new Map(), list = el('div', 'source-cards'), status = el('div', 'p-status');
   status.setAttribute('role', 'status');
   const diagnostics = el('details', 'route-diagnostics');
-  let diagnosticSig = '';
-  box.append(settingTitle('sources', 'Sources'), list, status, diagnostics);
+  let diagnosticSig = '', helperSig = '';
+  const maintainer = el('section', 'source-card');
+  const chooseMaintainer = helper => {
+    if (!sentAvailable() || !maintainer.isConnected) return;
+    if (helper && !routeHelpers().some(h => h.address === helper.address && h.tab === helper.tab)) return sync();
+    const value = helper?.address || null;
+    store('local', maintainerKey, value);
+    if (store('local', maintainerKey) !== value) flash('Could not save Map maintainer');
+    helperSig = '';
+    sync();
+  };
+  box.append(settingTitle('sources', 'Sources'), list, status, maintainer, diagnostics);
 
   function createCard(host) {
     const card = el('section', 'source-card');
@@ -3161,6 +3173,19 @@ function mountSources(box) {
   function sync() {
     if (!box.isConnected) return;
     const hosts = sourcesAvailable();
+    const helpers = routeHelpers(), saved = store('local', maintainerKey);
+    const offered = JSON.stringify([sentAvailable(), helpers, saved]);
+    if (offered !== helperSig) {
+      helperSig = offered;
+      maintainer.hidden = !sentAvailable() || (!helpers.length && !saved);
+      if (maintainer.hidden) maintainer.replaceChildren();
+      else {
+        const current = helpers.find(h => h.address === saved);
+        const title = current?.label || (saved ? 'Unavailable' : 'None');
+        maintainer.replaceChildren(el('div', 'source-card-title', 'Map maintainer'),
+          helperPicker(title, helpers, chooseMaintainer, {clear: !!saved}));
+      }
+    }
     const quiet = routedOverrides(), sig = JSON.stringify(quiet);
     if (sig !== diagnosticSig) {
       diagnosticSig = sig;
@@ -4217,7 +4242,8 @@ function disconnectT3() {
 /* ---------- stale lane-links ---------- */
 // Owners whose explicit lane-link names no saved session. Collections are repaired only to a
 // session the user picks; record overrides are listed, never written. Hidden while obfuscated.
-let routesSig = null;
+let routesSig = null, routeHelpSig = null;
+const routeReviews = new Map();   // one independent help editor and receipt per group
 const routeChoice = new Map();   // group key -> session id picked in this page
 let routeRefocus = null;   // {key, part} to focus after a settled Repair redraws the popover
 
@@ -4231,11 +4257,14 @@ function routedOverrides() {
 
 function routeSessions() {
   const spaces = new Map((app.graph?.windows || []).map(w => [w.id, w.name]));
-  const bare = id => id.slice(id.indexOf(':') + 1);   // without the app in front of it
-  const sessions = (app.graph?.agents || []).filter(a => app.graph.route_targets?.[a.id])
+  return labelRouteSessions((app.graph?.agents || []).filter(a => app.graph.route_targets?.[a.id])
     .map(a => ({id: a.id, digest: app.graph.route_targets[a.id], host: sourceNames[a.host || 'repoprompt'],
-      label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isT3(a) || isMinibrainAgent(a) ? ' · ' + hostName(a) : '')}))
-    .sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      label: a.name + ' · ' + (spaces.get(a.ws) || 'workspace') + (isT3(a) || isMinibrainAgent(a) ? ' · ' + hostName(a) : '')})));
+}
+
+function labelRouteSessions(sessions) {
+  const bare = id => id.slice(id.indexOf(':') + 1);   // without the app in front of it
+  sessions.sort((a, b) => a.label.localeCompare(b.label) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const byLabel = new Map();
   for (const s of sessions) byLabel.set(s.label, [...(byLabel.get(s.label) || []), s]);
   for (const same of byLabel.values()) {
@@ -4248,11 +4277,263 @@ function routeSessions() {
   return sessions;
 }
 
+// Remember destinations only in this browser. Neither preference grants ownership or permissions.
+const maintainerKey = 'agents-map.maintainer.v1';
+const lastHelperKey = 'agents-map.last-route-helper.v1';
+function routeHelpers() {
+  if (!sentAvailable()) return [];
+  const owners = new Set((app.graph.collections || []).map(c => c.owner_id).filter(Boolean));
+  return labelRouteSessions((app.model?.allAgents || [])
+    .filter(a => a.win.minibrain?.length && a.tab && !a.stale && !a.subagent_of && canSendAgent(a))
+    .map(a => ({id: a.id, address: destination(a), tab: a.tab, owner: owners.has(a.id),
+      name: a.name || 'Agent', project: a.win.name, label: `${a.name || 'Agent'} · ${a.win.name} · ${hostName(a)}`})));
+}
+
+function routeCardIds(route) {
+  return [...route.items.map(it => `${it.source}/${it.id}`),
+    ...route.collections.flatMap(c => c.cards.map(id => `${c.id}/${id}`))];
+}
+
+const helpScope = route => JSON.stringify([route.lane, routeCardIds(route).sort()]);
+
+function routeQuestion(route) {
+  const owner = route.lane && !/[\/\\\r\n]/.test(route.lane) ? route.lane : 'unknown';
+  const ids = routeCardIds(route).filter(pair => /^[\w.-]+\/[\w.-]+$/.test(pair));
+  const cards = plural(route.count, 'card', 'cards');
+  return `Could you investigate the missing agent links for ${cards} in Map and suggest a fix?\nOwner: ${owner}\n${ids.join('\n')}`;
+}
+
+// Keep the directory out of the way. A name that matches no owner can
+// still find a colleague in a minibrain workspace.
+function helperPicker(title, helpers, choose, {clear = false, reasons = new Map(), query = null} = {}) {
+  const box = el('div', 'helper-picker');
+  const toggle = box.appendChild(el('button', 'helper-toggle', title));
+  toggle.type = 'button';
+  toggle.dataset.part = 'ask';
+  const panel = box.appendChild(el('div', 'helper-panel'));
+  const input = panel.appendChild(el('input'));
+  input.type = 'search';
+  input.autocomplete = 'off';
+  input.placeholder = 'Search agents or projects';
+  input.setAttribute('aria-label', input.placeholder);
+  input.dataset.part = 'helper-search';
+  const heading = panel.appendChild(el('div', 'helper-heading'));
+  heading.setAttribute('role', 'status');
+  const list = panel.appendChild(el('div', 'helper-results'));
+  function draw() {
+    const terms = input.value.toLowerCase().trim().split(/\s+/);
+    const matches = helpers.filter(h => terms.every(t => (h.name + ' ' + h.project).toLowerCase().includes(t)));
+    const suggested = !terms[0] && reasons.size;
+    let rows = matches.filter(h => suggested ? reasons.has(h.id) : h.owner);
+    let group = suggested ? 'Suggested' : 'Collection owners';
+    if (!rows.length && terms[0]) {
+      rows = matches;
+      group = 'Other minibrain chats';
+    }
+    heading.textContent = rows.length ? group + ' · ' + rows.length : terms[0] ? 'No matches' : 'No collection owners available';
+    list.replaceChildren();
+    list.scrollTop = 0;
+    for (const h of rows) {
+      const btn = list.appendChild(el('button', 'helper-option'));
+      btn.type = 'button';
+      btn.dataset.part = 'helper-' + h.id;
+      btn.appendChild(el('span', 'helper-initial', [...h.name][0]?.toUpperCase()));
+      const label = btn.appendChild(el('span', 'helper-text'));
+      label.append(el('strong', '', h.name), el('small', '', h.label.slice(h.name.length + 3)));
+      if (reasons.has(h.id)) btn.appendChild(el('span', 'helper-reason', reasons.get(h.id)));
+      btn.addEventListener('click', () => choose(h));
+    }
+    if (clear && !terms[0]) {
+      const none = list.appendChild(el('button', 'helper-option', 'None'));
+      none.type = 'button';
+      none.addEventListener('click', () => choose(null));
+    }
+  }
+  function show(open) {
+    panel.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) draw();
+  }
+  input.value = query || '';
+  show(query !== null);
+  toggle.addEventListener('click', () => {
+    show(panel.hidden);
+    if (!panel.hidden) {
+      input.focus({preventScroll: true});
+      panel.scrollIntoView({block: 'nearest'});
+    }
+  });
+  input.addEventListener('input', draw);
+  panel.addEventListener('keydown', e => {
+    if (e.isComposing || e.keyCode === 229 || e.altKey || e.metaKey || e.ctrlKey) return;
+    if (e.key === 'Enter' && e.target === input && !e.repeat && list.childElementCount === 1 && input.value.trim()) {
+      e.preventDefault();
+      list.firstChild.click();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = e.key === 'ArrowDown' ? (e.target === input ? list.firstChild : e.target.nextElementSibling)
+        : e.target.previousElementSibling || input;
+      next?.focus();
+    }
+  });
+  return box;
+}
+
+function askRouteAgent(route, helpers, owners, maintainer, last, query) {
+  if (!helpers.length) return el('div', 'p-sub', 'No agents available to help');
+  const affected = [...route.items.map(it => it.source), ...route.collections.map(c => c.id)];
+  const preferred = new Set(affected.map(id => owners.get(id)));
+  const reasons = new Map();
+  const rank = h => h.address === last ? 0 : h.address === maintainer ? 1 : preferred.has(h.id) ? 2 : 3;
+  const sorted = [...helpers].sort((a, b) => rank(a) - rank(b));
+  for (const h of sorted) {
+    const why = ['Last used', 'Map maintainer', 'Owns collection'][rank(h)];
+    if (why) reasons.set(h.id, why);
+  }
+  const row = helperPicker('Ask agent to help', sorted, choice => {
+    if (!popover.contains(row)) return;
+    const state = {choice, scope: helpScope(route), words: routeQuestion(route)};
+    const review = reviewRouteHelp(route.key, state);
+    row.replaceWith(review);
+    const editor = review.querySelector('textarea');
+    editor.setSelectionRange(0, 0);
+    editor.focus({preventScroll: true});
+    review.scrollIntoView({block: 'nearest'});
+  }, {reasons, query});
+  row.querySelector('button').setAttribute('aria-label', 'Ask agent to help · ' + (route.lane || route.old_target));
+  return row;
+}
+
+// Live may temporarily omit the group. Drop the DOM, but keep any request
+// that could still have a receipt, or the user's message if it failed.
+function detachRouteReview(routeKey) {
+  const state = routeReviews.get(routeKey);
+  state.box = state.render = null;
+  if (!state.request && !state.busy && !state.failed && !state.stopped) routeReviews.delete(routeKey);
+}
+
+holdsReload(() => staleRoutes().some(r => routeReviews.get(r.key)?.uncertain));
+
+// Picking a recipient only opens the review. Send uses the normal chat transport with
+// its own delivery key, so a pending message or an attachment in Session stays untouched.
+function reviewRouteHelp(routeKey, state) {
+  const key = 'route-help:' + routeKey, {choice, scope} = state;
+  const box = el('div', 'route-help helper-review');
+  box.appendChild(el('strong', '', 'To ' + choice.label));
+  const input = box.appendChild(el('textarea'));
+  input.setAttribute('aria-label', 'Message to ' + choice.name);
+  input.dataset.part = 'help-message';
+  input.value = state.words;
+  const stopped = box.appendChild(stoppedNote());
+  const status = box.appendChild(el('div', 'p-sub'));
+  status.setAttribute('role', 'status');
+  const actions = box.appendChild(el('div', 'helper-actions'));
+  const cancel = actions.appendChild(el('button', '', 'Cancel'));
+  const send = actions.appendChild(el('button', 'helper-send', 'Send'));
+  cancel.type = send.type = 'button';
+  cancel.dataset.part = 'help-cancel';
+  send.dataset.part = 'help-send';
+  state.box = box;
+  routeReviews.set(routeKey, state);
+
+  function current() {
+    const route = staleRoutes().find(r => r.key === routeKey);
+    if (!route || helpScope(route) !== scope) return null;
+    const live = routeHelpers().find(h => h.id === choice.id);
+    return live && live.address === choice.address && live.tab === choice.tab && live.label === choice.label
+      ? app.model.allById.get(choice.id) : null;
+  }
+  function draw() {
+    const agent = current(), check = canCheck(state);
+    const long = agent && messageTooLong(input.value, agent.host);
+    const resume = syncStopped(stopped, state, agent);
+    input.readOnly = deliveryLocked(state);
+    cancel.disabled = !!state.busy;
+    cancel.textContent = state.uncertain ? 'Dismiss' : 'Cancel';
+    send.textContent = check ? 'Check status' : resume ? 'Send & resume' : 'Send';
+    send.hidden = !!state.uncertain && !check;
+    send.disabled = !!state.busy || (!check && (!agent || long || !input.value.trim() || !!state.request));
+    status.textContent = state.uncertain || state.busy ? state.notice : !agent ? 'Cards or recipient changed'
+      : long ? 'Over 8192 bytes' : state.notice || '';
+    status.hidden = !status.textContent;
+  }
+  state.render = draw;
+  draw();
+  input.addEventListener('input', () => {
+    state.words = input.value;
+    if (!deliveryLocked(state)) forgetOutcome(key, state);
+    draw();
+  });
+  cancel.addEventListener('click', () => {
+    if (state.busy || !popover.contains(box)) return;
+    forgetOutcome(key, state);
+    routeReviews.delete(routeKey);
+    const block = box.closest('.route');
+    routeHelpSig = null;
+    renderStaleRoutes();
+    block.querySelector('.helper-toggle')?.focus({preventScroll: true});
+  });
+  function accepted(result) {
+    const request = clearAcceptedSend(key, state);
+    state.busy = false;
+    routeReviews.delete(routeKey);
+    if (state.box?.isConnected) {
+      // A late receipt must not close a different request or an assignment under review.
+      if (popover.querySelector('.route-review') || staleRoutes().length > 1) {
+        routeHelpSig = null;
+        renderStaleRoutes();
+      } else closePopover(true);
+    }
+    if (!request || state.obfuscated || !sentAvailable()) return;
+    store('local', lastHelperKey, choice.address);
+    void recordSent({id: request.id, name: request.name, target: request.to, text: request.text,
+      status: sentStatus(result), context: 'Map'});
+    flash(acceptedText(result, request.name, request.host), ['Open chat', () => {
+      const agent = app.model?.allById.get(choice.id);
+      if (agent && destination(agent) === choice.address && agent.tab === choice.tab &&
+          openSession(agent.id, $('btn-stale-routes'))) return;
+      flash('Agent unavailable');
+    }], null, {sensitive: true});
+    for (const pane of controllers('session')) if (pane.key === request.chatKey) pane.watch();
+    setTimeout(refresh, 400);
+  }
+  send.addEventListener('click', async () => {
+    if (!popover.contains(box) || state.busy || !sentAvailable()) return;
+    const check = canCheck(state), agent = current(), words = input.value;
+    if (!check && (!agent || state.request || !words.trim() || messageTooLong(words, agent.host))) return draw();
+    state.obfuscated = false;
+    pendingSends.set(key, state);
+    if (check) {
+      await checkDelivery(key, state, accepted, 'Delivery uncertain');
+    } else {
+      const warned = stoppedShown(stopped);
+      Object.assign(state, {busy: true, failed: false, target: null, words});
+      const ready = await freshTarget(state, () => agent, to => resolveDelivery(state, to),
+        () => !state.obfuscated && !!current(), warned);
+      if (ready && !state.obfuscated && current()) {
+        state.request = {id: requestId(), epoch: state.target.app_epoch, target: state.target, allowResume: warned,
+          name: choice.name, text: words, record: {kind: 'chat', name: choice.name, words},
+          to: sentTarget(state.target, agent), host: agent.host, chatKey: composerKey(agent)};
+        await submitDelivery(key, state, words, accepted);
+      } else state.busy = false;
+    }
+    // The review owns retries and receipt checks even if its group goes off Map.
+    if (pendingSends.get(key) === state) releasePending(key, state);
+    if (routeReviews.get(routeKey) !== state) return;   // accepted
+    state.render?.();
+    if (!state.box?.isConnected && !state.obfuscated && sentAvailable()) {
+      flash(state.notice || 'Request not sent', null, null, {sensitive: true});
+    }
+  });
+  return box;
+}
+
 export function renderStaleRoutes() {
   const routes = staleRoutes(), button = $('btn-stale-routes');
   button.hidden = !routes.length;
   const count = routes.reduce((sum, route) => sum + route.count, 0);
   button.textContent = plural(count, 'card without an agent', 'cards without an agent');
+  for (const key of routeReviews.keys()) if (!routes.some(r => r.key === key)) detachRouteReview(key);
   for (const key of routeChoice.keys()) if (!routes.some(r => r.key === key)) routeChoice.delete(key);
   if (popover.dataset.kind !== 'routes') return;
   if (routes.length) fillRoutesPopover();
@@ -4278,19 +4559,40 @@ export function openRoutes() {
 // Redrawn only when the groups or the sessions change, so a Live poll keeps a half-made choice.
 function fillRoutesPopover() {
   const routes = staleRoutes(), sessions = routeSessions();
+  const helpers = routeHelpers(), owners = new Map((app.graph.collections || []).map(c => [c.id, c.owner_id]));
+  const maintainer = store('local', maintainerKey), last = store('local', lastHelperKey);
   const sig = JSON.stringify([routes, sessions]);
-  if (sig === routesSig) return;
+  const helpSig = JSON.stringify([helpers, maintainer, last, [...owners]]);
+  const redraw = sig !== routesSig;
+  if (!redraw && helpSig === routeHelpSig) return;
+  const queries = new Map([...popover.querySelectorAll('.route .helper-panel:not([hidden]) input')]
+    .map(input => [input.closest('.route').dataset.route, input.value]));
   routesSig = sig;
+  routeHelpSig = helpSig;
   const active = popover.contains(document.activeElement) ? document.activeElement : null;
   // A disabled control (Repair in flight) drops focus to the page; the settled Repair says where it was.
   const wanted = active ? {key: active.closest('[data-route]')?.dataset.route, part: active.dataset.part}
     : routeRefocus && document.activeElement === document.body ? routeRefocus : null;
   routeRefocus = null;
-  const single = routes.length === 1 && routes[0].count === 1;
-  const title = el('div', 'p-title', single ? 'Which agent should get this card?' : 'Which agent should get these cards?');
-  title.id = 'routes-title';
-  popover.replaceChildren(title, ...routes.map(route => routeBlock(route, sessions)));
-  if (wanted) {
+  if (redraw) {
+    const single = routes.length === 1 && routes[0].count === 1;
+    const title = el('div', 'p-title', single ? 'Card without an agent' : 'Cards without an agent');
+    title.id = 'routes-title';
+    popover.replaceChildren(title, ...routes.map(route => routeBlock(route, sessions)));
+  }
+  // A helper coming or going must not interrupt a separate Assign confirmation.
+  popover.querySelectorAll('.route').forEach((block, i) => {
+    const key = routes[i].key, review = routeReviews.get(key);
+    review?.render?.();
+    const help = review?.box || (review ? reviewRouteHelp(key, review)
+      : askRouteAgent(routes[i], helpers, owners, maintainer, last, queries.get(key) ?? null));
+    help.classList.add('route-help');
+    const old = block.querySelector('.route-help');
+    if (old === help) return;
+    if (old) old.replaceWith(help);
+    else block.insertBefore(help, block.querySelector('.route-items'));
+  });
+  if (wanted && (redraw || !active?.isConnected)) {
     const same = wanted.key && wanted.part &&
       popover.querySelector('[data-route="' + CSS.escape(wanted.key) + '"] [data-part="' + wanted.part + '"]');
     // A repaired owner leaves; focus moves to the next control instead of the page.

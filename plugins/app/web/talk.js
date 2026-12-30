@@ -7,7 +7,7 @@ import { cardScroller, controllers, focusThread, nearConversationEnd, readActivi
 import { queuedRead } from './read_queue.js';
 import { holdsReload } from './reload.js';
 import { noticeText, promoteNotice, sendNotice, stopNotice } from './delivery.js';
-import { isSteerableT3, messageNode, progressExtraText, sameText, stableMessageFiles, stableMessageText } from './chat.js';
+import { chatPictures, isSteerableT3, messageNode, progressExtraText, sameText, stableMessageFiles, stableMessageText } from './chat.js';
 import { updateSentStatus } from './sent.js';
 import { refresh } from './actions.js';
 import { placeFollowUp } from './render.js';
@@ -120,6 +120,7 @@ function createView(agent, thread, key, local, options) {
   const node = el('section', 'fs-talk');
   node.setAttribute('aria-label', 'Conversation');
   const list = node.appendChild(el('div', 'chat-list'));
+  const pictures = chatPictures(list);
   const progRow = node.appendChild(el('div', 'talk-progress'));
   progRow.hidden = true;
   const progBar = progRow.appendChild(el('div', 'talk-progress-bar'));
@@ -220,6 +221,9 @@ function createView(agent, thread, key, local, options) {
   // stays in view, or the beginning of one that is too long.
   let kept = null, reads = false;   // where he is in it while the card is drawn again; null at its end
   let followEnd = false, lastTop = 0, autoScroll = false;
+  // A taller reply, a status strip or a new card footer can move the end
+  // out of view without the reader moving back through the conversation.
+  let readingBack = false;
   const own = () => !!node.closest('.nx-answer');
   const cancelAutoScroll = () => { autoScroll = false; };
   for (const type of ['wheel', 'pointerdown', 'keydown']) node.addEventListener(type, () => { reads = true; autoScroll = false; }, {passive: true});
@@ -231,6 +235,7 @@ function createView(agent, thread, key, local, options) {
     newReplyBtn.hidden = true;
   }
   function toEnd(smooth = false) {
+    readingBack = false;
     node.classList.remove('reading-earlier');
     hideNewReply();
     const last = list.lastElementChild;
@@ -260,11 +265,15 @@ function createView(agent, thread, key, local, options) {
   });
   let scrollHost = null;
   const cardViewport = () => cardScroller(node.closest('.fs-scroll'));
-  const onHostScroll = () => {
+  const onHostScroll = event => {
     const scroll = cardViewport() || node;
-    if (scroll?.clientHeight) {
-      lastTop = scroll.scrollTop;
+    // Scrolls inside the message field and code samples are unrelated.
+    if (event.target !== scroll) return;
+    if (scroll.clientHeight) {
       const near = nearConversationEnd(scroll);
+      if (near) readingBack = false;
+      else if (!autoScroll && scroll.scrollTop !== lastTop) readingBack = true;
+      lastTop = scroll.scrollTop;
       if (near) node.classList.remove('reading-earlier');
       if (!own()) {
         if (autoScroll) {
@@ -382,7 +391,7 @@ function createView(agent, thread, key, local, options) {
         : !sent.known.has(message.id) && (message.at == null || message.at >= sent.at - CLOCK_SLACK) && sameText(message.text, sent.text, message.files)));
       if (!hit) return true;
       for (const other of talk.sent) other.known.add(hit.id);
-      if (sent.preview) talk.previews.set(hit.id, sent.preview);
+      if (sent.preview && (hit.request || !hit.attachment_previews)) talk.previews.set(hit.id, sent.preview);
       hit.kind ??= sent.kind;
       hit.hash ??= sent.hash;
       if (sent.kind && hit.request) known.set(hit.request, {kind: sent.kind, hash: sent.hash});
@@ -471,7 +480,7 @@ function createView(agent, thread, key, local, options) {
   function showEarlier() {
     const scroll = own() ? node : cardViewport(), top = scroll?.scrollTop;
     openAt = autoScroll = followEnd = false;
-    reads = true;
+    reads = readingBack = true;
     folded = new Set();
     draw(true);
     if (scroll) scroll.scrollTop = own() ? 0 : top;
@@ -497,6 +506,11 @@ function createView(agent, thread, key, local, options) {
     return () => { scroll.scrollTop += field.getBoundingClientRect().top - before.top; };
   }
 
+  function selectingTalkInView() {
+    const selection = getSelection();
+    return selection && !selection.isCollapsed && cardViewport()?.contains(selection.anchorNode);
+  }
+
   function draw(revealingEarlier = false) {
     if (disposed) return;
     const all = items(), lastMine = all.findLast(message => message.role === 'user'), nodes = [];
@@ -507,7 +521,7 @@ function createView(agent, thread, key, local, options) {
       if (folded?.has(message.id)) continue;
       const last = message === lastMine;
       const signature = JSON.stringify([stableMessageText(message.text, message.files), message.at, message.placed,
-        message.part, message.screenshot, message.attachment || '', message.attachments, stableMessageFiles(message.files), last, message.status, message.request || '']);
+        message.part, message.screenshot, message.attachment || '', message.attachments, message.attachment_previews, stableMessageFiles(message.files), last, message.status, message.request || '']);
       let held = drawn.get(message.id);
       if (held?.signature !== signature) {
         held = {...build(message, last), signature};
@@ -521,6 +535,10 @@ function createView(agent, thread, key, local, options) {
     // Only what changed moves, so selected text survives a new message.
     const restoreEditor = revealingEarlier ? null : keepEditor();
     const following = !revealingEarlier && !restoreEditor && atEnd();
+    const incoming = all.findLast(m => m.role === 'assistant' && !m.writing && m.placed !== 'unplaced');
+    const followReply = incoming && knownIncoming && !knownIncoming.has(incoming.id) &&
+      !own() && !revealingEarlier && !readingBack && !node.classList.contains('reading-earlier') &&
+      !selectingTalkInView() && activity.visible();
     let next = list.firstChild;
     for (const wanted of nodes) {
       if (wanted === next) next = next.nextSibling;
@@ -531,6 +549,7 @@ function createView(agent, thread, key, local, options) {
       next = next.nextSibling;
       gone.remove();
     }
+    pictures.sync();
     for (const [id, held] of drawn) if (!held.node.isConnected && !nodes.includes(held.node)) drawn.delete(id);
     const masked = !!app.ui.obfuscate, demo = !!app.graph?.demo;
     const lastItem = all.at(-1);
@@ -575,8 +594,7 @@ function createView(agent, thread, key, local, options) {
     if (talk.read) knownIncoming = incomingIds;
 
     // Observe the last attributable final incoming bubble (not outgoing user messages).
-    const lastAttributable = all.findLast(m => m.role === 'assistant' && !m.writing && m.placed !== 'unplaced');
-    const targetNode = lastAttributable ? drawn.get(lastAttributable.id)?.node || null : null;
+    const targetNode = incoming ? drawn.get(incoming.id)?.node || null : null;
     const newestChanged = observedNode?.dataset.messageId !== targetNode?.dataset.messageId;
     if (observedNode !== targetNode) {
       watch.disconnect();
@@ -587,7 +605,7 @@ function createView(agent, thread, key, local, options) {
     restoreEditor?.();
     const scroll = cardViewport() || node;
     const overflowsAbove = !nearConversationEnd(scroll);
-    if (following && (newestChanged || arrivedNewIncoming || !own() || !reads)) {
+    if (followReply || (following && (newestChanged || arrivedNewIncoming || !own() || !reads))) {
       toEnd();
     } else if (arrivedNewIncoming && overflowsAbove) {
       hasUnseenBelow = true;
@@ -677,7 +695,10 @@ function createView(agent, thread, key, local, options) {
       const scroll = cardViewport() || node;
       if (!scroll?.clientHeight) return;
       lastTop = scroll.scrollTop;
-      if (!own()) followEnd = nearConversationEnd(scroll);
+      if (!own()) {
+        followEnd = nearConversationEnd(scroll);
+        readingBack = !followEnd;
+      }
     },
     dispose() {
       disposed = true;
@@ -686,6 +707,7 @@ function createView(agent, thread, key, local, options) {
       stopping = null;
       promoting.clear();
       sizes.disconnect();
+      pictures.dispose();
       watch.disconnect();
       if (scrollHost) {
         scrollHost.removeEventListener('scroll', onHostScroll, true);

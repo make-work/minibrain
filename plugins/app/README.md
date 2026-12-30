@@ -15,12 +15,14 @@ The app runs locally on `http://127.0.0.1:47613/`. It reads brain files without 
 
 ## Chat and inbox
 
-- A chat opens small beside the map or large with your list of tasks, conversations and FYIs. **□** switches between the two, **–** minimizes to the footer and **✕** closes. A pinned chat stays in the footer when closed. Double-click the large window's header to fill the screen.
-- Every open chat has a place in the footer. Click it to minimize the chat or bring it back.
-- The button at the top left of the large window folds the list into a slim bar with a count for each section. Click a section to open the list there. The open chat stays.
+- New chats open expanded on the left of the row. **□** switches between compact and expanded. The browser remembers your choice for each chat. Double-click the title to focus on one chat in the center.
+- **Esc**, **✕** or a click on empty map space closes the active chat. Pinned chats and chats with unsent work stay in the footer. Use **–** to minimize a chat and click its name in the footer to bring it back.
+- When an agent has topics, the button at the top left opens the list. **Full chat** shows the whole conversation. The section icons open **Now**, **Threads**, **Backlog** or **FYI**. The conversation keeps its width as the list opens and closes. If space is tight, the list opens over the chat.
+- Click a sent picture to enlarge it. Session and thread history can show PNG and JPEG previews while the local copies are available, for up to seven days. Other files keep their names.
+- Pick and send an answer in either size. Follow-ups clear the field straight away and come back if delivery fails. New replies scroll into view unless you're reading earlier messages.
+- For cards without an agent, **Ask agent to help** shows the recipient and an editable message. **Send** delivers it from the same popup and leaves your chat draft alone. This browser suggests the last helper you sent a request to, your **Map maintainer** from **Settings -> Sources**, then owners of the affected collections. Search by name or project to find other collection owners. If none match, search includes other chats in minibrain workspaces. Asking for help leaves assignments and permissions unchanged.
 - Point at a row in the list to snooze it, or to settle, dismiss or acknowledge it. A snoozed conversation returns at the time you chose or when a new reply arrives.
 - Click an app name in the map's footer to show only that app's agents.
-- Click a counter in a small chat's header to open that agent's **Now**, **Backlog**, **FYI** or **Threads**. Threads takes you to the first unread reply if there is one. The header shows the model and effort when known.
 - Click a minibrain Agent, RepoPrompt CE or T3 Code link in chat to open the session here when available. A map card link opens that card.
 - Attach, drop or paste up to four items per message, up to 8 MiB each. Check the list before sending. Extra items and oversized files are left out. Use **×** to remove one item.
 - Agents can act on clear instructions you send in a card discussion. A question alone leaves the task open. **Dismiss** closes a card without answering or waking the agent. **Restore** retracts the dismissal.
