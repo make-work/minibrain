@@ -1019,9 +1019,9 @@ def _slot_digests(folder, image_raws):
     return digests
 
 
-def _read_open_task(collection_dir, item_id, *, entry_id=None):
+def _read_open_task(collection_dir, item_id, *, entry_id=None, fyi=False):
     if (not isinstance(item_id, str) or not SLUG.fullmatch(item_id)
-            or _is_ack_entry({"id": entry_id or "", "collection": str(collection_dir)})):
+            or not fyi and _is_ack_entry({"id": entry_id or "", "collection": str(collection_dir)})):
         return None
     try:
         folder = Path(os.path.abspath(collection_dir))
@@ -1257,10 +1257,10 @@ def replace_task(folder, item_id, before, after, digest):
 
 
 def task_image_result(collection_dir, item_id, slot="main"):
-    """Return the verified bytes, MIME type and digest of an open task's image slot."""
+    """Return the verified bytes, MIME type and digest of an open task's or FYI's image slot."""
     if slot not in _IMAGE_SLOT_FIELDS:
         return None
-    record = _read_open_task(collection_dir, item_id)
+    record = _read_open_task(collection_dir, item_id, fyi=True)
     if record is None:
         return None
     folder, _, image_raws = record
@@ -1982,6 +1982,13 @@ def question_blocks(entry, it, keep=None):
     return out
 
 
+def fyi_blocks(entry, it):
+    """What an FYI shows besides its words. Its content hash stays that of the record, so a new picture never undoes an Ack."""
+    blocks = question_blocks(entry, it)
+    return {field: blocks[field] for field in ("image", "prev_image", "metrics", "impact", "checks", "table")
+            if field in blocks}
+
+
 def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, external_items=None, has_incoming=False,
                       include_journey=False):
     """Build one unified Agents Map collection block from already-loaded items. `agent_why` and `owner_why`: why nobody
@@ -2038,6 +2045,7 @@ def _summarize_loaded(entry, items, archived, incomplete, roster, now=None, exte
             out[-1].update({
                 "record_source": _clean_text(_redact_host_paths(it["source"]), 500),
                 "source_url": _https_url(it["source"]),
+                **fyi_blocks(entry, it),
             })
         else:
             out[-1].update(question_blocks(entry, it))
@@ -2454,7 +2462,7 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
     today, now_tz, now_epoch = _now_parts(now)
 
     def collection_sigs():
-        return tuple(_collection_sigs(e["collection"], include_images=not _is_ack_entry(e)) for e in entries)
+        return tuple(_collection_sigs(e["collection"], include_images=True) for e in entries)
 
     sigs = collection_sigs()
     cold = any(sig[-1] for sig in sigs)
@@ -2488,8 +2496,6 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
                 warm_digests = {}
                 text_hashes = {}
                 for entry, warm in zip(entries, warm_sigs):
-                    if _is_ack_entry(entry):
-                        continue
                     folder = Path(entry["collection"])
                     for name, sig in warm[4]:
                         cached = _cache_get(_FILE_CACHE, str(folder / name), sig)
@@ -2500,12 +2506,17 @@ def load_collections(entries, agents, now=None, *, include_journey=False, warnin
                             if resolved:
                                 warm_digests.setdefault((entry["id"], Path(name).stem), {})[slot] = resolved[3]
                 for block in hit[0]:
-                    if block.get("role") == "acknowledgment":
-                        continue
+                    is_ack = block.get("role") == "acknowledgment"
                     for item in block["items"]:
                         pair = (block["id"], item["id"])
                         base_hash = text_hashes.get(pair)
                         expected_slots = warm_digests.get(pair, {}) if SLUG.fullmatch(item["id"]) else {}
+                        if is_ack:   # its hash leaves the pictures out
+                            if any(item.get(field, {}).get("hash") != expected_slots.get(slot)
+                                   for slot, field in (("main", "image"), ("prev", "prev_image"))):
+                                cacheable = False
+                                break
+                            continue
                         expected_hash = (_task_content_hash(None, expected_slots, text_hash=base_hash)
                                          if base_hash is not None else None)
                         edit = edits and edits.get("/".join(pair))

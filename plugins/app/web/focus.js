@@ -765,7 +765,7 @@ function renderPrioritySignal(priority) {
 }
 
 function renderVersionSwitch(it, key, onChange) {
-  if (app.ui.obfuscate || !it.prevImage?.url || isVisualGrid(it)) return null;
+  if (app.ui.obfuscate || !it.prevImage?.url || !hasHeroPreview(it)) return null;
   const cur = getHeroVersion(key);
   const box = el('div', 'rc-ver-switch');
   box.setAttribute('role', 'group');
@@ -4676,7 +4676,7 @@ function renderCardEvidence(scroll, it, key, shown, options, pins = {}) {
     }
     if (hasHeroPreview(it) || (INBOX_IN_CHAT && isVisualGrid(it) && shown?.image?.url)) {
       hero = renderHeroPreview(it, key, {
-        editable: editable || !!it.gone,
+        editable: editable || (!!it.gone && !!pins.onPinEdit),   // an FYI has no pins to keep
         selectedChoice: shown,
         // Pins are part of the message, so they are locked with it.
         ...pins,
@@ -6379,6 +6379,8 @@ function renderFyiDetail(topic, slot = null) {
       }
     }
     if (body.hasChildNodes()) scroll.appendChild(body);
+    const banner = renderImpactBanner(it);
+    if (banner) scroll.appendChild(banner);
     renderCardEvidence(scroll, it, key, it.choices?.find(choice => choice.recommended), {editable: false});
   }
   const talk = cardTalk(it, agent, {topicId: tid}, slot);

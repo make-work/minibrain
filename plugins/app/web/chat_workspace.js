@@ -992,6 +992,7 @@ function showSubject(c, force = false) {
   const {root, owner, topic, item, agent} = c;
   calmActiveFyi(c);
   const version = JSON.stringify([agent.name, agent.tab, H.sendEnabled(agent), item.content_hash, item.title,
+    item.image?.url, item.prevImage?.url,   // an FYI's hash leaves its pictures out
     topic.section, topic.statusLabel, topic.dismissed, topic.decision?.replied_at, topic.decision?.hash, topic.decision?.choice, topic.hasIssue, !!owner.undoAction,
     topic.talk?.replied, topic.talk?.asked, topic.talk?.thread, topic.snoozedUntil]);
   if (!force && c.version === version && c.detail) {

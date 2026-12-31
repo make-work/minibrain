@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.40](https://github.com/make-work/minibrain/compare/v0.10.39...v0.10.40) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.39](https://github.com/make-work/minibrain/compare/v0.10.38...v0.10.39) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.38](https://github.com/make-work/minibrain/compare/v0.10.37...v0.10.38) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.37](https://github.com/make-work/minibrain/compare/v0.10.36...v0.10.37) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
@@ -75,6 +76,13 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.40
+
+This release changes only minibrain Map. Brains on 0.10.36 don't need an upgrade.
+
+- FYIs now show `image`, `prev-image`, `metrics`, `impact`, and the first checklist and pipe table in the body. Existing Acks stay valid.
+- Map no longer limits how many messages agents send each other over bridges. Mute, pause and turning bridges off still work.
 
 ## 0.10.39
 

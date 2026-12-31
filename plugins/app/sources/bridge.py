@@ -1,6 +1,6 @@
 """Bridges: agents of RepoPrompt CE, Minibrain Agent and T3 Code message each other through the map.
 
-This module keeps the links, the agents' mutes, the limits and the outcome of each send in <state>/bridges.json,
+This module keeps the links, the agents' mutes and the outcome of each send in <state>/bridges.json,
 and writes the frame around a message. It sends nothing itself: agents_map.py does, between reserve() or
 approve() and settle().
 
@@ -28,16 +28,14 @@ MAX_FILE = 2 << 20
 HEADROOM = 64 << 10        # a new send leaves this much of the file free, so an outcome, a pause or a removal still fits
 MAX_LINKS = 100
 MAX_MUTES = 200
-MAX_LEDGER = 1000          # sends with a known outcome: more than a day at the overall limit
+MAX_LEDGER = 1000          # recent sends with a known outcome, in addition to unresolved ones
 MAX_BODY = 4000            # bytes of a message as the sender wrote it
 MAX_FRAMED = 8192          # bytes the apps take in one message
 MAX_NAME = 80
 MAX_PREVIEW = 140
 MAX_IDEMPOTENCY_KEY = 200
 MAX_MUTE_MINUTES = 366 * 24 * 60
-MINUTE, HOUR = 60, 3600
-PER_MINUTE, PER_HOUR = 2, 10        # sends from one agent to another
-ALL_PER_HOUR = 30                   # sends between all agents
+MINUTE = 60
 
 MODES = ("off", "ask", "open")      # ask: the first message of a new pair waits for the user
 SIDES = ("a", "b")
@@ -85,10 +83,9 @@ class BridgeError(Exception):
 class Refused(Exception):
     """A send or a mute that was not made. `code` is one of CODES. `who`: the agents its receipt lists, see find()."""
 
-    def __init__(self, code, retry_after=None, **who):
+    def __init__(self, code, **who):
         super().__init__(code)
         self.code = code
-        self.retry_after = retry_after
         self.who = who
 
 
@@ -320,7 +317,7 @@ def _upgraded(doc):
     for link in links.values():
         link.update(NOT_PENDING, **{side: _end(link[side]) for side in SIDES})
     ledger = {}
-    for message_id, entry in doc["ledger"].items():   # still counted for the limits, and still told by status()
+    for message_id, entry in doc["ledger"].items():   # keep historical receipts available through status()
         link, side = links.get(entry["link"]), entry["side"]
         code = "env_mismatch" if entry["code"] == "environment_changed" else entry["code"]
         ledger[message_id] = {"from": link[side]["id"] if link else "", "to": link[OTHER[side]]["id"] if link else "",
@@ -515,28 +512,18 @@ class BridgeStore:
         self._edit(link_id, lambda doc, link: link.update(paused=False, refusal_cleared=link["last_status"] == "refused"))
 
     def remove(self, link_id):
-        """Its sends stay in the ledger, where they still count."""
+        """Keep existing receipts in the ledger after removing a link."""
         self._edit(link_id, lambda doc, link: doc["links"].remove(link))
 
     def approve(self, link_id):
-        """Approve a pair that waits, and take out its message, written down as "sending" in the same step.
-        Returns (the link as it was, with the message; None). With a receipt in place of the None there is nothing to
-        send: it would pass a limit now, so it is refused. The pair is approved either way."""
+        """Claim the pending message exactly once when approving its pair."""
         def edit(doc, link):
             if doc["mode"] == "off":
                 raise BridgeError("bridges are off")
-            held, now, message_id = copy.deepcopy(link), self._now(), link["pending_message_id"]
-            entry = doc["ledger"][message_id]
+            held = copy.deepcopy(link)
+            doc["ledger"][link["pending_message_id"]].update(status="sending", at=self._now())
             link.update(NOT_PENDING)
-            try:
-                self._check_limits(doc, entry["from"], entry["to"], now, but=message_id)
-            except Refused as refusal:
-                entry.update(status="refused", code=refusal.code)
-                link.update(last_status="refused", last_code=refusal.code, last_at=now,
-                            last_to_host=link[OTHER[held["pending_from"]]]["host"])
-                return held, {**_entry_receipt(doc, message_id), "retry_after": refusal.retry_after}
-            entry.update(status="sending", at=now)
-            return held, None
+            return held
         return self._edit(link_id, edit, pending=True)
 
     @staticmethod
@@ -593,19 +580,8 @@ class BridgeStore:
 
     # ---- sends
 
-    def _check_limits(self, doc, sender, target, now, but=None):
-        """Refused when one more send would pass a limit. A time still to come, after the clock was set back, counts as recent.
-        `but`: the id of a message that waited, which is the one more."""
-        entries = [entry for message_id, entry in doc["ledger"].items() if message_id != but]
-        mine = [entry["at"] for entry in entries if (entry["from"], entry["to"]) == (sender, target)]
-        for times, limit, window in ((mine, PER_MINUTE, MINUTE), (mine, PER_HOUR, HOUR),
-                                     ([entry["at"] for entry in entries], ALL_PER_HOUR, HOUR)):
-            recent = sorted(at for at in times if now - at < window)
-            if len(recent) >= limit:
-                raise Refused("rate_limited", min(window, max(1, recent[-limit] + window - now)))
-
     def _begin(self, doc, sender, target, key, body, reply_to):
-        """(link or None, checksum of the body, receipt or None) after every check but the limits. The receipt is there
+        """(link or None, checksum of the body, receipt or None) after validating the request. The receipt is there
         when this idempotency key was used before with the same body."""
         check_body(body)
         if (not isinstance(key, str) or not key.strip() or len(key) > MAX_IDEMPOTENCY_KEY or not key.isprintable()
@@ -653,7 +629,6 @@ class BridgeStore:
             if earlier:
                 return None, earlier["message_id"], earlier
             now, message_id = self._now(), str(uuid.uuid4())
-            self._check_limits(doc, sender["id"], target["id"], now)
             held = link is None and doc["mode"] == "ask"
             if link is None:
                 link = self._new_link(sender, target)
@@ -677,7 +652,6 @@ class BridgeStore:
             raise Refused("bridges_off")
         if not can_send:
             raise Refused("app_unavailable")
-        self._check_limits(doc, sender and sender["id"], target["id"], self._now())
         return sender is not None and link is None and doc["mode"] == "ask"
 
     def still_open(self, link_id, sender, target):

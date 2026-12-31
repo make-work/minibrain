@@ -5119,9 +5119,7 @@ class Handler(BaseHTTPRequestHandler):
     def approve_bridge(self, link_id):
         """Approve a pair and send the message that waited for it; returns the receipt."""
         agents, _ = self.bridge_agents()
-        held, done = self.server.bridges.approve(link_id)
-        if done:
-            return done
+        held = self.server.bridges.approve(link_id)
         live = {(agent["id"], agent.get("env_id")): agent for agent in agents}
 
         def current(end):   # in the workspace it is in now; a thread with its id in another T3 Code environment is not it
@@ -5189,7 +5187,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = self.bridge_mutes(op, agents, find, data)
         except bridge.Refused as refusal:
-            result = bridge.receipt("refused", refusal.code, retry_after=refusal.retry_after, **refusal.who)
+            result = bridge.receipt("refused", refusal.code, **refusal.who)
         except (bridge.BridgeError, OSError) as error:   # before anything was sent: see bridge_deliver
             print("bridges failed: %r" % error, file=sys.stderr)
             result = bridge.receipt("refused", "bridge_unavailable")
@@ -5240,16 +5238,15 @@ class Handler(BaseHTTPRequestHandler):
             return bridge.receipt(status, code, message_id=message_id)
 
     def bridge_takes(self, agents, sender, ask=False):
-        """{agent id: {takes, reason, retry_after}}: what a message to each would come to, by the checks of a send in
-        their order. Without a `sender`, what lies between two agents is left out: mutes, pauses, limits and approval.
+        """{agent id: {takes, reason}}: what a message to each would come to, by the checks of a send in
+        their order. Without a `sender`, what lies between two agents is left out: mutes, pauses and approval.
         With `ask`, each app is asked too, one agent after the other. Else this is what the map last saw."""
         can_send, takes = {host: self.server.host_can_send(host) for host in {agent["host"] for agent in agents}}, {}
         for agent in agents:
             try:
                 waits = self.server.bridges.outlook(sender, agent, can_send[agent["host"]])
             except bridge.Refused as refusal:
-                takes[agent["id"]] = {"takes": "no", "reason": refusal.code,
-                                      **({"retry_after": refusal.retry_after} if refusal.retry_after else {})}
+                takes[agent["id"]] = {"takes": "no", "reason": refusal.code}
                 continue
             if waits:   # the user is asked before the app is
                 takes[agent["id"]] = {"takes": "when_allowed", "reason": "pending"}
@@ -6015,7 +6012,9 @@ class Handler(BaseHTTPRequestHandler):
                 and all(tasks.SLUG.fullmatch(part) for part in parts[:2])
                 and set(params) == {"v"} and len(versions) == 1 and IMAGE_HASH.fullmatch(versions[0])):
             source, item_id = parts[:2]
-            entry = task_entry(self.server.entries(), source)
+            entries = self.server.entries()
+            entry = (next((e for e in entries if e["id"] == source), None) if slot in ("main", "prev")   # FYIs too
+                     else task_entry(entries, source))
             image = tasks.task_image_result(entry["collection"], item_id, slot=slot) if entry else None
             if image:
                 payload, mime, digest = image
