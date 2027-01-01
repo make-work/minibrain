@@ -7,7 +7,7 @@ import { groupByPrefix, openMembers, restoreToMap } from './layout.js';
 import { cliOrder, duration, groupName, hasOversight, hostName, isMinibrainAgent, isT3, layoutName, minibrainVersions, mixedHosts, stateText, subgroupName, subgroupPath, subgroupViewName, wakingLanes } from './model.js';
 import { addSave, changeBridges, changeFolders, changeUpdates, commitSettings, commitSource, deleteSave, listBridges, listFolders, listSaves, minibrainCancel, minibrainConnect, minibrainDisconnect, minibrainStatus, receiptSend, repairRoute, resolveSend, setOperatorPresence, submitSend, t3CancelFallback, t3Connect, t3ConnectFallback, t3Disconnect, t3Status } from './server.js';
 import { CRIT, WARN, centerOn, fitWindow, frames, soloView, subframes, syncAgentChips, viewportScope, agentLink, canSendAgent, chatIcon, hostBadge, visibleArea, zoomWinIds } from './render.js';
-import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnoozeFor, threadsIcon, topUserItems } from './attention.js';
+import { activeNowCount, backlogIcon, bellIcon, firstUnreadTopic, infoIcon, isDismissedReply, formatCalendarDay, formatTimeHHMM, pickAgentFocusTab, projectInboxCounts, setSnoozeFor, topUserItems } from './attention.js';
 import { canEdit, changeLayout, changed, createBoxView, createSubgroupView, flash, rebuild, refresh, refreshAfterChange, restoreNamedSave, savedWorkspace, retry, revealFolder, setBoxHidden, setHover, setPin, zoomOutAll, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { openRoadmapDrawer } from './drawer.js';
 import { acceptedText, bridgeNotice, bridgeOutcomes, messageTooLong, noticeText, sendNotice, sentStatus, taskStaleNotice } from './delivery.js';
@@ -19,7 +19,7 @@ import { controllers, deliveryChanged, destination } from './conversation.js';
 import { openSession, resetChatActivity, stopMoves } from './chat_workspace.js';
 import {
   clearAllFocusEphemeral, closeFocusStage, configureFocus, dropRevisedScreenshots, focusReturnTarget, hideDisplay, holdingFocusStage, keepDraftFiles,
-  isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState, unreadTalks,
+  isFocusStageOpen, isFocusStageViewWide, openFocusStage, questionCardGone, renderFocusStage, syncBarHeight, syncFocusRunState,
 } from './focus.js';
 
 const sentAvailable = () => !!app.graph && !app.graph.demo && !app.ui.obfuscate;
@@ -841,9 +841,8 @@ function tipTabs(agentObj, activeMode, current = null) {
   const {topNow, topLater} = topUserItems(agentObj.nowItems, agentObj.laterItems);
   const canChat = sendEnabled(agentObj), subs = agentObj.subagents.length, jumps = [];
   const inboxCounts = projectInboxCounts(app.model, { obscure: app.ui.obfuscate, issueAgents: pendingIssueAgents() }).agentCounts(agentObj.id);
-  // The inbox's own order: Now, Threads, Backlog, FYI.
+  // The inbox's own order: Now, Backlog, FYI.
   if (topNow.some(it => !isDismissedReply(it)) || inboxCounts.now > 0) jumps.push({tier: 'now', label: 'Now', count: inboxCounts.now});
-  if (!app.ui.obfuscate && (inboxCounts.threads > 0 || canChat)) jumps.push({tier: 'threads', label: 'Threads', count: inboxCounts.threads});
   if (inboxCounts.backlog || topLater.some(it => !isDismissedReply(it)) || agentObj.comingItems.length || agentObj.teamItems.length) {
     jumps.push({tier: 'backlog', label: 'Backlog', count: inboxCounts.backlog, cue: inboxCounts.backlogCue});
   }
@@ -892,7 +891,7 @@ function tipTabs(agentObj, activeMode, current = null) {
   if (jumps.length) {
     const sep = bar.appendChild(el('span', 'tip-tabs-sep'));
     sep.setAttribute('aria-hidden', 'true');
-    const icons = {now: bellIcon, threads: threadsIcon, backlog: backlogIcon, fyi: infoIcon};
+    const icons = {now: bellIcon, backlog: backlogIcon, fyi: infoIcon};
     for (const {tier, label, count, cue} of jumps) {
       const btn = el('button', 'tip-tab t-tier t-' + tier + (closed ? ' closed' : (tier === 'now' && count > 0 ? ' alert' : '') + (cue ? ' prio-high' : '')));
       btn.type = 'button';
@@ -901,7 +900,7 @@ function tipTabs(agentObj, activeMode, current = null) {
       btn.setAttribute('aria-label', label + ' (' + count + ')' + (cue ? ', ' + cue : ''));
       btn.append(icons[tier](), el('span', 'tip-tab-n', String(count)));
       btn.addEventListener('click', () => {
-        if (INBOX_IN_CHAT && tier === 'threads' && inboxCounts.unread) openFirstUnread(agentObj.id, btn);
+        if (INBOX_IN_CHAT && tier === 'backlog' && inboxCounts.unreadBacklog) openFirstUnread(agentObj.id, btn);
         else openFocusStage(tier, {agentId: agentObj.id, section: tier, trigger: btn});
       });
       bar.appendChild(btn);
@@ -1340,15 +1339,15 @@ export function openFirstUnread(agentId = null, trigger = null) {
     topicId: hit?.topicId || null,
     unreadOnly: true,
     trigger,
-    section: 'threads',
+    section: 'backlog',
   });
   return true;
 }
 
 export function openAgentPill(agentId, trigger) {
   if (!app.model?.allById.has(agentId)) return;
-  if (trigger.matches('.threads-chip') && Number(trigger.dataset.unread) > 0) return openFirstUnread(agentId, trigger);
-  const section = trigger.matches('.threads-chip') ? 'threads' : trigger.matches('.now-chip') ? 'now'
+  if (trigger.matches('.backlog-chip.has-unread')) return openFirstUnread(agentId, trigger);
+  const section = trigger.matches('.now-chip') ? 'now'
     : trigger.matches('.backlog-chip') ? 'backlog' : 'fyi';
   openFocusStage(section, {agentId, trigger, section});
 }
@@ -2082,7 +2081,7 @@ export function groupByName() {
   changed('Grouped by name', true, seeds);
 }
 
-/* ---------- popover: Focus Stage (Now, Threads, Backlog, FYI), Save, Saves, Layouts and Settings ---------- */
+/* ---------- popover: Focus Stage (Now, Backlog, FYI), Save, Saves, Layouts and Settings ---------- */
 const stage = $('popover'), popover = $('bar-popup');
 let stageTurn = 0;
 let popoverTurn = 0;   // answers that arrive for an earlier opening are ignored
@@ -2101,10 +2100,9 @@ function ensureBarButton(id, cls, afterEl, kind) {
   btn.addEventListener('click', () => { if (canEdit()) openTierPopover(kind, btn); });
   return btn;
 }
-const barThreads = ensureBarButton('bar-threads', 'bar-threads', $('bar-now'), 'threads');
 const barDecide = ensureBarButton('bar-decide', 'bar-decide', $('bar-replies'), 'decide');
-const tierButtons = { now: $('bar-now'), threads: barThreads, backlog: $('bar-backlog'), fyi: $('bar-fyi'), unread: $('bar-replies'), chat: $('bar-replies'), decide: barDecide };   // in visual order
-const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' || kind === 'threads' || kind === 'unread' || kind === 'session' || kind === 'chat');
+const tierButtons = { now: $('bar-now'), backlog: $('bar-backlog'), fyi: $('bar-fyi'), unread: $('bar-replies'), chat: $('bar-replies'), decide: barDecide };   // in visual order
+const isTierPopoverKind = kind => !!(tierButtons[kind] || kind === 'activity' || kind === 'unread' || kind === 'session' || kind === 'chat');
 let scopeLater = [], scopeAck = [], scopeNow = [], scopeTeam = [], inScope = () => true;
 
 configureFocus({
@@ -2275,36 +2273,23 @@ export function renderBarTiers() {
   const {topNow, topLater} = topBarItems(m.attention.allNow.filter(inScope), m.attention.allLater.filter(inScope));
   scopeNow = topNow;
   scopeLater = topLater;
-  const {fyi, now, threads, backlog, decide} = tierButtons;
+  const {fyi, now} = tierButtons;
   const focusedPill = document.activeElement;
   const issues = pendingIssueAgents();
   const counts = projectInboxCounts(m, { inScope, obscure: app.ui.obfuscate, issueAgents: issues }).counts;
   const activeNow = counts.now;
   renderTierPill(fyi, infoIcon, counts.fyi, 'FYI');
   renderTierPill(now, bellIcon, activeNow, 'now');
-  syncThreadsPill(counts.threads);
   syncUnseenBar();
   now.classList.toggle('alert', activeNow > 0);
   fyi.hidden = !counts.fyi;
   now.hidden = !scopeNow.some(it => !isDismissedReply(it)) && !activeNow;
-  syncBacklogPill(counts.backlog, counts.backlogCue);
   syncDecidePill(activeNow);
-  syncRepliesPill(counts.unread, issues);
+  syncRepliesPill(counts, issues);
   if (isTierPopoverKind(stage.dataset.kind)) fillTierPopover();
   if ([...new Set(Object.values(tierButtons))].includes(focusedPill) && focusedPill.hidden && !stage.contains(document.activeElement)) {
     returnFocus(tierFocusTarget());
   }
-}
-
-function syncThreadsPill(count) {
-  const {threads} = tierButtons;
-  const value = String(count), name = 'Threads ' + value;
-  if (threads.dataset.count !== name) {
-    threads.dataset.count = name;
-    threads.replaceChildren(threadsIcon(), el('span', 'pill-label', 'Threads'), el('span', 'pill-n', value));
-    threads.setAttribute('aria-label', count + ' threads');
-  }
-  threads.hidden = !!app.ui.obfuscate;
 }
 
 function syncDecidePill() {
@@ -2313,23 +2298,23 @@ function syncDecidePill() {
 }
 
 // Counts what the Backlog tab lists for this View.
-function syncBacklogPill(count, cue) {
+function syncBacklogPill({backlog: count, backlogCue: cue, past}) {
   const {backlog} = tierButtons;
   renderTierPill(backlog, backlogIcon, count, 'backlog' + (cue ? ', ' + cue : ''));
   backlog.classList.toggle('prio-high', !!cue);
-  backlog.hidden = !scopeLater.some(it => !isDismissedReply(it)) && !count;
+  backlog.hidden = !scopeLater.some(it => !isDismissedReply(it)) && !count && !past;
 }
 
-// Unread state is shown via bold styling on Threads (no separate unread button) + live chip sync.
-function syncRepliesPill(projectedUnread = null, issues = null) {
-  const {unread: btn, threads} = tierButtons;
+// Unread state is shown via bold styling on Now and Backlog (no separate unread button) + live chip sync.
+function syncRepliesPill(counts = null, issues = null) {
+  const {unread: btn, now, backlog} = tierButtons;
   const issueAgents = issues || pendingIssueAgents();
-  const count = app.ui.obfuscate ? 0
-    : (projectedUnread === null
-      ? (app.model ? projectInboxCounts(app.model, { inScope, obscure: false, issueAgents }).counts.unread : unreadTalks(inScope))
-      : projectedUnread);
+  if (!counts && app.model) counts = projectInboxCounts(app.model, { inScope, obscure: app.ui.obfuscate, issueAgents }).counts;
   btn.hidden = true;
-  if (threads) threads.classList.toggle('has-unread', count > 0);
+  if (counts) syncBacklogPill(counts);
+  for (const [pill, n] of [[now, counts?.unreadNow], [backlog, counts?.unreadBacklog]]) {
+    pill?.classList.toggle('has-unread', !app.ui.obfuscate && n > 0);
+  }
   $('bar-tiers').hidden = [...new Set(Object.values(tierButtons))].every(button => button.hidden);
   $('bar-live').hidden = $('btn-active').hidden && $('bar-tiers').hidden;
   syncAgentChips({ issueAgents });
@@ -2550,7 +2535,7 @@ export function openTierPopover(kind, anchor) {
     return;
   }
   // A counter opens a window. Only the old modal toggles on a second press.
-  if (!INBOX_IN_CHAT && kind !== 'threads' && isFocusStageViewWide(kind)) closeStage(true);
+  if (!INBOX_IN_CHAT && isFocusStageViewWide(kind)) closeStage(true);
   else if (!anchor?.hidden) openFocusStage(kind, {trigger: anchor, section: kind});
 }
 

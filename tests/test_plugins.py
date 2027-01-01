@@ -715,7 +715,7 @@ with tempfile.TemporaryDirectory() as d:
 
     def test_roadmap_check_reports_a_bad_due_date(self):
         with tempfile.TemporaryDirectory() as tmp:
-            copy = self.edited_sample(tmp, "gallery-preview.md", lambda text: text.replace("- due: 2026-12-30", "- due: next week"))
+            copy = self.edited_sample(tmp, "gallery-preview.md", lambda text: re.sub(r"- due: \S+", "- due: next week", text))
             result = self.roadmap("check", collection=copy)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)

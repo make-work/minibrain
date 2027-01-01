@@ -6,7 +6,7 @@ import { applyView, fit, fitWindow, keepMoving, onViewportScopeChange } from './
 import { boot, canEdit, changeLayout, changed, doFit, doPack, expireSnoozes, flushViewport, history, onLiveChange, rebuild, redraw, refresh, refreshFromServer, restoreMap, syncArrangement, selectNumberedView, setAutofit, setAutopack, setDark, setHover, setLinks, setLive, setPin, setRecent, syncThemeColor, zoomOutAll, zoomStepOut, zoomToGroup, zoomToSubgroup } from './actions.js';
 import { endWhenStuck, idle } from './server.js';
 import { activeQuery, applyFilter, closeConnectionBox, closeLightbox, closePopover, closeSearchResults, closeSnoozePicker, closeStage, groupByName, isActiveQuery, hideTip, initLegend, openDecideNext, openMapDetails, openTierPopover, renderBarTiers, openLayouts, openMapChat, openPresence, openRoutes, openSaveForm, openSaves, openSearchResults, openSettings, queryKey, refreshTip, renderIndex, renderView, replacePopover, slowLiveAway, syncSettings, syncTableSelection, toggleTable } from './panels.js';
-import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
+import { clearAllFocusEphemeral, focusOwnsKeys, handleFocusKeydown, heldTopics, linkNotice, openLinkedCard, restoreFocusStage } from './focus.js';
 import { registerInboxProjector } from './attention.js';
 import { bootChatSettled, cancelChatDrag, handleChatKeydown, initChatWorkspace, onAutoDockChange, openSession, resetChatActivity, resizeChats, restoreChats, reviewOwnsEscape } from './chat_workspace.js';
 import { projectInbox } from './inbox.js';
@@ -14,7 +14,8 @@ import { cancelDrag, closeMenu } from './interact.js';
 import { closeDecorationSearch } from './decorations.js';
 import { closeRoadmapDrawer, collapseRoadmapDrawer, expandRoadmapDrawer, fitDrawer, initDrawer, openRoadmapDrawer, resizeDrawer, restoreDrawer, setDrawerPreset, syncDrawerObfuscate } from './drawer.js';
 
-registerInboxProjector(projectInbox);
+// The map's counts know which chats hold a draft or a send, as the sidebar's do.
+registerInboxProjector((model, opts) => projectInbox(model, {held: heldTopics(), ...opts}));
 
 // Drawer width first, then floating chat overlays, then both cameras. Observers can report
 // unchanged areas again, so only repaint a camera when its own area really changed.

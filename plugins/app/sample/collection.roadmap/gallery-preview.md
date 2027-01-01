@@ -6,6 +6,6 @@
 - needs: layout-pages
 - lane: Gallery designer
 - owner: Gallery designer
-- due: 2026-12-30
+- due: 2027-12-30
 - source: spaces/Web.md#Preview @ 2026-11-25
 - tags: #web

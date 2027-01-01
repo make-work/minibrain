@@ -736,16 +736,6 @@ export function backlogIcon() {
   return s;
 }
 
-// Crisp speech-thread mark for Threads pill.
-export function threadsIcon() {
-  const s = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
-  s.appendChild(svg('path', {
-    d: 'M2 3.2A1.7 1.7 0 0 1 3.7 1.5h4.6A1.7 1.7 0 0 1 10 3.2v3.6a1.7 1.7 0 0 1-1.7 1.7H5.5L3 10.6V8.5h-.3A1.7 1.7 0 0 1 2 6.8Z',
-    fill: 'none', stroke: 'currentColor', 'stroke-width': 1.25, 'stroke-linejoin': 'round'
-  }));
-  return s;
-}
-
 /* ---------- unified inbox projection (registerInboxProjector hook + local fallback) ---------- */
 let inboxProjector = null;
 
@@ -754,16 +744,18 @@ export function registerInboxProjector(fn) {
   inboxProjector = typeof fn === 'function' ? fn : null;
 }
 
-const ZERO_COUNTS = { now: 0, threads: 0, backlog: 0, fyi: 0, unread: 0, issues: 0 };
+const ZERO_COUNTS = { now: 0, backlog: 0, fyi: 0, unread: 0, unreadNow: 0, unreadBacklog: 0, issues: 0 };
 function normalizeCounts(raw, cue) {
   return {
     backlogCue: cue,
     now: Number(raw?.now) || 0,
-    threads: Number(raw?.threads) || 0,
     backlog: Number(raw?.backlog) || 0,
     fyi: Number(raw?.fyi) || 0,
     unread: Number(raw?.unread) || 0,
+    unreadNow: Number(raw?.unreadNow) || 0,
+    unreadBacklog: Number(raw?.unreadBacklog) || 0,
     issues: Number(raw?.issues) || 0,
+    past: Number(raw?.past) || 0,
   };
 }
 
@@ -883,11 +875,11 @@ function fallbackProjectInbox(model, opts = {}) {
 
     return {
       now: nowCount,
-      threads: threadIds.size,
-      backlog: backlog.count,
+      backlog: backlog.count + threadIds.size,
       backlogCue: backlog.cue,
       fyi,
       unread: unreadIds.size,
+      unreadNow: 0, unreadBacklog: unreadIds.size,
       issues: issueIds.size,
     };
   }
@@ -913,7 +905,7 @@ export function projectInboxCounts(model, opts = {}) {
         const card = topic.card;
         if (!card) continue;
         for (const key of [null, topic.agentId || topic.closedAgentId || '']) {
-          if (card.priority === 'high') high.add(key);
+          if (card.priority === 'high' && !topic.resolved) high.add(key);
           if (isActiveWork(card) && isLateWork(card)) late.set(key, (late.get(key) || 0) + 1);
         }
       }
@@ -929,12 +921,11 @@ export function projectInboxCounts(model, opts = {}) {
 
 // Choice 5 (Option A): highest-priority active section for an agent's scoped coordination view.
 export function pickAgentFocusTab(counts) {
-  if (!counts) return 'threads';
+  if (!counts) return 'backlog';
   if (counts.now > 0) return 'now';
-  if (counts.threads > 0 || counts.unread > 0) return 'threads';
   if (counts.backlog > 0) return 'backlog';
   if (counts.fyi > 0) return 'fyi';
-  return 'threads';
+  return 'backlog';
 }
 
 // Returns the newest unread reply target in scope (or for a specific agent), or null when none exists.

@@ -1,5 +1,5 @@
 // Pure inbox projection: one canonical topicId and one primary home per subject across
-// Now, Threads, Backlog, FYI, Snoozed, and Settled. No DOM or side effects.
+// Now, Backlog, FYI, Snoozed, and Settled. No DOM or side effects.
 
 import { app, groupOf } from './state.js';
 import { hostOfId, hostTitle, t3Env } from './util.js';
@@ -8,7 +8,6 @@ import { chatTitle } from './threads.js';
 import { isUnread as defaultIsUnread, talkKey, talks as defaultTalks } from './marks.js';
 
 export const FLAT_THRESHOLD = 24;
-export const THREADS_PREVIEW = 6;
 export const BACKLOG_PREVIEW = 6;
 export const FYI_GROUPS_PREVIEW = 5;
 export const FYI_ITEMS_PREVIEW = 5;
@@ -132,7 +131,7 @@ export function canSettleTopic(topic) {
   if (topic.section === 'now' || topic.section === 'fyi' || topic.section === 'snoozed') {
     return { ok: false, reason: 'open_obligation' };
   }
-  if (topic.section === 'backlog') {
+  if (topic.section === 'backlog' && !topic.conversation) {
     return { ok: false, reason: 'not_following' };
   }
   if (topic.hasDraft || topic.hasAttachment || topic.hasPins || topic.preparingAttachment) {
@@ -145,14 +144,22 @@ export function canSettleTopic(topic) {
 const itemKey = it => `${it.source}/${it.id}`;
 const lastWord = t => Math.max(Number(t?.asked) || 0, Number(t?.replied) || 0);
 
+// A conversation the reader can answer, settle or snooze. All but the general chat are in Backlog.
+export const isConversation = t => !!t.conversation;
+
+const UNREAD_IN = { now: 'unreadNow', backlog: 'unreadBacklog' };
+
 function emptyAgentCounts() {
-  return { now: 0, threads: 0, backlog: 0, fyi: 0, unread: 0, issues: 0 };
+  return { now: 0, backlog: 0, fyi: 0, unread: 0, unreadNow: 0, unreadBacklog: 0, issues: 0 };
 }
 
-function countAgentTopic(counts, {section, unread, hasIssue}) {
-  if (section === 'settled' || section === 'backlogContext') return;
-  if (section === 'now' || section === 'threads' || section === 'backlog' || section === 'fyi') counts[section]++;
-  if (unread) counts.unread++;
+function countAgentTopic(counts, {section, unread, hasIssue, finished}) {
+  if (section === 'settled' || section === 'backlogContext' || finished) return;
+  if (section === 'now' || section === 'backlog' || section === 'fyi') counts[section]++;
+  if (unread) {
+    counts.unread++;
+    if (UNREAD_IN[section]) counts[UNREAD_IN[section]]++;
+  }
   if (hasIssue) counts.issues++;
 }
 
@@ -174,7 +181,7 @@ export function topicsForChats(projection, allById) {
     if (!summary) byAgent.set(id, summary = {...emptyAgentCounts(), high: false, late: 0});
     countAgentTopic(summary, t);
     if (t.section === 'backlog' && t.card) {
-      if (t.card.priority === 'high') summary.high = true;
+      if (t.card.priority === 'high' && !t.resolved) summary.high = true;
       if (isActiveWork(t.card) && isLateWork(t.card)) summary.late++;
       summary.backlogCue = backlogCue(summary.high, summary.late);
     }
@@ -194,15 +201,14 @@ function emptyProjection() {
     byTopic: new Map(),
     allByTopic: new Map(),
     promotedChats: new Map(),
-    sections: { now: [], threads: [], backlog: [], fyi: [], snoozed: [], settled: [], backlogContext: [] },
+    sections: { now: [], done: [], backlog: [], fyi: [], snoozed: [], settled: [], backlogContext: [] },
     preview: {
       compact: false, totalOrdinary: 0,
       now: { shown: [], hidden: 0 },
-      threads: { shown: [], hidden: 0 },
       backlog: { shown: [], hidden: 0, high: [], dueThisWeek: [], hiddenHigh: [], hiddenLate: [] },
       fyi: { shown: [], hidden: 0, groups: [], shownGroups: [], hiddenGroups: 0, hiddenItems: 0 },
     },
-    counts: { now: 0, threads: 0, backlog: 0, fyi: 0, unread: 0, issues: 0, snoozed: 0, settled: 0 },
+    counts: { now: 0, backlog: 0, fyi: 0, unread: 0, issues: 0, snoozed: 0, settled: 0 },
     projects: [],
     agentCounts: () => emptyAgentCounts(),
     totalVisible: 0,
@@ -397,6 +403,7 @@ export function projectInbox(model, {
   pendingByTopic = null,
   talkStatuses = null,
   draftsByTopic = null,
+  held = null,
   freshAcks = null,
   ackPending = null,
   localSettled = null,
@@ -705,7 +712,7 @@ export function projectInbox(model, {
     }
   }
 
-  // Merge live-question follow-ups (A14/A15: question submitted stays in Threads!).
+  // Merge live-question follow-ups (A14/A15: question submitted stays in Backlog!).
   if (!masked && questionFollows) {
     for (const [tid, qf] of questionFollows) {
       if (allTopics.has(tid)) continue;
@@ -862,6 +869,17 @@ export function projectInbox(model, {
   }
 
   // Enrich every topic with delivery, draft, unread, disposition, and assign its single primary home!
+  // A nested card has no row of its own, but its conversation does.
+  const openCards = new Map();
+  for (const it of [...allNow, ...allLater, ...allTeam, ...allComing]) {
+    if (it.state !== 'done' && !it.question && !it.bridge && !checkResolved(it)) openCards.set(topicIdFor(it), it);
+  }
+  const openWork = t => {
+    const it = t.card || openCards.get(t.topicId);
+    return !!it && it.state !== 'done' && ['now', 'later', 'team', 'coming'].includes(it.tier) &&
+      (it === t.card || ((it.agentId || it.closedAgentId) === (t.agentId || t.closedAgentId) &&
+        t3Env(allById.get(it.agentId || it.closedAgentId)) === t.agentEnv));
+  };
   const scopedTopics = [];
   const allByTopic = new Map();
   const agentBucketCounts = new Map();
@@ -948,13 +966,14 @@ export function projectInbox(model, {
       );
 
     // Single primary home assignment (§8.3 precedence)
-    let section = null;
+    let section = null, loose = false;   // loose: a conversation without open work
     if (t.isQuestion || t.isBridge) {
       section = 'now';
     } else if (t.dismissed && !hasIssue && !isSending && !dismissedUnread) {
       section = 'settled';
     } else if (t.dismissed) {
-      section = 'threads';
+      section = 'backlog';
+      loose = true;
     } else if (t.card?.tier === 'now' && !t.resolved) {
       section = (t.snoozedUntil && !hasIssue && !t.unread && !isSending) ? 'snoozed' : 'now';
     } else if (t.isOpenFyi) {
@@ -966,10 +985,15 @@ export function projectInbox(model, {
     } else if (t.card?.tier === 'later' && !t.resolved) {
       // A Later decision comes back here when its discussion turn ends.
       section = 'backlog';
+    } else if (isFollowed && openWork(t)) {
+      // Open work stays in Backlog with its conversation, whoever spoke last.
+      section = 'backlog';
+      t.conversation = true;
+      if (!t.card) t.sourceStatus = 'open';
     } else if (isFollowed) {
-      // Followed work (including answered tasks, followed in-progress/blocked/done tasks, chats, launches, question follow-ups)
-      // stays in Threads; never duplicated into Backlog.
-      section = 'threads';
+      // Conversations without open work: chats, finished tasks, launches, question follow-ups.
+      section = 'backlog';
+      loose = true;
     } else if (t.card?.tier === 'team' && isActiveWork(t.card)) {
       section = 'backlog';
     } else if (t.contextual) {
@@ -978,8 +1002,10 @@ export function projectInbox(model, {
       continue;
     }
 
+    if (loose) t.conversation = true;
+
     // A snoozed conversation sits in the Snoozed section until its time passes or a new reply arrives.
-    if (!masked && section === 'threads' && topicSnooze(t.topicId)) {
+    if (!masked && t.conversation && topicSnooze(t.topicId)) {
       const sn = activeTopicSnooze(t.topicId, t);
       if (sn) {
         t.snoozedUntil = sn.until;
@@ -995,6 +1021,10 @@ export function projectInbox(model, {
     t.disposition = section === 'settled' ? 'settled' : isFollowed ? 'following' : 'unfollowed';
     t.section = section;
     t.statusLabel = computeStatusLabel(t);
+    // Nothing left to read, wait for or send. It folds under Done and leaves the count.
+    t.loose = loose;
+    t.finished = loose && section === 'backlog' && ['Done', 'Closed'].includes(t.statusLabel) && !t.unread && !t.awaited &&
+      !pending && !draftInfo && !held?.has(t.topicId);
     t.canSettle = canSettleTopic(t);
     allByTopic.set(t.topicId, t);
 
@@ -1033,23 +1063,25 @@ export function projectInbox(model, {
   });
 
   // Partition into sections
-  const sections = { now: [], threads: [], backlog: [], fyi: [], snoozed: [], settled: [], backlogContext: [] };
+  const sections = { now: [], done: [], backlog: [], fyi: [], snoozed: [], settled: [], backlogContext: [] };
   const byTopic = new Map();
   for (const t of filtered) {
     if (!sections[t.section]) continue;
-    sections[t.section].push(t);
+    sections[t.finished ? 'done' : t.section].push(t);
     byTopic.set(t.topicId, t);
   }
 
   // Section ordering (§7.2)
   // 1. Now: delivery issues first, preserving existing attention Now order for the rest.
   sections.now.sort((a, b) => Number(b.hasIssue) - Number(a.hasIssue));
-  // 2. Threads: issues -> unread -> sending/queued -> awaited/launch -> active/answered -> done, newest event first within band.
-  sections.threads.sort((a, b) => threadBand(a) - threadBand(b) || (b.eventAt - a.eventAt) || a.topicId.localeCompare(b.topicId));
-  // 3. Backlog: rank decisions again after promoting children of answered parents. Active work keeps its order.
+  sections.done.sort((a, b) => (b.eventAt - a.eventAt) || a.topicId.localeCompare(b.topicId));
+  // 2. Backlog: decisions, ranked again after promoting children of answered parents. Then whatever has news, and
+  // in each band the work before the chats, the newest conversation first.
   sections.backlog.sort((a, b) => {
-    const aDec = a.card?.tier === 'later', bDec = b.card?.tier === 'later';
-    return aDec && bDec ? compareLater(a.card, b.card) : Number(bDec) - Number(aDec);
+    const aDec = a.card?.tier === 'later' && !a.conversation, bDec = b.card?.tier === 'later' && !b.conversation;
+    return aDec && bDec ? compareLater(a.card, b.card) : Number(bDec) - Number(aDec) || threadBand(a) - threadBand(b) ||
+      Number(!!a.loose) - Number(!!b.loose) || Number(!!b.conversation) - Number(!!a.conversation) ||
+      (a.conversation ? b.eventAt - a.eventAt || a.topicId.localeCompare(b.topicId) : 0);
   });
   // 4. FYI: issues & unread first, then newest first (already sorted by attention).
   sections.fyi.sort((a, b) => Number(b.hasIssue) - Number(a.hasIssue) || Number(b.unread) - Number(a.unread) ||
@@ -1061,31 +1093,33 @@ export function projectInbox(model, {
   sections.settled.sort((a, b) => ((b.settledAt || b.eventAt) - (a.settledAt || a.eventAt)) || a.topicId.localeCompare(b.topicId));
 
   // Counts (each unique topic counted ONCE; unread & issues are overlays across active sections!)
-  const activeAll = [...sections.now, ...sections.threads, ...sections.backlog, ...sections.fyi, ...sections.snoozed];
+  const activeAll = [...sections.now, ...sections.backlog, ...sections.fyi, ...sections.snoozed];
   const counts = {
     now: sections.now.length,
-    threads: sections.threads.length,
     backlog: sections.backlog.length,
     fyi: sections.fyi.length,
+    done: sections.done.length,
     unread: activeAll.filter(t => t.unread).length,
+    unreadNow: sections.now.filter(t => t.unread).length,
+    unreadBacklog: sections.backlog.filter(t => t.unread).length,
     issues: activeAll.filter(t => t.hasIssue).length,
     snoozed: sections.snoozed.length,
     settled: sections.settled.length,
+    // Reached from Backlog, outside its number.
+    past: sections.done.length + sections.settled.length + sections.snoozed.filter(t => t.snoozedConversation).length,
   };
 
   // Density scaling (Choice 2 Option A):
   // <= 24 total ordinary items -> all ordinary sections open flat.
-  // > 24 items -> Now open in full; Threads previews 6; Backlog previews 6; FYI previews 5 agent groups (or 6 items in single-agent scope).
+  // > 24 items -> Now open in full; Backlog previews 6; FYI previews 5 agent groups (or 6 items in single-agent scope).
   // Protected rows (unread / delivery issue / active sending) always stay visible beyond caps.
-  const totalOrdinary = counts.now + counts.threads + counts.backlog + counts.fyi;
+  const totalOrdinary = counts.now + counts.backlog + counts.fyi;
   const compact = !qNorm && totalOrdinary > FLAT_THRESHOLD;
 
-  const threadsCap = !compact ? Infinity : (Number.isFinite(expanded.threads) ? expanded.threads : THREADS_PREVIEW);
   const backlogCap = !compact ? Infinity : (Number.isFinite(expanded.backlog) ? expanded.backlog : BACKLOG_PREVIEW);
   const fyiCap = !compact ? Infinity : (Number.isFinite(expanded.fyi) ? expanded.fyi : (agentId ? BACKLOG_PREVIEW : FYI_GROUPS_PREVIEW));
 
   const protectedRow = t => t.hasIssue || t.unread || t.isSending;
-  const threadsSlice = sliceWithProtected(sections.threads, threadsCap, protectedRow);
   const backlogSlice = sliceWithProtected(sections.backlog, backlogCap, protectedRow);
   // Shortcuts point at distinct scoped roots. Protected rows can extend a preview past its ordinary cap.
   const shown = new Set(backlogSlice.shown.map(t => t.topicId));
@@ -1129,7 +1163,7 @@ export function projectInbox(model, {
     };
   }
 
-  const totalVisible = sections.now.length + threadsSlice.shown.length + backlogSlice.shown.length +
+  const totalVisible = sections.now.length + backlogSlice.shown.length +
     (fyiPreview.grouped ? fyiPreview.shownGroups.length : fyiPreview.shown.length);
 
   return {
@@ -1141,7 +1175,6 @@ export function projectInbox(model, {
       compact,
       totalOrdinary,
       now: { shown: sections.now, hidden: 0 },
-      threads: threadsSlice,
       backlog: backlogSlice,
       fyi: fyiPreview,
     },

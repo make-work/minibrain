@@ -6,6 +6,7 @@
   Status colours (context ring, run state) always come with a number or a shape.
 */
 :root {
+  --fs-on: light-dark(rgba(11, 11, 11, 0.08), rgba(255, 255, 255, 0.12));   /* the open card or tab, and All agents pressed */
   /* Keep this UI type scale in sync between map.css and roadmap.css. */
   --text-meta: calc(12px * var(--ui-scale, 1));
   --text-ui: calc(13px * var(--ui-scale, 1));
@@ -948,20 +949,14 @@ html[data-obfuscate] :is(#chat-slots:not(:has(.chat-expanded)), #chat-tray), .sh
 }
 .chat-side-nav button {
   display: flex; flex-direction: column; align-items: center; justify-content: center;
-  flex: none; position: relative; padding: 6px 0; border-radius: 8px; gap: 3px;
-  border: 0; font: inherit; color: var(--ink-2); background: transparent; cursor: pointer;
+  flex: none; position: relative; padding: 6px 0; border-radius: 10px; gap: 3px; font: inherit; cursor: pointer;
 }
-.chat-side-nav svg { width: calc(16px * var(--ui-scale)); height: auto; }
-.chat-side-nav button:disabled { opacity: .38; cursor: default; }
-.chat-side-nav button:hover:enabled { background: var(--hover-row); color: var(--ink); }
-.chat-side-nav button[aria-current=page] { background: var(--fs-on); color: var(--ink); }
+.chat-side-nav .fs-chat-btn { border: 0; color: var(--ink-2); background: transparent; }
+/* Down a narrow strip the number sits under its symbol. */
+.chat-side-nav .fs-tab-pill { flex-direction: column; gap: 2px; min-width: calc(28px * var(--ui-scale, 1)); padding: 5px 4px; border-radius: 10px; }
+.chat-side-nav .fs-chat-btn svg { width: calc(16px * var(--ui-scale)); height: auto; }
+.chat-side-nav .fs-chat-btn:hover:enabled { background: var(--hover-row); color: var(--ink); }
 .chat-side-nav button:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: -2px; }
-.chat-side-nav [data-section=now] svg { color: var(--danger-ink); }
-.chat-side-nav [data-section=fyi] svg { color: var(--ack-soft-fg); }
-.chat-side-nav .has-unread::after {
-  content: ''; position: absolute; top: 4px; right: 4px; width: 6px; height: 6px;
-  background: var(--cli-codex); border-radius: 50%;
-}
 .chat-slot-head, .chat-slot-title, .chat-restore, .chat-chip, #chat-tray { display: flex; align-items: center; }
 .chat-slot-head { position: relative; flex: none; user-select: none; -webkit-user-select: none; gap: 2px; padding: 9px 8px 9px 5px; border-bottom: 1px solid var(--border-soft); }
 /* The agent's own pills straddle the top edge without taking a row from the transcript. */
@@ -1988,7 +1983,6 @@ body.focus-stage-open #world {
   transition: filter 180ms ease, opacity 180ms ease;
 }
 #popover.focus-stage {
-  --fs-on: light-dark(rgba(11, 11, 11, 0.08), rgba(255, 255, 255, 0.12));   /* the open card, and All agents pressed */
   position: fixed; z-index: 40;
   left: 50%; top: calc(var(--bar-h, 48px) + 12px);
   transform: translateX(-50%);
@@ -2127,25 +2121,31 @@ body.focus-stage-open #world {
   font: inherit; font-size: var(--text-meta); font-weight: 550; line-height: 1.2;
   cursor: pointer; white-space: nowrap;
 }
-.fs-jump-pill:hover:not(:disabled) { background: var(--hover-row); color: var(--ink); }
-.fs-jump-pill.located:not(.active) { background: var(--hover-row); color: var(--ink-2); }
-.fs-jump-pill.active { background: var(--fs-on); color: var(--ink); font-weight: 650; }
-.fs-jump-pill:disabled { opacity: 0.4; cursor: default; }
 .fs-jump-pill:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: -1px; }
-.fs-jump-pill.has-unread { font-weight: 700; color: var(--ink); }
-.fs-jump-pill > .att-ic { display: none; }
-.fs-jump-pill > .fs-tab-cnt { font-size: 0.9em; padding: 0 5px; }
-.fs-unread-pill {
-  margin-left: auto;
-  background: var(--cli-codex-bg); color: var(--cli-codex-fg);
-  font-weight: 650; padding-inline: 7px;
+.fs-rail-chat > svg { flex: none; width: calc(15px * var(--ui-scale, 1)); height: calc(15px * var(--ui-scale, 1)); }
+/* The lists of a chat are tabs: across the open sidebar, down the shrunk one and the small chat's strip. */
+.fs-jump-bar { gap: 0; align-items: stretch; padding: 0 6px; }
+:is(.fs-jump-pill, .chat-side-section) {
+  border: 0; background: transparent; color: var(--ink-2);
+  &:is(.none, :disabled) { opacity: 0.5; }
+  &:hover:enabled { background: var(--hover-row); color: var(--ink); opacity: 1; }
+  &:is(.active, [aria-current=page]) { color: var(--ink); opacity: 1; }
 }
-.fs-unread-pill:hover { filter: brightness(0.95); }
-.fs-unread-dot {
-  width: 6px; height: 6px; border-radius: 50%; flex: none;
-  background: var(--cli-codex);
+/* Each tab carries the same pill as the agent's card. */
+.fs-tab-pill {
+  display: inline-flex; align-items: center; justify-content: center; gap: 3.5px; box-sizing: border-box;
+  min-height: calc(20px * var(--ui-scale, 1)); padding: 0 7px; border: 1px solid var(--border-strong); border-radius: 999px;
+  background: var(--surface); color: var(--ink-2); font-size: calc(11px * var(--ui-scale, 1)); font-weight: 650; line-height: 1;
+  &:has(> .urgent) { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-border); }
+  &:has(> .prio-high) { background: var(--backlog-hi-bg); color: var(--backlog-hi-fg); border-color: var(--backlog-hi-border); }
+  :is([data-fs-jump=fyi], [data-section=fyi]) > & { background: var(--ack-soft-bg); color: var(--ack-soft-fg); border-color: var(--ack-soft-border); }
+  > svg { flex: none; width: calc(11px * var(--ui-scale, 1)); height: calc(11px * var(--ui-scale, 1)); }
+  > .fs-tab-cnt { padding: 0; background: none; color: inherit; font: inherit; }
 }
-.fs-unread-n { font-variant-numeric: tabular-nums; }
+.fs-jump-pill { flex: 1 0 auto; justify-content: center; min-height: calc(34px * var(--ui-scale, 1)); padding: 0 8px; border-radius: 6px 6px 0 0; }
+.fs-jump-pill.active { background: transparent; box-shadow: inset 0 -2px var(--ink); }
+/* Square on the marked side, or the line bends round the corners. */
+.chat-side-nav button[aria-current=page] { background: var(--fs-on); color: var(--ink); border-radius: 0 10px 10px 0; box-shadow: inset 2px 0 var(--ink); }
 
 /* Unified Rail sections & collapsed footers */
 .fs-section { display: flex; flex-direction: column; gap: 2px; }
@@ -2167,6 +2167,9 @@ body.focus-stage-open #world {
 .fs-sec-toggle:hover { background: var(--hover-row); color: var(--ink); }
 .fs-sec-toggle:focus-visible { outline: 2px solid var(--cli-codex); outline-offset: -1px; }
 .fs-sec-toggle > .fs-tab-cnt { margin-left: auto; }
+.fs-rail-list .fs-row.finished { flex-direction: row; align-items: baseline; gap: 8px; padding-block: 5px; color: var(--ink-2); }
+.fs-rail-list .fs-row.finished .fs-row-title { flex: 1; min-width: 0; display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fs-row.finished .fs-row-top { flex: 0 1 auto; max-width: 45%; }
 .fs-sec-empty { padding: 7px 10px; font-size: var(--text-meta); color: var(--muted); }
 .fs-footer-section { margin-top: 10px; }
 .fs-show-more { margin-top: 2px; }
@@ -3166,35 +3169,16 @@ body.focus-stage-open:has(#status:not([hidden])) #focus-toast { display: none; }
   &.review-empty :is(.review-sidebar, .review-back, .fs-rail, .fs-agent-scope) { display: none !important; }
   .fs-rail { min-height: 0; max-height: none; overflow-y: auto; }
   .fs-search-in, .fs-search-in:focus { flex: none; width: auto; max-width: calc(100% - 20px); margin: 10px 10px 0; }
-  .fs-rail-chat svg { width: calc(15px * var(--ui-scale)); height: auto; flex: none; }
-  .fs-jump-bar { flex-wrap: wrap; gap: 0; padding-inline: 5px; container: sections / inline-size; font-size: var(--text-meta); }
-  .fs-jump-pill { gap: 2px; padding-inline: 4px; }
-  .fs-rail-chat { gap: 5px; justify-content: center; }
-  @container sections (width < 30em) {
-    .fs-rail-chat .fs-jump-label { display: none; }
-  }
-  @container sections (width < 22em) {
-    .fs-jump-pill { gap: 1px; padding-inline: 3px; }
-    .fs-jump-pill > .fs-jump-label { display: none; }
-    .fs-jump-pill > .att-ic { display: block; width: 1.1em; height: 1.1em; }
-  }
-  .fs-jump-pill > .fs-tab-cnt { padding-inline: 2px; }
+  .fs-jump-pill { padding-inline: 3px; }
   .fs-rail-list { min-height: 90px; }
   &.review-folded, &.single-pane:not(.review-list, .review-empty) {
     .review-sidebar { justify-self: center; margin-left: 0; }
-    .fs-window > :is(.fs-projects, .fs-agent-scope), .fs-rail > :not(.fs-jump-bar), .fs-unread-pill, .fs-jump-label { display: none; }
+    .fs-window > :is(.fs-projects, .fs-agent-scope), .fs-rail > :not(.fs-jump-bar) { display: none; }
     .fs-window-end { box-shadow: -1px 0 var(--border-soft); }
     .fs-jump-bar { flex-flow: column nowrap; align-items: stretch; gap: 6px; padding: 8px 5px; border: 0; }
-    .fs-jump-pill[data-fs-jump] { position: relative; flex-direction: column; justify-content: center; gap: 3px; padding: 6px 0; }
-    .fs-jump-pill > .att-ic { display: block; width: calc(16px * var(--ui-scale)); height: calc(16px * var(--ui-scale)); }
-    .fs-jump-pill > .fs-tab-cnt { padding: 1px 5px; min-width: 1.55em; font-size: var(--text-meta); }
-    [data-fs-jump=now] .att-ic { color: var(--danger-ink); }
-    [data-fs-jump=backlog]:has(.prio-high) .att-ic { color: var(--backlog-hi-fg); }
-    [data-fs-jump=fyi] .att-ic { color: var(--ack-soft-fg); }
-    .fs-jump-pill.has-unread::after {
-      content: ''; position: absolute; top: 5px; left: calc(50% + 9px * var(--ui-scale));
-      width: 6px; height: 6px; border-radius: 50%; background: var(--cli-codex);
-    }
+    .fs-jump-bar > .fs-jump-pill { flex: none; padding: 6px 0; border-radius: 10px; }
+    .fs-jump-bar > .fs-jump-pill.active { background: var(--fs-on); border-radius: 0 10px 10px 0; box-shadow: inset 2px 0 var(--ink); }
+    .fs-tab-pill { flex-direction: column; gap: 2px; min-width: calc(28px * var(--ui-scale, 1)); padding: 5px 4px; border-radius: 10px; }
   }
   .fs-retained { border-top: 1px solid var(--border); margin: 6px 8px; padding-block: 8px; font-size: var(--text-meta); overflow-wrap: anywhere; }
   .fs-retained summary { font-weight: 600; cursor: pointer; }

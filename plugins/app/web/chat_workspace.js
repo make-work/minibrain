@@ -3,14 +3,14 @@
 // Resizing and reading in the middle only change what is shown.
 import { app, INBOX_IN_CHAT, staleSnapshot } from './state.js';
 import { $, clamp, el, store, svg, t3Env, uiScale } from './util.js';
-import { agentPills, canChatAgent, chatIcon, hostBadge, keepFooterMoving, openInHostLink, pinMark, syncOpenInHostLink } from './render.js';
+import { agentPills, canChatAgent, chatIcon, hostBadge, keepFooterMoving, openInHostLink, pinMark, syncOpenInHostLink, tabPill } from './render.js';
 import { decorateChipLike, decorationKey } from './decorations.js';
 import { mountChat } from './chat.js';
 import { syncAgentControls } from './agent_controls.js';
 import { mountTalk } from './talk.js';
 import { cameUp, guard, showWait } from './guard.js';
-import { topicsForChats } from './inbox.js';
-import { bellIcon, threadsIcon, backlogIcon, infoIcon } from './attention.js';
+import { isConversation, topicsForChats } from './inbox.js';
+import { bellIcon, backlogIcon, infoIcon } from './attention.js';
 import { onInboxBroadcast } from './marks.js';
 import { collapseRoadmapDrawer } from './drawer.js';
 import { keepsPlace, placeOf } from './reload.js';
@@ -108,7 +108,7 @@ function expandedGeometry(width, height, index, scale, row, large, growing, revi
   const spare = (row.length > 1 ? available : room) - need();
   const overlay = !!review && !empty && !round && (!narrow || compactReview) && spare < full - icons;
   const single = empty || overlay || (narrow && !compactReview);
-  const foldedList = !!review?.slim && !round && !single;
+  const foldedList = !!(review?.slim || review?.whole) && !round && !single;
   const rail = foldedList ? icons : full;
   const extra = single || foldedList ? 0 : full - side;
   const pane = !review ? 0 : round ? Math.min(room, Math.ceil(838 * scale))
@@ -145,7 +145,7 @@ function geometry(withExpansion = false, growing = null, newChat = false) {
     size.compactReview = size.overlay = false;
     size.large = new Set(middle === expansion || middle.wide ? [middle] : []);
     size.single = pane < Math.ceil(MIN_SPLIT * scale) || !!expansion?.root.classList.contains('review-empty');
-    size.foldedList = !size.single && !!expansion?.slim;
+    size.foldedList = !size.single && !!(expansion?.slim || expansion?.whole);
     size.rail = listWidth(size.foldedList, scale);
     size.coversMap = (width - pane) / 2 < Math.ceil(256 * scale);
   }
@@ -355,7 +355,7 @@ function savePins(refs = pinnedRefs) {
   store('local', PIN_STORAGE, list.length ? list : null);
 }
 
-const conversation = topic => ['threads', 'settled'].includes(topic.section) || topic.snoozedConversation;
+const conversation = topic => isConversation(topic) || topic.section === 'settled' || topic.snoozedConversation;
 
 function verified(agent, topic) {
   if (app.ui.obfuscate || app.graph?.demo || !canChatAgent(agent)) return false;
@@ -870,7 +870,7 @@ function updateStatus(c) {
   c.title.topic.textContent = topic?.title || '';
   c.title.topic.hidden = !topic;
   c.whole.hidden = !c.rail && !topic;
-  c.whole.setAttribute('aria-label', (c.rail ? 'Chat · ' : 'Session · ') + agent.name);
+  c.whole.setAttribute('aria-label', (c.rail ? 'General chat · ' : 'Session · ') + agent.name);
   c.root.setAttribute('aria-label', targetLabel);
   c.root.classList.toggle('unread', !!unread);
   c.chip.classList.toggle('unread', chipUnread);
@@ -1341,6 +1341,12 @@ export function onAutoDockChange() {
   syncChatWorkspace();
 }
 
+// The tab that lists a conversation, also while it is settled or snoozed.
+function topicTab(topic) {
+  if (topic?.section === 'snoozed') return topic.snoozedConversation ? 'backlog' : 'now';
+  return ['settled', 'backlogContext'].includes(topic?.section) ? 'backlog' : topic?.section;
+}
+
 // A small window keeps the same shortcuts. Only the open list needs the full inbox.
 function syncChatRail(c) {
   const visible = hasSidebar(c);
@@ -1358,15 +1364,15 @@ function syncChatRail(c) {
     c.header.after(rail);
     c.whole.replaceChildren(chatIcon(true));
     rail.append(c.whole);
-    for (const [id, label, icon] of [['now', 'Now', bellIcon], ['threads', 'Threads', threadsIcon],
-      ['backlog', 'Backlog', backlogIcon], ['fyi', 'FYI', infoIcon]]) {
+    for (const [id, label, icon] of [['now', 'Now', bellIcon], ['backlog', 'Backlog', backlogIcon],
+      ['fyi', 'FYI', infoIcon]]) {
       const btn = button('chat-side-section', '', label, () => {
         if (!c.available || !shown.includes(c) || parked || !c.fits()) return;
         H.openFocusStage(id, {agentId: c.agent.id, trigger: btn, section: id, enlarge: true, list: true});
       });
       btn.dataset.section = id;
       btn.dataset.label = label;
-      btn.append(icon(), el('span', 'fs-tab-cnt'));
+      btn.append(tabPill(icon()));
       rail.append(btn);
     }
   }
@@ -1377,12 +1383,11 @@ function syncChatRail(c) {
   const counts = c.pillCounts || {};
   for (const btn of c.rail.querySelectorAll('[data-section]')) {
     const id = btn.dataset.section, count = counts[id] || 0;
-    const unread = id === 'threads' && counts.unread > 0;
-    btn.disabled = !count && id !== 'threads' && id !== 'backlog';
-    btn.classList.toggle('has-unread', unread);
-    btn.setAttribute('aria-current', (c.topic?.section === id || (id === 'backlog' && c.topic?.section === 'backlogContext')) ? 'page' : 'false');
+    const unread = !!({now: counts.unreadNow, backlog: counts.unreadBacklog})[id];
+    btn.disabled = !count && id !== 'backlog';
+    btn.setAttribute('aria-current', topicTab(c.topic) === id ? 'page' : 'false');
     btn.setAttribute('aria-label', btn.dataset.label + ' ' + count + (unread ? ', unread' : ''));
-    const number = btn.lastElementChild;
+    const number = btn.querySelector('.fs-tab-cnt');
     if (number.textContent !== String(count)) number.textContent = count;
     number.classList.toggle('urgent', id === 'now' && count > 0);
     number.classList.toggle('prio-high', id === 'backlog' && !!counts.backlogCue);
@@ -1403,7 +1408,7 @@ function syncPills(c) {
     else c.header.appendChild(next);
   } else old.remove();
   if (focused) {
-    const key = ['now-chip', 'backlog-chip', 'ack-pill', 'threads-chip'].find(cls => focused.classList.contains(cls));
+    const key = ['now-chip', 'backlog-chip', 'ack-pill'].find(cls => focused.classList.contains(cls));
     const fallback = c.expand.disabled ? c.root : c.expand;
     (c.header.querySelector('.' + key) || fallback).focus({preventScroll: true});
   }
@@ -2046,6 +2051,15 @@ function foldReviewList(slim) {
   syncReaders();
 }
 
+// The general chat takes the window. Its lists wait beside it, folded.
+export function setWholeChat(on) {
+  if (!expansion || !!expansion.whole === on) return;
+  expansion.whole = on;
+  if (expansion.opening) return;   // presentReview draws it with its conversation
+  render();
+  syncReaders();
+}
+
 export function unfoldReviewList() {
   if (expansion?.root.matches('.single-pane:not(.review-list, .review-empty, .next)')) {
     showReviewList(true);
@@ -2076,6 +2090,7 @@ export function reviewSidebarButton() {
   const toggle = button('review-sidebar', '', '', () => {
     const toggleList = () => {
       if (!expansion || !toggle.isConnected) return;
+      if (H.leaveChatTab()) { unfoldReviewList(); return; }
       if (expansion.root.classList.contains('review-drawer')) showReviewList(!expansion.list);
       else foldReviewList(!expansion.root.classList.contains('review-folded'));
     };
@@ -2157,7 +2172,7 @@ function focusReview() {
   // A drawer covers a mounted editor. Its rectangle still exists, but focusing
   // that inert editor would leave typing directed at the previous window.
   const target = root.classList.contains('review-list')
-    ? visibleIn(root, '.review-sidebar, .fs-rail-chat[aria-current=page], .fs-row.active') || visibleIn(root, '.fs-jump-pill:enabled')
+    ? visibleIn(root, '.review-sidebar, .fs-rail-chat.active, .fs-row.active') || visibleIn(root, '.fs-jump-pill:enabled')
     : visibleComposer(root) || visibleIn(root, '.fs-card, .fs-row.active, .chat-log');
   activateReview();
   (target || visibleIn(root, '.fs-close-btn'))?.focus({preventScroll: true});

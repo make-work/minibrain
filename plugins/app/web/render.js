@@ -84,17 +84,8 @@ still.addEventListener('change', keepMoving);
 // Minimal styles for Lane 3 controls without touching web/map.css.
 const lane3Styles = new CSSStyleSheet();
 lane3Styles.replaceSync(`
-  .threads-chip {
-    background: var(--surface); color: var(--ink-2); border-color: var(--border); font-weight: 400;
-  }
-  .threads-chip:hover { border-color: var(--ink-2); color: var(--ink); }
-  .threads-chip.has-unread {
-    color: var(--ink); border-color: var(--ink-2); font-weight: 700;
-  }
-  .threads-chip .att-ic { width: 11px; height: 11px; display: block; flex: none; }
-  #bar .bar-threads { background: var(--surface); color: var(--ink-2); font-weight: 450; }
-  #bar .bar-threads.has-unread { color: var(--ink); border-color: var(--ink-2); font-weight: 700; }
-  #bar .bar-threads:hover { color: var(--ink); }
+  :is(.now-chip, .backlog-chip).has-unread { font-weight: 750; }
+  #bar :is(#bar-now, #bar-backlog).has-unread { font-weight: 750; }
   #bar .bar-decide { background: var(--ink); color: var(--surface); border-color: var(--ink); }
   #bar .bar-decide:hover { filter: brightness(1.08); border-color: var(--ink); }
   :is(#world, #view-ghost).filtering .agent.nomatch.has-delivery-issue { opacity: 1; }
@@ -128,21 +119,6 @@ function subagentPill(a) {
   pill.setAttribute('aria-controls', 'tip');
   pill.setAttribute('aria-label', plural(total, 'subagent', 'subagents') + ' of ' + a.name + (folded ? ', ' + folded + (idle ? ' idle' : ' hidden') : ''));
   return pill;
-}
-
-function makeThreadsChip(count, unread) {
-  const chip = el('button', 'open-chip threads-chip' + (unread > 0 ? ' has-unread' : ''));
-  chip.type = 'button';
-  chip.dataset.threads = String(count);
-  chip.dataset.unread = String(unread);
-  chip.setAttribute('aria-label', count + (count === 1 ? ' thread' : ' threads') + (unread > 0 ? ', ' + unread + ' unread' : ''));
-  const ic = svg('svg', { class: 'att-ic', viewBox: '0 0 12 12', fill: 'none', 'aria-hidden': 'true' });
-  ic.appendChild(svg('path', {
-    d: 'M2 3.2A1.7 1.7 0 0 1 3.7 1.5h4.6A1.7 1.7 0 0 1 10 3.2v3.6a1.7 1.7 0 0 1-1.7 1.7H5.5L3 10.6V8.5h-.3A1.7 1.7 0 0 1 2 6.8Z',
-    fill: 'none', stroke: 'currentColor', 'stroke-width': unread > 0 ? 1.55 : 1.2, 'stroke-linejoin': 'round'
-  }));
-  chip.append(ic, el('span', 'pill-n', String(count)));
-  return chip;
 }
 
 function makeUrgencyBadge(a, hasIssue) {
@@ -288,7 +264,7 @@ export function agentPills(a, inboxCounts = {}, mapLabels = null) {
     const count = inboxCounts.now;
     const text = count + ' now';
     mapLabels?.push(text);
-    const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : ''));
+    const chip = el('button', 'open-chip now-chip' + (count > 0 && !a.closed ? ' alert' : '') + (inboxCounts.unreadNow > 0 ? ' has-unread' : ''));
     chip.type = 'button';
     chip.setAttribute('aria-label', text);
     chip.append(bellIcon(), el('span', 'pill-n', String(count)));
@@ -298,7 +274,7 @@ export function agentPills(a, inboxCounts = {}, mapLabels = null) {
   if (backlog > 0 || raw?.topLater.some(it => !isDismissedReply(it))) {
     const text = backlog + ' backlog' + (cue ? ', ' + cue : '');
     mapLabels?.push(text);
-    const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : ''));
+    const chip = el('button', 'open-chip backlog-chip' + (cue && !a.closed ? ' prio-high' : '') + (inboxCounts.unreadBacklog > 0 ? ' has-unread' : ''));
     chip.type = 'button';
     chip.setAttribute('aria-label', text);
     chip.append(backlogIcon(), el('span', 'pill-n', String(backlog)));
@@ -312,12 +288,14 @@ export function agentPills(a, inboxCounts = {}, mapLabels = null) {
     ack.append(infoIcon(), el('span', 'ack-n', String(fyiCount)));
     tiers.appendChild(ack);
   }
-  const threadTotal = Math.max(inboxCounts.threads || 0, inboxCounts.unread || 0);
-  if (!app.ui.obfuscate && threadTotal > 0) {
-    mapLabels?.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (inboxCounts.unread > 0 ? ', ' + inboxCounts.unread + ' unread' : ''));
-    tiers.appendChild(makeThreadsChip(threadTotal, inboxCounts.unread || 0));
-  }
   return tiers;
+}
+
+// A list's tab shows the same symbol and colours as its pill on a card.
+export function tabPill(icon) {
+  const pill = el('span', 'fs-tab-pill');
+  pill.append(icon, el('span', 'fs-tab-cnt'));
+  return pill;
 }
 
 export function chatIcon(transcript = false) {
@@ -673,34 +651,28 @@ export function syncAgentChips({ issueAgents = null } = {}) {
     const node = a.el;
     if (!node) continue;
     const c = projection.agentCounts(a.id);
-    const unread = app.ui.obfuscate ? 0 : (c.unread || 0);
-    const threadTotal = app.ui.obfuscate ? 0 : Math.max(c.threads || 0, unread);
     const hasIssue = c.issues > 0;
     const wantBadge = a.run === 'waiting' || a.run === 'failed' || hasIssue;
     let tiers = node.querySelector('.tier-slot');
-    const curThreads = tiers?.querySelector('.threads-chip') || null;
     const curBadge = tiers?.querySelector('.urgency-badge') || null;
 
-    if (!tiers && (threadTotal > 0 || wantBadge)) {
+    for (const [cls, n] of [['now', c.unreadNow], ['backlog', c.unreadBacklog]]) {
+      tiers?.querySelector('.' + cls + '-chip')?.classList.toggle('has-unread', !app.ui.obfuscate && n > 0);
+    }
+    // A finished conversation leaves the count once its last reply is read.
+    const backlog = tiers?.querySelector('.backlog-chip'), number = backlog?.querySelector('.pill-n');
+    if (number && number.textContent !== String(c.backlog)) {
+      const text = c.backlog + ' backlog' + (c.backlogCue ? ', ' + c.backlogCue : '');
+      const keep = c.backlog > 0 || topUserItems(a.nowItems || [], a.laterItems || []).topLater.some(it => !isDismissedReply(it));
+      number.textContent = String(c.backlog);
+      backlog.setAttribute('aria-label', text);
+      a.chipCounts = (a.chipCounts || []).flatMap(s => !/^\d+ backlog/.test(s) ? s : keep ? text : []);
+      if (!keep) backlog.remove();
+    }
+    if (!tiers && wantBadge) {
       tiers = el('div', 'tier-slot');
       node.appendChild(tiers);
     }
-    if (threadTotal > 0) {
-      if (curThreads) {
-        const nextUnread = String(unread);
-        if (curThreads.dataset.threads !== String(threadTotal) || curThreads.dataset.unread !== nextUnread) {
-          const fresh = makeThreadsChip(threadTotal, unread);
-          curThreads.replaceWith(fresh);
-        }
-      } else if (tiers) {
-        const chip = makeThreadsChip(threadTotal, unread);
-        if (curBadge) tiers.insertBefore(chip, curBadge);
-        else tiers.appendChild(chip);
-      }
-    } else if (curThreads) {
-      curThreads.remove();
-    }
-
     node.classList.toggle('has-delivery-issue', hasIssue);
     if (wantBadge) {
       const nextCls = a.run === 'waiting' && !hasIssue ? 'waiting' : 'failed';
@@ -718,8 +690,7 @@ export function syncAgentChips({ issueAgents = null } = {}) {
     }
 
     if (tiers && !tiers.childElementCount) tiers.remove();
-    const baseCounts = (a.chipCounts || []).filter(s => !s.includes(' thread') && !s.endsWith(' unread') && s !== 'delivery issue');
-    if (threadTotal > 0) baseCounts.push(threadTotal + (threadTotal === 1 ? ' thread' : ' threads') + (unread > 0 ? ', ' + unread + ' unread' : ''));
+    const baseCounts = (a.chipCounts || []).filter(s => s !== 'delivery issue');
     if (hasIssue) baseCounts.push('delivery issue');
     a.chipCounts = baseCounts;
     node.setAttribute('aria-label', chipLabel(a, baseCounts));
@@ -831,7 +802,6 @@ export function renderAll(focused = document.activeElement, stageW, stageH) {
         : focused.matches('.ack-pill') ? '.ack-pill'
         : focused.matches('.now-chip') ? '.now-chip'
         : focused.matches('.backlog-chip') ? '.backlog-chip'
-        : focused.matches('.threads-chip') ? '.threads-chip'
         : focused.matches('.urgency-badge') ? '.urgency-badge'
         : '.rm-chip'
     );

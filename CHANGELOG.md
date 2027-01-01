@@ -4,6 +4,7 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 
 | Release | Changed in `starter/` |
 |---|---|
+| [0.10.41](https://github.com/make-work/minibrain/compare/v0.10.40...v0.10.41) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.40](https://github.com/make-work/minibrain/compare/v0.10.39...v0.10.40) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.39](https://github.com/make-work/minibrain/compare/v0.10.38...v0.10.39) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
 | [0.10.38](https://github.com/make-work/minibrain/compare/v0.10.37...v0.10.38) | Nothing. If you use minibrain Map, [update it](plugins/app/SETUP.md#update-stop-remove). |
@@ -76,6 +77,16 @@ Upgrading: [procedure](SETUP.md#upgrading). Each row lists changed `starter/` fi
 | [0.4.2](https://github.com/crstdr/minibrain/compare/v0.3.1...v0.4.2) | nothing |
 | [0.3.1](https://github.com/crstdr/minibrain/compare/v0.3.0...v0.3.1) | `AGENTS.md`: Checkpoint |
 | [0.3.0](https://github.com/crstdr/minibrain/compare/v0.2.0...v0.3.0) | new structure (contract, skills, helper, starter files): adapt per [SETUP.md](SETUP.md) |
+
+## 0.10.41
+
+This release changes only minibrain Map. Brains on 0.10.36 don't need an upgrade.
+
+- Each chat now has four tabs: the conversation itself, Now, Backlog and FYI. They use the same symbols and colours as the agent's card on the map.
+- Backlog holds open work and every other chat with that agent. Finished chats fold away below it.
+- Looking at another tab keeps your conversation open.
+- Map no longer stops at 100 connected pairs of agents. Approvals, mutes and pauses work as before.
+- The demo no longer shows a sample task as overdue.
 
 ## 0.10.40
 

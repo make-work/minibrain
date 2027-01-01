@@ -26,7 +26,6 @@ from .state_io import locked_path, replace_json
 FILE_NAME = "bridges.json"
 MAX_FILE = 2 << 20
 HEADROOM = 64 << 10        # a new send leaves this much of the file free, so an outcome, a pause or a removal still fits
-MAX_LINKS = 100
 MAX_MUTES = 200
 MAX_LEDGER = 1000          # recent sends with a known outcome, in addition to unresolved ones
 MAX_BODY = 4000            # bytes of a message as the sender wrote it
@@ -50,7 +49,7 @@ CODES = frozenset({
     "ambiguous_sender", "ambiguous_target", "bridge_pending", "bridge_removed", "bridge_unavailable", "bridges_off",
     "body_too_large", "demo_mode", "denied", "empty_body", "env_mismatch", "idempotency_conflict", "invalid_request",
     "muted", "paused", "rate_limited", "same_agent", "sender_moved", "source_disabled", "target_moved", "thread_stopped",
-    "too_many_bridges", "too_many_mutes", "unknown_message", "unknown_sender", "unknown_target",
+    "too_many_mutes", "unknown_message", "unknown_sender", "unknown_target",
     # refused by an app, in the words the send contract already uses
     "access_level_denied", "app_unavailable", "busy", "capability_denied", "closed_or_missing",
     "connection_approval_required", "connection_denied", "dispatch_failed", "epoch_mismatch", "in_progress", "key_conflict",
@@ -489,8 +488,6 @@ class BridgeStore:
         def add(doc):
             if _link_of(doc, a["id"], b["id"]):
                 raise BridgeError("bridge already exists")
-            if len(doc["links"]) >= MAX_LINKS:
-                raise BridgeError("too many bridges")
             doc["links"].append(self._new_link(a, b))
         self._change(add)
 
@@ -600,10 +597,7 @@ class BridgeStore:
         if self._muted(doc, target, sender):
             raise Refused("muted")
         link = _link_of(doc, *pair)
-        if link is None:
-            if len(doc["links"]) >= MAX_LINKS:
-                raise Refused("too_many_bridges")
-        else:
+        if link is not None:
             live = {agent["id"]: agent.get("env_id") for agent in (sender, target)}
             if any(link[side].get("env_id") != live[link[side]["id"]] for side in SIDES):
                 raise Refused("env_mismatch")

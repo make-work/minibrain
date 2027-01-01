@@ -117,7 +117,7 @@ function endDrag(d, apply) {
 }
 
 stage.addEventListener('pointerdown', function (e) {
-  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .folder-actions, .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .threads-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
+  if (!canEdit() || e.button !== 0 || e.ctrlKey || e.metaKey || e.target.closest(CHROME + ', .folder-actions, .agent-actions, .agent-open, .agent-chat, .rm-chip, .open-chip, .ack-pill, .sub-pill, .urgency-badge')) return;
   closeMenu(); closePopover();
   const title = e.target.closest('.frame-title'), winEl = e.target.closest('.win');
   const view = app.ui.view;

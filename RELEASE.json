@@ -5,7 +5,7 @@
     "summary": "Checkpoint reminds agents to record missing commitments and close delivered tasks, and minibrain.py lists tasks still in progress."
   },
   "app": {
-    "version": "0.10.40",
-    "summary": "FYIs in minibrain Map now show their pictures, key figures, tables and checklists. Agents can message each other through Map without a limit."
+    "version": "0.10.41",
+    "summary": "Each chat in minibrain Map now has four tabs: Chat, Now, Backlog and FYI, with the same symbols as the agent's card. All other chats are in Backlog, and any number of agents can connect."
   }
 }
